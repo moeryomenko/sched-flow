@@ -1,11 +1,12 @@
-# Execution leaf protocol
+# Execution protocol and domains
 
 Include `<sched-flow/execution.hpp>` and link `sched_flow::core`. The
-declarations below are in `sched_flow::execution`. This is the leaf
-subset of [P2300R10], selected by [Sched-Flow revision 1.1] §§1–4, 6, A.
-The installed manifest lists `leaf_protocol` under `partial_modules.execution`
-and records `R10-NC23` as its profile basis and `A1` in its
-`profile_amendment_ids`.
+declarations below are in `sched_flow::execution` unless stated otherwise.
+They implement the leaf and domain subset of [P2300R10] selected by
+[Sched-Flow revision 1.1] §§1–4, 6, A. The installed manifest lists
+`leaf_protocol`, `domains`, `environment_queries`, and
+`completion_signature_transforms` under `partial_modules.execution`. It
+records `R10-NC23` as the profile basis and `A1` as a profile amendment.
 
 | Declaration | Contract |
 |---|---|
@@ -16,19 +17,95 @@ and records `R10-NC23` as its profile basis and `A1` in its
 | `receiver_of<R, Signatures>` | Requires `receiver<R>` and support for every listed completion on an unqualified receiver rvalue. |
 | `sender<S>` | Recognizes a marked, movable sender constructible from `S` with valid attributes. Opaque senders need no decomposition. |
 | `completion_signatures<Sigs...>` | A set of function types `set_value_t(Values...)`, `set_error_t(Error)`, or `set_stopped_t()`. Value and error parameters may be objects or references. |
-| `get_completion_signatures_t`, `get_completion_signatures`, `completion_signatures_of_t<S, Env = empty_env>` | Require a model of `sender<S>`. Discover the return type of `s.get_completion_signatures(env)` using the supplied cv/ref categories, or the nested `completion_signatures` type if the member expression is absent. Querying the signatures does not execute the member, run a transformation, or start work. |
+| `get_completion_signatures_t`, `get_completion_signatures`, `completion_signatures_of_t<S, Env = empty_env>` | Require a model of `sender<S>`. Discover the return type of the late-transformed sender's `get_completion_signatures(env)` member using the supplied cv/ref categories, or the nested `completion_signatures` type if the member expression is absent. The query evaluates neither the member nor the transformation. |
 | `sender_in<S, Env = empty_env>`, `sender_to<S, R>` | Require valid completion signatures in `Env`, or in the receiver's environment with support for every signature and a valid connection, respectively. |
-| `connect_t`, `connect`, `connect_result_t<S, R>` | Read the receiver environment and forward the sender and receiver to the sender's member `connect`. Connection alone does not submit work; its result must model `operation_state`. Its exception specification follows the member call in this slice. No move of an operation-state prvalue is required. |
+| `connect_t`, `connect`, `connect_result_t<S, R>` | Read the receiver environment, apply the same late transformation used for signature discovery, and call the resulting sender's `connect` member with the forwarded receiver. Returns an `operation_state` without submitting it or moving a prvalue result. The exception specification accounts for the domain, transformation, and member call. |
 | `operation_state<O>`, `start_t`, `start` | The state is a marked object type with nonthrowing lvalue `start`. The CPO starts the actual lvalue state and preserves the member's result, which may be non-`void`. It requires no copy or move operations. |
 | `schedule_t`, `schedule`, `schedule_result_t<Sch>`, `scheduler<Sch>` | `schedule` forwards the scheduler expression to its `schedule()` member and preserves its result and exception specification. The scheduler concept checks opt-in, copy construction, equality, and that the schedule sender's value-completion query yields the scheduler type when materialized. The returned scheduler must compare equal to the original and identify the same execution resource. |
 | `get_completion_scheduler_t<Tag>`, `get_completion_scheduler<Tag>` | Obtain the completion scheduler for one of the three completion tags via the sender attributes' nonthrowing `query` on a const lvalue. Returns the member's scheduler result as-is; there is no fallback. This is a forwarding query. A sender that provides it guarantees completion for the named channel on that scheduler's resource. |
 
-`forwarding_query`, `get_stop_token`, and the corresponding tags and stop
-types are the shared `sched_flow` declarations from
-[Stop tokens](stop_token.md). The leaf dispatch uses named members. Signature
-discovery and connection currently share identity transformation; domain
-customization, environment composition, signature transforms, algorithms,
-and scheduler resources are separate work. There is no coroutine fallback.
+### Environment queries
+
+| Declaration | Contract |
+|---|---|
+| `sched_flow::get_allocator_t`, `sched_flow::get_allocator` | The environment's nonthrowing allocator query; there is no fallback. The result must satisfy the R10 simple allocator requirements. This query does not allocate. |
+| `get_domain_t`, `get_domain` | The nonthrowing domain query on attributes, environment, or scheduler. Returns the member's result; there is no query fallback. Domain selection is a separate step. |
+| `get_scheduler_t`, `get_scheduler`; `get_delegation_scheduler_t`, `get_delegation_scheduler` | Obtain the current or delegation scheduler through the respective nonthrowing environment query. Each result must model `scheduler`. An absent query has no fallback. |
+| `forward_progress_guarantee`, `get_forward_progress_guarantee_t`, `get_forward_progress_guarantee` | Report `concurrent`, `parallel`, or `weakly_parallel` for a scheduler's execution agents. With no scheduler query, return `weakly_parallel`. A supplied query must be nonthrowing and return the enum. |
+
+Queries above use a const lvalue view. The allocator, domain, both scheduler
+queries, and completion-scheduler queries are forwarding queries. The
+forward-progress query is not forwarding. `forwarding_query`, `get_stop_token`
+and their tags are in `sched_flow`; see [Stop tokens](stop_token.md) for
+classification and the unstoppable default. Environment composition checks
+whether the local environment actually has a `query` member for the key.
+For example, `get_stop_token`'s fallback cannot hide a parent's token.
+
+### Domain customization
+
+| Declaration | Contract |
+|---|---|
+| `default_domain` | `transform_sender` calls the expression tag's member if available; otherwise it forwards the sender. `transform_env` calls the expression tag's environment member if available; otherwise it returns the environment, preserving an lvalue or materializing an rvalue. `apply_sender` calls the algorithm tag's member. |
+| `transform_sender(domain, sender[, env])` | For each step, prefer `domain.transform_sender` and fall back to `default_domain`. A step with an environment passes it as a const lvalue. A result of the same unqualified sender type is the fixed point; that final transformation still runs. Other results repeat in the same domain. Repeated types, non-sender results, and chains exceeding 64 type-changing steps fail through constraints. |
+| `transform_env(domain, sender, env)` | Prefer the domain member; otherwise use `default_domain`. Forwards both arguments and requires a nonthrowing customization returning a queryable environment. An adaptor calls this explicitly where it needs an adjusted environment. Root `connect` and signature discovery pass the original receiver environment to the late transformation. |
+| `apply_sender(domain, tag, sender, args...)` | Prefer the domain's member; otherwise use `default_domain`. Uses the default-constructed algorithm tag and forwards sender and extra arguments. It is unavailable when neither call is valid. The selected call defines the result, effects, and exception behavior. |
+
+R10 early selection uses the sender attribute domain, then the common
+domain of its available value, error, and stopped completion schedulers,
+then `default_domain`. Late selection also checks the receiver environment
+domain and the domain of its current scheduler before falling back to
+`default_domain`. Incompatible completion-scheduler domain types provide no
+common candidate. The selected types are default-constructed; selection
+does not evaluate the queries for their values. R10's late
+destination-scheduler selection for expressions tagged `continues_on_t`
+is reserved for that adaptor; this slice does not provide `continues_on`.
+
+Domain objects are passed by value. Recursive type-changing steps copy the
+domain. A reference returned by a transform must stay valid for its
+consumer. When the standalone `transform_sender` follows a chain containing
+a value intermediate and the final customization returns a reference, it
+materializes the final sender before the intermediate dies. This requires
+construction from that reference and can throw. Connection consumes the
+final representation while intermediates are alive, so its original
+cv/ref category is preserved without that extra construction.
+
+### Decomposition
+
+`tag_of_t<S>` is the decayed type of the first component; `decompose_sender(s,
+fn)` forwards the tag, data, and zero or more children to `fn`, returning its
+result with the selected call's exception specification. Decomposition
+neither copies a component nor extends its lifetime by itself. The profile
+recognizes library expressions and the following opt-ins:
+
+- For a tuple-like type, supply `std::tuple_size` and the matching indexed
+  accessors. `get<I>()` members take precedence over `get<I>(s)` found by
+  argument-dependent lookup (including the standard tuple accessors).
+- To opt in explicitly, specialize
+  `sched_flow::execution::sender_decomposition<UnqualifiedSender>` with a
+  `static constexpr std::size_t size` of at least two and static function
+  templates `get<I>(s)` for each supported cv/ref category, indexed from zero.
+  The trait takes precedence over tuple-like access. Access must correspond
+  to the advertised tag, data, and child components.
+
+Arbitrary aggregate decomposition is outside the C++23 profile. Opaque
+leaves can implement the ordinary member protocol without opting in and
+have no `tag_of_t`. There is no coroutine fallback or later completion-domain
+protocol.
+
+### Completion-signature utilities
+
+| Declaration | Contract |
+|---|---|
+| `value_types_of_t<S, Env, Tuple, Variant>` | Apply `Tuple` to the arguments of each value signature, then `Variant` to the resulting alternatives. The defaults use tuples of decayed values and a variant with duplicate alternatives removed. |
+| `error_types_of_t<S, Env, Variant>` | Apply `Variant` to the error types. The default decays the types and removes duplicates. |
+| `sends_stopped<S, Env>` | True when the discovered signature set contains `set_stopped_t()`. |
+| `transform_completion_signatures<Input, Additional, SetValue, SetError, SetStopped>`; `transform_completion_signatures_of<S, Env, ...>` | Replace each value or error signature using the supplied alias, include `SetStopped` only if the input can stop, then union the result with `Additional`. The default preserves each signature and removes duplicates. `_of` first discovers signatures in `Env`. Transforms must yield valid `completion_signatures` sets. |
+
+`Env` defaults to `empty_env` in the sender-based utilities. An empty
+value or error channel yields a non-default-constructible sentinel with
+the default variant. Custom tuple and variant templates receive the exact
+declared arguments, including references. These utilities do not create
+payloads, add error channels implicitly, or start operations.
 
 ### Completion payload forwarding (A1)
 

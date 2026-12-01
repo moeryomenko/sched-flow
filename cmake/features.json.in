@@ -14,7 +14,8 @@
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp"],
   "partial_modules": {
     "execution": {
-      "facilities": ["leaf_protocol"],
+      "facilities": ["leaf_protocol", "domains", "environment_queries",
+                     "completion_signature_transforms"],
       "profile_basis": "R10-NC23",
       "profile_amendment_ids": ["A1"]
     },

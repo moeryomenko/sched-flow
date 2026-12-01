@@ -25,3 +25,6 @@
   `run_loop` in `<sched-flow/hosted.hpp>`, with manual timers, work-limited
   driving and exceptions-disabled forms. The run loop reads stop from the
   receiver environment and preserves finish-before-run (ERR-C03 and ERR-C04).
+- Add R10-NC23 sender domain selection, transformation and algorithm
+  dispatch; profile-limited sender decomposition; environment queries;
+  and completion-signature transforms and type traits.

@@ -50,6 +50,9 @@ string(JSON stop_header GET "${features}" public_headers 2)
 string(JSON execution_header GET "${features}" public_headers 3)
 string(JSON execution_facilities GET "${features}" partial_modules execution facilities)
 string(JSON execution_leaf GET "${execution_facilities}" 0)
+string(JSON execution_domains GET "${execution_facilities}" 1)
+string(JSON execution_queries GET "${execution_facilities}" 2)
+string(JSON execution_signatures GET "${execution_facilities}" 3)
 string(JSON execution_profile_basis GET "${features}" partial_modules execution profile_basis)
 string(JSON execution_amendment GET "${features}" partial_modules execution profile_amendment_ids 0)
 string(JSON hosted_header GET "${features}" public_headers 5)
@@ -69,6 +72,9 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
    NOT execution_leaf STREQUAL "leaf_protocol" OR
+   NOT execution_domains STREQUAL "domains" OR
+   NOT execution_queries STREQUAL "environment_queries" OR
+   NOT execution_signatures STREQUAL "completion_signature_transforms" OR
    NOT execution_profile_basis STREQUAL "R10-NC23" OR
    NOT execution_amendment STREQUAL "A1" OR
    NOT hosted_header STREQUAL "sched-flow/hosted.hpp" OR
@@ -99,6 +105,11 @@ add_executable(consumer-execution execution.cpp)
 set_target_properties(consumer-execution PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(consumer-execution PRIVATE sched_flow::core)
 add_test(NAME consumer.execution COMMAND consumer-execution)
+
+add_executable(consumer-domains domains.cpp)
+set_target_properties(consumer-domains PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-domains PRIVATE sched_flow::core)
+add_test(NAME consumer.domains COMMAND consumer-domains)
 
 add_executable(consumer-execution-no-exceptions execution.cpp)
 set_target_properties(consumer-execution-no-exceptions PROPERTIES
