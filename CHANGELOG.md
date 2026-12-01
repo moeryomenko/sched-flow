@@ -49,3 +49,7 @@
 - Add opt-in `TRY-SCHEDULE` for the audited Linux x86-64 provider. Its
   caller-owned slot delivers either inline success or terminal `would_block`
   using the fixed atomic-result receiver and `never_stop_token`.
+- Add `into_variant`, `stopped_as_optional` and `stopped_as_error` in
+  `<sched-flow/execution.hpp>` and the `sched_flow::this_thread` waits in
+  `<sched-flow/sync_wait.hpp>`. Variant wait checks the normalized sender
+  (ERR-C06); optional normalization checks the forwarded child (ERR-C07).

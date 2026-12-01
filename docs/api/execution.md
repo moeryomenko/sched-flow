@@ -154,6 +154,9 @@ receivers are governed by the selected member signatures.
 
 ### Inline senders and continuation adaptors
 
+The [result normalization reference](sync_wait.md) also covers `into_variant`,
+`stopped_as_optional` and `stopped_as_error` from this header.
+
 These objects and their corresponding `_t` types are in
 `sched_flow::execution`. Factory calls capture arguments but do not start
 operations. The factories complete on the thread that calls `start`.

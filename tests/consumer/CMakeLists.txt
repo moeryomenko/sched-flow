@@ -286,3 +286,5 @@ if(NOT hosted_links MATCHES "^sched_flow::core($|;)" OR
 endif()
 add_test(NAME consumer.fixed-pool COMMAND consumer-fixed-pool)
 set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)
+
+include(sync-wait.cmake)

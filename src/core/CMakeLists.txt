@@ -19,8 +19,10 @@ target_sources(sched-flow
     FILES
       "${generated_include_dir}/sched-flow/version.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/inline-senders.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/normalization.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/execution.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/erased.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/hosted.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/stop_token.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/sync_wait.hpp"
 )

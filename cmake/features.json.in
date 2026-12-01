@@ -4,7 +4,7 @@
   "design_revision": "1.1",
   "implementation_status": "partial-implementation",
   "profile_revision": null,
-  "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01"],
+  "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01", "ERR-C06", "ERR-C07"],
   "enabled_profiles": [@try_schedule_profile@],
   "enabled_modules": ["stop"],
   "providers": [@try_schedule_provider@],
@@ -14,7 +14,8 @@
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
                      "sched-flow/io.hpp", "sched-flow/net.hpp",
-                     "sched-flow/ext/erased.hpp"@try_schedule_header@],
+                     "sched-flow/ext/erased.hpp"@try_schedule_header@,
+                     "sched-flow/sync_wait.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -37,6 +38,12 @@
       "fixed_thread_pool_storage": "fixed backing allocated at pool construction",
       "fixed_thread_pool_scheduler_views": ["task", "vector-placement"],
       "manual_clock": "explicit"
+    },
+    "WAIT": {
+      "facilities": ["into_variant", "stopped_as_optional", "stopped_as_error",
+                     "sync_wait", "sync_wait_with_variant"],
+      "profile_basis": "R10-NC23",
+      "exceptions_disabled_forms": ["nothrow_result_adaptors", "error_free_nothrow_wait"]
     },
     "ERASED": {
       "facilities": ["any_sender", "any_receiver", "any_scheduler",

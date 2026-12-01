@@ -471,3 +471,5 @@ inline constexpr upon_error_t upon_error{};
 inline constexpr upon_stopped_t upon_stopped{};
 
 } // namespace sched_flow::execution
+
+#include <sched-flow/detail/normalization.hpp>
