@@ -13,6 +13,7 @@ include(CTest)
 
 include(cmake/Toolchain.cmake)
 add_subdirectory(src/core)
+add_subdirectory(src/extensions)
 add_subdirectory(src/memory)
 add_subdirectory(src/io)
 add_subdirectory(src/control)

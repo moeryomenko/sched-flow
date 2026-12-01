@@ -49,7 +49,7 @@ if(TARGET sched-flow-kernel-avx2)
 endif()
 
 set(install_targets sched-flow sched-flow-memory sched-flow-flow sched-flow-io
-                    sched-flow-hosted)
+                     sched-flow-hosted sched-flow-extensions)
 set(try_schedule_profile "")
 set(try_schedule_provider "")
 set(try_schedule_target "")

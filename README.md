@@ -48,6 +48,8 @@ component and link `sched_flow::flow`. For [portable I/O values], request the
 `io` component and link `sched_flow::io`.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
+For [bounded queues], request the `extensions` component and link
+`sched_flow::extensions`.
 
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
 `SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
@@ -75,3 +77,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 [caller-driven execution resources]: docs/api/hosted.md
 [portable I/O values]: docs/api/io.md
 [hosted fixed thread pool]: docs/api/hosted.md#fixed-thread-pool
+[bounded queues]: docs/api/queue.md

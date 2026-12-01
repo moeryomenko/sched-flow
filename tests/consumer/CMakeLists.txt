@@ -17,9 +17,9 @@ if(DEFINED producer_libdir)
   endif()
 endif()
 if(expect_try_schedule)
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted try_schedule)
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions try_schedule)
 else()
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted)
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions)
 endif()
 
 set(prefix "${CMAKE_PREFIX_PATH}")
@@ -49,6 +49,10 @@ string(JSON profile_revision_type TYPE "${features}" profile_revision)
 string(JSON profile_count LENGTH "${features}" enabled_profiles)
 string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON stop_module GET "${features}" enabled_modules 0)
+string(JSON queue_module GET "${features}" enabled_modules 1)
+string(JSON public_headers GET "${features}" public_headers)
+string(JSON queue_backed GET "${features}" queue caller_backed)
+get_target_property(extension_links sched_flow::extensions INTERFACE_LINK_LIBRARIES)
 string(JSON stop_correction GET "${features}" correction_ids 0)
 string(JSON stop_header GET "${features}" public_headers 2)
 string(JSON execution_header GET "${features}" public_headers 3)
@@ -92,7 +96,10 @@ string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR
    NOT profile_revision_type STREQUAL "NULL" OR
-   NOT module_count EQUAL 1 OR NOT stop_module STREQUAL "stop" OR
+   NOT module_count EQUAL 2 OR NOT stop_module STREQUAL "stop" OR
+   NOT queue_module STREQUAL "QUEUE" OR NOT queue_backed OR
+   NOT public_headers MATCHES "\"sched-flow/ext/queue.hpp\"" OR
+   NOT extension_links STREQUAL "sched_flow::core" OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
    NOT execution_leaf STREQUAL "leaf_protocol" OR
@@ -153,6 +160,8 @@ target_compile_definitions(consumer PRIVATE "EXPECTED_VERSION=\"${sched-flow_VER
 
 enable_testing()
 add_test(NAME consumer.runs COMMAND consumer)
+include(queue.cmake)
+add_queue_tests(consumer "${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(expect_try_schedule)
   set(try_schedule_audit_script "${CMAKE_CURRENT_SOURCE_DIR}/try_schedule/audit.cmake")
@@ -291,7 +300,6 @@ add_executable(consumer-cpu cpu.cpp)
 set_target_properties(consumer-cpu PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(consumer-cpu PRIVATE sched_flow::hosted)
-string(JSON public_headers GET "${features}" public_headers)
 string(JSON kernel_schema GET "${features}" kernel_manifest_schema)
 string(JSON vec_native GET "${features}" partial_modules VEC native_linux_x86_64)
 string(JSON vec_count LENGTH "${features}" partial_modules VEC built_variants)

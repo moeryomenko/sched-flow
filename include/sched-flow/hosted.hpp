@@ -56,6 +56,12 @@ template <class Receiver> void complete_scheduled(Receiver &receiver) noexcept {
 // exceptions-disabled forms. User code never runs in this critical section.
 class hosted_mutex {
 public:
+  bool try_lock() noexcept {
+    unsigned int unlocked = 0;
+    return locked_.compare_exchange_strong(
+        unlocked, 1, std::memory_order_acquire, std::memory_order_relaxed);
+  }
+
   void lock() noexcept {
     while (locked_.exchange(1, std::memory_order_acquire) != 0) {
       locked_.wait(1, std::memory_order_relaxed);

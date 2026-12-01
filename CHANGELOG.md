@@ -61,3 +61,6 @@
   opt-in Linux x86-64 pinned pool. Ordinary vector-view scheduling still
   accepts arbitrary callables; registered kernels require a certified ISA
   and OS execution domain.
+- Add FIFO bounded queues in `<sched-flow/ext/queue.hpp>` with asynchronous
+  handoff, capped connection and delivery state, and checked caller-backed
+  forms. Use the `extensions` package component (`sched_flow::extensions`).
