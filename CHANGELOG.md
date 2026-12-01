@@ -37,3 +37,6 @@
   operation storage. Checked caller-backed connections support
   exceptions-disabled consumers. The erased hosted `connect` members
   allocate after the ordinary outer domain transform.
+- Add `just`, `just_error`, `just_stopped`, `read_env` (ERR-C01), `then`,
+  `upon_error` and `upon_stopped`, with pipeable continuation closures and
+  constrained exceptions-disabled forms.

@@ -38,6 +38,12 @@ The optional [ERASED checked connection](erased.md) is available in
 exceptions-disabled consumers without advertising ERASED as a baseline
 STATIC facility.
 
+The installed partial execution module advertises the exceptions-disabled
+forms of `just`, `just_error`, `just_stopped`, `read_env`, `then`,
+`upon_error`, `upon_stopped` and `sender_adaptor_closure`. See
+[inline senders and continuation adaptors](execution.md#inline-senders-and-continuation-adaptors)
+for their capture, dispatch and signature constraints.
+
 ### Nonthrowing operations and user code
 
 Factories, checked preparation, `connect`, `start`, receiver completions,

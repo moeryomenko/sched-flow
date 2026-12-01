@@ -63,6 +63,12 @@ struct operation_state_t {};
 
 namespace detail {
 
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+inline constexpr bool execution_exceptions = true;
+#else
+inline constexpr bool execution_exceptions = false;
+#endif
+
 template <class T>
 concept completion_receiver_expression =
     !std::is_lvalue_reference_v<T> &&
@@ -949,8 +955,12 @@ struct connect_t {
             std::forward<S>(s), get_env(r),
             detail::connect_transformed_sender<R>{std::forward<R>(r)})
       } -> operation_state;
-    }
-  constexpr decltype(auto) operator()(S &&s, R &&r) const
+    } && (detail::execution_exceptions ||
+          !requires { typename tag_of_t<S>::nonthrowing_connection; } ||
+          noexcept(detail::with_late_transform(
+              std::declval<S>(), get_env(std::declval<R &>()),
+              detail::connect_transformed_sender<R>{std::declval<R>()})))
+  constexpr decltype(auto) operator()(S && s, R && r) const
       noexcept(noexcept(detail::with_late_transform(
           std::forward<S>(s), get_env(r),
           detail::connect_transformed_sender<R>{std::forward<R>(r)}))) {
@@ -1246,3 +1256,5 @@ struct sender_decomposition<detail::sender_expression<Tag, Data, Children...>> {
 };
 
 } // namespace sched_flow::execution
+
+#include <sched-flow/detail/inline-senders.hpp>

@@ -55,6 +55,20 @@ string(JSON execution_queries GET "${execution_facilities}" 2)
 string(JSON execution_signatures GET "${execution_facilities}" 3)
 string(JSON execution_profile_basis GET "${features}" partial_modules execution profile_basis)
 string(JSON execution_amendment GET "${features}" partial_modules execution profile_amendment_ids 0)
+string(JSON read_env_correction GET "${features}" correction_ids 3)
+string(JSON inline_static_forms GET "${features}" partial_modules execution static_forms)
+set(expected_inline_facilities just just_error just_stopped read_env then upon_error upon_stopped sender_adaptor_closure)
+set(facility_index 4)
+set(static_index 0)
+foreach(expected IN LISTS expected_inline_facilities)
+  string(JSON facility GET "${execution_facilities}" "${facility_index}")
+  string(JSON static_form GET "${inline_static_forms}" "${static_index}")
+  if(NOT facility STREQUAL expected OR NOT static_form STREQUAL expected)
+    message(FATAL_ERROR "Missing inline sender facility or STATIC form: ${expected}")
+  endif()
+  math(EXPR facility_index "${facility_index} + 1")
+  math(EXPR static_index "${static_index} + 1")
+endforeach()
 string(JSON hosted_header GET "${features}" public_headers 5)
 string(JSON loop_stop_correction GET "${features}" correction_ids 1)
 string(JSON loop_finish_correction GET "${features}" correction_ids 2)
@@ -80,6 +94,7 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT execution_signatures STREQUAL "completion_signature_transforms" OR
    NOT execution_profile_basis STREQUAL "R10-NC23" OR
    NOT execution_amendment STREQUAL "A1" OR
+   NOT read_env_correction STREQUAL "ERR-C01" OR
    NOT hosted_header STREQUAL "sched-flow/hosted.hpp" OR
    NOT loop_stop_correction STREQUAL "ERR-C03" OR
    NOT loop_finish_correction STREQUAL "ERR-C04" OR
@@ -157,6 +172,18 @@ target_compile_options(consumer-execution-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
 add_test(NAME consumer.execution-no-exceptions COMMAND consumer-execution-no-exceptions)
+
+foreach(target IN ITEMS consumer-inline-senders consumer-inline-senders-no-exceptions)
+  add_executable("${target}" inline-senders.cpp)
+  set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries("${target}" PRIVATE sched_flow::core)
+  add_test(NAME "${target}" COMMAND "${target}")
+endforeach()
+target_compile_definitions(consumer-inline-senders-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-inline-senders-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
 
 add_executable(consumer-hosted hosted-tests.cpp)
 set_target_properties(consumer-hosted PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)

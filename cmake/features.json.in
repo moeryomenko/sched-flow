@@ -4,7 +4,7 @@
   "design_revision": "1.1",
   "implementation_status": "partial-implementation",
   "profile_revision": null,
-  "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04"],
+  "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01"],
   "enabled_profiles": [],
   "enabled_modules": ["stop"],
   "providers": [],
@@ -18,7 +18,12 @@
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
-                     "completion_signature_transforms"],
+                     "completion_signature_transforms", "just", "just_error",
+                     "just_stopped", "read_env", "then", "upon_error",
+                     "upon_stopped", "sender_adaptor_closure"],
+      "static_forms": ["just", "just_error", "just_stopped", "read_env",
+                       "then", "upon_error", "upon_stopped",
+                       "sender_adaptor_closure"],
       "profile_basis": "R10-NC23",
       "profile_amendment_ids": ["A1"]
     },

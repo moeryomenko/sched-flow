@@ -18,6 +18,7 @@ target_sources(sched-flow
     BASE_DIRS "${generated_include_dir}" "${PROJECT_SOURCE_DIR}/include"
     FILES
       "${generated_include_dir}/sched-flow/version.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/inline-senders.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/execution.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/erased.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/hosted.hpp"

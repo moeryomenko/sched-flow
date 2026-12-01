@@ -152,10 +152,49 @@ payloads, environments, and stop tokens obey the leaf operation's documented
 lifetime contract. User copies or other materializations of payloads and
 receivers are governed by the selected member signatures.
 
-The standalone header supports applicable nonthrowing, caller-storage forms
-with exceptions disabled. Opaque user operations must provide their own
-resource guarantees. This does not advertise an implemented STATIC or
-R10-NC23 profile.
+### Inline senders and continuation adaptors
+
+These objects and their corresponding `_t` types are in
+`sched_flow::execution`. Factory calls capture arguments but do not start
+operations. The factories complete on the thread that calls `start`.
+
+| API | Start or completion behavior |
+|---|---|
+| `just(values...)` | Own decayed values. Deliver them by moving from state in argument order; `just()` sends an empty value completion. |
+| `just_error(error)` | Own one decayed error. Deliver it by moving from state as its original error type. |
+| `just_stopped()` | Deliver stopped without consulting the stop token. |
+| `read_env(query)` | Own the query. At start, copy it and invoke the copy as an lvalue with the connected receiver's environment. Deliver the query result, including references. A query unsupported by that environment makes the default sender unavailable in it. The spelling is `read_env` (ERR-C01). |
+| `then(sender, f)`, `upon_error(sender, f)`, `upon_stopped(sender, f)` | Own the child and callable. Invoke the stored callable as an rvalue when the child delivers value, error, or stopped, respectively. Forward the child's arguments with their original categories and forward unselected completions unchanged. |
+| `then(f)`, `upon_error(f)`, `upon_stopped(f)` | Own the callable in a pipeable closure. Apply it as `closure(sender)` or `sender \| closure`. An lvalue closure copies the callable into the sender; an rvalue can move it. |
+| `sender_adaptor_closure<Derived>`, `operator\|` | Derive a user closure from the corresponding CRTP base. `first \| second` owns both closures and applies `second(first(sender))`, forwarding the composed closure's cv/ref category to both operands. |
+
+A `void` result sends an empty value completion. A returned reference is
+delivered in its original category, and a returned sender or callable is a
+value. The library does not start or invoke that result. A returned reference
+does not extend the referent's lifetime, including references into the query
+copy, receiver environment or operation state.
+
+The three continuation adaptors use the child's early domain and expose
+forwarding child attributes. They connect the child with the forwarding
+receiver environment; completion signatures are computed for that same
+environment and child category. The connection applies the protocol's late
+domain transformation. The default adaptors run inline with the child's
+completion and neither schedule nor block on the child's behalf.
+
+With exceptions enabled, a throwing query copy, query call or selected
+continuation call completes with `std::exception_ptr`. The corresponding
+error signature is present only for a potentially throwing path.
+Capture and connection exceptions propagate to the caller before `start`.
+With exceptions disabled, capture, connection (including domain
+transformation), and every applicable deferred call must be nonthrowing;
+unsupported forms fail at the relevant constraints. Value results must be
+nothrow destructible. Opaque user operations and custom domains remain
+responsible for their stated contracts.
+
+The default forms use typed, immovable state without heap allocation or
+locking by the library. Caller and receiver duties follow the resource and
+lifetime rules above. The manifest advertises these as partial facilities and
+restricted STATIC forms.
 
 [P2300R10]: https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2300r10.html
 [Sched-Flow revision 1.1]: ../../specs/sched_flow.spec.md
