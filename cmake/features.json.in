@@ -8,9 +8,10 @@
   "enabled_profiles": [],
   "enabled_modules": ["stop"],
   "providers": [],
-  "targets": ["sched_flow::core", "sched_flow::memory"],
+  "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow"],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
-                     "sched-flow/stop_token.hpp", "sched-flow/execution.hpp"],
+                     "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
+                     "sched-flow/flow.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol"],
@@ -20,6 +21,11 @@
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",
                      "one_hop_foreign_import"],
+      "caller_backed": true,
+      "exceptions": false
+    },
+    "FLOW": {
+      "facilities": ["lease_bound_dag", "fixed_frontier", "sealed_root_gate"],
       "caller_backed": true,
       "exceptions": false
     }

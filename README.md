@@ -42,6 +42,10 @@ directory containing `sched-flow-config.cmake`.
 `sched_flow::core` propagates C++23, the public include path, and the CMake
 Threads target. It has no compiled objects.
 
+For caller-backed root storage, request the `memory` component and link
+`sched_flow::memory`. For [bounded managed flow frontiers], request the `flow`
+component and link `sched_flow::flow`.
+
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
 `SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
 `SCHED_FLOW_VERSION_PATCH` as integer macros. Reading these constants has
@@ -64,3 +68,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 
 [stop-token support]: docs/api/stop_token.md
 [sender/receiver leaf protocol]: docs/api/execution.md
+[bounded managed flow frontiers]: docs/api/flow.md

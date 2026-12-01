@@ -8,6 +8,7 @@ include(cmake/Toolchain.cmake)
 add_subdirectory(src/core)
 add_subdirectory(src/memory)
 add_subdirectory(src/control)
+add_subdirectory(src/flow)
 include(cmake/Install.cmake)
 
 if(BUILD_TESTING)

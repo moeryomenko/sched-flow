@@ -1,0 +1,168 @@
+# Caller-backed managed flow frontiers
+
+Include `<sched-flow/flow.hpp>` and link `sched_flow::flow` from
+`find_package(sched-flow CONFIG REQUIRED COMPONENTS flow)`. The namespace is
+`sched_flow::flow`. The installed manifest lists a partial `FLOW` module.
+
+## Plan and storage
+
+`description` contains a finite DAG. Each `node_id` is an index in `nodes`.
+Each `node` declares a `route` (CPU, I/O or control `domain`, execution
+class ID and resource target ID), `stage_kind` (`useful` or `cleanup`) and a
+list of accesses. `root_gate` checks every route against its immutable
+allowlist. IDs and route values are labels; they do not confer permission.
+
+An `access` names a resource index, byte offset, nonzero length and memory
+access mode. Resource indices address `bindings` first, then `future`.
+Each live `binding` supplies a `memory::lease` and the expected owner plus
+generation. The lease must come from the gate's configured root account;
+an imported lease must first be explicitly adopted into that account.
+Accesses are relative to the lease's authorized span (including slices),
+not the reuse unit's total charge. The gate retains copies of the live
+leases without reacquiring unique storage. Each future resource is a memory
+ledger reservation; offsets are relative to the request's exposed bytes,
+and the ledger charges the full reusable capacity. The first stage to
+access a future resource materializes it and obtains its real identity.
+
+An `edge` is a semantic prerequisite. `require_success` skips a successor
+if a predecessor fails or stops. `after_terminal` orders access without
+requiring success; use it for mandatory cleanup and explicit failure
+handling. An `after_terminal` edge does not imply the predecessor produced
+valid data. The gate rejects cycles, duplicate edges and overlapping
+accesses from unordered nodes if either access writes. Transitive
+dependencies count. Read/read and disjoint accesses can proceed in
+parallel. Distinct resource indices or import slots do not excuse overlap:
+the gate compares the authorized byte intervals, even when local
+identities differ. Address overlap does not establish a shared identity or
+discount the ledger charge.
+
+Use one gate for a managed access domain. While a flow is accepted, the
+gate reserves its declared ranges against conflicting accesses from other
+flows on that gate, until retirement. The caller must coordinate unmanaged
+and external accesses, including native aliases, separate gates and
+multiple mappings of the same memory that do not share virtual byte
+intervals. As with the memory ledger, give independently reserved reuse
+units exclusive backing. The gate does not infer a process-wide lock from
+a lease or mediate access outside its declared stages.
+
+`frontier_limits` bounds the active flow count and the node, edge, access
+and resource counts per flow. Construct a `flow_slot` for a single
+`root_gate`, with disjoint typed `storage`: one `node_slot` per node,
+one `access_slot` per access, one `edge` per edge, one `memory::lease` per
+live or future resource, and one `memory::reservation` per future resource.
+Lease and reservation records must be empty before use. `try_accept` also
+requires transient scratch of `nodes.size() * nodes.size()` bytes for
+reachability; the multiplication is checked before use. Each typed record
+uses the `sizeof` and alignment of its public type. Scratch, descriptors
+and typed backing must not overlap each other, live payloads or future
+payload backing. Each concurrent admission needs its own scratch.
+
+The caller supplies stable storage for the account, allowlist, gate, flow
+slot, typed records and reuse units. Keep the descriptions and input lease
+objects unmodified through `try_accept`. On success the gate owns the
+copied lease and reservation obligations, and borrows the typed records
+until `try_retire` succeeds. Do not modify or recycle those records during
+that time. Keep units, payload backing and their account alive until final
+lease retirement, including exported leases. The gate and slot also stay
+alive through any calls using their observed identities. Destruction of an
+accepted slot or a gate with accepted flows calls `std::terminate`;
+neither destructor waits or implicitly cancels.
+
+## Admission, drain and retirement
+
+1. `try_accept(slot, description, scratch)` checks bounds, route
+   authorization, graph and ranges. It takes the complete batch of future
+   promises from the ledger, then installs the copied metadata and live
+   leases with no remaining fallible work. Failure adds no accepted flow,
+   grants no rights, and leaves charges and lease/reservation storage
+   unchanged. Scratch and private access records can be overwritten.
+2. The returned `flow_handle` is a copyable, non-owning identity. Its
+   generation detects reuse of accepted state in the same live storage;
+   it does not extend the lifetime of the gate or slot. A default, retired
+   or wrong-gate identity does not authorize dispatch.
+3. `seal_roots()` permanently closes external admission. An acceptance
+   already past the gate check can publish or fail normally. Accepted
+   flows retain their fixed routes and one start per planned node; there
+   is no graph mutation or new right beyond those nodes. A descendant
+   never reopens a public scope.
+4. `try_start(handle, id)` returns a unique, movable `stage` once all
+   incoming prerequisites are terminal and allow it. It reports `skipped`
+   and publishes stopped if prerequisites require success and failed, or
+   if the useful stage was cancelled. Call it for pending nodes even
+   after cancellation so skip propagation can reach cleanup.
+   `try_cancel(handle)` prevents new useful advancement and sets the
+   cooperative `stage::stop_requested()` flag for running stages. It does
+   not force a running stage to finish or prevent eligible cleanup.
+5. On an engaged `stage`, `target()` identifies its authorized route;
+   `bytes(index)`, `writable_bytes(index)` and `identity(index)` access a
+   declared range and its actual lease identity. The index is local to the
+   node. A returned span only borrows data; all CPU, external and native
+   accesses through it must finish before the stage does. `finish(outcome)`
+   consumes the right and publishes all preceding writes; successors
+   acquire that publication. `finish`, destruction of a moved-from or
+   finished stage, and repeated `finish` have no effect on a spent right.
+   Destruction or move assignment over a live right publishes `stopped`.
+6. `try_retire(handle, outputs)` requires every node to be terminal.
+   Without outputs it releases all holdings; otherwise pass one empty
+   lease per future request. It transfers each materialized future lease
+   to its corresponding output, including storage written by a stage
+   that failed. The caller must use the operation outcome to determine
+   data validity. Never-materialized entries remain empty and their
+   promises are abandoned. Retirement ends the gate's access reservation;
+   consumers of exported leases coordinate their later accesses.
+
+Methods are `noexcept` and do not allocate, invoke callbacks or wait for
+capacity. Gate mutation methods make one nonblocking transaction attempt
+and can return `contended`; `seal_roots`, `stage::finish` and stage release
+do not need that gate. Admission has at most cubic work in the node
+count plus pairwise range checks within and across active frontiers.
+Starting scans the accepted edge span and the node's accesses. Retirement
+scans the bounded active-flow list and the retired flow's records.
+These are configured work bounds, not wall-clock or signal-safety
+guarantees. Gate methods can run concurrently with separate inputs and
+output objects. Publish handle or stage transfers with ordinary
+release/acquire synchronization, and synchronize use of the same `stage`
+object against moves, `finish` or destruction.
+
+| `flow_error` | Meaning |
+|---|---|
+| `roots_sealed`, `contended` | External admission is closed, or an immediate gate/ledger transaction could not enter. |
+| `invalid_flow`, `invalid_description` | An invalid accepted identity, empty graph, or invalid/duplicate graph declaration. |
+| `unauthorized_route`, `invalid_binding` | A route outside the allowlist, an unknown resource, or a lease from the wrong root or generation. |
+| `invalid_range`, `access_denied` | An out-of-bounds or empty range, an invalid access index or mode, or insufficient write rights. |
+| `cyclic_dependency`, `conflicting_access` | A cycle or an unordered overlapping read/write or write/write access. |
+| `frontier_exhausted`, `capacity_exhausted` | A configured graph/active-flow bound or descendant ID was exceeded, or the ledger cannot reserve the complete batch. |
+| `overflow`, `invalid_storage` | Unrepresentable sizing/identity, or invalid or insufficient caller backing. |
+| `not_ready`, `already_started`, `skipped` | A prerequisite is pending, the stage right was used, or cancellation/dependency failure published a stopped stage. |
+
+## Runtime integration boundary
+
+This component owns graph validation, storage reservations and one-shot
+eligibility, as defined in §§13–14. An integrated runtime must keep the
+gate and dispatch identities under its own authority. It must reserve
+queue/handoff, native identity, scope/stop association, terminal delivery
+and independent cleanup records before acceptance becomes visible, and
+return all tentative runtime-owned records if `try_accept` fails. These
+records are separate from typed FLOW storage; no native or scheduler
+resources are acquired here. In particular, keep the same accepted class
+authorization when transferring a right to a provider. Acquire the
+complete legal set of active permits at execution eligibility, without
+waiting across domains holding a partial set. Persistent storage can
+cross those handoffs.
+
+The provider retains a `stage` through its final conflicting access,
+including native retirement. Obtain and hold any SAFE `work_ref` needed
+to protect the operation/control state across the publication and retirement
+tails. A data-ready stage status does not retire operation references,
+and it does not itself wake an executor: the provider must supply bounded
+pending notifications, retirement retry ownership and final delivery
+outside scheduler locks. A provider with live native access cannot drop
+its stage as a cancellation shortcut. Preserve accepted lanes and
+cleanup paths through drain or cooperative cancel; execution quiescence
+also covers the remaining SAFE/control and callback obligations.
+
+The component does not offer a runtime, provider, public scope, sender,
+quiescence observer or `join`. A caller cannot use this DAG to model or
+prove dependencies hidden in arbitrary callbacks; an integration must
+separately prohibit a flow waiting for a scope/runtime quiescence that
+includes that flow.

@@ -53,3 +53,4 @@ if(CMAKE_GENERATOR MATCHES "^Ninja" AND
 endif()
 
 add_subdirectory(memory)
+add_subdirectory(flow)

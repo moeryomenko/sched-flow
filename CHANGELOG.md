@@ -16,3 +16,5 @@
   payload by reference; immovable `connect` results still use direct
   construction. The feature manifest lists A1 under the partial execution
   module.
+- Add `sched_flow::flow` for caller-backed managed DAG validation, storage
+  reservations, and bounded descendant rights during root-gate drain.
