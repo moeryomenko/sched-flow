@@ -111,7 +111,8 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   if (occupied_ == slots_.size())
     return publication::full;
   if (item.complete == nullptr || item.context == nullptr ||
-      class_index(item) >= admission::class_count)
+      class_index(item) >= admission::class_count ||
+      (item.execute != nullptr && item.step != nullptr))
     return publication::invalid;
   auto const fallback = std::ranges::find_if(
       lanes_, [this, &item](lane worker) { return matches(item, worker); });
@@ -448,8 +449,11 @@ void fabric::dispatch(selection selected, lane where,
   }
   if (selected.execute) {
     lock.unlock();
+    bool more{};
     if (entry.item.execute != nullptr)
       entry.item.execute(entry.item.context);
+    else if (entry.item.step != nullptr)
+      more = entry.item.step(entry.item.context);
     lock.lock();
     if (realtime)
       logical_now_ = steady_now();
@@ -460,6 +464,20 @@ void fabric::dispatch(selection selected, lane where,
       entry.result = outcome::expired;
     if (ledger_.try_settle(entry.admitted_segment()) != status::settled)
       std::terminate();
+    if (more && entry.result == outcome::value) {
+      entry.segment.reset();
+      auto publisher = entry.control.try_publish();
+      if (publisher.status() != control::admission::accepted)
+        std::terminate();
+      entry.segment.emplace(ledger_, publisher.take_work(), entry.item.plan);
+      std::move(publisher).retire();
+      entry.active = false;
+      entry.entered = logical_now_;
+      entry.order = publication_order_++;
+      entry.bypassed = 0;
+      signal_change();
+      return;
+    }
   }
 
   if (!entry.retiring) {

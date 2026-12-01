@@ -51,6 +51,48 @@ void refill() {
   check(executions == 1 && vectors == 1);
 }
 
+void yielded_segments_reacquire_admission() {
+  admission::configuration_policy policy{};
+  policy.root = {{10, 0, 0, 0}, {1, 0, 0, 0}};
+  policy.classes[2] = policy.root;
+  std::array cores{admission::core_state{1}};
+  std::array<workers::slot, 1> queue{};
+  std::array lanes{workers::lane{0, true}};
+  workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
+  struct observation {
+    unsigned steps{};
+    workers::outcome result{workers::outcome::rejected};
+  } state;
+  workers::work item{
+      .plan = {admission::service_class::normal, {1, 0, 0, 0}, {}},
+      .view = workers::placement::vector,
+      .context = &state,
+      .execute = nullptr,
+      .complete =
+          +[](void *context, workers::outcome result) noexcept {
+            static_cast<observation *>(context)->result = result;
+          },
+      .step =
+          +[](void *context) noexcept {
+            return ++static_cast<observation *>(context)->steps < 2;
+          }};
+  check(fabric.publish(item) == workers::publication::accepted);
+  check(fabric.drive(0, {}).progressed);
+  check(state.steps == 1 && state.result == workers::outcome::rejected);
+  check(fabric.publish(item) == workers::publication::full);
+  auto deferred = fabric.drive(0, admission::tick{99ms});
+  check(!deferred.progressed && deferred.wake == admission::tick{100ms});
+  check(fabric.drive(0, admission::tick{100ms}).progressed);
+  check(state.steps == 2 && state.result == workers::outcome::value);
+
+  state = {};
+  check(fabric.publish(item) == workers::publication::accepted);
+  check(fabric.drive(0, admission::tick{200ms}).progressed);
+  check(fabric.stop(&state));
+  check(fabric.drive(0, admission::tick{200ms}).progressed);
+  check(state.steps == 1 && state.result == workers::outcome::stopped);
+}
+
 void native_refill() {
   admission::configuration_policy policy{};
   policy.root = {{20, 0, 0, 0}, {1, 0, 0, 0}};
@@ -509,6 +551,7 @@ void permit_turn_and_retirement() {
 
 int main() {
   refill();
+  yielded_segments_reacquire_admission();
   native_refill();
   weighted_deadline_and_control();
   accumulation();

@@ -32,6 +32,22 @@ if(TARGET sched-flow-linux-uring)
     "\"installed_provider\": false}"
   )
 endif()
+set(native_vector false)
+set(vector_variants "[]")
+set(vector_kernels "[]")
+set(vector_requirements "[]")
+set(vector_topology null)
+set(vector_numeric null)
+if(TARGET sched-flow-kernel-avx2)
+  set(native_vector true)
+  set(vector_variants "[\"avx2\", \"avx2_fma\", \"avx512f\"]")
+  set(vector_kernels "[\"affine_f32\", \"probe_u32\"]")
+  set(vector_requirements
+    "[\"avx2: XCR0.XMM+YMM\", \"avx2_fma: AVX2 + FMA\", \"avx512f: AVX2 + FMA + AVX512F + XCR0.opmask+ZMM\"]")
+  set(vector_topology "\"opt-in vector placement: one pinned worker per selected physical core\"")
+  set(vector_numeric "\"explicit split or fused affine with scoped MXCSR\"")
+endif()
+
 set(install_targets sched-flow sched-flow-memory sched-flow-flow sched-flow-io
                     sched-flow-hosted)
 set(try_schedule_profile "")

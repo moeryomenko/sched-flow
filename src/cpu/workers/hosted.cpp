@@ -1,9 +1,13 @@
 #include "fabric.hpp"
+#include "kernels.hpp"
 
 #include <sched-flow/hosted.hpp>
 
+#include <atomic>
 #include <cstdint>
+#include <latch>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -13,6 +17,7 @@ namespace sched_flow::execution {
 namespace {
 namespace admission = cpu::admission;
 namespace workers = cpu::workers;
+namespace kernels = cpu::kernels;
 
 struct pool_size {
   std::size_t threads;
@@ -20,26 +25,74 @@ struct pool_size {
 };
 
 struct backing {
-  explicit backing(pool_size size)
+  explicit backing(pool_size size, bool pinned)
       : slots(size.capacity),
-        cores{admission::core_state{static_cast<std::uint32_t>(size.threads)}},
-        lanes(size.threads, workers::lane{0, true}) {}
+        portable_core{static_cast<std::uint32_t>(size.threads)},
+        physical_cores(pinned ? size.threads : 0),
+        lanes(size.threads, workers::lane{0, true}) {
+    if (pinned) {
+      for (std::size_t index = 0; index != size.threads; ++index)
+        lanes[index].core = index;
+    }
+  }
+
+  auto cores() noexcept -> std::span<admission::core_state> {
+    if (physical_cores.empty())
+      return {&portable_core, 1};
+    return physical_cores;
+  }
 
   std::vector<workers::slot> slots;
-  admission::core_state cores[1];
+  admission::core_state portable_core;
+  std::vector<admission::core_state> physical_cores;
   std::vector<workers::lane> lanes;
 };
+
+auto pool_cpus(pool_size size, fixed_pool_placement placement)
+    -> std::vector<int> {
+  if (placement == fixed_pool_placement::portable)
+    return {};
+  if (placement != fixed_pool_placement::pinned_vector)
+    throw std::invalid_argument("invalid fixed thread pool placement");
+  auto cpus = kernels::distinct_cpus(size.threads);
+  if (cpus.empty())
+    throw std::runtime_error("cannot certify distinct Linux physical cores");
+  return cpus;
+}
 } // namespace
 
 struct fixed_thread_pool::impl {
-  explicit impl(pool_size size)
-      : storage(size),
-        fabric(storage.slots, storage.cores, storage.lanes, {}, {},
-               static_cast<std::uint32_t>(size.threads), {}, {}) {
+  explicit impl(pool_size size, std::vector<int> cpus)
+      : storage(size, !cpus.empty()),
+        fabric(storage.slots, storage.cores(), storage.lanes,
+               {admission::mode::observe, {}, {}}, kernels::maximum_charge,
+               static_cast<std::uint32_t>(size.threads), {}, {}),
+        started(static_cast<std::ptrdiff_t>(size.threads)) {
+    std::vector<std::optional<kernels::capabilities>> detected(cpus.size());
     threads.reserve(size.threads);
     try {
-      for (std::size_t index = 0; index != size.threads; ++index)
-        threads.emplace_back([this, index] { fabric.run(index); });
+      for (std::size_t index = 0; index != size.threads; ++index) {
+        if (cpus.empty()) {
+          threads.emplace_back([this, index] { fabric.run(index); });
+        } else {
+          threads.emplace_back([this, index, cpu = cpus[index], &detected] {
+            detected[index] = kernels::pin_worker(cpu);
+            started.count_down();
+            launch.wait(false, std::memory_order_acquire);
+            fabric.run(index);
+          });
+        }
+      }
+      if (!cpus.empty()) {
+        started.wait();
+        domain = {true, true, true};
+        for (auto const &worker : detected) {
+          if (!worker)
+            throw std::runtime_error("cannot certify a pinned CPU worker");
+          domain = kernels::intersect(domain, *worker);
+        }
+        open_launch();
+      }
     } catch (...) {
       join();
       throw;
@@ -48,8 +101,14 @@ struct fixed_thread_pool::impl {
 
   ~impl() { join(); }
 
+  void open_launch() noexcept {
+    launch.store(true, std::memory_order_release);
+    launch.notify_all();
+  }
+
   void join() noexcept {
     fabric.finish();
+    open_launch();
     for (auto &worker : threads) {
       if (worker.joinable())
         worker.join();
@@ -59,14 +118,21 @@ struct fixed_thread_pool::impl {
   backing storage;
   workers::fabric fabric;
   std::vector<std::thread> threads;
+  std::latch started;
+  std::atomic<bool> launch{};
+  kernels::capabilities domain{};
 };
 
-fixed_thread_pool::fixed_thread_pool(std::size_t workers,
-                                     std::size_t capacity) {
+fixed_thread_pool::fixed_thread_pool(std::size_t workers, std::size_t capacity)
+    : fixed_thread_pool(workers, capacity, fixed_pool_placement::portable) {}
+
+fixed_thread_pool::fixed_thread_pool(std::size_t workers, std::size_t capacity,
+                                     fixed_pool_placement placement) {
   if (workers == 0 || workers > cpu::workers::fabric::max_lanes ||
       capacity == 0 || capacity > cpu::workers::fabric::max_slots)
     throw std::invalid_argument("invalid fixed thread pool size");
-  impl_ = std::make_unique<impl>(pool_size{workers, capacity});
+  pool_size const size{workers, capacity};
+  impl_ = std::make_unique<impl>(size, pool_cpus(size, placement));
 }
 
 fixed_thread_pool::~fixed_thread_pool() = default;
@@ -115,3 +181,23 @@ auto fixed_thread_pool::submit(detail::fixed_pool_work &work,
 }
 
 } // namespace sched_flow::execution
+
+namespace sched_flow::cpu::detail {
+
+auto kernel_access::pool(vector_scheduler scheduler) noexcept
+    -> execution::fixed_thread_pool & {
+  return *scheduler.pool_;
+}
+
+auto kernel_access::domain(execution::fixed_thread_pool const &pool) noexcept
+    -> kernels::capabilities {
+  return pool.impl_->domain;
+}
+
+auto kernel_access::publish(execution::fixed_thread_pool &pool,
+                            workers::work const &work) noexcept
+    -> workers::publication {
+  return pool.impl_->fabric.publish(work, true);
+}
+
+} // namespace sched_flow::cpu::detail

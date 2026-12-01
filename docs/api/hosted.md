@@ -127,6 +127,10 @@ and destruction values that borrow the pool. Sender attributes report the
 originating handle for successful completion. The vector view selects a
 placement route; its `schedule()` does not register a kernel, execute ISA
 specific instructions, or classify a receiver chain.
+The three-argument `fixed_thread_pool` constructor accepts
+`fixed_pool_placement::portable` (the two-argument default) or the opt-in
+Linux x86-64 `fixed_pool_placement::pinned_vector`; see
+[registered vector dispatch](cpu.md) for placement and setup errors.
 
 Both `schedule()` senders connect lazily into caller-owned immovable
 operation storage and require nonthrowing receiver capture. `start()` makes

@@ -15,7 +15,8 @@
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
                      "sched-flow/io.hpp", "sched-flow/net.hpp",
                      "sched-flow/ext/erased.hpp"@try_schedule_header@,
-                     "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp"],
+                     "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
+                     "sched-flow/cpu.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -48,6 +49,15 @@
                      "sync_wait", "sync_wait_with_variant"],
       "profile_basis": "R10-NC23",
       "exceptions_disabled_forms": ["nothrow_result_adaptors", "error_free_nothrow_wait"]
+    },
+    "VEC": {
+      "facilities": ["register_kernel", "dispatch"],
+      "native_linux_x86_64": @native_vector@,
+      "built_variants": @vector_variants@,
+      "runtime_eligibility": "explicit pinned pool and worker feature intersection",
+      "built_kernels": @vector_kernels@,
+      "storage": "preallocated hosted queue and operation-owned state",
+      "static_provider": false
     },
     "ERASED": {
       "facilities": ["any_sender", "any_receiver", "any_scheduler",
@@ -82,12 +92,12 @@
   },
   "compatibility_adapter_schema": null,
   "decomposition_schema": null,
-  "kernel_manifest_schema": null,
-  "cost_model_version": null,
+  "kernel_manifest_schema": 1,
+  "cost_model_version": 1,
   "linux_liburing": @linux_liburing_manifest@,
-  "isa_os_state_requirements": [],
-  "topology_policy": null,
-  "numeric_model": null,
+  "isa_os_state_requirements": @vector_requirements@,
+  "topology_policy": @vector_topology@,
+  "numeric_model": @vector_numeric@,
   "allocator_policy": "caller-owned identity records; caller backing or explicit arena backend",
   "reclamation_policy": "explicit external maintenance or supported independent arena service",
   "debug_integrity": null

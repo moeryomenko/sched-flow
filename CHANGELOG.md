@@ -44,8 +44,7 @@
   `completion_signatures_of_t` preserve the receiver environment's exact
   category. The standalone signature CPO forwards rvalues as xvalues.
 - Add `sched_flow::hosted` and its bounded `fixed_thread_pool`. Task and
-  vector-placement scheduling views use the same worker threads. The hosted
-  scheduling senders do not register or execute vector kernels.
+  vector-placement scheduling views use the same worker threads.
 - Add opt-in `TRY-SCHEDULE` for the audited Linux x86-64 provider. Its
   caller-owned slot delivers either inline success or terminal `would_block`
   using the fixed atomic-result receiver and `never_stop_token`.
@@ -57,3 +56,8 @@
   `schedule_from`, and both forms of `on` for exception-enabled consumers.
 - Add checked STATIC preparation for nonthrowing dependent operations and
   execution transitions with explicitly supplied caller backing.
+- Add `<sched-flow/cpu.hpp>` to `sched_flow::hosted`: register built-in
+  affine and indexed-probe kernels and dispatch finite vector segments on an
+  opt-in Linux x86-64 pinned pool. Ordinary vector-view scheduling still
+  accepts arbitrary callables; registered kernels require a certified ISA
+  and OS execution domain.

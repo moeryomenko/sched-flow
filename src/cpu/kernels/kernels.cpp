@@ -1,0 +1,186 @@
+#include "kernels.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+namespace sched_flow::cpu {
+namespace {
+
+bool valid(kernel_manifest manifest) noexcept {
+  if (manifest.kind == kernel_kind::probe_u32)
+    return manifest.isa == vector_isa::avx2 &&
+           manifest.numerical == numerical_mode::split &&
+           manifest.stores == store_mode::temporal &&
+           manifest.probe_hops != 0 && manifest.probe_hops <= 64 &&
+           manifest.probe_rounds_per_segment != 0 &&
+           manifest.probe_rounds_per_segment <= manifest.probe_hops &&
+           manifest.probe_rounds_per_segment <= kernels::max_probe_rounds;
+  if (manifest.kind != kernel_kind::affine_f32 ||
+      (manifest.stores != store_mode::temporal &&
+       manifest.stores != store_mode::streaming) ||
+      manifest.probe_hops != 0 || manifest.probe_rounds_per_segment != 0 ||
+      manifest.prefetch_next)
+    return false;
+  switch (manifest.isa) {
+  case vector_isa::avx2:
+  case vector_isa::avx512f:
+    return manifest.numerical == numerical_mode::split;
+  case vector_isa::avx2_fma:
+    return manifest.numerical == numerical_mode::fused;
+  }
+  return false;
+}
+
+bool aligned(std::span<std::byte const> bytes, std::size_t unit) noexcept {
+  return !bytes.empty() && bytes.size() % unit == 0 &&
+         reinterpret_cast<std::uintptr_t>(bytes.data()) % unit == 0;
+}
+
+bool overlaps(std::span<std::byte const> left,
+              std::span<std::byte const> right) noexcept {
+  if (left.empty() || right.empty())
+    return false;
+  auto const a = reinterpret_cast<std::uintptr_t>(left.data());
+  auto const b = reinterpret_cast<std::uintptr_t>(right.data());
+  return a <= b ? b - a < left.size() : a - b < right.size();
+}
+
+} // namespace
+
+auto detail::kernel_access::register_manifest(vector_scheduler scheduler,
+                                              kernel_manifest manifest) noexcept
+    -> std::expected<kernel_handle, kernel_error> {
+  if (!valid(manifest))
+    return std::unexpected(kernel_error::invalid_manifest);
+  auto &owner = pool(scheduler);
+  if (!kernels::supported(domain(owner), manifest.isa))
+    return std::unexpected(kernel_error::unsupported);
+  return kernel_handle(owner, manifest);
+}
+
+auto register_kernel(vector_scheduler scheduler,
+                     kernel_manifest manifest) noexcept
+    -> std::expected<kernel_handle, kernel_error> {
+  return detail::kernel_access::register_manifest(scheduler, manifest);
+}
+
+auto detail::kernel_access::start(vector_scheduler scheduler,
+                                  kernel_work &work) noexcept
+    -> kernel_publication {
+  auto &owner = pool(scheduler);
+  if (work.handle.pool_ != &owner)
+    return kernel_publication::wrong_pool;
+  auto const manifest = work.handle.manifest_;
+  auto const input = work.bindings.input.bytes();
+  auto const starts = work.bindings.starts.bytes();
+  auto const output = work.bindings.output.writable_bytes();
+  constexpr auto word = sizeof(std::uint32_t);
+  if (!output || !aligned(input, word) || !aligned(*output, word) ||
+      overlaps(input, *output))
+    return kernel_publication::invalid_bindings;
+  admission::traffic charge{2 * (kernels::affine_lines + 1),
+                            kernels::affine_lines + 1, 0, 0};
+  if (manifest.kind == kernel_kind::probe_u32) {
+    if (!aligned(starts, word) || starts.size() != output->size() ||
+        overlaps(starts, *output) ||
+        input.size() / word > std::numeric_limits<std::int32_t>::max())
+      return kernel_publication::invalid_bindings;
+    auto const probes = admission::quantity{manifest.probe_rounds_per_segment} *
+                        work.probe.next.size();
+    charge = {probes + 8, 2, probes, manifest.prefetch_next ? probes : 0};
+  } else if (work.bindings.starts || input.size() != output->size() ||
+             (manifest.stores == store_mode::streaming &&
+              !aligned(*output, kernels::line_bytes))) {
+    return kernel_publication::invalid_bindings;
+  }
+  work.output = *output;
+  auto const result = publish(
+      owner,
+      {.plan = {admission::service_class::normal, charge, {}},
+       .view = workers::placement::vector,
+       .context = &work,
+       .execute = nullptr,
+       .complete =
+           +[](void *context, workers::outcome outcome) noexcept {
+             auto &item = *static_cast<kernel_work *>(context);
+             if (outcome != workers::outcome::value &&
+                 outcome != workers::outcome::stopped)
+               std::terminate(); // The setup-fixed plan has no deferred error.
+             item.complete(item, outcome == workers::outcome::stopped);
+           },
+       .step = &step});
+  switch (result) {
+  case workers::publication::accepted:
+    return kernel_publication::accepted;
+  case workers::publication::closed:
+    return kernel_publication::closed;
+  case workers::publication::full:
+    return kernel_publication::queue_full;
+  case workers::publication::busy:
+    return kernel_publication::busy;
+  case workers::publication::invalid:
+    std::terminate();
+  }
+  std::terminate();
+}
+
+auto detail::publish_kernel(vector_scheduler scheduler,
+                            kernel_work &work) noexcept -> kernel_publication {
+  return kernel_access::start(scheduler, work);
+}
+
+bool detail::kernel_access::step(void *context) noexcept {
+#if SCHED_FLOW_NATIVE_VECTOR
+  auto &work = *static_cast<kernel_work *>(context);
+  if (work.stop_requested(work))
+    return false;
+  auto const manifest = work.handle.manifest_;
+  auto const input = work.bindings.input.bytes();
+  if (manifest.kind == kernel_kind::affine_f32) {
+    auto const size = std::min(work.output.size() - work.cursor,
+                               kernels::affine_elements * sizeof(float));
+    auto src = input.subspan(work.cursor, size);
+    auto dst = work.output.subspan(work.cursor, size);
+    kernels::affine_kernel *code{};
+    switch (manifest.isa) {
+    case vector_isa::avx2:
+      code = &kernels::affine_avx2;
+      break;
+    case vector_isa::avx2_fma:
+      code = &kernels::affine_fma;
+      break;
+    case vector_isa::avx512f:
+      code = &kernels::affine_avx512;
+      break;
+    }
+    if (code == nullptr)
+      std::terminate();
+    code(src, dst, work.options, manifest.stores);
+    work.cursor += size;
+  } else {
+    auto &state = work.probe;
+    if (state.remaining == 0) {
+      state.chains =
+          std::min((work.output.size() - work.cursor) / sizeof(std::uint32_t),
+                   state.next.size());
+      std::memcpy(state.next.data(),
+                  work.bindings.starts.bytes().data() + work.cursor,
+                  state.chains * sizeof(std::uint32_t));
+      state.remaining = manifest.probe_hops;
+    }
+    if (kernels::probe_avx2(input, state, manifest.probe_rounds_per_segment,
+                            manifest.prefetch_next))
+      return true;
+    auto const size = state.chains * sizeof(std::uint32_t);
+    std::memcpy(work.output.data() + work.cursor, state.next.data(), size);
+    work.cursor += size;
+  }
+  return work.cursor != work.output.size();
+#else
+  static_cast<void>(context);
+  std::terminate(); // No vector handle can be issued on this build.
+#endif
+}
+
+} // namespace sched_flow::cpu

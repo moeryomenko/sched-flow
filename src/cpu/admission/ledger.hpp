@@ -147,6 +147,7 @@ class ledger;
 
 class core_state {
 public:
+  core_state() noexcept : core_state(1) {}
   explicit core_state(std::uint32_t limit) noexcept : limit_(limit) {}
   core_state(core_state const &) = delete;
   auto operator=(core_state const &) -> core_state & = delete;

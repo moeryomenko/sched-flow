@@ -39,6 +39,8 @@ struct work {
   unsigned priority{};
   bool ready{true};
   void (*retire)(void *, control::operation_control::drain_ref &&) noexcept {};
+  // Return true to enqueue another independently admitted segment in this slot.
+  bool (*step)(void *) noexcept {};
 };
 
 struct delivery {

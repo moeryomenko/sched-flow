@@ -287,6 +287,23 @@ endif()
 add_test(NAME consumer.fixed-pool COMMAND consumer-fixed-pool)
 set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)
 
+add_executable(consumer-cpu cpu.cpp)
+set_target_properties(consumer-cpu PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-cpu PRIVATE sched_flow::hosted)
+string(JSON public_headers GET "${features}" public_headers)
+string(JSON kernel_schema GET "${features}" kernel_manifest_schema)
+string(JSON vec_native GET "${features}" partial_modules VEC native_linux_x86_64)
+string(JSON vec_count LENGTH "${features}" partial_modules VEC built_variants)
+string(JSON vec_static GET "${features}" partial_modules VEC static_provider)
+if(NOT public_headers MATCHES "\"sched-flow/cpu\\.hpp\"" OR NOT kernel_schema EQUAL 1 OR
+   (vec_native AND NOT vec_count EQUAL 3) OR
+   (NOT vec_native AND NOT vec_count EQUAL 0) OR vec_static)
+  message(FATAL_ERROR "Unexpected installed vector feature manifest")
+endif()
+add_test(NAME consumer.cpu COMMAND consumer-cpu)
+set_tests_properties(consumer.cpu PROPERTIES TIMEOUT 10)
+
 include(sync-wait.cmake)
 
 set(expected_child_facilities let_value let_error let_stopped starts_on continues_on schedule_from on)

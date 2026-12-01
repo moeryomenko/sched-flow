@@ -556,15 +556,22 @@ template <bool Vector> class pool_scheduler;
 } // namespace sched_flow::execution
 
 namespace sched_flow::cpu {
+namespace detail {
+struct kernel_access;
+}
 using task_scheduler = execution::detail::pool_scheduler<false>;
 using vector_scheduler = execution::detail::pool_scheduler<true>;
 } // namespace sched_flow::cpu
 
 namespace sched_flow::execution {
 
+enum class fixed_pool_placement : std::uint8_t { portable, pinned_vector };
+
 class fixed_thread_pool {
 public:
   fixed_thread_pool(std::size_t workers, std::size_t capacity);
+  fixed_thread_pool(std::size_t workers, std::size_t capacity,
+                    fixed_pool_placement placement);
   ~fixed_thread_pool();
   fixed_thread_pool(fixed_thread_pool const &) = delete;
   auto operator=(fixed_thread_pool const &) -> fixed_thread_pool & = delete;
@@ -576,6 +583,7 @@ public:
 
 private:
   template <bool> friend class detail::pool_scheduler;
+  friend struct cpu::detail::kernel_access;
   auto submit(detail::fixed_pool_work &work, bool vector) noexcept
       -> detail::pool_publication;
 
@@ -659,6 +667,7 @@ public:
 
 private:
   friend class execution::fixed_thread_pool;
+  friend struct cpu::detail::kernel_access;
   explicit pool_scheduler(fixed_thread_pool &pool) noexcept : pool_(&pool) {}
 
   fixed_thread_pool *pool_;
