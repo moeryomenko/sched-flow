@@ -2,6 +2,10 @@ add_subdirectory(stop)
 add_subdirectory(execution)
 add_subdirectory(control)
 add_subdirectory(hosted)
+set(try_schedule_audit_script "${PROJECT_SOURCE_DIR}/src/try_schedule/audit.cmake")
+if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
+  add_subdirectory(try_schedule)
+endif()
 
 add_executable(sched-flow-erased-test consumer/erased.cpp consumer/erased-allocation.cpp)
 target_link_libraries(sched-flow-erased-test PRIVATE sched_flow::core)
@@ -38,6 +42,9 @@ add_test(NAME sched-flow.installed-consumer
     "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
     "-Dhosted_test_source=${CMAKE_CURRENT_SOURCE_DIR}/hosted/hosted.cpp"
     "-Dhosted_example_source=${PROJECT_SOURCE_DIR}/examples/hosted.cpp"
+    "-Dtry_schedule_test_source=${CMAKE_CURRENT_SOURCE_DIR}/try_schedule"
+    "-Dtry_schedule_audit_script=${try_schedule_audit_script}"
+    "-Dexpect_try_schedule=${SCHED_FLOW_ENABLE_TRY_SCHEDULE}"
     "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
     "-Dgenerator=${CMAKE_GENERATOR}"
     "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"

@@ -25,6 +25,13 @@ if(DEFINED hosted_test_source AND DEFINED hosted_example_source)
   file(COPY_FILE "${hosted_example_source}" "${work_dir}/consumer/hosted-example.cpp")
 endif()
 
+set(try_schedule_arg)
+if(DEFINED expect_try_schedule)
+  file(COPY "${try_schedule_test_source}" DESTINATION "${work_dir}/consumer")
+  file(COPY_FILE "${try_schedule_audit_script}" "${work_dir}/consumer/try_schedule/audit.cmake")
+  set(try_schedule_arg "-Dexpect_try_schedule=${expect_try_schedule}")
+endif()
+
 set(generator_args -G "${generator}")
 if(generator_platform)
   list(APPEND generator_args -A "${generator_platform}")
@@ -44,6 +51,7 @@ run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
   "${consumer_config_arg}"
   "-DCMAKE_PREFIX_PATH=${moved_prefix}"
   "-Dproducer_libdir=${producer_libdir}"
+  ${try_schedule_arg}
 )
 run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})
 run("${ctest}" --test-dir "${consumer_build}" ${ctest_config_args}

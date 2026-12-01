@@ -32,17 +32,49 @@ if(TARGET sched-flow-linux-uring)
     "\"installed_provider\": false}"
   )
 endif()
-foreach(manifest IN ITEMS features toolchain)
-  configure_file(
-    "${CMAKE_CURRENT_LIST_DIR}/${manifest}.json.in"
-    "${package_build_dir}/${manifest}.json"
-    @ONLY
+set(install_targets sched-flow sched-flow-memory sched-flow-flow sched-flow-io
+                    sched-flow-hosted)
+set(try_schedule_profile "")
+set(try_schedule_provider "")
+set(try_schedule_target "")
+set(try_schedule_header "")
+set(try_schedule_details "")
+if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
+  list(APPEND install_targets sched-flow-try-schedule)
+  set(try_schedule_profile "\"TRY-SCHEDULE\"")
+  set(try_schedule_provider "\"linux_x86_64_signal_slot\"")
+  set(try_schedule_target [=[, "sched_flow::try_schedule"]=])
+  set(try_schedule_header [=[, "sched-flow/try_schedule.hpp"]=])
+  set(try_schedule_details [=[,
+    "TRY-SCHEDULE": {
+      "scheduler": "signal_scheduler",
+      "receiver": "signal_schedule_receiver",
+      "stop_token": "never_stop_token",
+      "capacity_per_slot": 1,
+      "completion": "inline",
+      "configuration": "native Linux x86-64 Release, static provider, audited start",
+      "libc": "glibc 2.44",
+      "standard_library": "libstdc++ 16 (20260810)"
+    }]=])
+endif()
+set(feature_manifest "${package_build_dir}/features.json")
+if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
+  # Publish the opt-in manifest only after the provider's machine-code audit.
+  set(selected_manifest "${package_build_dir}/features-selected.json")
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/features.json.in" "${selected_manifest}" @ONLY)
+  add_custom_command(OUTPUT "${feature_manifest}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${selected_manifest}" "${feature_manifest}"
+    DEPENDS sched-flow-try-schedule "${selected_manifest}"
+    VERBATIM
   )
-endforeach()
+  add_custom_target(sched-flow-try-schedule-manifest ALL DEPENDS "${feature_manifest}")
+else()
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/features.json.in" "${feature_manifest}" @ONLY)
+endif()
+configure_file("${CMAKE_CURRENT_LIST_DIR}/toolchain.json.in" "${package_build_dir}/toolchain.json" @ONLY)
 
 install(
-  TARGETS sched-flow sched-flow-memory sched-flow-flow sched-flow-io
-          sched-flow-hosted
+  TARGETS ${install_targets}
   EXPORT sched-flow-targets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
@@ -56,7 +88,7 @@ install(
   FILES
     "${package_build_dir}/sched-flow-config.cmake"
     "${package_build_dir}/sched-flow-config-version.cmake"
-    "${package_build_dir}/features.json"
+    "${feature_manifest}"
     "${package_build_dir}/toolchain.json"
   DESTINATION "${package_dir}"
 )

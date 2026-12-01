@@ -5,16 +5,16 @@
   "implementation_status": "partial-implementation",
   "profile_revision": null,
   "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01"],
-  "enabled_profiles": [],
+  "enabled_profiles": [@try_schedule_profile@],
   "enabled_modules": ["stop"],
-  "providers": [],
+  "providers": [@try_schedule_provider@],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
-              "sched_flow::io", "sched_flow::hosted"],
+              "sched_flow::io", "sched_flow::hosted"@try_schedule_target@],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
                      "sched-flow/io.hpp", "sched-flow/net.hpp",
-                     "sched-flow/ext/erased.hpp"],
+                     "sched-flow/ext/erased.hpp"@try_schedule_header@],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -67,7 +67,7 @@
       "facilities": ["effect_results", "request_and_resource_identities",
                      "checked_buffer_leases", "ip_endpoints", "datagram_result"],
       "exceptions": false
-    }
+    }@try_schedule_details@
   },
   "compatibility_adapter_schema": null,
   "decomposition_schema": null,

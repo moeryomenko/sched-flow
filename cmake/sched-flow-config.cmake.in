@@ -11,5 +11,8 @@ set(sched-flow_memory_FOUND TRUE)
 set(sched-flow_flow_FOUND TRUE)
 set(sched-flow_io_FOUND TRUE)
 set(sched-flow_hosted_FOUND TRUE)
+if(TARGET sched_flow::try_schedule)
+  set(sched-flow_try_schedule_FOUND TRUE)
+endif()
 
 check_required_components(sched-flow)

@@ -46,3 +46,6 @@
 - Add `sched_flow::hosted` and its bounded `fixed_thread_pool`. Task and
   vector-placement scheduling views use the same worker threads. The hosted
   scheduling senders do not register or execute vector kernels.
+- Add opt-in `TRY-SCHEDULE` for the audited Linux x86-64 provider. Its
+  caller-owned slot delivers either inline success or terminal `would_block`
+  using the fixed atomic-result receiver and `never_stop_token`.

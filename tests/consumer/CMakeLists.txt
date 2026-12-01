@@ -16,7 +16,11 @@ if(DEFINED producer_libdir)
     set(sched-flow_DIR "${CMAKE_PREFIX_PATH}/${expected_package_dir}")
   endif()
 endif()
-find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted)
+if(expect_try_schedule)
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted try_schedule)
+else()
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted)
+endif()
 
 set(prefix "${CMAKE_PREFIX_PATH}")
 set(package_dir "${sched-flow_DIR}")
@@ -87,7 +91,7 @@ string(JSON all_configurations GET "${toolchain}" producer_probe all_build_confi
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR
-   NOT profile_revision_type STREQUAL "NULL" OR profile_count OR provider_count OR
+   NOT profile_revision_type STREQUAL "NULL" OR
    NOT module_count EQUAL 1 OR NOT stop_module STREQUAL "stop" OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
@@ -114,6 +118,34 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
   message(FATAL_ERROR "Unexpected installed package manifests")
 endif()
 
+if(expect_try_schedule)
+  string(JSON try_profile GET "${features}" enabled_profiles 0)
+  string(JSON try_provider GET "${features}" providers 0)
+  string(JSON try_target GET "${features}" targets 4)
+  string(JSON try_header GET "${features}" public_headers 9)
+  string(JSON try_token GET "${features}" partial_modules TRY-SCHEDULE stop_token)
+  string(JSON try_receiver GET "${features}" partial_modules TRY-SCHEDULE receiver)
+  string(JSON try_capacity GET "${features}" partial_modules TRY-SCHEDULE capacity_per_slot)
+  if(NOT TARGET sched_flow::try_schedule OR NOT sched-flow_try_schedule_FOUND
+     OR NOT profile_count EQUAL 1 OR NOT provider_count EQUAL 1
+     OR NOT try_profile STREQUAL "TRY-SCHEDULE" OR NOT try_provider STREQUAL "linux_x86_64_signal_slot"
+     OR NOT try_target STREQUAL "sched_flow::try_schedule" OR NOT try_header STREQUAL "sched-flow/try_schedule.hpp"
+     OR NOT try_token STREQUAL "never_stop_token" OR NOT try_receiver STREQUAL "signal_schedule_receiver"
+     OR NOT try_capacity EQUAL 1)
+    message(FATAL_ERROR "The installed TRY-SCHEDULE capability does not match the selected provider")
+  endif()
+else()
+  if(profile_count OR provider_count OR TARGET sched_flow::try_schedule
+     OR sched-flow_try_schedule_FOUND OR features MATCHES "TRY-SCHEDULE|try_schedule")
+    message(FATAL_ERROR "A package without the signal provider advertises TRY-SCHEDULE")
+  endif()
+  foreach(header_dir IN LISTS header_dirs)
+    if(EXISTS "${header_dir}/sched-flow/try_schedule.hpp")
+      message(FATAL_ERROR "TRY-SCHEDULE header installed without its provider")
+    endif()
+  endforeach()
+endif()
+
 add_executable(consumer main.cpp)
 set_target_properties(consumer PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(consumer PRIVATE sched_flow::core)
@@ -121,6 +153,12 @@ target_compile_definitions(consumer PRIVATE "EXPECTED_VERSION=\"${sched-flow_VER
 
 enable_testing()
 add_test(NAME consumer.runs COMMAND consumer)
+
+if(expect_try_schedule)
+  set(try_schedule_audit_script "${CMAKE_CURRENT_SOURCE_DIR}/try_schedule/audit.cmake")
+  include(try_schedule/signal-test.cmake)
+  add_signal_schedule_test(consumer.try-schedule)
+endif()
 
 add_executable(consumer-stop stop.cpp)
 set_target_properties(consumer-stop PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
