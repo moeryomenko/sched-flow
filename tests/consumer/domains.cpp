@@ -487,6 +487,9 @@ concept has_tag = requires { typename ex::tag_of_t<T>; };
 template <class T>
 concept has_scheduler = requires(const T &env) { ex::get_scheduler(env); };
 
+template <auto Query, class Env>
+concept has_query = requires(const Env &env) { Query(env); };
+
 template <class Env, class Query>
 concept has_attribute =
     requires(const Env &env, const Query &key) { env.query(key); };
@@ -528,6 +531,16 @@ static_assert(!has_tag<domain::node<2>>);
 static_assert(std::same_as<ex::tag_of_t<const tagged_leaf &>, source_tag>);
 static_assert(std::same_as<ex::tag_of_t<tagged_tuple>, intermediate_tag>);
 static_assert(!has_scheduler<ex::empty_env>);
+static_assert(!has_query<sched_flow::get_allocator, ex::empty_env>);
+static_assert(!has_query<ex::get_domain, ex::empty_env>);
+static_assert(!has_query<ex::get_delegation_scheduler, ex::empty_env>);
+static_assert(
+    !has_query<ex::get_completion_scheduler<ex::set_value_t>, ex::empty_env>);
+static_assert(std::same_as<ex::env_of_t<no_apply>, ex::empty_env>);
+static_assert(
+    std::same_as<decltype(sched_flow::get_stop_token(ex::empty_env{})),
+                 sched_flow::never_stop_token>);
+static_assert(!sched_flow::forwarding_query(no_apply{}));
 static_assert(!can_transform<cyclic_domain, cycle_left>);
 static_assert(!can_transform<invalid_domain, cycle_left>);
 static_assert(!can_apply<no_apply>);

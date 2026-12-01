@@ -21,7 +21,7 @@ records `R10-NC23` as the profile basis and `A1` as a profile amendment.
 | `sender_in<S, Env = empty_env>`, `sender_to<S, R>` | Require valid completion signatures in `Env`, or in the receiver's environment with support for every signature and a valid connection, respectively. |
 | `connect_t`, `connect`, `connect_result_t<S, R>` | Read the receiver environment, apply the same late transformation used for signature discovery, and call the resulting sender's `connect` member with the forwarded receiver. Returns an `operation_state` without submitting it or moving a prvalue result. The exception specification accounts for the domain, transformation, and member call. |
 | `operation_state<O>`, `start_t`, `start` | The state is a marked object type with nonthrowing lvalue `start`. The CPO starts the actual lvalue state and preserves the member's result, which may be non-`void`. It requires no copy or move operations. |
-| `schedule_t`, `schedule`, `schedule_result_t<Sch>`, `scheduler<Sch>` | `schedule` forwards the scheduler expression to its `schedule()` member and preserves its result and exception specification. The scheduler concept checks opt-in, copy construction, equality, and that the schedule sender's value-completion query yields the scheduler type when materialized. The returned scheduler must compare equal to the original and identify the same execution resource. |
+| `schedule_t`, `schedule`, `schedule_result_t<Sch>`, `scheduler<Sch>` | `schedule` forwards the scheduler expression to its `schedule()` member and preserves its result and exception specification. The scheduler concept checks opt-in, copy construction, equality, and that the schedule sender's value-completion query yields the scheduler type when materialized. The query result must also model `scheduler` in its original cv/ref category, including when that differs from the category used to call `schedule`. The returned scheduler must compare equal to the original and identify the same execution resource. |
 | `get_completion_scheduler_t<Tag>`, `get_completion_scheduler<Tag>` | Obtain the completion scheduler for one of the three completion tags via the sender attributes' nonthrowing `query` on a const lvalue. Returns the member's scheduler result as-is; there is no fallback. This is a forwarding query. A sender that provides it guarantees completion for the named channel on that scheduler's resource. |
 
 ### Environment queries
@@ -44,6 +44,10 @@ classification needs no default constructor; the actual query still receives
 the caller's key. Environment composition checks whether the local
 environment actually has a `query` member for the key, so `get_stop_token`'s
 fallback cannot hide a parent's token.
+
+When a query member expression is well-formed, its nonthrowing and
+result-type requirements still apply during type-only discovery. A query
+that violates either requirement cannot select an absence fallback.
 
 ### Domain customization
 

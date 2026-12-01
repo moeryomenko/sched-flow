@@ -40,8 +40,10 @@ struct get_allocator_t {
   }
 
   template <class Env>
-    requires detail::has_nothrow_query<get_allocator_t, Env>
+    requires detail::has_query<get_allocator_t, Env>
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
+    static_assert(noexcept(env.query(*this)),
+                  "get_allocator query must be nonthrowing");
     static_assert(detail::simple_allocator<decltype(env.query(*this))>,
                   "get_allocator query must return an allocator");
     return env.query(*this);
@@ -69,6 +71,14 @@ concept completion_receiver_expression =
 template <class T>
 concept has_environment =
     requires(T &&object) { std::as_const(object).get_env(); };
+
+// Sender and receiver concepts reject malformed providers through their
+// constraints. The CPO diagnoses a present malformed member when queried.
+template <class T>
+concept valid_environment_provider =
+    !has_environment<T> || requires(T &&object) {
+      { std::as_const(object).get_env() } noexcept -> std::destructible;
+    };
 
 } // namespace detail
 
@@ -120,10 +130,12 @@ struct empty_env {};
 
 struct get_env_t {
   template <class T>
-    requires requires(T &&object) {
-      { std::as_const(object).get_env() } noexcept -> std::destructible;
-    }
+    requires detail::has_environment<T>
   constexpr decltype(auto) operator()(T &&object) const noexcept {
+    static_assert(noexcept(std::as_const(object).get_env()),
+                  "get_env member must be nonthrowing");
+    static_assert(std::destructible<decltype(std::as_const(object).get_env())>,
+                  "get_env member must return a queryable environment");
     return std::as_const(object).get_env();
   }
 
@@ -143,18 +155,16 @@ concept receiver =
     std::derived_from<typename std::remove_cvref_t<R>::receiver_concept,
                       receiver_t> &&
     !std::is_final_v<std::remove_cvref_t<R>> &&
-    requires(const std::remove_cvref_t<R> &r) {
-      { get_env(r) } -> std::destructible;
-    } && std::move_constructible<std::remove_cvref_t<R>> &&
+    detail::valid_environment_provider<const std::remove_cvref_t<R> &> &&
+    std::move_constructible<std::remove_cvref_t<R>> &&
     std::constructible_from<std::remove_cvref_t<R>, R>;
 
 template <class S>
 concept sender =
     std::derived_from<typename std::remove_cvref_t<S>::sender_concept,
                       sender_t> &&
-    requires(const std::remove_cvref_t<S> &s) {
-      { get_env(s) } -> std::destructible;
-    } && std::move_constructible<std::remove_cvref_t<S>> &&
+    detail::valid_environment_provider<const std::remove_cvref_t<S> &> &&
+    std::move_constructible<std::remove_cvref_t<S>> &&
     std::constructible_from<std::remove_cvref_t<S>, S>;
 
 namespace detail {
@@ -270,17 +280,18 @@ template <class Sch>
 using schedule_attributes_t =
     std::remove_reference_t<env_of_t<decltype(schedule(std::declval<Sch>()))>>;
 
-} // namespace detail
+template <class Sch>
+using schedule_completion_scheduler_t =
+    decltype(std::declval<const schedule_attributes_t<Sch> &>().query(
+        get_completion_scheduler<set_value_t>));
 
 template <class Sch>
-concept scheduler =
+concept scheduler_category =
     std::derived_from<typename std::remove_cvref_t<Sch>::scheduler_concept,
                       scheduler_t> &&
     std::destructible<Sch> &&
     requires(Sch &&sch) {
       { schedule(std::forward<Sch>(sch)) } -> sender;
-      // Check the member directly here: the public query validates that
-      // its result models scheduler, which would recurse back into this check.
       requires sched_flow::detail::has_nothrow_query<
           get_completion_scheduler_t<set_value_t>,
           detail::schedule_attributes_t<Sch>>;
@@ -290,6 +301,26 @@ concept scheduler =
       } -> std::same_as<std::remove_cvref_t<Sch>>;
     } && std::equality_comparable<std::remove_cvref_t<Sch>> &&
     std::copy_constructible<std::remove_cvref_t<Sch>>;
+
+template <class Sch, class... Checked>
+consteval bool valid_scheduler_categories() {
+  // The attribute can return the same scheduler category, or form a cycle
+  // through other cv/ref categories of the same scheduler type. Close a
+  // cycle only after checking every distinct category in it.
+  if constexpr ((std::same_as<Sch, Checked> || ...)) {
+    return true;
+  } else if constexpr (scheduler_category<Sch>) {
+    return valid_scheduler_categories<schedule_completion_scheduler_t<Sch>,
+                                      Checked..., Sch>();
+  } else {
+    return false;
+  }
+}
+
+} // namespace detail
+
+template <class Sch>
+concept scheduler = detail::valid_scheduler_categories<Sch>();
 
 template <detail::completion_tag Tag>
 template <class Env>
@@ -346,9 +377,10 @@ struct get_delegation_scheduler_t {
   }
 
   template <class Env>
-    requires sched_flow::detail::has_nothrow_query<get_delegation_scheduler_t,
-                                                   Env>
+    requires sched_flow::detail::has_query<get_delegation_scheduler_t, Env>
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
+    static_assert(noexcept(env.query(*this)),
+                  "get_delegation_scheduler query must be nonthrowing");
     static_assert(scheduler<decltype(env.query(*this))>,
                   "get_delegation_scheduler query must return a scheduler");
     return env.query(*this);
@@ -361,16 +393,16 @@ enum class forward_progress_guarantee { concurrent, parallel, weakly_parallel };
 
 struct get_forward_progress_guarantee_t {
   template <scheduler Sch>
-  constexpr forward_progress_guarantee
-  operator()(Sch &&scheduler) const noexcept {
+  constexpr auto operator()(Sch &&scheduler) const noexcept {
     const auto &sch = scheduler;
     if constexpr (sched_flow::detail::has_query<
                       get_forward_progress_guarantee_t, Sch>) {
-      static_assert(noexcept(sch.query(*this)) &&
-                        std::same_as<decltype(sch.query(*this)),
-                                     forward_progress_guarantee>,
-                    "get_forward_progress_guarantee query must return a "
-                    "forward_progress_guarantee without throwing");
+      static_assert(noexcept(sch.query(*this)),
+                    "get_forward_progress_guarantee query must be nonthrowing");
+      static_assert(
+          std::same_as<decltype(sch.query(*this)), forward_progress_guarantee>,
+          "get_forward_progress_guarantee query must return "
+          "forward_progress_guarantee");
       return sch.query(*this);
     } else {
       return forward_progress_guarantee::weakly_parallel;

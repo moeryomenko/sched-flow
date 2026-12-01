@@ -56,13 +56,13 @@ public:
 
 struct forwarding_query_t {
   template <class Query>
-  constexpr bool operator()(const Query &query) const noexcept;
+  constexpr auto operator()(const Query &query) const noexcept;
 };
 
 inline constexpr forwarding_query_t forwarding_query{};
 
 template <class Query>
-constexpr bool
+constexpr auto
 forwarding_query_t::operator()(const Query &query) const noexcept {
   if constexpr (requires { query.query(forwarding_query); }) {
     static_assert(noexcept(query.query(forwarding_query)),
