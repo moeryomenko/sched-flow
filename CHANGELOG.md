@@ -11,3 +11,8 @@
 - Add the member-based sender/receiver leaf protocol in
   `<sched-flow/execution.hpp>`, including stable construction of immovable
   operation states, completion tags, and scheduler and signature checks.
+- Record R10-NC23 amendment A1 for `set_value` and `set_error`: object
+  prvalues are forwarded as xvalues. A receiver can accept an immovable
+  payload by reference; immovable `connect` results still use direct
+  construction. The feature manifest lists A1 under the partial execution
+  module.

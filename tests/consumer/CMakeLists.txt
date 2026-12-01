@@ -41,6 +41,7 @@ file(READ "${sched-flow_FEATURE_MANIFEST}" features)
 file(READ "${sched-flow_TOOLCHAIN_MANIFEST}" toolchain)
 string(JSON library_version GET "${features}" library_version)
 string(JSON status GET "${features}" implementation_status)
+string(JSON profile_revision_type TYPE "${features}" profile_revision)
 string(JSON profile_count LENGTH "${features}" enabled_profiles)
 string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON stop_module GET "${features}" enabled_modules 0)
@@ -49,17 +50,22 @@ string(JSON stop_header GET "${features}" public_headers 2)
 string(JSON execution_header GET "${features}" public_headers 3)
 string(JSON execution_facilities GET "${features}" partial_modules execution facilities)
 string(JSON execution_leaf GET "${execution_facilities}" 0)
+string(JSON execution_profile_basis GET "${features}" partial_modules execution profile_basis)
+string(JSON execution_amendment GET "${features}" partial_modules execution profile_amendment_ids 0)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
 string(JSON all_configurations GET "${toolchain}" producer_probe all_build_configurations)
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
-   NOT status STREQUAL "partial-implementation" OR profile_count OR provider_count OR
+   NOT status STREQUAL "partial-implementation" OR
+   NOT profile_revision_type STREQUAL "NULL" OR profile_count OR provider_count OR
    NOT module_count EQUAL 1 OR NOT stop_module STREQUAL "stop" OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
    NOT execution_leaf STREQUAL "leaf_protocol" OR
+   NOT execution_profile_basis STREQUAL "R10-NC23" OR
+   NOT execution_amendment STREQUAL "A1" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)

@@ -13,7 +13,9 @@
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp"],
   "partial_modules": {
     "execution": {
-      "facilities": ["leaf_protocol"]
+      "facilities": ["leaf_protocol"],
+      "profile_basis": "R10-NC23",
+      "profile_amendment_ids": ["A1"]
     },
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",

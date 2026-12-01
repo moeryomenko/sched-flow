@@ -26,6 +26,7 @@ concept has_environment =
 
 } // namespace detail
 
+// R10-NC23 A1 checks the member call after forwarding payload arguments.
 struct set_value_t {
   template <detail::completion_receiver_expression Receiver, class... Values>
     requires requires(Receiver &&receiver, Values &&...values) {
