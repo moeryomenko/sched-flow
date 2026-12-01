@@ -6,5 +6,7 @@ target_sources(sched-flow-extensions
   INTERFACE
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
-    FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/queue.hpp"
+    FILES
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/queue.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/cleanup.hpp"
 )

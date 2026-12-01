@@ -226,6 +226,7 @@ struct transfer_control
         predecessor(execution::connect(
             std::forward<S>(source).template get<2>(),
             Input{this, &Input::template routes_for<transfer_control, true>})) {
+    this->register_retirement(execution::get_env(receiver));
   }
 
   auto input_env() const noexcept -> Env {

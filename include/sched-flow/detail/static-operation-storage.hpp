@@ -190,16 +190,70 @@ inline void static_anchor::release() noexcept {
   }
 }
 
+// A with_resource use child can be a facade over retained controls. Their
+// members may still borrow the handle after the facade has been destroyed.
+// Each control holds one retirement reference until its members are gone.
+class child_retirement {
+public:
+  using notification = void (*)(void *) noexcept;
+
+  child_retirement(void *state, notification notify) noexcept
+      : state_(state), notify_(notify) {}
+
+  void retain() noexcept { pending_.fetch_add(1, std::memory_order_relaxed); }
+
+  void release() noexcept {
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      notify_(state_);
+    }
+  }
+
+private:
+  std::atomic<std::size_t> pending_{1};
+  void *state_;
+  notification notify_;
+};
+
+struct child_retirement_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+class child_retirement_registration {
+protected:
+  template <class Env> void register_retirement(const Env &env) noexcept {
+    if constexpr (requires {
+                    {
+                      env.query(child_retirement_query{})
+                    } noexcept -> std::same_as<child_retirement &>;
+                  }) {
+      retirement_ = &env.query(child_retirement_query{});
+      retirement_->retain();
+    }
+  }
+
+  ~child_retirement_registration() {
+    if (retirement_ != nullptr) {
+      retirement_->release();
+    }
+  }
+
+private:
+  child_retirement *retirement_ = nullptr;
+};
+
 template <class State, bool Static> struct child_control_lifetime;
 
 template <class State>
 struct child_control_lifetime<State, false>
-    : std::enable_shared_from_this<State> {
+    : std::enable_shared_from_this<State>, child_retirement_registration {
   auto pin() noexcept { return this->weak_from_this().lock(); }
 };
 
 template <class State>
-struct child_control_lifetime<State, true> : static_anchor {};
+struct child_control_lifetime<State, true> : static_anchor,
+                                             child_retirement_registration {};
 
 template <class State> class static_state_operation {
 public:

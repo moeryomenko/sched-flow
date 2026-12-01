@@ -50,9 +50,23 @@ string(JSON profile_count LENGTH "${features}" enabled_profiles)
 string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON stop_module GET "${features}" enabled_modules 0)
 string(JSON queue_module GET "${features}" enabled_modules 1)
-string(JSON public_headers GET "${features}" public_headers)
 string(JSON queue_backed GET "${features}" queue caller_backed)
+string(JSON cleanup_module GET "${features}" enabled_modules 2)
+string(JSON cleanup_facilities GET "${features}" partial_modules CLEANUP facilities)
+string(JSON cleanup_static GET "${features}" partial_modules CLEANUP static_forms)
+string(JSON public_headers GET "${features}" public_headers)
+string(JSON target_names GET "${features}" targets)
 get_target_property(extension_links sched_flow::extensions INTERFACE_LINK_LIBRARIES)
+if(NOT target_names MATCHES "\"sched_flow::extensions\"" OR
+   NOT extension_links STREQUAL "sched_flow::core")
+  message(FATAL_ERROR "Unexpected installed extensions target")
+endif()
+foreach(facility IN ITEMS write_env unstoppable finally finally_always with_resource)
+  if(NOT cleanup_facilities MATCHES "\"${facility}\"" OR
+     NOT cleanup_static MATCHES "\"${facility}\"")
+    message(FATAL_ERROR "Missing CLEANUP facility or STATIC form: ${facility}")
+  endif()
+endforeach()
 string(JSON stop_correction GET "${features}" correction_ids 0)
 string(JSON stop_header GET "${features}" public_headers 2)
 string(JSON execution_header GET "${features}" public_headers 3)
@@ -96,10 +110,11 @@ string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR
    NOT profile_revision_type STREQUAL "NULL" OR
-   NOT module_count EQUAL 2 OR NOT stop_module STREQUAL "stop" OR
+   NOT module_count EQUAL 3 OR NOT stop_module STREQUAL "stop" OR
    NOT queue_module STREQUAL "QUEUE" OR NOT queue_backed OR
+   NOT cleanup_module STREQUAL "CLEANUP" OR
    NOT public_headers MATCHES "\"sched-flow/ext/queue.hpp\"" OR
-   NOT extension_links STREQUAL "sched_flow::core" OR
+   NOT public_headers MATCHES "\"sched-flow/ext/cleanup.hpp\"" OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
    NOT execution_leaf STREQUAL "leaf_protocol" OR
@@ -345,3 +360,15 @@ target_compile_options(consumer-static-child-operations PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
 add_test(NAME consumer-static-child-operations COMMAND consumer-static-child-operations)
+
+foreach(target IN ITEMS consumer-cleanup consumer-cleanup-no-exceptions)
+  add_executable("${target}" cleanup.cpp erased-allocation.cpp)
+  set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries("${target}" PRIVATE sched_flow::extensions)
+  add_test(NAME "${target}" COMMAND "${target}")
+endforeach()
+target_compile_definitions(consumer-cleanup-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-cleanup-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)

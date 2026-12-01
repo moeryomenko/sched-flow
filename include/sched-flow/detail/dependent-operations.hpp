@@ -318,7 +318,9 @@ struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
         local(let_environment<Selected>(source)),
         predecessor(execution::connect(
             std::forward<Child>(source),
-            Input{this, &Input::template routes_for<let_control, true>})) {}
+            Input{this, &Input::template routes_for<let_control, true>})) {
+    this->register_retirement(execution::get_env(receiver));
+  }
 
   auto input_env() const noexcept -> InputEnv {
     return {execution::get_env(receiver)};

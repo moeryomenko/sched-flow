@@ -20,6 +20,17 @@ target_compile_options(sched-flow-erased-test PRIVATE
 add_test(NAME sched-flow.erased COMMAND sched-flow-erased-test)
 set_tests_properties(sched-flow.erased PROPERTIES LABELS unit TIMEOUT 10)
 
+add_executable(sched-flow-cleanup-test consumer/cleanup.cpp consumer/erased-allocation.cpp)
+target_link_libraries(sched-flow-cleanup-test PRIVATE sched_flow::extensions)
+set_target_properties(sched-flow-cleanup-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-cleanup-test PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+)
+add_test(NAME sched-flow.cleanup COMMAND sched-flow-cleanup-test)
+set_tests_properties(sched-flow.cleanup PROPERTIES LABELS unit TIMEOUT 10)
+
 add_executable(sched-flow-version-test)
 target_sources(sched-flow-version-test PRIVATE consumer/main.cpp)
 target_link_libraries(sched-flow-version-test PRIVATE sched_flow::core)

@@ -6,17 +6,18 @@
   "profile_revision": null,
   "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01", "ERR-C06", "ERR-C07"],
   "enabled_profiles": [@try_schedule_profile@],
-  "enabled_modules": ["stop", "QUEUE"],
+  "enabled_modules": ["stop", "QUEUE", "CLEANUP"],
   "providers": [@try_schedule_provider@],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
-               "sched_flow::io", "sched_flow::hosted", "sched_flow::extensions"@try_schedule_target@],
+              "sched_flow::io", "sched_flow::hosted", "sched_flow::extensions"@try_schedule_target@],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
                      "sched-flow/io.hpp", "sched-flow/net.hpp",
                      "sched-flow/ext/erased.hpp"@try_schedule_header@,
                      "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
-                     "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp"],
+                     "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp",
+                     "sched-flow/ext/cleanup.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -88,6 +89,16 @@
       "facilities": ["effect_results", "request_and_resource_identities",
                      "checked_buffer_leases", "ip_endpoints", "datagram_result"],
       "exceptions": false
+    },
+    "CLEANUP": {
+      "facilities": ["write_env", "unstoppable", "finally", "finally_always",
+                     "with_resource"],
+      "profile_basis": "R10-NC23",
+      "profile_amendment_ids": ["A1", "A2"],
+      "static_forms": ["write_env", "unstoppable", "finally", "finally_always",
+                       "with_resource"],
+      "static_constraints": "checked caller backing; nonthrowing connections, post-acquisition factories and outcome capture",
+      "hosted_storage": "one retained control allocation per adaptor at connect; children have their own storage contracts"
     }@try_schedule_details@
   },
   "queue": {

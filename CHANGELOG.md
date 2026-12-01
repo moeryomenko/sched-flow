@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `<sched-flow/ext/cleanup.hpp>` via `sched_flow::extensions`, with
+  environment overrides, proposal-style `finally`, guaranteed
+  `finally_always`, and owned `with_resource` cleanup. Checked nonthrowing
+  forms support caller backing with exceptions disabled.
 - Add the relocatable `sched-flow` CMake package with the C++23
   `sched_flow::core` target, version header, and package manifests.
 - Add `sched_flow::memory` for bounded, caller-backed root storage reservations
