@@ -48,6 +48,12 @@ See [checked core connection](#checked-core-connection) and
 for their capture and dispatch constraints, including A2's exact environment
 types for typed signature discovery.
 
+The partial execution module also advertises checked `when_all` and
+`when_all_with_variant`, nonthrowing core `bulk`, and a separate checked
+`split` binding for cache and shared predecessor state. See
+[fan-in, shared results and indexed work](fan.md#caller-backing) for the
+split requirements query, checked binding and subscriber backing.
+
 ### Nonthrowing operations and user code
 
 Factories, checked preparation, `connect`, `start`, receiver completions,
@@ -198,6 +204,7 @@ retirement; a provider's own outstanding work or stop registrations
 retain their normal lifetime requirements.
 
 The partial implementation accounts for the listed execution adaptors,
+all children of a checked fan-in and nested variant normalization,
 their nesting through continuations and environment overlays, and
 ordinary typed leaf operations such as the inline and manual schedulers.
 An opaque operation can use its own inline or independently provisioned

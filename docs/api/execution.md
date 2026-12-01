@@ -287,6 +287,11 @@ referent has an independent owner. A connected operation and all
 scheduler resources must otherwise remain valid through their
 outstanding work. The adaptors do not block waiting for work.
 
+## Fan-in and shared work
+
+See [fan-in, shared results and indexed work](fan.md) for `when_all`,
+`when_all_with_variant`, `split` and core `bulk`.
+
 [P2300R10]: https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2300r10.html
 [Sched-Flow revision 1.1]: ../../specs/sched_flow.spec.md
 [R10-NC23 amendment A1]: ../../specs/sched_flow.spec.md#12-source-priority-and-compatibility

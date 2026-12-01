@@ -9,7 +9,8 @@ namespace sched_flow::execution {
 
 namespace detail {
 struct static_preparation;
-}
+struct static_split_preparation;
+} // namespace detail
 
 class static_operation_storage {
 public:
@@ -30,6 +31,7 @@ public:
 
 private:
   friend struct detail::static_preparation;
+  friend struct detail::static_split_preparation;
   detail::static_reservation reservation_;
 };
 
@@ -134,10 +136,10 @@ struct static_preparation {
       own_storage<static_root<S, R>>(),
       operation_storage<typename static_root<S, R>::Operation>::value);
 
-  template <class S, class R>
-  static std::expected<static_operation, static_storage_error>
-  bind(static_operation_storage &storage, S &&source, R &&receiver) noexcept {
-    constexpr auto layout = requirements<S, R>;
+  template <class... Inputs>
+  static std::expected<void, static_storage_error>
+  claim(static_operation_storage &storage, static_storage_requirements layout,
+        const Inputs &...inputs) noexcept {
     if (layout.alignment == 0) {
       return std::unexpected(static_storage_error::size_overflow);
     }
@@ -147,6 +149,9 @@ struct static_preparation {
       return std::unexpected(static_storage_error::short_backing);
     }
     const auto start = reinterpret_cast<std::uintptr_t>(backing.data());
+    if (backing.size() > std::numeric_limits<std::uintptr_t>::max() - start) {
+      return std::unexpected(static_storage_error::size_overflow);
+    }
     if (start % layout.alignment != 0) {
       return std::unexpected(static_storage_error::misaligned_backing);
     }
@@ -158,15 +163,47 @@ struct static_preparation {
                                   : start - address < bytes;
         };
     if (overlaps(&storage, sizeof(storage)) ||
-        overlaps(std::addressof(source), sizeof(source)) ||
-        overlaps(std::addressof(receiver), sizeof(receiver))) {
+        (overlaps(std::addressof(inputs), sizeof(inputs)) || ...)) {
       return std::unexpected(static_storage_error::overlaps_storage);
     }
     if (!reservation.claim()) {
       return std::unexpected(static_storage_error::busy);
     }
+    return {};
+  }
+
+  template <class S, class R>
+  static std::expected<static_operation, static_storage_error>
+  bind(static_operation_storage &storage, S &&source, R &&receiver) noexcept {
+    if (auto reserved = claim(storage, requirements<S, R>, source, receiver);
+        !reserved) {
+      return std::unexpected(reserved.error());
+    }
+    auto &reservation = storage.reservation_;
     return static_operation(reservation.construct<static_root<S, R>>(
         true, reservation, std::forward<S>(source), std::forward<R>(receiver)));
+  }
+};
+
+struct static_split_preparation {
+  template <class S> using State = split_control<S, true>;
+
+  template <class S>
+  static constexpr auto requirements =
+      add_storage(own_storage<State<S>>(), State<S>::nested_storage);
+
+  template <class S>
+  static std::expected<split_sender<State<S>>, static_storage_error>
+  bind(static_operation_storage &storage, S &&source) noexcept {
+    if (auto reserved =
+            static_preparation::claim(storage, requirements<S>, source);
+        !reserved) {
+      return std::unexpected(reserved.error());
+    }
+    auto &reservation = storage.reservation_;
+    return split_sender<State<S>>{
+        typename State<S>::Reference(reservation.construct<State<S>>(
+            true, std::forward<S>(source), &reservation))};
   }
 };
 
@@ -191,6 +228,26 @@ try_prepare_static_connection(static_operation_storage &storage, S &&source,
                               R &&receiver) noexcept {
   return detail::static_preparation::bind(storage, std::forward<S>(source),
                                           std::forward<R>(receiver));
+}
+
+template <class S>
+  requires detail::splittable<S, true>
+[[nodiscard]] constexpr std::expected<static_storage_requirements,
+                                      static_storage_error>
+static_split_requirements() noexcept {
+  constexpr auto layout = detail::static_split_preparation::requirements<S>;
+  if (layout.alignment == 0) {
+    return std::unexpected(static_storage_error::size_overflow);
+  }
+  return layout;
+}
+
+template <class S>
+  requires detail::splittable<S, true>
+[[nodiscard]] auto try_prepare_static_split(static_operation_storage &storage,
+                                            S &&source) noexcept {
+  return detail::static_split_preparation::bind(storage,
+                                                std::forward<S>(source));
 }
 
 } // namespace sched_flow::execution

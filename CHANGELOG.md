@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add core `when_all`, `when_all_with_variant`, `split` and `bulk`.
+  Fan-in drains its children before delivery, `split` uses its shared source
+  environment for result storage and signatures (ERR-C05), and core `bulk`
+  treats a negative signed shape as an empty index range. Checked STATIC
+  connections and shared split backing support nonthrowing compositions.
+
 - Add `<sched-flow/ext/cleanup.hpp>` via `sched_flow::extensions`, with
   environment overrides, proposal-style `finally`, guaranteed
   `finally_always`, and owned `with_resource` cleanup. Checked nonthrowing

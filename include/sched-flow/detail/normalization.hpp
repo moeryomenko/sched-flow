@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sched-flow/detail/inline-senders.hpp>
+#include <sched-flow/detail/static-operation-storage.hpp>
 
 #include <optional>
 
@@ -46,11 +47,15 @@ struct passthrough_normalization {
   }
 };
 
-template <class Variant>
+template <class Variant, bool Static>
 struct variant_normalization : passthrough_normalization {
   template <class... Args>
-    requires std::constructible_from<
-                 Variant, std::in_place_type_t<owned_tuple<Args...>>, Args...>
+    requires std::constructible_from<Variant,
+                                     std::in_place_type_t<owned_tuple<Args...>>,
+                                     Args...> &&
+                 (!Static ||
+                  std::is_nothrow_constructible_v<owned_tuple<Args...>,
+                                                  Args...>)
   using value_signatures = inline_result_signatures<
       Variant, std::is_nothrow_constructible_v<owned_tuple<Args...>, Args...>>;
 
@@ -108,6 +113,60 @@ template <class Error> struct error_normalization : passthrough_normalization {
           execution::set_error(std::move(receiver), Error(std::move(error)));
         });
   }
+};
+
+template <class Shape, class F, bool Static>
+struct bulk_policy : passthrough_normalization {
+  template <class... Args>
+    requires requires(F &f, Args &...args) {
+      f(Shape{}, args...);
+    } && ((!Static && execution_exceptions) ||
+          noexcept(std::declval<F &>()(Shape{}, std::declval<Args &>()...)))
+  using value_signatures = std::conditional_t<
+      noexcept(std::declval<F &>()(Shape{}, std::declval<Args &>()...)),
+      default_set_value<Args...>,
+      completion_signatures<set_value_t(Args...),
+                            set_error_t(std::exception_ptr)>>;
+
+  template <class R, class... Args>
+  static constexpr void value(R &receiver, std::tuple<Shape, F> &data,
+                              Args &&...args) noexcept {
+    auto &[shape, f] = data;
+    try_inline_completion(receiver, [&]() noexcept(
+                                        noexcept(f(Shape{}, args...))) {
+      for (Shape i{}; i < shape; i = static_cast<Shape>(i + 1)) {
+        f(Shape(i), args...);
+      }
+      execution::set_value(std::move(receiver), std::forward<Args>(args)...);
+    });
+  }
+};
+
+template <class Data, class Env> struct select_bulk_policy;
+template <class Shape, class F, class Env>
+struct select_bulk_policy<std::tuple<Shape, F>, Env> {
+  using type = bulk_policy<Shape, F, static_storage_env<Env>>;
+};
+
+template <class Tag, class Shape, class F>
+struct bound_bulk : sender_adaptor_closure<bound_bulk<Tag, Shape, F>> {
+  template <class Fn>
+  constexpr bound_bulk(Shape shape,
+                       Fn &&fn) noexcept(std::is_nothrow_constructible_v<F, Fn>)
+      : shape(shape), function(std::forward<Fn>(fn)) {}
+
+  template <class Self, sender S>
+  constexpr auto operator()(this Self &&self, S &&source) noexcept(
+      noexcept(Tag{}(std::forward<S>(source), self.shape,
+                     std::forward_like<Self>(self.function))))
+      -> decltype(Tag{}(std::forward<S>(source), self.shape,
+                        std::forward_like<Self>(self.function))) {
+    return Tag{}(std::forward<S>(source), self.shape,
+                 std::forward_like<Self>(self.function));
+  }
+
+  Shape shape;
+  [[no_unique_address]] F function;
 };
 
 template <class Policy, class Data, class R> struct normalization_receiver {
@@ -250,7 +309,8 @@ struct into_variant_t : detail::unary_normalization_adaptor<into_variant_t> {
 
   template <class Child, class Env, class Data>
   using policy = detail::variant_normalization<
-      value_types_of_t<Child, Env, detail::owned_tuple>>;
+      value_types_of_t<Child, Env, detail::owned_tuple>,
+      detail::static_storage_env<Env>>;
 };
 
 struct stopped_as_optional_t
@@ -290,5 +350,36 @@ struct stopped_as_error_t : detail::normalization_adaptor<stopped_as_error_t> {
 inline constexpr into_variant_t into_variant{};
 inline constexpr stopped_as_optional_t stopped_as_optional{};
 inline constexpr stopped_as_error_t stopped_as_error{};
+
+struct bulk_t : detail::normalization_adaptor<bulk_t> {
+  constexpr bulk_t() = default;
+
+  template <class Child, class Env, class Data>
+  using policy = typename detail::select_bulk_policy<Data, Env>::type;
+
+  template <std::integral Shape, detail::sender_capture F>
+    requires(detail::execution_exceptions ||
+             std::is_nothrow_move_constructible_v<std::decay_t<F>>)
+  constexpr auto operator()(Shape shape, F &&f) const
+      noexcept(std::is_nothrow_constructible_v<std::decay_t<F>, F>) {
+    return detail::bound_bulk<bulk_t, Shape, std::decay_t<F>>{
+        shape, std::forward<F>(f)};
+  }
+
+  template <sender S, std::integral Shape, detail::sender_capture F>
+    requires requires {
+      adapt(std::declval<S>(),
+            std::declval<std::tuple<Shape, std::decay_t<F>>>());
+    }
+  constexpr auto operator()(S &&source, Shape shape, F &&f) const
+      noexcept(noexcept(adapt(
+          std::forward<S>(source),
+          std::tuple<Shape, std::decay_t<F>>(shape, std::forward<F>(f))))) {
+    return adapt(std::forward<S>(source),
+                 std::tuple<Shape, std::decay_t<F>>(shape, std::forward<F>(f)));
+  }
+};
+
+inline constexpr bulk_t bulk{};
 
 } // namespace sched_flow::execution

@@ -372,3 +372,37 @@ target_compile_options(consumer-cleanup-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+string(JSON split_correction GET "${features}" correction_ids 6)
+if(NOT split_correction STREQUAL "ERR-C05")
+  message(FATAL_ERROR "Missing installed split environment correction")
+endif()
+foreach(expected IN ITEMS split when_all when_all_with_variant bulk)
+  string(FIND "${execution_facilities}" "\"${expected}\"" facility_offset)
+  if(facility_offset EQUAL -1)
+    message(FATAL_ERROR "Missing installed execution facility: ${expected}")
+  endif()
+endforeach()
+foreach(expected IN ITEMS checked_static_split when_all when_all_with_variant bulk)
+  string(FIND "${inline_static_forms}" "\"${expected}\"" static_offset)
+  if(static_offset EQUAL -1)
+    message(FATAL_ERROR "Missing installed STATIC form: ${expected}")
+  endif()
+endforeach()
+foreach(target IN ITEMS consumer-fan consumer-fan-no-exceptions)
+  add_executable("${target}" fan.cpp erased-allocation.cpp)
+  set_target_properties("${target}" PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_link_libraries("${target}" PRIVATE sched_flow::core)
+  target_compile_options("${target}" PRIVATE
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+  )
+  add_test(NAME "${target}" COMMAND "${target}")
+  set_tests_properties("${target}" PROPERTIES TIMEOUT 10)
+endforeach()
+target_compile_definitions(consumer-fan-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-fan-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)

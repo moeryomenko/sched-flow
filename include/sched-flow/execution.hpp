@@ -1274,4 +1274,6 @@ struct sender_decomposition<detail::sender_expression<Tag, Data, Children...>> {
 
 #include <sched-flow/detail/dependent-operations.hpp>
 #include <sched-flow/detail/execution-transitions.hpp>
+#include <sched-flow/detail/fan-in.hpp>
 #include <sched-flow/detail/inline-senders.hpp>
+#include <sched-flow/detail/split.hpp>

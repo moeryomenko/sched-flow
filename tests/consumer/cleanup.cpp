@@ -328,6 +328,25 @@ void asynchronous_use_retires_nested_state() {
   });
 }
 
+void asynchronous_fan_in_retires_use_children() {
+  ex::manual_execution_context context;
+  resource_trace log;
+  int result = 0;
+  const auto use = [&](handle &resource) noexcept {
+    check(resource.trace->phase == 1);
+    resource.trace->phase = 2;
+    return ex::when_all(use_sender{&resource, use_outcome::value},
+                        ex::schedule(context.get_scheduler()));
+  };
+  auto work =
+      ext::with_resource(ex::just(handle{log}), use, release_factory(false));
+  run(std::move(work), sink{&result}, [&] {
+    check(log.phase == 3 && log.released == 0 && result == 0);
+    check(context.run_one());
+    check(log.phase == 4 && log.released == 1 && result == 42);
+  });
+}
+
 struct lease_sink {
   using receiver_concept = ex::receiver_t;
   std::shared_ptr<int> *saved;
@@ -544,6 +563,7 @@ int main() {
   finally_outcomes(ext::finally_always);
   resource_outcomes();
   asynchronous_use_retires_nested_state();
+  asynchronous_fan_in_retires_use_children();
   independent_lease_escapes_release();
   acquisition_failure_skips_use_and_release();
 #ifndef TEST_WITHOUT_EXCEPTIONS

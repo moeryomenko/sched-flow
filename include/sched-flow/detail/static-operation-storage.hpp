@@ -106,6 +106,7 @@ private:
 class static_anchor {
 public:
   static_pin pin() noexcept { return static_pin(*this); }
+  void retain() noexcept { owners_.fetch_add(1, std::memory_order_relaxed); }
   void release() noexcept;
 
 protected:
@@ -177,7 +178,7 @@ private:
 
 inline static_pin::static_pin(static_anchor &anchor) noexcept
     : anchor_(anchor) {
-  anchor_.owners_.fetch_add(1, std::memory_order_relaxed);
+  anchor_.retain();
 }
 
 inline static_pin::~static_pin() { anchor_.release(); }

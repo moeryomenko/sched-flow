@@ -22,6 +22,8 @@ target_sources(sched-flow
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/normalization.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/dependent-operations.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/execution-transitions.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/fan-in.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/split.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/static-operation-storage.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/execution.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/static-connect.hpp"
