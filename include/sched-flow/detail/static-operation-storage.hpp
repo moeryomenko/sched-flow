@@ -1,0 +1,227 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <new>
+#include <span>
+
+namespace sched_flow::execution {
+
+struct static_storage_requirements {
+  std::size_t bytes;
+  std::size_t alignment;
+};
+
+enum class static_storage_error : std::uint8_t {
+  size_overflow,
+  short_backing,
+  misaligned_backing,
+  overlaps_storage,
+  busy
+};
+
+namespace detail {
+
+// Each concurrently live allocation gets room for its worst-case alignment
+// padding. A selected branch needs the maximum, not the sum, of alternatives.
+constexpr static_storage_requirements
+add_storage(static_storage_requirements left,
+            static_storage_requirements right) noexcept {
+  if (left.alignment == 0 || right.alignment == 0 ||
+      right.bytes > std::numeric_limits<std::size_t>::max() - left.bytes) {
+    return {0, 0};
+  }
+  return {left.bytes + right.bytes,
+          left.alignment < right.alignment ? right.alignment : left.alignment};
+}
+
+constexpr static_storage_requirements
+either_storage(static_storage_requirements left,
+               static_storage_requirements right) noexcept {
+  if (left.alignment == 0 || right.alignment == 0) {
+    return {0, 0};
+  }
+  return {left.bytes < right.bytes ? right.bytes : left.bytes,
+          left.alignment < right.alignment ? right.alignment : left.alignment};
+}
+
+template <class State>
+constexpr static_storage_requirements own_storage() noexcept {
+  return add_storage({sizeof(State), alignof(State)}, {alignof(State) - 1, 1});
+}
+
+template <class Operation> struct operation_storage {
+  static constexpr static_storage_requirements value{0, 1};
+};
+
+template <class Selected, class Child, class F, class R>
+struct operation_storage<mapped_operation<Selected, Child, F, R>>
+    : operation_storage<connect_result_t<
+          Child,
+          typename mapped_operation<Selected, Child, F, R>::ChildReceiver>> {};
+
+class static_reservation;
+
+struct static_storage_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+template <class Env>
+concept static_storage_env = requires(const std::remove_reference_t<Env> &env) {
+  {
+    env.query(static_storage_query{})
+  } noexcept -> std::same_as<static_reservation &>;
+};
+
+inline static_reservation &
+get_static_storage(const static_storage_env auto &env) noexcept {
+  return env.query(static_storage_query{});
+}
+
+struct static_storage_property {
+  static_reservation *reservation;
+  static_reservation &query(static_storage_query) const noexcept {
+    return *reservation;
+  }
+};
+
+class static_anchor;
+
+class static_pin {
+public:
+  explicit static_pin(static_anchor &anchor) noexcept;
+  static_pin(const static_pin &) = delete;
+  ~static_pin();
+
+private:
+  static_anchor &anchor_;
+};
+
+class static_anchor {
+public:
+  static_pin pin() noexcept { return static_pin(*this); }
+  void release() noexcept;
+
+protected:
+  static_anchor() noexcept = default;
+
+private:
+  friend class static_pin;
+  friend class static_reservation;
+  std::atomic<std::size_t> owners_{1};
+  static_reservation *reservation_ = nullptr;
+  void (*destroy_)(static_anchor &) noexcept = nullptr;
+};
+
+class static_reservation {
+public:
+  explicit static_reservation(std::span<std::byte> backing) noexcept
+      : backing_(backing) {}
+
+  bool idle() const noexcept {
+    return live_.load(std::memory_order_acquire) == 0;
+  }
+
+  bool claim() noexcept {
+    std::size_t expected = 0;
+    if (!live_.compare_exchange_strong(expected, 1,
+                                       std::memory_order_acq_rel)) {
+      return false;
+    }
+    offset_.store(0, std::memory_order_relaxed);
+    return true;
+  }
+
+  std::span<std::byte> backing() const noexcept { return backing_; }
+
+  template <class State, class... Args>
+    requires std::is_nothrow_constructible_v<State, Args...>
+  State &construct(bool root, Args &&...args) noexcept {
+    if (!root) {
+      live_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Reserve fixed-size, nonoverlapping chunks. Ordering between branches
+    // doesn't affect the bound, including if two agents construct concurrently.
+    constexpr auto bytes = own_storage<State>().bytes;
+    const auto offset = offset_.fetch_add(bytes, std::memory_order_relaxed);
+    if (offset > backing_.size() || bytes > backing_.size() - offset) {
+      // Only a sender that violated its storage contract can reach this.
+      std::terminate();
+    }
+    void *slot = backing_.data() + offset;
+    auto space = bytes;
+    auto &state =
+        *::new (std::align(alignof(State), sizeof(State), slot, space))
+            State(std::forward<Args>(args)...);
+    state.reservation_ = this;
+    state.destroy_ = [](static_anchor &anchor) noexcept {
+      std::destroy_at(static_cast<State *>(&anchor));
+    };
+    return state;
+  }
+
+private:
+  friend class static_anchor;
+  void release() noexcept { live_.fetch_sub(1, std::memory_order_acq_rel); }
+
+  std::span<std::byte> backing_;
+  std::atomic<std::size_t> offset_{0};
+  std::atomic<std::size_t> live_{0};
+};
+
+inline static_pin::static_pin(static_anchor &anchor) noexcept
+    : anchor_(anchor) {
+  anchor_.owners_.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline static_pin::~static_pin() { anchor_.release(); }
+
+inline void static_anchor::release() noexcept {
+  if (owners_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    auto &reservation = *reservation_;
+    destroy_(*this);
+    reservation.release();
+  }
+}
+
+template <class State, bool Static> struct child_control_lifetime;
+
+template <class State>
+struct child_control_lifetime<State, false>
+    : std::enable_shared_from_this<State> {
+  auto pin() noexcept { return this->weak_from_this().lock(); }
+};
+
+template <class State>
+struct child_control_lifetime<State, true> : static_anchor {};
+
+template <class State> class static_state_operation {
+public:
+  using operation_state_concept = operation_state_t;
+
+  explicit static_state_operation(State &state) noexcept : state_(state) {}
+  static_state_operation(static_state_operation &&) = delete;
+  ~static_state_operation() { state_.release(); }
+
+  void start() & noexcept {
+    auto pin = state_.pin();
+    state_.start();
+  }
+
+private:
+  State &state_;
+};
+
+template <class State> struct operation_storage<static_state_operation<State>> {
+  static constexpr auto value =
+      add_storage(own_storage<State>(), State::nested_storage);
+};
+
+} // namespace detail
+} // namespace sched_flow::execution

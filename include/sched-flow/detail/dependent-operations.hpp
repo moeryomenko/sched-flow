@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sched-flow/detail/inline-senders.hpp>
+#include <sched-flow/detail/static-operation-storage.hpp>
 
 #include <memory>
 #include <optional>
@@ -181,6 +182,14 @@ concept routed_sender = requires {
   typename connect_result_t<Child, input_receiver_t<Child, Env>>;
 };
 
+template <class Child, class Env>
+concept nothrow_routed_sender = requires {
+  {
+    execution::connect(std::declval<Child>(),
+                       std::declval<input_receiver_t<Child, Env>>())
+  } noexcept;
+};
+
 template <class F, class... Args>
 using let_sender_t = std::invoke_result_t<F, std::decay_t<Args> &...>;
 
@@ -229,7 +238,8 @@ struct let_case<Selected, F, Env, Selected(Args...)> {};
 template <class Selected, class F, class Env, class... Args>
   requires std::constructible_from<std::tuple<std::decay_t<Args>...>,
                                    Args...> &&
-           routed_sender<let_sender_t<F, Args...>, Env>
+           routed_sender<let_sender_t<F, Args...>, Env> &&
+           (!static_storage_env<Env> || let_branch<F, Env, Args &&...>::nothrow)
 struct let_case<Selected, F, Env, Selected(Args...)> {
   using Branch = let_branch<F, Env, Args &&...>;
   using signatures = with_capture_error<
@@ -260,22 +270,49 @@ using let_local_t = decltype(let_environment<Selected>(
     std::declval<const std::remove_reference_t<Child> &>()));
 
 template <class Selected, class Child, class F, class Env>
-  requires routed_sender<Child, forwarding_env<Env>>
+  requires routed_sender<Child, forwarding_env<Env>> &&
+               (!static_storage_env<Env> ||
+                nothrow_routed_sender<Child, forwarding_env<Env>>)
 using let_plan_t = let_plan<
     Selected, F,
     joined_env<const let_local_t<Selected, Child> &, forwarding_env<Env>>,
     completion_signatures_of_t<Child, forwarding_env<Env>>>;
 
+template <class... Branches>
+constexpr static_storage_requirements
+let_branch_storage(const std::variant<Branches...> *) noexcept {
+  static_storage_requirements result{0, 1};
+  (
+      [&] {
+        if constexpr (!std::same_as<Branches, std::monostate>) {
+          result = either_storage(
+              result, operation_storage<typename Branches::Operation>::value);
+        }
+      }(),
+      ...);
+  return result;
+}
+
 template <class Selected, class Child, class F, class R>
-struct let_control
-    : std::enable_shared_from_this<let_control<Selected, Child, F, R>> {
+struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
+                                            static_storage_env<env_of_t<R>>> {
   using InputEnv = forwarding_env<env_of_t<R>>;
   using Input = input_receiver_t<Child, InputEnv>;
   using Local = let_local_t<Selected, Child>;
   using ChildEnv = joined_env<const Local &, forwarding_env<env_of_t<R>>>;
+  using Predecessor = connect_result_t<Child, Input>;
+  using Branches =
+      typename let_plan_t<Selected, Child, F, env_of_t<R>>::storage;
+  static constexpr auto nested_storage =
+      add_storage(operation_storage<Predecessor>::value,
+                  let_branch_storage(static_cast<const Branches *>(nullptr)));
 
   template <class Data, class Receiver>
-  let_control(Child &&source, Data &&function, Receiver &&downstream)
+  let_control(Child &&source, Data &&function, Receiver &&downstream) noexcept(
+      std::is_nothrow_constructible_v<R, Receiver> &&
+      std::is_nothrow_constructible_v<F, Data> &&
+      noexcept(let_environment<Selected>(source)) &&
+      nothrow_routed_sender<Child, InputEnv>)
       : receiver(std::forward<Receiver>(downstream)),
         callable(std::forward<Data>(function)),
         local(let_environment<Selected>(source)),
@@ -292,14 +329,14 @@ struct let_control
   }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
-    [[maybe_unused]] auto active = this->weak_from_this().lock();
+    [[maybe_unused]] auto active = this->pin();
     Channel{}(std::move(receiver), std::forward<Args>(args)...);
   }
 
   template <class Channel, class... Args>
   void complete(Args &&...args) noexcept {
     if constexpr (std::same_as<Channel, Selected>) {
-      [[maybe_unused]] auto active = this->weak_from_this().lock();
+      [[maybe_unused]] auto active = this->pin();
       using Branch = let_branch<F, ChildEnv, Args &&...>;
       using Output = typename Branch::Receiver;
       try_inline_completion(receiver, [&]() noexcept(Branch::nothrow) {
@@ -319,9 +356,8 @@ struct let_control
   R receiver;
   F callable;
   Local local;
-  connect_result_t<Child, Input> predecessor;
-  std::optional<typename let_plan_t<Selected, Child, F, env_of_t<R>>::storage>
-      child;
+  Predecessor predecessor;
+  std::optional<Branches> child;
 };
 
 template <class Tag, class Selected> struct let_adaptor {
@@ -358,7 +394,7 @@ public:
   }
 
   template <class S, class Env>
-    requires execution_exceptions
+    requires(execution_exceptions || static_storage_env<Env>)
   using signatures_for_env =
       typename let_plan_t<Selected, sender_part_t<S, 2>,
                           std::remove_cvref_t<sender_part_t<S, 1>>,
@@ -377,15 +413,32 @@ public:
 
   template <class S, class R>
     requires receiver_of<R, signatures_for_env<S, env_of_t<R>>> &&
-             sender_capture<sender_part_t<S, 1>>
-  static auto connect(S &&source, R &&receiver) {
+             sender_capture<sender_part_t<S, 1>> &&
+             (!static_storage_env<env_of_t<R>> ||
+              (std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R> &&
+               std::is_nothrow_constructible_v<
+                   std::remove_cvref_t<sender_part_t<S, 1>>,
+                   sender_part_t<S, 1>> &&
+               noexcept(let_environment<Selected>(
+                   std::declval<S>().template get<2>()))))
+  static auto connect(S &&source,
+                      R &&receiver) noexcept(static_storage_env<env_of_t<R>>) {
     using Control = let_control<Selected, sender_part_t<S, 2>,
                                 std::remove_cvref_t<sender_part_t<S, 1>>,
                                 std::remove_cvref_t<R>>;
-    return retained_operation<Control>(
-        std::forward_like<S>(source.template get<2>()),
-        std::forward_like<S>(source.template get<1>()),
-        std::forward<R>(receiver));
+    if constexpr (static_storage_env<env_of_t<R>>) {
+      auto &storage = get_static_storage(execution::get_env(receiver));
+      return static_state_operation<Control>(
+          storage.template construct<Control>(
+              false, std::forward_like<S>(source.template get<2>()),
+              std::forward_like<S>(source.template get<1>()),
+              std::forward<R>(receiver)));
+    } else {
+      return retained_operation<Control>(
+          std::forward_like<S>(source.template get<2>()),
+          std::forward_like<S>(source.template get<1>()),
+          std::forward<R>(receiver));
+    }
   }
 };
 

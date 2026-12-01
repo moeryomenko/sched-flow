@@ -40,7 +40,10 @@ STATIC facility.
 
 The installed partial execution module advertises the exceptions-disabled
 forms of `just`, `just_error`, `just_stopped`, `read_env`, `then`,
-`upon_error`, `upon_stopped` and `sender_adaptor_closure`. See
+`upon_error`, `upon_stopped` and `sender_adaptor_closure`. It also
+advertises checked caller-backed forms of `let_value`, `let_error`,
+`let_stopped`, `starts_on`, `continues_on`, `schedule_from` and `on`.
+See [checked core connection](#checked-core-connection) and
 [inline senders and continuation adaptors](execution.md#inline-senders-and-continuation-adaptors)
 for their capture and dispatch constraints, including A2's exact environment
 types for typed signature discovery.
@@ -149,6 +152,59 @@ return a status. Preserve facility-specific rejection rules, such as a
 closed scope's rejected `nest` completing stopped without starting its
 child. A rejected started operation completes once through its existing
 receiver state.
+
+### Checked core connection
+
+Include `<sched-flow/static-connect.hpp>` and link `sched_flow::core`.
+The following APIs are in `sched_flow::execution`:
+
+| API | Contract |
+|---|---|
+| `static_connection_requirements<S, R>()` | `constexpr` and nonthrowing. Use the exact sender and receiver types and categories (`S` and `R` for rvalues, references for borrows). Returns `std::expected<static_storage_requirements, static_storage_error>`; successful requirements give conservative `bytes` and required base `alignment`. Performs no queries on runtime objects. |
+| `static_operation_storage(span)` | Noncopyable, caller-owned descriptor borrowing the mutable span. Keep the descriptor outside that span and keep both alive through retirement. |
+| `try_prepare_static_connection(storage, sender, receiver)` | Checks size, alignment, overlap with the descriptor or input objects, and exclusive binding. Returns `std::expected<static_operation, static_storage_error>` without throwing or starting work. Errors are `size_overflow`, `short_backing`, `misaligned_backing`, `overlaps_storage` and `busy`. A failed check consumes neither argument and sends no completion. |
+| `static_operation` | Move-only destruction owner, usable with `execution::start` once. The operation itself stays at its constructed address. `reset` and destruction release facade ownership without waiting. Release is allowed before `start` or at/after terminal delivery. A moved-from or reset owner cannot start. |
+| `static_operation_storage::idle()` | Thread-safe, nonblocking observation. True means no binding is live and previous control destruction and callback pins have retired. It is not a reservation: the prepare call claims the binding. |
+
+For example, given a nonthrowing receiver type `receiver` and its result storage:
+
+```cpp
+namespace ex = sched_flow::execution;
+auto work = ex::just(7) | ex::let_value([](int& n) noexcept {
+  return ex::just(n + 1);
+});
+constexpr auto needs = *ex::static_connection_requirements<decltype(work), receiver>();
+alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+ex::static_operation_storage storage{bytes};
+auto operation = ex::try_prepare_static_connection(storage, std::move(work),
+                                                   receiver{/* result storage */});
+if (operation) {
+  ex::start(*operation);
+}
+```
+
+The boundary adds a private forwarding storage property to the receiver
+environment. Other queries still use the original receiver environment
+and the adaptor's usual overrides. Every applicable capture, transform,
+connection and deferred result construction must be nonthrowing under
+that environment. Use the checked boundary once for the whole known
+composition; it sizes both scheduling and predecessor states plus the
+largest possible selected dependent branch. A branch constructs directly
+in the reserved bytes. The library acquires no heap storage, registers no
+extra callback and starts no extra thread. A terminal receiver may
+destroy the destruction owner and continue to use borrowed payloads
+through the callback. Scheduler resources and bytes stay live until
+retirement; a provider's own outstanding work or stop registrations
+retain their normal lifetime requirements.
+
+The partial implementation accounts for the listed execution adaptors,
+their nesting through continuations and environment overlays, and
+ordinary typed leaf operations such as the inline and manual schedulers.
+An opaque operation can use its own inline or independently provisioned
+backing. It must not hide an additional connection consuming this
+boundary's private reservation; the opaque operation type does not
+describe those additional bytes. Separate scope and eager-spawn
+resources use their own checked preparation contracts.
 
 ### Lifetime of the backing
 

@@ -55,3 +55,5 @@
   (ERR-C06); optional normalization checks the forwarded child (ERR-C07).
 - Add `let_value`, `let_error`, `let_stopped`, `starts_on`, `continues_on`,
   `schedule_from`, and both forms of `on` for exception-enabled consumers.
+- Add checked STATIC preparation for nonthrowing dependent operations and
+  execution transitions with explicitly supplied caller backing.

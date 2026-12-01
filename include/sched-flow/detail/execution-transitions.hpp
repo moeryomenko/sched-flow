@@ -151,9 +151,11 @@ template <class Channel, class... Args>
                                    Channel, Args...>
 struct transfer_case<Channel(Args...)> {
   using packet = std::tuple<Channel, std::decay_t<Args>...>;
-  using signatures = with_capture_error<
-      completion_signatures<Channel(std::decay_t<Args>...)>,
-      std::is_nothrow_constructible_v<packet, Channel, Args...>>;
+  static constexpr bool nothrow =
+      std::is_nothrow_constructible_v<packet, Channel, Args...>;
+  using signatures =
+      with_capture_error<completion_signatures<Channel(std::decay_t<Args>...)>,
+                         nothrow>;
 };
 
 template <class Sig> struct schedule_failure {
@@ -166,13 +168,14 @@ template <> struct schedule_failure<set_value_t()> {
 
 template <class... Args> struct schedule_failure<set_value_t(Args...)> {};
 
-template <class Input, class Target> struct transfer_plan {};
+template <bool Static, class Input, class Target> struct transfer_plan {};
 
-template <class... Input, class... Target>
+template <bool Static, class... Input, class... Target>
   requires((std::same_as<Target, set_value_t()> || ...)) &&
           (requires { typename transfer_case<Input>::signatures; } && ...) &&
+          (!Static || (transfer_case<Input>::nothrow && ...)) &&
           (requires { typename schedule_failure<Target>::signatures; } && ...)
-struct transfer_plan<completion_signatures<Input...>,
+struct transfer_plan<Static, completion_signatures<Input...>,
                      completion_signatures<Target...>> {
   using signatures = typename merge_signatures<
       type_list<typename transfer_case<Input>::signatures...,
@@ -183,21 +186,39 @@ struct transfer_plan<completion_signatures<Input...>,
 
 template <class S, class Env>
   requires routed_sender<sender_part_t<S, 2>, forwarding_env<Env>> &&
-               routed_sender<scheduling_sender_t<S>, forwarding_env<Env>>
+               routed_sender<scheduling_sender_t<S>, forwarding_env<Env>> &&
+               (!static_storage_env<Env> ||
+                (nothrow_routed_sender<sender_part_t<S, 2>,
+                                       forwarding_env<Env>> &&
+                 nothrow_routed_sender<scheduling_sender_t<S>,
+                                       forwarding_env<Env>> &&
+                 noexcept(schedule(std::declval<scheduling_part_t<S>>()))))
 using transfer_plan_t = transfer_plan<
+    static_storage_env<Env>,
     completion_signatures_of_t<sender_part_t<S, 2>, forwarding_env<Env>>,
     completion_signatures_of_t<scheduling_sender_t<S>, forwarding_env<Env>>>;
 
 template <class S, class R>
-struct transfer_control : std::enable_shared_from_this<transfer_control<S, R>> {
+struct transfer_control
+    : child_control_lifetime<transfer_control<S, R>,
+                             static_storage_env<env_of_t<R>>> {
   using Env = forwarding_env<env_of_t<R>>;
   using Source = sender_part_t<S, 2>;
   using Schedule = scheduling_sender_t<S>;
   using Input = input_receiver_t<Source, Env>;
   using Target = input_receiver_t<Schedule, Env>;
+  using TargetOp = connect_result_t<Schedule, Target>;
+  using Predecessor = connect_result_t<Source, Input>;
+  static constexpr auto nested_storage =
+      add_storage(operation_storage<TargetOp>::value,
+                  operation_storage<Predecessor>::value);
 
   template <class Receiver>
-  transfer_control(S &&source, Receiver &&downstream)
+  transfer_control(S &&source, Receiver &&downstream) noexcept(
+      std::is_nothrow_constructible_v<R, Receiver> &&
+      nothrow_routed_sender<Source, Env> &&
+      nothrow_routed_sender<Schedule, Env> &&
+      noexcept(schedule(source.template get<1>())))
       : receiver(std::forward<Receiver>(downstream)),
         target(execution::connect(
             schedule(source.template get<1>()),
@@ -214,7 +235,7 @@ struct transfer_control : std::enable_shared_from_this<transfer_control<S, R>> {
 
   template <class Channel, class... Args>
   void complete(Args &&...args) noexcept {
-    [[maybe_unused]] auto active = this->weak_from_this().lock();
+    [[maybe_unused]] auto active = this->pin();
     using Packet = typename transfer_case<Channel(Args && ...)>::packet;
     try_inline_completion(
         receiver,
@@ -234,7 +255,7 @@ struct transfer_control : std::enable_shared_from_this<transfer_control<S, R>> {
   }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
-    [[maybe_unused]] auto active = this->weak_from_this().lock();
+    [[maybe_unused]] auto active = this->pin();
     if constexpr (std::same_as<Channel, set_value_t>) {
       deliver_result(*this);
     } else {
@@ -247,8 +268,8 @@ struct transfer_control : std::enable_shared_from_this<transfer_control<S, R>> {
   R receiver;
   std::optional<typename transfer_plan_t<S, env_of_t<R>>::storage> result;
   void (*deliver_result)(transfer_control &) noexcept = nullptr;
-  connect_result_t<Schedule, Target> target;
-  connect_result_t<Source, Input> predecessor;
+  TargetOp target;
+  Predecessor predecessor;
 };
 
 } // namespace detail
@@ -294,16 +315,27 @@ struct schedule_from_t : detail::scheduler_adaptor<schedule_from_t>,
   schedule_from_t() = default;
 
   template <class S, class Env>
-    requires detail::execution_exceptions
+    requires(detail::execution_exceptions || detail::static_storage_env<Env>)
   using signatures_for_env =
       typename detail::transfer_plan_t<S, Env>::signatures;
 
   template <class S, class R>
-    requires receiver_of<R, signatures_for_env<S, env_of_t<R>>>
-  static auto connect(S &&source, R &&receiver) {
+    requires receiver_of<R, signatures_for_env<S, env_of_t<R>>> &&
+             (!detail::static_storage_env<env_of_t<R>> ||
+              std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R>)
+  static auto
+  connect(S &&source,
+          R &&receiver) noexcept(detail::static_storage_env<env_of_t<R>>) {
     using Control = detail::transfer_control<S, std::remove_cvref_t<R>>;
-    return detail::retained_operation<Control>(std::forward<S>(source),
-                                               std::forward<R>(receiver));
+    if constexpr (detail::static_storage_env<env_of_t<R>>) {
+      auto &storage = detail::get_static_storage(execution::get_env(receiver));
+      return detail::static_state_operation<Control>(
+          storage.template construct<Control>(false, std::forward<S>(source),
+                                              std::forward<R>(receiver)));
+    } else {
+      return detail::retained_operation<Control>(std::forward<S>(source),
+                                                 std::forward<R>(receiver));
+    }
   }
 };
 

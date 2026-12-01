@@ -276,16 +276,16 @@ make the receiver token available where the underlying operation
 supports stop. Work already performed by a sender is not undone by a
 subsequent capture or scheduling failure.
 
-These default forms use independent, immovable controls allocated at
-`connect`: one per `let_*` or `schedule_from`, including those used
-internally by transitions. Live controls retain their argument and child
-storage across `start` and terminal delivery even when a receiver
-destroys the public state. References to retained storage expire at
-delivery unless the referent has an independent owner. A connected
-operation and all scheduler resources must otherwise remain valid
-through their outstanding work. The adaptors do not block waiting for
-work. The default controls have no exceptions-disabled or STATIC form
-in the current partial implementation.
+Ordinary HOSTED connections allocate one independent, immovable control
+per `let_*` or `schedule_from`, including those used internally by
+transitions. The [checked STATIC connection](static.md#checked-core-connection)
+accepts explicitly supplied backing for nonthrowing compositions. In
+both cases, live controls retain argument and child storage across
+`start` and terminal delivery even when a receiver destroys the public
+state. References to retained storage expire at delivery unless the
+referent has an independent owner. A connected operation and all
+scheduler resources must otherwise remain valid through their
+outstanding work. The adaptors do not block waiting for work.
 
 [P2300R10]: https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2300r10.html
 [Sched-Flow revision 1.1]: ../../specs/sched_flow.spec.md

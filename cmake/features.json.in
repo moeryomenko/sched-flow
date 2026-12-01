@@ -15,7 +15,7 @@
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
                      "sched-flow/io.hpp", "sched-flow/net.hpp",
                      "sched-flow/ext/erased.hpp"@try_schedule_header@,
-                     "sched-flow/sync_wait.hpp"],
+                     "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -26,7 +26,9 @@
                      "continues_on", "schedule_from", "on"],
       "static_forms": ["just", "just_error", "just_stopped", "read_env",
                        "then", "upon_error", "upon_stopped",
-                       "sender_adaptor_closure"],
+                       "sender_adaptor_closure", "let_value", "let_error",
+                       "let_stopped", "starts_on", "continues_on",
+                       "schedule_from", "on", "checked_static_connection"],
       "profile_basis": "R10-NC23",
       "profile_amendment_ids": ["A1", "A2"]
     },

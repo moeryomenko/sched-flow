@@ -286,12 +286,14 @@ if(NOT hosted_links MATCHES "^sched_flow::core($|;)" OR
 endif()
 add_test(NAME consumer.fixed-pool COMMAND consumer-fixed-pool)
 set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)
+
 include(sync-wait.cmake)
 
 set(expected_child_facilities let_value let_error let_stopped starts_on continues_on schedule_from on)
 foreach(expected IN LISTS expected_child_facilities)
   string(FIND "${execution_facilities}" "\"${expected}\"" facility_offset)
-  if(facility_offset EQUAL -1)
+  string(FIND "${inline_static_forms}" "\"${expected}\"" static_offset)
+  if(facility_offset EQUAL -1 OR static_offset EQUAL -1)
     message(FATAL_ERROR "Missing dependent operation or transition facility: ${expected}")
   endif()
 endforeach()
@@ -307,3 +309,14 @@ target_compile_options(consumer-child-operations-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+add_executable(consumer-static-child-operations static-child-operations.cpp erased-allocation.cpp)
+set_target_properties(consumer-static-child-operations PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-static-child-operations PRIVATE sched_flow::core)
+target_compile_definitions(consumer-static-child-operations PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-static-child-operations PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
+add_test(NAME consumer-static-child-operations COMMAND consumer-static-child-operations)
