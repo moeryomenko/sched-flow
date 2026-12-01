@@ -111,6 +111,26 @@ set_target_properties(consumer-domains PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FO
 target_link_libraries(consumer-domains PRIVATE sched_flow::core)
 add_test(NAME consumer.domains COMMAND consumer-domains)
 
+function(check_domain_mandate variant diagnostic)
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  try_compile(accepted
+    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/domain-query-mandates.cpp"
+    COMPILE_DEFINITIONS "-D${variant}"
+    LINK_LIBRARIES sched_flow::core
+    CXX_EXTENSIONS OFF
+    NO_CACHE
+    OUTPUT_VARIABLE compiler_output
+  )
+  if(accepted OR NOT compiler_output MATCHES "${diagnostic}")
+    message(FATAL_ERROR "${variant}: expected '${diagnostic}'\n${compiler_output}")
+  endif()
+endfunction()
+
+check_domain_mandate(BAD_DOMAIN "get_domain query must be nonthrowing")
+check_domain_mandate(BAD_COMPLETION_SCHEDULER "get_completion_scheduler query must return a scheduler")
+check_domain_mandate(THROWING_COMPLETION_SCHEDULER "get_completion_scheduler query must be nonthrowing")
+check_domain_mandate(BAD_CURRENT_SCHEDULER "get_scheduler query must return a scheduler")
+
 add_executable(consumer-execution-no-exceptions execution.cpp)
 set_target_properties(consumer-execution-no-exceptions PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)

@@ -257,16 +257,20 @@ template <detail::completion_tag Tag> struct get_completion_scheduler_t {
   }
 
   template <class Env>
-    requires requires(const Env &env, const get_completion_scheduler_t &key) {
-      { env.query(key) } noexcept;
-    }
-  constexpr auto operator()(const Env &env) const noexcept
-      -> decltype(env.query(
-          std::declval<const get_completion_scheduler_t &>()));
+    requires sched_flow::detail::has_query<get_completion_scheduler_t, Env>
+  constexpr decltype(auto) operator()(const Env &env) const noexcept;
 };
 
 template <detail::completion_tag Tag>
 inline constexpr get_completion_scheduler_t<Tag> get_completion_scheduler{};
+
+namespace detail {
+
+template <class Sch>
+using schedule_attributes_t =
+    std::remove_reference_t<env_of_t<decltype(schedule(std::declval<Sch>()))>>;
+
+} // namespace detail
 
 template <class Sch>
 concept scheduler =
@@ -275,24 +279,25 @@ concept scheduler =
     std::destructible<Sch> &&
     requires(Sch &&sch) {
       { schedule(std::forward<Sch>(sch)) } -> sender;
+      // Check the member directly here: the public query validates that
+      // its result models scheduler, which would recurse back into this check.
+      requires sched_flow::detail::has_nothrow_query<
+          get_completion_scheduler_t<set_value_t>,
+          detail::schedule_attributes_t<Sch>>;
       {
-        auto(get_completion_scheduler<set_value_t>(
-            get_env(schedule(std::forward<Sch>(sch)))))
+        auto(std::declval<const detail::schedule_attributes_t<Sch> &>().query(
+            get_completion_scheduler<set_value_t>))
       } -> std::same_as<std::remove_cvref_t<Sch>>;
     } && std::equality_comparable<std::remove_cvref_t<Sch>> &&
     std::copy_constructible<std::remove_cvref_t<Sch>>;
 
 template <detail::completion_tag Tag>
 template <class Env>
-  requires requires(const Env &env,
-                    const get_completion_scheduler_t<Tag> &key) {
-    { env.query(key) } noexcept;
-  }
-constexpr auto
-get_completion_scheduler_t<Tag>::operator()(const Env &env) const noexcept
-    -> decltype(env.query(std::declval<const get_completion_scheduler_t &>())) {
-  // The scheduler concept inspects this return type without instantiating the
-  // mandate below: a value-completion query commonly returns its own scheduler.
+  requires sched_flow::detail::has_query<get_completion_scheduler_t<Tag>, Env>
+constexpr decltype(auto)
+get_completion_scheduler_t<Tag>::operator()(const Env &env) const noexcept {
+  static_assert(noexcept(env.query(get_completion_scheduler<Tag>)),
+                "get_completion_scheduler query must be nonthrowing");
   static_assert(scheduler<decltype(env.query(get_completion_scheduler<Tag>))>,
                 "get_completion_scheduler query must return a scheduler");
   return env.query(get_completion_scheduler<Tag>);
@@ -307,8 +312,10 @@ struct get_domain_t {
   }
 
   template <class Env>
-    requires sched_flow::detail::has_nothrow_query<get_domain_t, Env>
+    requires sched_flow::detail::has_query<get_domain_t, Env>
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
+    static_assert(noexcept(env.query(*this)),
+                  "get_domain query must be nonthrowing");
     return env.query(*this);
   }
 };
@@ -321,8 +328,10 @@ struct get_scheduler_t {
   }
 
   template <class Env>
-    requires sched_flow::detail::has_nothrow_query<get_scheduler_t, Env>
+    requires sched_flow::detail::has_query<get_scheduler_t, Env>
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
+    static_assert(noexcept(env.query(*this)),
+                  "get_scheduler query must be nonthrowing");
     static_assert(scheduler<decltype(env.query(*this))>,
                   "get_scheduler query must return a scheduler");
     return env.query(*this);
@@ -571,11 +580,12 @@ using transform_step_t = decltype(transform_once(
 struct return_transformed_sender {};
 
 template <class Result> struct own_transformed_sender {
-  template <class S>
-    requires std::constructible_from<Result, S>
-  constexpr Result operator()(S &&s) const
-      noexcept(std::is_nothrow_constructible_v<Result, S>) {
-    return static_cast<Result>(std::forward<S>(s));
+  template <class D, class S, class... Env>
+    requires std::constructible_from<Result, transform_step_t<D, S, Env...>>
+  constexpr Result operator()(D &domain, S &&s, const Env &...env) const
+      noexcept(noexcept(Result(transform_once(domain, std::forward<S>(s),
+                                              env...)))) {
+    return Result(transform_once(domain, std::forward<S>(s), env...));
   }
 };
 
@@ -594,13 +604,11 @@ struct transform_plan<type_list<Seen...>, D, S, Env...> {
   }
 
   template <class F>
-    requires std::invocable<F, result_type>
+    requires std::invocable<F, D &, S, const Env &...>
   static constexpr decltype(auto)
   run(D &domain, S &&s, F &&fn, const Env &...env) noexcept(
-      noexcept(std::forward<F>(fn)(transform_once(domain, std::forward<S>(s),
-                                                  env...)))) {
-    return std::forward<F>(fn)(
-        transform_once(domain, std::forward<S>(s), env...));
+      noexcept(std::forward<F>(fn)(domain, std::forward<S>(s), env...))) {
+    return std::forward<F>(fn)(domain, std::forward<S>(s), env...);
   }
 };
 
@@ -837,9 +845,14 @@ with_late_transform(S &&s, const Env &env, F &&fn) noexcept(noexcept(
 template <class S, class Env>
 using late_sender_t = late_transform_plan_t<S, Env>::result_type;
 
+// Unlike declval, this preserves a prvalue result for a by-value object
+// parameter. This function is only used in unevaluated operands.
+template <class S, class Env>
+auto late_sender_expression() -> late_sender_t<S, Env>;
+
 template <class S, class Env>
 using member_signatures_t =
-    decltype(std::declval<late_sender_t<S, Env>>().get_completion_signatures(
+    decltype(late_sender_expression<S, Env>().get_completion_signatures(
         std::declval<Env>()));
 
 template <class S, class Env>
@@ -849,11 +862,16 @@ using nested_signatures_t =
 template <class R> struct connect_transformed_sender {
   R &&receiver;
 
-  template <class S>
-  constexpr auto operator()(S &&s) const
-      noexcept(noexcept(std::forward<S>(s).connect(std::forward<R>(receiver))))
-          -> decltype(std::forward<S>(s).connect(std::forward<R>(receiver))) {
-    return std::forward<S>(s).connect(std::forward<R>(receiver));
+  template <class D, class S, class... Env>
+  constexpr auto operator()(D &domain, S &&s, const Env &...env) const
+      noexcept(noexcept(transform_once(domain, std::forward<S>(s), env...)
+                            .connect(std::forward<R>(receiver))))
+          -> decltype(transform_once(domain, std::forward<S>(s), env...)
+                          .connect(std::forward<R>(receiver))) {
+    // Keep the terminal prvalue as the object expression; taking it as a
+    // forwarding argument would add a move into a by-value object parameter.
+    return transform_once(domain, std::forward<S>(s), env...)
+        .connect(std::forward<R>(receiver));
   }
 };
 
@@ -1071,9 +1089,14 @@ using transform_completion_signatures_of =
 
 namespace detail {
 
+// A type-based classification doesn't need a constructed key. C++23 permits
+// the unknown reference in a constant expression that doesn't read its state.
 template <class Query>
-concept forwarding_query_type =
-    requires { requires sched_flow::forwarding_query(Query{}); };
+concept forwarding_query_type = requires {
+  typename std::enable_if_t<sched_flow::forwarding_query(Query{})>;
+} || requires(const Query &key) {
+  typename std::enable_if_t<sched_flow::forwarding_query(key)>;
+};
 
 // Rvalue environments are owned. An lvalue is borrowed only while its
 // original owner stays alive, typically the enclosing operation state.

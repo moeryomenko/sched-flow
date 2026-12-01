@@ -1,5 +1,6 @@
 #include <sched-flow/execution.hpp>
 
+#include <exception>
 #include <memory>
 #include <tuple>
 #include <type_traits>
@@ -190,6 +191,65 @@ auto reference_domain::transform_sender(reference_source,
   return leaf(8);
 }
 
+struct prvalue_source;
+
+struct prvalue_leaf {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::completion_signatures<ex::set_stopped_t()>;
+
+  int *moves;
+  int *steps;
+
+  prvalue_leaf(int *moves, int *steps) noexcept : moves(moves), steps(steps) {}
+  prvalue_leaf(prvalue_leaf &&other) noexcept(false)
+      : moves(other.moves), steps(other.steps) {
+    ++*moves;
+  }
+
+  auto get_completion_signatures(this prvalue_leaf, const local_env &) noexcept
+      -> ex::completion_signatures<ex::set_value_t(int)> {
+    std::terminate();
+  }
+
+  auto connect(this prvalue_leaf, target receiver) noexcept -> state {
+    return state(receiver, 9);
+  }
+};
+
+struct prvalue_domain {
+  auto transform_sender(prvalue_source, const local_env &) const noexcept
+      -> prvalue_leaf;
+
+  auto transform_sender(prvalue_leaf &&previous,
+                        const local_env &) const noexcept -> prvalue_leaf {
+    ++*previous.steps;
+    return {previous.moves, previous.steps};
+  }
+};
+
+struct prvalue_source {
+  using sender_concept = ex::sender_t;
+  int *moves;
+  int *steps;
+
+  struct attributes {
+    auto query(ex::get_domain_t) const noexcept -> prvalue_domain {
+      std::terminate();
+    }
+  };
+  auto get_env() const noexcept -> attributes { return {}; }
+};
+
+auto prvalue_domain::transform_sender(prvalue_source source,
+                                      const local_env &) const noexcept
+    -> prvalue_leaf {
+  ++*source.steps;
+  return {source.moves, source.steps};
+}
+
+static_assert(ex::sender_to<prvalue_source, target>);
+static_assert(noexcept(ex::connect(prvalue_source{}, std::declval<target>())));
+
 struct select_domain {};
 
 template <int Value> struct selected_domain {
@@ -272,6 +332,18 @@ struct bare_sender : select_domain {
   using sender_concept = ex::sender_t;
 };
 
+struct preferred_domain_sender : bare_sender {
+  struct attributes {
+    constexpr selected_domain<4> query(ex::get_domain_t) const noexcept {
+      return {};
+    }
+
+    unavailable query(ex::get_completion_scheduler_t<ex::set_error_t>) const;
+  };
+
+  constexpr attributes get_env() const noexcept { return {}; }
+};
+
 struct destination_expression : multi_channel<true, false> {
   sch<6> destination;
 };
@@ -328,6 +400,29 @@ concept can_transform = requires(Domain domain, Sender sender) {
 
 struct no_apply {};
 
+struct forwarding_key : sched_flow::forwarding_query_t {
+  explicit constexpr forwarding_key(int value) noexcept : value(value) {}
+  int value;
+};
+
+struct customized_key {
+  explicit constexpr customized_key(int value) noexcept : value(value) {}
+
+  constexpr bool query(sched_flow::forwarding_query_t) const noexcept {
+    return true;
+  }
+
+  int value;
+};
+
+struct opted_out_key : forwarding_key {
+  using forwarding_key::forwarding_key;
+
+  static constexpr bool query(sched_flow::forwarding_query_t) noexcept {
+    return false;
+  }
+};
+
 template <class Tag>
 concept can_apply = requires(Tag tag) {
   ex::apply_sender(ex::default_domain{}, tag, tagged_leaf{});
@@ -340,6 +435,13 @@ struct environment_sender {
     sched_flow::inplace_stop_token stop;
 
     constexpr int query(no_apply) const noexcept { return 7; }
+    constexpr int query(const forwarding_key &key) const noexcept {
+      return key.value * 2;
+    }
+    constexpr int query(const customized_key &key) const noexcept {
+      return key.value * 3;
+    }
+    constexpr int query(const opted_out_key &) const noexcept { return 0; }
     constexpr sched_flow::inplace_stop_token
     query(sched_flow::get_stop_token_t) const noexcept {
       return stop;
@@ -385,9 +487,9 @@ concept has_tag = requires { typename ex::tag_of_t<T>; };
 template <class T>
 concept has_scheduler = requires(const T &env) { ex::get_scheduler(env); };
 
-template <class Env>
-concept has_nonforwarding_attribute =
-    requires(const Env &env) { env.query(no_apply{}); };
+template <class Env, class Query>
+concept has_attribute =
+    requires(const Env &env, const Query &key) { env.query(key); };
 
 template <class... Args>
   requires(sizeof...(Args) == 0)
@@ -453,6 +555,7 @@ static_assert(selected_value(multi_channel<false, false>{},
 static_assert(selected_value(multi_channel<false, true>{},
                              receiver_domain_env{}) == 5);
 static_assert(selected_value(bare_sender{}, scheduler_env{}) == 1);
+static_assert(selected_value(preferred_domain_sender{}, scheduler_env{}) == 4);
 static_assert(selected_value(destination_expression{}, receiver_domain_env{}) ==
               6);
 static_assert(ex::transform_sender(ex::default_domain{},
@@ -461,9 +564,12 @@ static_assert(ex::transform_sender(ex::default_domain{},
 static_assert(ex::transform_env(ex::default_domain{},
                                 ex::detail::make_sender(tag_hook{}, 30),
                                 ex::empty_env{}) == 30);
-static_assert(
-    !has_nonforwarding_attribute<ex::env_of_t<decltype(ex::detail::make_sender(
-        tag_hook{}, 0, environment_sender{}))>>);
+using forwarded_attributes = ex::env_of_t<decltype(ex::detail::make_sender(
+    tag_hook{}, 0, environment_sender{}))>;
+static_assert(!has_attribute<forwarded_attributes, no_apply>);
+static_assert(!has_attribute<forwarded_attributes, opted_out_key>);
+static_assert(has_attribute<forwarded_attributes, forwarding_key>);
+static_assert(has_attribute<forwarded_attributes, customized_key>);
 static_assert(
     ex::sender_to<decltype(ex::detail::make_sender(
                       passthrough_tag{}, ex::empty_env{}, terminal_sender{0})),
@@ -525,18 +631,36 @@ int main() {
     return 4;
   }
 
+  int moves = 0;
+  int steps = 0;
+  (void)ex::get_completion_signatures(prvalue_source{&moves, &steps},
+                                      receiver.env);
+  if (moves != 0 || steps != 0) {
+    return 5;
+  }
+  auto prvalue = ex::connect(prvalue_source{&moves, &steps}, receiver);
+  if (moves != 0 || steps != 2 || output != 8) {
+    return 6;
+  }
+  ex::start(prvalue);
+  if (output != 9) {
+    return 7;
+  }
+
   sched_flow::inplace_stop_source source;
   auto expression = ex::detail::make_sender(
       tag_hook{}, 0, environment_sender{source.get_token()});
   auto joined =
       ex::detail::joined_env{ex::empty_env{}, ex::get_env(expression)};
-  if (sched_flow::get_stop_token(joined) != source.get_token()) {
-    return 5;
+  if (sched_flow::get_stop_token(joined) != source.get_token() ||
+      joined.query(forwarding_key{6}) != 12 ||
+      joined.query(customized_key{5}) != 15) {
+    return 8;
   }
 
   auto passthrough = ex::detail::make_sender(passthrough_tag{}, ex::empty_env{},
                                              terminal_sender{7});
   auto child = ex::connect(std::move(passthrough), receiver);
   ex::start(child);
-  return output == 7 ? 0 : 6;
+  return output == 7 ? 0 : 9;
 }

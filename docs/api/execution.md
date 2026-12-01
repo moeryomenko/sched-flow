@@ -37,9 +37,13 @@ Queries above use a const lvalue view. The allocator, domain, both scheduler
 queries, and completion-scheduler queries are forwarding queries. The
 forward-progress query is not forwarding. `forwarding_query`, `get_stop_token`
 and their tags are in `sched_flow`; see [Stop tokens](stop_token.md) for
-classification and the unstoppable default. Environment composition checks
-whether the local environment actually has a `query` member for the key.
-For example, `get_stop_token`'s fallback cannot hide a parent's token.
+classification and the unstoppable default. A query type can opt in by
+deriving from `forwarding_query_t` or providing a constant classification
+member. A member can also opt out of inherited forwarding. Type-based
+classification needs no default constructor; the actual query still receives
+the caller's key. Environment composition checks whether the local
+environment actually has a `query` member for the key, so `get_stop_token`'s
+fallback cannot hide a parent's token.
 
 ### Domain customization
 
@@ -55,8 +59,9 @@ domain of its available value, error, and stopped completion schedulers,
 then `default_domain`. Late selection also checks the receiver environment
 domain and the domain of its current scheduler before falling back to
 `default_domain`. Incompatible completion-scheduler domain types provide no
-common candidate. The selected types are default-constructed; selection
-does not evaluate the queries for their values. R10's late
+common candidate. Selection does not evaluate query values. It still
+diagnoses a considered query that violates a nonthrowing or scheduler-result
+mandate. The selected domain type is default-constructed. R10's late
 destination-scheduler selection for expressions tagged `continues_on_t`
 is reserved for that adaptor; this slice does not provide `continues_on`.
 
@@ -66,8 +71,9 @@ consumer. When the standalone `transform_sender` follows a chain containing
 a value intermediate and the final customization returns a reference, it
 materializes the final sender before the intermediate dies. This requires
 construction from that reference and can throw. Connection consumes the
-final representation while intermediates are alive, so its original
-cv/ref category is preserved without that extra construction.
+final expression while intermediates are alive. A final prvalue directly
+initializes an explicit by-value object parameter without an extra move;
+a final reference retains its original cv/ref category.
 
 ### Decomposition
 
