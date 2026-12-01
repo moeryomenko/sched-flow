@@ -74,7 +74,7 @@ fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
                admission::configuration_policy const &policy,
                admission::traffic maximum, std::uint32_t permits,
                service_policy service, tick now)
-    : slots_(slots), lanes_(lanes), service_(service),
+    : slots_(slots), cores_(cores), lanes_(lanes), service_(service),
       remaining_(service.weight), logical_now_(now) {
   if (slots.empty() || slots.size() > max_slots || lanes.empty() ||
       lanes.size() > max_lanes || service.age == tick{} ||
@@ -94,8 +94,9 @@ fabric::~fabric() {
     std::terminate();
 }
 
-bool fabric::matches(work const &item, lane where) noexcept {
-  return (!item.core || *item.core == where.core) &&
+bool fabric::matches(work const &item, lane where) const noexcept {
+  return cores_[where.core].limit() != 0 &&
+         (!item.core || *item.core == where.core) &&
          (item.view == placement::task || where.vector_allowed);
 }
 
@@ -113,7 +114,7 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
       class_index(item) >= admission::class_count)
     return publication::invalid;
   auto const fallback = std::ranges::find_if(
-      lanes_, [&item](lane worker) { return matches(item, worker); });
+      lanes_, [this, &item](lane worker) { return matches(item, worker); });
   if (fallback == lanes_.end())
     return publication::invalid;
   if (realtime)
@@ -201,65 +202,57 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-auto fabric::select(std::size_t worker) noexcept -> selection {
-  auto const where = lanes_[worker];
-  selection result;
-  slot *control_work{};
-  std::array<slot *, admission::class_count> fitting{};
+auto fabric::inspect() noexcept -> readiness {
+  readiness state;
+  for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+    auto const capacity = ledger_.try_available(lanes_[worker].core);
+    if (!capacity)
+      std::terminate();
+    state.global = capacity->global;
+    state.core[worker] = capacity->core;
+  }
+
   std::array<record *, admission::class_count> new_turns{};
-  std::size_t index = next_;
-  for (std::size_t scanned = 0; scanned != slots_.size();
-       ++scanned, index = (index + 1) % slots_.size()) {
-    auto &candidate = slots_[index];
-    if (!candidate.entry || candidate.entry->active)
+  for (auto &candidate : slots_) {
+    if (!candidate.entry || candidate.entry->active ||
+        candidate.entry->retiring)
       continue;
     auto &entry = *candidate.entry;
-    if (entry.retiring) {
-      if (entry.retirement_submitted && entry.retirement_acknowledged &&
-          (entry.result != outcome::value || matches(entry.item, where)) &&
-          control_work == nullptr)
-        control_work = &candidate;
-      continue;
-    }
     const auto deadline = entry.item.plan.deadline;
     if (entry.stopped || (deadline && *deadline <= logical_now_)) {
       entry.result = entry.stopped ? outcome::stopped : outcome::expired;
       entry.assessed = {status::sealed};
-      if (control_work == nullptr)
-        control_work = &candidate;
       continue;
     }
     if (deadline)
-      earlier(result.wake, *deadline);
-    auto const compatible = matches(entry.item, where);
-    auto const location = compatible ? where : entry.fallback;
+      earlier(state.wake, *deadline);
+    // The fallback is statically legal. Core or global saturation says
+    // nothing about placement on another lane or about the traffic budget.
     entry.assessed =
-        ledger_.try_assess(entry.admitted_segment(), location.core,
+        ledger_.try_assess(entry.admitted_segment(), entry.fallback.core,
                            admission::accounting_time{logical_now_},
                            {entry.item.ready, true, true});
     switch (entry.assessed.status) {
     case status::dependency:
+      continue;
+    case status::refill:
     case status::core_permits:
-      break;
-    case status::refill: {
-      earlier(result.wake, entry.assessed.retry_at);
+    case status::global_permits:
+    case status::committed: {
       auto const cls = class_index(entry.item);
       auto *&turn = new_turns[cls];
       if (accumulation_[cls] == nullptr && aged(entry) &&
+          std::ranges::any_of(entry.item.plan.charge,
+                              [](auto charge) { return charge != 0; }) &&
           (turn == nullptr || ranks_before(entry, *turn)))
         turn = &entry;
       break;
     }
-    case status::global_permits:
-    case status::committed:
-      break;
     default:
       // The ledger is exclusive to this fabric and every access holds mutex_.
       if (entry.assessed.status == status::contended)
         std::terminate();
       entry.result = outcome::rejected;
-      if (control_work == nullptr)
-        control_work = &candidate;
       break;
     }
   }
@@ -268,51 +261,100 @@ auto fabric::select(std::size_t worker) noexcept -> selection {
     if (new_turns[cls] != nullptr)
       accumulation_[cls] = new_turns[cls];
   }
-  if (control_work != nullptr && prefer_control_)
-    return {control_work, false, {}};
-  result.chosen = control_work;
-
-  slot *permit_turn{};
-  index = next_;
-  for (std::size_t scanned = 0; scanned != slots_.size();
-       ++scanned, index = (index + 1) % slots_.size()) {
-    auto &candidate = slots_[index];
+  for (auto &candidate : slots_) {
     if (!candidate.entry || candidate.entry->active ||
         candidate.entry->retiring)
       continue;
     auto &entry = *candidate.entry;
-    if (entry.assessed.status != status::committed &&
-        entry.assessed.status != status::global_permits)
+    if (entry.assessed.status == status::refill && accumulation_allows(entry))
+      earlier(state.wake, entry.assessed.retry_at);
+    if (!funded(entry) || !aged(entry) ||
+        (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
+      continue;
+    // Prefer a free compatible core serviced by a worker that is already
+    // parked. If none are parked, preserve one place for the next eligible
+    // driver. A saturated core does not claim unrelated global capacity.
+    for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+      if (state.core[worker] == 0 || !matches(entry.item, lanes_[worker]))
+        continue;
+      state.turn = &candidate;
+      state.turn_core = lanes_[worker].core;
+      if (waiters_[worker].parked)
+        break;
+    }
+  }
+  return state;
+}
+
+bool fabric::accumulation_allows(record const &entry) const noexcept {
+  auto const *turn = accumulation_[class_index(entry.item)];
+  return turn == nullptr || &entry == turn ||
+         !conflicts(entry.item.plan.charge, turn->item.plan.charge);
+}
+
+bool fabric::funded(record const &entry) const noexcept {
+  auto const reason = entry.assessed.status;
+  return !entry.active && !entry.retiring &&
+         (reason == status::committed || reason == status::core_permits ||
+          reason == status::global_permits) &&
+         accumulation_allows(entry);
+}
+
+bool fabric::control_ready(record const &entry, lane where) const noexcept {
+  if (entry.active)
+    return false;
+  if (entry.retiring)
+    return entry.retirement_submitted && entry.retirement_acknowledged &&
+           (entry.result != outcome::value || matches(entry.item, where));
+  auto const reason = entry.assessed.status;
+  return reason != status::committed && reason != status::global_permits &&
+         reason != status::core_permits && reason != status::refill &&
+         reason != status::dependency;
+}
+
+bool fabric::runnable(record const &entry, std::size_t worker,
+                      readiness const &current) const noexcept {
+  if (current.global == 0 || current.core[worker] == 0 ||
+      !matches(entry.item, lanes_[worker]) || !funded(entry))
+    return false;
+  if (current.turn == nullptr || &current.turn->occupied() == &entry)
+    return true;
+  return current.global > 1 &&
+         (lanes_[worker].core != current.turn_core || current.core[worker] > 1);
+}
+
+auto fabric::select(std::size_t worker, readiness const &current) noexcept
+    -> selection {
+  slot *control_work{};
+  std::array<slot *, admission::class_count> fitting{};
+  auto index = next_;
+  for (std::size_t scanned = 0; scanned != slots_.size();
+       ++scanned, index = (index + 1) % slots_.size()) {
+    auto &candidate = slots_[index];
+    if (!candidate.entry)
+      continue;
+    auto &entry = *candidate.entry;
+    if (control_work == nullptr && control_ready(entry, lanes_[worker]))
+      control_work = &candidate;
+    if (!runnable(entry, worker, current))
       continue;
     auto const cls = class_index(entry.item);
-    auto const *turn = accumulation_[cls];
-    if (turn != nullptr && &entry != turn &&
-        conflicts(entry.item.plan.charge, turn->item.plan.charge))
-      continue;
-    if (aged(entry) && (permit_turn == nullptr ||
-                        ranks_before(entry, permit_turn->occupied())))
-      permit_turn = &candidate;
-    if (entry.assessed.status != status::committed ||
-        !matches(entry.item, where))
-      continue;
-    auto *current = fitting[cls];
-    if (current == nullptr || ranks_before(entry, current->occupied()) ||
-        (!aged(entry) && !ranks_before(current->occupied(), entry) &&
+    auto *best = fitting[cls];
+    if (best == nullptr || ranks_before(entry, best->occupied()) ||
+        (!aged(entry) && !ranks_before(best->occupied(), entry) &&
          index % lanes_.size() == worker &&
-         static_cast<std::size_t>(current - slots_.data()) % lanes_.size() !=
+         static_cast<std::size_t>(best - slots_.data()) % lanes_.size() !=
              worker))
       fitting[cls] = &candidate;
   }
-  if (permit_turn != nullptr) {
-    auto const &entry = permit_turn->occupied();
-    if (entry.assessed.status == status::committed &&
-        matches(entry.item, where))
-      return {permit_turn, true, {}};
-    return result;
-  }
+  if (control_work != nullptr && prefer_control_)
+    return {control_work, false};
+  if (current.turn != nullptr &&
+      runnable(current.turn->occupied(), worker, current))
+    return {current.turn, true};
   if (std::ranges::all_of(fitting,
                           [](slot *entry) { return entry == nullptr; }))
-    return result;
+    return {control_work, false};
 
   for (unsigned round = 0; round != 2; ++round) {
     for (std::size_t offset = 0; offset != fitting.size(); ++offset) {
@@ -321,7 +363,7 @@ auto fabric::select(std::size_t worker) noexcept -> selection {
         --remaining_[cls];
         service_class_ =
             remaining_[cls] != 0 ? cls : (cls + 1) % fitting.size();
-        return {fitting[cls], true, {}};
+        return {fitting[cls], true};
       }
     }
     remaining_ = service_.weight;
@@ -350,6 +392,12 @@ void fabric::dispatch(selection selected, lane where,
     }
     if (realtime)
       logical_now_ = steady_now();
+    // Hide the chosen item and account for its permit in wake routing before
+    // commit, so dispatch needs no scheduler scan after the ledger commits.
+    entry.active = true;
+    signal_change(where.core);
+    if (realtime)
+      logical_now_ = steady_now();
     auto const decision = ledger_.try_commit(
         entry.admitted_segment(), where.core,
         admission::accounting_time{logical_now_}, {true, true, true});
@@ -361,7 +409,6 @@ void fabric::dispatch(selection selected, lane where,
     }
   }
   if (selected.execute) {
-    entry.active = true;
     lock.unlock();
     if (entry.item.execute != nullptr)
       entry.item.execute(entry.item.context);
@@ -414,9 +461,140 @@ void fabric::dispatch(selection selected, lane where,
     signal_change();
 }
 
-void fabric::signal_change() noexcept {
-  ++generation_;
-  changed_.notify_all();
+void fabric::signal_change(
+    std::optional<std::size_t> committing_core) noexcept {
+  if (parked_ == 0)
+    return;
+  if (retired()) {
+    for (auto &waiter : std::span(waiters_).first(lanes_.size())) {
+      if (waiter.parked)
+        waiter.changed.notify_one();
+    }
+    return;
+  }
+
+  logical_now_ = steady_now(); // Only steady-clock run() registers waiters.
+  auto const current = inspect();
+  auto spare = current;
+  if (committing_core) {
+    --spare.global;
+    for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+      if (lanes_[worker].core == *committing_core)
+        --spare.core[worker];
+    }
+  }
+  std::array<bool, max_lanes> assigned{};
+  auto const start = wake_cursor_;
+  auto const assign = [&](bool control_only) {
+    for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
+      auto const &candidate = slots_[(next_ + offset) % slots_.size()];
+      if (!candidate.entry)
+        continue;
+      auto const &entry = *candidate.entry;
+      // Reuse a wake already in flight before issuing another. One wake is
+      // assigned once per scan, with one available permit per useful entry.
+      bool matched = false;
+      for (bool signaled : {true, false}) {
+        for (std::size_t step = 0; step != lanes_.size(); ++step) {
+          auto const worker = (start + step) % lanes_.size();
+          auto &waiting = waiters_[worker];
+          if (!waiting.parked || waiting.signaled != signaled ||
+              assigned[worker])
+            continue;
+          auto const where = lanes_[worker];
+          if (control_only ? !control_ready(entry, where)
+                           : !runnable(entry, worker, spare))
+            continue;
+          assigned[worker] = true;
+          if (!waiting.signaled) {
+            waiting.signaled = true;
+            ++waiting.work_wakes;
+            waiting.changed.notify_one();
+            wake_cursor_ = (worker + 1) % lanes_.size();
+          }
+          if (!control_only) {
+            --spare.global;
+            for (std::size_t lane_index = 0; lane_index != lanes_.size();
+                 ++lane_index) {
+              if (lanes_[lane_index].core == where.core)
+                --spare.core[lane_index];
+            }
+          }
+          matched = true;
+          break;
+        }
+        if (matched)
+          break;
+      }
+    }
+  };
+  assign(true);
+  assign(false);
+  update_timer(current.wake);
+}
+
+void fabric::update_timer(std::optional<tick> due) noexcept {
+  auto const previous = timer_owner_;
+  auto const old_due = timer_due_;
+  timer_due_ = due;
+  if (!due || (timer_owner_ && (!waiters_[*timer_owner_].parked ||
+                                waiters_[*timer_owner_].signaled)))
+    timer_owner_.reset();
+  if (due && !timer_owner_) {
+    for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+      if (waiters_[worker].parked && !waiters_[worker].signaled) {
+        timer_owner_ = worker;
+        break;
+      }
+    }
+  }
+  if (previous && previous != timer_owner_)
+    waiters_[*previous].changed.notify_one();
+  if (timer_owner_ && (previous != timer_owner_ || due != old_due))
+    waiters_[*timer_owner_].changed.notify_one();
+}
+
+auto fabric::timer_for(std::size_t worker) const noexcept
+    -> std::optional<tick> {
+  return timer_owner_ == worker ? timer_due_ : std::nullopt;
+}
+
+void fabric::park(std::size_t worker,
+                  std::unique_lock<std::mutex> &lock) noexcept {
+  auto &waiting = waiters_[worker];
+  waiting.parked = true;
+  ++parked_;
+  signal_change();
+  while (!waiting.signaled && !retired()) {
+    auto const due = timer_for(worker);
+    auto const changed = [&] {
+      return waiting.signaled || retired() || timer_for(worker) != due;
+    };
+    if (due) {
+      const auto horizon = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          clock::time_point::max() - epoch_);
+      const auto delay = std::min(*due, *admission::to_tick(horizon));
+      if (!waiting.changed.wait_until(
+              lock,
+              epoch_ + std::chrono::ceil<clock::duration>(
+                           std::chrono::nanoseconds(delay.count())),
+              changed))
+        break;
+    } else {
+      waiting.changed.wait(lock, changed);
+    }
+  }
+  waiting.parked = false;
+  waiting.signaled = false;
+  --parked_;
+}
+
+auto fabric::inspect_parking(std::size_t worker) noexcept -> parking {
+  std::lock_guard lock(mutex_);
+  if (worker >= lanes_.size())
+    std::terminate();
+  auto const &waiting = waiters_[worker];
+  return {waiting.parked, waiting.work_wakes, timer_for(worker)};
 }
 
 bool fabric::retired() const noexcept {
@@ -429,12 +607,13 @@ auto fabric::drive(std::size_t worker, tick now) noexcept -> drive_result {
   if (now < logical_now_ || worker >= lanes_.size())
     std::terminate();
   logical_now_ = now;
-  auto const action = select(worker);
+  auto const current = inspect();
+  auto const action = select(worker, current);
   if (action.chosen != nullptr) {
     dispatch(action, lanes_[worker], lock, false);
     return {true, retired(), {}};
   }
-  return {false, retired(), action.wake};
+  return {false, retired(), current.wake};
 }
 
 auto fabric::steady_now() const noexcept -> tick {
@@ -449,22 +628,11 @@ void fabric::run(std::size_t worker) noexcept {
     std::terminate();
   while (!retired()) {
     logical_now_ = steady_now();
-    auto const action = select(worker);
-    auto const changed = [this, observed = generation_] {
-      return generation_ != observed;
-    };
+    auto const action = select(worker, inspect());
     if (action.chosen != nullptr) {
       dispatch(action, lanes_[worker], lock, true);
-    } else if (action.wake) {
-      const auto horizon = std::chrono::duration_cast<std::chrono::nanoseconds>(
-          clock::time_point::max() - epoch_);
-      const auto delay = std::min(*action.wake, *admission::to_tick(horizon));
-      changed_.wait_until(lock,
-                          epoch_ + std::chrono::ceil<clock::duration>(
-                                       std::chrono::nanoseconds(delay.count())),
-                          changed);
     } else {
-      changed_.wait(lock, changed);
+      park(worker, lock);
     }
   }
 }

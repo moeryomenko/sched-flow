@@ -115,34 +115,70 @@ public:
   // Runtime-owned: an explicitly started worker uses the steady-clock mode.
   void run(std::size_t worker) noexcept;
 
+  struct parking {
+    bool parked;
+    std::uint64_t work_wakes;
+    std::optional<admission::tick> timer;
+  };
+  [[nodiscard]] parking inspect_parking(std::size_t worker) noexcept;
+
 private:
   friend struct slot::record;
   using record = slot::record;
   struct selection {
     slot *chosen{};
     bool execute{};
+  };
+  struct readiness {
+    std::array<std::uint32_t, max_lanes> core{};
+    std::uint32_t global{};
     std::optional<admission::tick> wake{};
+    slot *turn{};
+    std::size_t turn_core{};
+  };
+  struct waiter {
+    std::condition_variable changed;
+    bool parked{};
+    bool signaled{};
+    std::uint64_t work_wakes{};
   };
 
-  [[nodiscard]] static bool matches(work const &item, lane where) noexcept;
+  [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
-  [[nodiscard]] selection select(std::size_t worker) noexcept;
+  [[nodiscard]] readiness inspect() noexcept;
+  [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
+  [[nodiscard]] bool funded(record const &entry) const noexcept;
+  [[nodiscard]] bool control_ready(record const &entry,
+                                   lane where) const noexcept;
+  [[nodiscard]] bool runnable(record const &entry, std::size_t worker,
+                              readiness const &current) const noexcept;
+  [[nodiscard]] selection select(std::size_t worker,
+                                 readiness const &current) noexcept;
   void dispatch(selection selected, lane where,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
-  void signal_change() noexcept;
+  void signal_change(std::optional<std::size_t> committing_core = {}) noexcept;
+  void update_timer(std::optional<admission::tick> due) noexcept;
+  void park(std::size_t worker, std::unique_lock<std::mutex> &lock) noexcept;
+  [[nodiscard]] auto timer_for(std::size_t worker) const noexcept
+      -> std::optional<admission::tick>;
   [[nodiscard]] bool retired() const noexcept;
   [[nodiscard]] admission::tick steady_now() const noexcept;
 
   std::span<slot> slots_;
+  std::span<admission::core_state const> cores_;
   std::span<lane const> lanes_;
   service_policy service_;
   std::array<unsigned, admission::class_count> remaining_;
   std::array<record *, admission::class_count> accumulation_{};
   admission::ledger ledger_;
   std::mutex mutex_;
-  std::condition_variable changed_;
+  std::array<waiter, max_lanes> waiters_;
+  std::size_t parked_{};
+  std::size_t wake_cursor_{};
+  std::optional<std::size_t> timer_owner_;
+  std::optional<admission::tick> timer_due_;
   clock::time_point const epoch_{clock::now()};
   admission::tick logical_now_;
   std::size_t next_{};
@@ -150,7 +186,6 @@ private:
   std::size_t service_class_{};
   std::size_t occupied_{};
   std::size_t delivering_{};
-  std::uint64_t generation_{};
   std::uint64_t publication_order_{};
   std::atomic<bool> closed_{};
   bool prefer_control_{true};

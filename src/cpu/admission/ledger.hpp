@@ -136,6 +136,7 @@ public:
   explicit core_state(std::uint32_t limit) noexcept : limit_(limit) {}
   core_state(core_state const &) = delete;
   auto operator=(core_state const &) -> core_state & = delete;
+  [[nodiscard]] auto limit() const noexcept -> std::uint32_t { return limit_; }
 
 private:
   friend class ledger;
@@ -164,6 +165,11 @@ private:
 
 class ledger {
 public:
+  struct availability {
+    std::uint32_t global;
+    std::uint32_t core;
+  };
+
   ledger() = default;
   ~ledger();
   ledger(ledger const &) = delete;
@@ -186,6 +192,8 @@ public:
   [[nodiscard]] auto try_snapshot(accounting_time time,
                                   std::size_t core) noexcept
       -> std::expected<snapshot, error>;
+  [[nodiscard]] auto try_available(std::size_t core) noexcept
+      -> std::expected<availability, error>;
 
 private:
   void advance(tick now) noexcept;

@@ -6,7 +6,7 @@ provider gives each lane to one driver, uses one monotonic nanosecond time
 domain, and drives again when a dependency becomes ready, a permit is released,
 control changes, or the chosen wake time arrives. Never mix the injected
 `drive()` clock with the steady-clock `run()` loop. `run()` can be called by
-an explicitly owned agent and uses the fabric's versioned parking predicate.
+an explicitly owned agent and uses the fabric's per-lane parking predicates.
 The installed hosted pool allocates these records at setup and explicitly
 owns its configured `std::thread`s. Its one logical core group limits only
 aggregate concurrency; it makes no claim to know the threads' physical cores.
@@ -20,17 +20,30 @@ separate integration work.
 Publication attempts the queue gate once and either reserves a slot or rejects
 the operation. The bounded slot array divides into interleaved owner queues.
 Remote publication rotates across compatible owners, using other free slots
-when their queues are full. Each drive has a bounded rotating scan of the
-shared index; a worker can take compatible work from another owner. A local
-queue wins only a tie between unaged requests. It considers
-control first, then deadline/priority within eligible classes with positive
-weighted quotas. Age or a bounded count of bypasses takes precedence over
-priority. An aged request waiting for refill reserves its class's conflicting
-dimensions; unrelated classes and dimensions may continue. An aged request
-with refill credit and compatible core capacity has first claim to the next
-global permit. A core-saturated entry retries on settlement; dependency work
-retries on `ready()`. Refill and deadline deferral use the earliest absolute
-wake time. The queue gate serializes ledger probes, commits and settlements
+when their queues are full. A lane with a zero core permit limit can process
+control, but is never a placement fallback. Each drive has a bounded rotating
+scan of the shared index and can take compatible work from another owner.
+Locality wins only a tie between unaged requests. The scan considers control
+between useful work, then deadline/priority within eligible classes with
+positive weighted quotas. Age or a bounded count of bypasses takes precedence
+over priority. An aged request reserves its class's conflicting dimensions;
+unrelated classes and dimensions may continue. When a compatible core has
+space, the oldest funded turn reserves one global permit and one place on a
+compatible core. Surplus permits remain available. A request with every
+compatible core saturated retries on settlement without blocking unrelated
+global capacity. Dependency work retries on `ready()`.
+
+The queue gate protects park registration, wake flags, and timer ownership.
+Publication and resource transitions assign wakes only to parked lanes that
+can service queued work, limited by useful jobs and available permits.
+Stop and RET acknowledgement can wake a control lane independently of
+payload permits. One parked lane owns the earliest actionable refill or
+deadline timeout; on expiry, an incompatible timer owner routes progress
+to a compatible parked lane. Assigning work to the timer owner transfers
+the timer to another parked lane if needed. The gate and recheck close the
+publish-to-park race. Full retirement notifies every parked worker to exit.
+
+The queue gate serializes ledger probes, commits and settlements
 from this fabric, so these attempts cannot contend on a separately owned ledger
 gate. No receiver, payload or retirement transfer runs under either gate.
 

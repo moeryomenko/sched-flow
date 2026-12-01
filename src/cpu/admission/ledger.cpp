@@ -307,4 +307,17 @@ auto ledger::try_snapshot(accounting_time time, std::size_t core) noexcept
   return snapshot{root_, classes_, active_, cores_[core].active_};
 }
 
+auto ledger::try_available(std::size_t core) noexcept
+    -> std::expected<availability, error> {
+  gate_attempt const attempt{gate_};
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+  if (limit_ == 0)
+    return std::unexpected(error::unconfigured);
+  if (core >= cores_.size())
+    return std::unexpected(error::invalid_request);
+  return availability{limit_ - active_,
+                      cores_[core].limit_ - cores_[core].active_};
+}
+
 } // namespace sched_flow::cpu::admission
