@@ -194,6 +194,69 @@ void pending_shrink() {
   read(101, {.root = {8, 0}, .normal = {3, 0}, .bulk = {5, 0}}, false);
 }
 
+void paired_refill_window_during_recall() {
+  constexpr auto critical = service_class::critical;
+  constexpr auto critical_index = static_cast<std::size_t>(critical);
+  configuration_policy old{};
+  old.root = {{4, 1, 0, 0}, {12, 2, 0, 0}};
+  old.classes[critical_index] = {amount(1), amount(4)};
+  old.classes[normal_index] = {{1, 1, 0, 0}, {4, 2, 0, 0}};
+  old.classes[bulk_index] = old.classes[critical_index];
+  auto target = old;
+  target.root.burst[0] = 5;
+  target.classes[critical_index].burst[0] = 2;
+  target.classes[normal_index].burst[0] = 3;
+  target.classes[bulk_index].burst[0] = 0;
+  std::array cores{core_state{1}};
+  std::array<grants::slot, 1> backing{};
+  ledger account;
+  check(account
+            .configure(old, {4, 2, 0, 0}, 1, cores, {},
+                       {backing, amount(1), amount(3)})
+            .has_value());
+  auto const grant = account.try_issue_grant(0, bulk, amount(3), at()).value();
+  plan const critical_read{critical, amount(1), {}};
+  plan const mixed{normal, {1, 2, 0, 0}, {}};
+  operation drain_critical(account, {critical, amount(4), {}});
+  operation drain_normal(account, {normal, {4, 2, 0, 0}, {}});
+  for (auto *item : {&drain_critical.item, &drain_normal.item}) {
+    check(account.try_commit(*item, 0, at(), ready).status ==
+          status::committed);
+    check(account.try_settle(*item) == status::settled);
+  }
+  check(account.try_reconfigure(target, at()) ==
+        std::unexpected(error::drain_required));
+
+  operation read_only(account, {normal, amount(1), {}});
+  operation both(account, mixed);
+  check(account.try_assess(read_only.item, 0, at(), ready) ==
+        (decision{status::refill, tick{scale}}));
+  // Reads are available at 1s. By the time writes are ready at 2s,
+  // critical has filled the two read units of effective root headroom.
+  check(account.try_assess(both.item, 0, at(), ready) ==
+        decision{status::grant_return});
+  check(account.try_assess(read_only.item, 0, at(scale), ready).status ==
+        status::committed);
+  check(account.try_assess(both.item, 0, at(scale), ready) ==
+        decision{status::grant_return});
+  auto projection = account.try_project_traffic(at(scale)).value();
+  check(projection.assess(mixed) == decision{status::grant_return});
+  check(projection.try_spend(critical_read));
+  check(projection.assess(mixed) ==
+        (decision{status::refill, tick{2 * scale}}));
+
+  check(account.try_assess(both.item, 0, at(2 * scale), ready) ==
+        decision{status::grant_return});
+  auto const release = account.try_prepare_grant_report(grant, true).value();
+  check(account.try_settle_grant(release, at(2 * scale)) ==
+        grants::settlement::applied);
+  check(account.try_assess(both.item, 0, at(2 * scale), ready) ==
+        (decision{status::refill, tick{3 * scale}}));
+  check(account.try_commit(both.item, 0, at(3 * scale), ready).status ==
+        status::committed);
+  check(account.try_settle(both.item) == status::settled);
+}
+
 void malformed_and_bounds() {
   using enum grants::settlement;
   constexpr auto max = std::numeric_limits<quantity>::max();
@@ -498,6 +561,7 @@ int main(int argc, char **argv) {
   if (std::string_view{argv[1]} == "model") {
     no_retroactive_refill();
     pending_shrink();
+    paired_refill_window_during_recall();
     malformed_and_bounds();
     reference_oracle();
   } else {

@@ -649,12 +649,75 @@ void grant_ack_wakes_closed_fabric() {
   check(fabric.inspect_parking(0).work_wakes == before + 1);
   check(count == 1 && waiting.result == workers::outcome::value);
 }
+
+void pending_read_recall_preserves_write_wake() {
+  using enum admission::service_class;
+  constexpr auto cls = static_cast<std::size_t>(normal);
+  admission::configuration_policy policy{};
+  policy.root = {{1, 1, 0, 0}, {6, 2, 0, 0}};
+  policy.classes[cls] = policy.root;
+  auto target = policy;
+  target.root.burst[0] = 2;
+  target.classes[cls] = target.root;
+  std::array cores{admission::core_state{1}};
+  std::array<workers::slot, 1> queue{};
+  std::array lanes{workers::lane{0, true}};
+  std::array<grants::slot, 1> backing{};
+  workers::service_policy service;
+  service.age = 100ms;
+  workers::fabric fabric(queue, cores, lanes, policy, {6, 2, 0, 0}, 1, service,
+                         {}, {backing, {1, 0, 0, 0}, {4, 0, 0, 0}});
+  auto const issued = fabric.issue_grant(0, normal, {4, 0, 0, 0}, 0ns);
+  check(issued.has_value());
+  std::array<unsigned, 3> order{};
+  unsigned count{};
+  event drain{1, order, &count}, write_only{2, order, &count},
+      mixed{3, order, &count};
+  auto work = drain.work(normal);
+  work.plan.charge[1] = 2;
+  check(fabric.publish(work) == workers::publication::accepted);
+  check(fabric.drive(0, {}).progressed);
+  check(fabric.reconfigure(target, 0ns) ==
+        std::unexpected(admission::error::drain_required));
+  auto const recalled = fabric.recalled_grant(0);
+  check(recalled && *recalled == *issued);
+
+  work = write_only.work(normal);
+  work.plan.charge[1] = 1;
+  check(fabric.publish(work) == workers::publication::accepted);
+  auto const before_age = fabric.drive(0, {});
+  check(!before_age.progressed && before_age.wake == 100ms);
+  auto const aged = fabric.drive(0, admission::tick{100ms});
+  check(!aged.progressed && aged.wake == 1s);
+  check(fabric.drive(0, admission::tick{1s}).progressed);
+  check(write_only.result == workers::outcome::value);
+
+  work = mixed.work(normal);
+  work.plan.charge = {1, 1, 0, 0};
+  check(fabric.publish(work) == workers::publication::accepted);
+  auto const before_mixed_age = fabric.drive(0, admission::tick{1s});
+  check(!before_mixed_age.progressed && before_mixed_age.wake == 1100ms);
+  auto const mixed_aged = fabric.drive(0, admission::tick{1100ms});
+  check(!mixed_aged.progressed && !mixed_aged.wake);
+  auto const still_waiting = fabric.drive(0, admission::tick{2s});
+  check(!still_waiting.progressed && !still_waiting.wake);
+
+  auto const release = fabric.prepare_grant_report(*issued, true);
+  check(release && release->spent == admission::traffic{});
+  check(release->unused[0] == 4 * admission::credit_per_unit);
+  check(fabric.settle_grant(*release, 2s) == grants::settlement::applied);
+  check(fabric.settle_grant(*release, 2s) == grants::settlement::duplicate);
+  check(fabric.drive(0, admission::tick{2s}).progressed);
+  check(mixed.result == workers::outcome::value);
+  check((order == std::array<unsigned, 3>{1, 2, 3}));
+}
 } // namespace
 
 int main(int argc, char **argv) {
   if (argc == 2 && std::string_view{argv[1]} == "grants") {
     grant_dispatch_and_age_recall();
     grant_ack_wakes_closed_fabric();
+    pending_read_recall_preserves_write_wake();
     return 0;
   }
   check(argc == 1);

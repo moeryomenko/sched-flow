@@ -93,9 +93,13 @@ the provisional account balance is
 `min(A + u, max(0, min(B_active, B_target) - E_after))`. If the provisional
 class balances exceed the root balance, class-order clamping discards
 the excess to keep them paired. This conservative period can defer work
-with a central deficit until a settlement. The final acknowledgement
-advances the old interval and activates the target without backdating
-refill or manufacturing initial balance on a burst increase.
+until settlement or competing work spends credit. A timed deficit still
+receives a refill wake if every charged dimension can be funded together
+under the effective paired limits at the computed time. The wake projection
+accounts for earlier classes' refill before allocating the remaining root
+balance, just as the ledger does. The final acknowledgement advances the old
+interval and activates the target without backdating refill or manufacturing
+initial balance on a burst increase.
 
 The slot and packet operations are bounded by the fixed vector dimensions
 and holder limit. Ledger transitions attempt the existing gate once; the

@@ -37,17 +37,29 @@ auto validate(configuration_policy const &policy) noexcept
   return {};
 }
 
+struct balance_view {
+  traffic const &available;
+  traffic const &outstanding;
+};
+
+auto refilled(bucket_policy const &policy, balance_view balance,
+              std::size_t dim, tick elapsed) noexcept -> quantity {
+  auto const cap = policy.burst[dim] * credit_per_unit;
+  auto const rate = policy.rate[dim];
+  auto const available = balance.available[dim];
+  auto const outstanding = balance.outstanding[dim];
+  auto const room = cap > outstanding ? cap - outstanding - available : 0;
+  auto const time = elapsed.count();
+  return available + (rate != 0 && time > room / rate ? room : time * rate);
+}
+
 void refill(bucket_snapshot &bucket, bucket_policy const &policy,
-            quantity elapsed) noexcept {
-  for (std::size_t dim = 0; dim < bucket.balance.size(); ++dim) {
-    auto const cap = policy.burst[dim] * credit_per_unit;
-    auto const rate = policy.rate[dim];
-    auto const outstanding = bucket.outstanding[dim];
-    auto const room =
-        cap > outstanding ? cap - outstanding - bucket.balance[dim] : 0;
-    if (rate != 0)
-      bucket.balance[dim] += elapsed > room / rate ? room : elapsed * rate;
-  }
+            tick elapsed) noexcept {
+  for (std::size_t dim = 0; dim < bucket.balance.size(); ++dim)
+    bucket.balance[dim] = refilled(
+        policy,
+        {.available = bucket.balance, .outstanding = bucket.outstanding}, dim,
+        elapsed);
 }
 
 } // namespace
@@ -126,7 +138,7 @@ auto ledger::configure(configuration_policy const &policy, traffic max_segment,
 }
 
 void ledger::advance(tick now) noexcept {
-  auto const elapsed = (now - last_).count();
+  auto const elapsed = now - last_;
   last_ = now;
   auto const &policy = effective_policy();
   refill(root_, policy.root, elapsed);
@@ -219,16 +231,6 @@ auto ledger::try_reconfigure(configuration_policy const &policy,
 }
 
 namespace {
-struct balance_view {
-  traffic const &available;
-  traffic const &outstanding;
-};
-
-struct bucket_balances {
-  balance_view root;
-  balance_view service;
-};
-
 bool fits(traffic const &charge, traffic const &limit) noexcept {
   for (std::size_t dim = 0; dim != charge.size(); ++dim) {
     if (charge[dim] > limit[dim])
@@ -247,8 +249,8 @@ bool covers(traffic const &usable, traffic const &charge) noexcept {
 
 auto evaluate_budget(configuration_policy const &active,
                      configuration_policy const *pending, std::size_t cls,
-                     bucket_balances balance, traffic const &charge,
-                     tick now) noexcept -> decision {
+                     balance_view root, auto const &class_balance,
+                     traffic const &charge, tick now) noexcept -> decision {
   auto const &policy = pending != nullptr ? *pending : active;
   if (policy.mode == mode::observe)
     return {status::committed};
@@ -282,16 +284,35 @@ auto evaluate_budget(configuration_policy const &active,
     }
     return true;
   };
-  if (!assess_account(policy.classes[cls], balance.service) ||
-      !assess_account(policy.root, balance.root))
+  if (!assess_account(policy.classes[cls], class_balance(cls)) ||
+      !assess_account(policy.root, root))
     return {pending != nullptr ? status::grant_return : status::zero_rate};
-  // During paired reconciliation, another class can occupy all of the
-  // effective root headroom. A standalone bucket timer cannot then predict
-  // eligibility; a settlement or other control transition rechecks it.
-  if (settlement_needed || (pending != nullptr && delay != tick{}))
+  if (settlement_needed)
     return {status::grant_return};
+
+  if (pending != nullptr && delay != tick{}) {
+    // At the earliest time all individual buckets can fund the charge, apply
+    // the same class order as clamp_classes(). No class is clipped before root
+    // saturation: the root accrues at least as fast as all classes combined.
+    // Once root is full, room after earlier classes can only decrease until
+    // the next consumption or settlement. If any dimension fails here, a
+    // later refill alone cannot help. Include dimensions that are funded now.
+    for (std::size_t dim = 0; dim != charge.size(); ++dim) {
+      if (charge[dim] == 0)
+        continue;
+      auto room = refilled(policy.root, root, dim, delay);
+      for (std::size_t earlier = 0; earlier != cls; ++earlier) {
+        auto const claimed = refilled(policy.classes[earlier],
+                                      class_balance(earlier), dim, delay);
+        room -= std::min(room, claimed);
+      }
+      if (charge[dim] * credit_per_unit > room)
+        return {status::grant_return};
+    }
+  }
   if (delay > tick::max() - now)
-    return {return_can_fund ? status::grant_return : status::clock_range};
+    return {pending != nullptr || return_can_fund ? status::grant_return
+                                                  : status::clock_range};
   if (delay != tick{})
     return {status::refill, now + delay};
   return {status::committed};
@@ -316,15 +337,16 @@ auto traffic_projection::assess(
   if (grant && grant_funds(item, *grant))
     return {status::committed};
   constexpr traffic empty{};
+  auto const class_balance = [&](std::size_t index) -> balance_view {
+    return {.available = classes_[index],
+            .outstanding =
+                allowances_ ? allowances_->outstanding[index] : empty};
+  };
   return evaluate_budget(
       policy_, pending_envelope_ ? &*pending_envelope_ : nullptr, cls,
-      {.root = {.available = root_,
-                .outstanding =
-                    allowances_ ? allowances_->root_outstanding : empty},
-       .service = {.available = classes_[cls],
-                   .outstanding =
-                       allowances_ ? allowances_->outstanding[cls] : empty}},
-      item.charge, now_);
+      {.available = root_,
+       .outstanding = allowances_ ? allowances_->root_outstanding : empty},
+      class_balance, item.charge, now_);
 }
 
 bool traffic_projection::try_spend(
@@ -350,12 +372,14 @@ bool traffic_projection::try_spend(
 
 auto ledger::check_budget(std::size_t cls, traffic const &charge,
                           tick now) const noexcept -> decision {
+  auto const class_balance = [&](std::size_t index) -> balance_view {
+    auto const &account = classes_[index];
+    return {.available = account.balance, .outstanding = account.outstanding};
+  };
   return evaluate_budget(
       policy_, pending_ ? &pending_->envelope : nullptr, cls,
-      {.root = {.available = root_.balance, .outstanding = root_.outstanding},
-       .service = {.available = classes_[cls].balance,
-                   .outstanding = classes_[cls].outstanding}},
-      charge, now);
+      {.available = root_.balance, .outstanding = root_.outstanding},
+      class_balance, charge, now);
 }
 
 auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
