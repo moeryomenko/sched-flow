@@ -17,7 +17,8 @@
                      "sched-flow/ext/erased.hpp"@try_schedule_header@,
                      "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
                      "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp",
-                     "sched-flow/ext/cleanup.hpp", "sched-flow/ext/scope.hpp"],
+                     "sched-flow/ext/cleanup.hpp", "sched-flow/ext/scope.hpp",
+                     "sched-flow/ext/time.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -71,6 +72,13 @@
       "built_kernels": @vector_kernels@,
       "storage": "preallocated hosted queue and operation-owned state",
       "static_provider": false
+    },
+    "TIME": {
+      "facilities": ["schedule_at", "schedule_after", "when_any", "timeout_after", "repeat_n"],
+      "timed_providers": ["manual_execution_context"],
+      "clock": "monotonic; explicit advancement for the manual provider",
+      "static_forms": ["manual_timers", "nothrow_when_any", "nothrow_timeout_after",
+                       "nothrow_repeat_n_with_no_nested_storage"]
     },
     "ERASED": {
       "facilities": ["any_sender", "any_receiver", "any_scheduler",

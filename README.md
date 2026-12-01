@@ -51,7 +51,8 @@ component and link `sched_flow::flow`. For [portable I/O values], request the
 `io` component and link `sched_flow::io`.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
-For [bounded queues] and [environment and cleanup adaptors], request the
+For [bounded queues], [environment and cleanup adaptors], and
+[timers, races, and repetition], request the
 `extensions` component and link `sched_flow::extensions`.
 
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
@@ -82,3 +83,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 [portable I/O values]: docs/api/io.md
 [hosted fixed thread pool]: docs/api/hosted.md#fixed-thread-pool
 [bounded queues]: docs/api/queue.md
+[timers, races, and repetition]: docs/api/time.md

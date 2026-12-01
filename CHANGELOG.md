@@ -85,3 +85,6 @@
 - Add `<sched-flow/ext/scope.hpp>` to `sched_flow::extensions` for counted
   scopes, asynchronous join and eager spawning. Checked caller-backed forms
   support exceptions-disabled consumers and independent future caches.
+- Add `<sched-flow/ext/time.hpp>` to `sched_flow::extensions` for monotonic
+  manual timers, first-terminal races, timeouts, and bounded-stack repetition.
+  Nonthrowing forms support checked caller backing with exceptions disabled.

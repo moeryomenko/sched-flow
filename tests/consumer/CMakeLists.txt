@@ -425,3 +425,31 @@ target_compile_options(consumer-scope-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+string(JSON time_facilities GET "${features}" partial_modules TIME facilities)
+foreach(facility IN ITEMS schedule_at schedule_after when_any timeout_after repeat_n)
+  if(NOT time_facilities MATCHES "\"${facility}\"")
+    message(FATAL_ERROR "Missing installed TIME facility: ${facility}")
+  endif()
+endforeach()
+if(NOT public_headers MATCHES "\"sched-flow/ext/time\\.hpp\"")
+  message(FATAL_ERROR "TIME header missing from the installed manifest")
+endif()
+
+foreach(target IN ITEMS consumer-time consumer-time-no-exceptions)
+  add_executable("${target}" time.cpp erased-allocation.cpp)
+  set_target_properties("${target}" PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options("${target}" PRIVATE
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+  )
+  target_link_libraries("${target}" PRIVATE sched_flow::extensions)
+  add_test(NAME "${target}" COMMAND "${target}")
+  set_tests_properties("${target}" PROPERTIES TIMEOUT 10)
+endforeach()
+target_compile_definitions(consumer-time-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-time-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
