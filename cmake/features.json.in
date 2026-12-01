@@ -4,19 +4,27 @@
   "design_revision": "1.1",
   "implementation_status": "partial-implementation",
   "profile_revision": null,
-  "correction_ids": ["ERR-C02"],
+  "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04"],
   "enabled_profiles": [],
   "enabled_modules": ["stop"],
   "providers": [],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow"],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
-                     "sched-flow/flow.hpp"],
+                     "sched-flow/flow.hpp", "sched-flow/hosted.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol"],
       "profile_basis": "R10-NC23",
       "profile_amendment_ids": ["A1"]
+    },
+    "HOSTED": {
+      "facilities": ["inline_scheduler", "manual_execution_context", "run_loop"],
+      "static_forms": ["inline_scheduler", "manual_execution_context",
+                       "run_loop.get_static_scheduler"],
+      "agent_modes": ["caller-driven"],
+      "storage": "context controls and operation-owned ready and timer links",
+      "manual_clock": "explicit"
     },
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",

@@ -52,6 +52,11 @@ string(JSON execution_facilities GET "${features}" partial_modules execution fac
 string(JSON execution_leaf GET "${execution_facilities}" 0)
 string(JSON execution_profile_basis GET "${features}" partial_modules execution profile_basis)
 string(JSON execution_amendment GET "${features}" partial_modules execution profile_amendment_ids 0)
+string(JSON hosted_header GET "${features}" public_headers 5)
+string(JSON loop_stop_correction GET "${features}" correction_ids 1)
+string(JSON loop_finish_correction GET "${features}" correction_ids 2)
+string(JSON hosted_manual_clock GET "${features}" partial_modules HOSTED manual_clock)
+string(JSON hosted_static_loop GET "${features}" partial_modules HOSTED static_forms 2)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
@@ -66,6 +71,11 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT execution_leaf STREQUAL "leaf_protocol" OR
    NOT execution_profile_basis STREQUAL "R10-NC23" OR
    NOT execution_amendment STREQUAL "A1" OR
+   NOT hosted_header STREQUAL "sched-flow/hosted.hpp" OR
+   NOT loop_stop_correction STREQUAL "ERR-C03" OR
+   NOT loop_finish_correction STREQUAL "ERR-C04" OR
+   NOT hosted_manual_clock STREQUAL "explicit" OR
+   NOT hosted_static_loop STREQUAL "run_loop.get_static_scheduler" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
@@ -100,3 +110,19 @@ target_compile_options(consumer-execution-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
 add_test(NAME consumer.execution-no-exceptions COMMAND consumer-execution-no-exceptions)
+
+add_executable(consumer-hosted hosted-tests.cpp)
+set_target_properties(consumer-hosted PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-hosted PRIVATE sched_flow::core)
+add_test(NAME consumer.hosted COMMAND consumer-hosted)
+set_tests_properties(consumer.hosted PROPERTIES TIMEOUT 10)
+
+add_executable(consumer-hosted-no-exceptions hosted-example.cpp)
+set_target_properties(consumer-hosted-no-exceptions PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-hosted-no-exceptions PRIVATE sched_flow::core)
+target_compile_options(consumer-hosted-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
+add_test(NAME consumer.hosted-no-exceptions COMMAND consumer-hosted-no-exceptions)

@@ -18,3 +18,7 @@
   module.
 - Add `sched_flow::flow` for caller-backed managed DAG validation, storage
   reservations, and bounded descendant rights during root-gate drain.
+- Add `inline_scheduler`, `manual_execution_context` and the caller-driven
+  `run_loop` in `<sched-flow/hosted.hpp>`, with manual timers, work-limited
+  driving and exceptions-disabled forms. The run loop reads stop from the
+  receiver environment and preserves finish-before-run (ERR-C03 and ERR-C04).

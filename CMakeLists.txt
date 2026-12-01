@@ -16,6 +16,7 @@ if(BUILD_TESTING)
 endif()
 
 if(PROJECT_IS_TOP_LEVEL)
+  add_subdirectory(examples)
   set(CPACK_GENERATOR TGZ)
   set(CPACK_PACKAGE_NAME sched-flow)
   set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
