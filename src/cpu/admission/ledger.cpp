@@ -157,27 +157,34 @@ auto ledger::try_reconfigure(configuration_policy const &policy,
   return {};
 }
 
-auto ledger::check_budget(std::size_t cls, traffic const &charge,
-                          tick now) const noexcept -> decision {
-  if (policy_.mode == mode::observe)
+namespace {
+struct bucket_balances {
+  traffic const &root;
+  traffic const &service;
+};
+
+auto evaluate_budget(configuration_policy const &policy, std::size_t cls,
+                     bucket_balances balance, traffic const &charge,
+                     tick now) noexcept -> decision {
+  if (policy.mode == mode::observe)
     return {status::committed};
 
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
-    if (charge[dim] > policy_.classes[cls].burst[dim] ||
-        charge[dim] > policy_.root.burst[dim])
+    if (charge[dim] > policy.classes[cls].burst[dim] ||
+        charge[dim] > policy.root.burst[dim])
       return {status::oversized};
   }
 
   tick delay{};
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
     auto const cost = charge[dim] * credit_per_unit;
-    auto const class_balance = classes_[cls].balance[dim];
-    auto const root_balance = root_.balance[dim];
+    auto const class_balance = balance.service[dim];
+    auto const root_balance = balance.root[dim];
     // The paired invariant means a funded class always has root backing.
     // For a deficit, the class takes at least as long to refill as the root
     // (class balance and rate are both no greater than the root's).
     if (cost > std::min(class_balance, root_balance)) {
-      auto const rate = policy_.classes[cls].rate[dim];
+      auto const rate = policy.classes[cls].rate[dim];
       if (rate == 0)
         return {status::zero_rate};
       auto const deficit = cost - class_balance;
@@ -189,6 +196,37 @@ auto ledger::check_budget(std::size_t cls, traffic const &charge,
   if (delay != tick{})
     return {status::refill, now + delay};
   return {status::committed};
+}
+} // namespace
+
+auto traffic_projection::assess(plan const &item) const noexcept -> decision {
+  auto const cls = static_cast<std::size_t>(item.service);
+  if (cls >= class_count)
+    return {status::invalid_request};
+  return evaluate_budget(policy_, cls,
+                         {.root = root_, .service = classes_[cls]}, item.charge,
+                         now_);
+}
+
+bool traffic_projection::try_spend(plan const &item) noexcept {
+  if (assess(item).status != status::committed)
+    return false;
+  if (policy_.mode == mode::fixed) {
+    auto &balance = classes_[static_cast<std::size_t>(item.service)];
+    for (std::size_t dim = 0; dim != item.charge.size(); ++dim) {
+      auto const cost = item.charge[dim] * credit_per_unit;
+      balance[dim] -= cost;
+      root_[dim] -= cost;
+    }
+  }
+  return true;
+}
+
+auto ledger::check_budget(std::size_t cls, traffic const &charge,
+                          tick now) const noexcept -> decision {
+  return evaluate_budget(
+      policy_, cls, {.root = root_.balance, .service = classes_[cls].balance},
+      charge, now);
 }
 
 auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
@@ -318,6 +356,26 @@ auto ledger::try_available(std::size_t core) noexcept
     return std::unexpected(error::invalid_request);
   return availability{limit_ - active_,
                       cores_[core].limit_ - cores_[core].active_};
+}
+
+auto ledger::try_project_traffic(accounting_time time) noexcept
+    -> std::expected<traffic_projection, error> {
+  gate_attempt const attempt{gate_};
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+  if (limit_ == 0)
+    return std::unexpected(error::unconfigured);
+  auto const now = time.read();
+  if (now < last_)
+    return std::unexpected(error::stale_time);
+  advance(now);
+  traffic_projection result;
+  result.policy_ = policy_;
+  result.now_ = now;
+  result.root_ = root_.balance;
+  for (std::size_t cls = 0; cls != class_count; ++cls)
+    result.classes_[cls] = classes_[cls].balance;
+  return result;
 }
 
 } // namespace sched_flow::cpu::admission

@@ -110,6 +110,20 @@ struct decision {
   bool operator==(decision const &) const noexcept = default;
 };
 
+// A copy at one accounting timestamp. Spending here never changes the ledger.
+class traffic_projection {
+public:
+  [[nodiscard]] auto assess(plan const &item) const noexcept -> decision;
+  [[nodiscard]] bool try_spend(plan const &item) noexcept;
+
+private:
+  friend class ledger;
+  configuration_policy policy_{};
+  traffic root_{};
+  std::array<traffic, class_count> classes_{};
+  tick now_{};
+};
+
 struct bucket_snapshot {
   traffic balance;
   traffic observed;
@@ -194,6 +208,8 @@ public:
       -> std::expected<snapshot, error>;
   [[nodiscard]] auto try_available(std::size_t core) noexcept
       -> std::expected<availability, error>;
+  [[nodiscard]] auto try_project_traffic(accounting_time time) noexcept
+      -> std::expected<traffic_projection, error>;
 
 private:
   void advance(tick now) noexcept;

@@ -66,6 +66,37 @@ auto policy() -> configuration_policy {
   return result;
 }
 
+void speculative_traffic() {
+  fixture setup{policy()};
+  auto budget = setup.account.try_project_traffic(at());
+  check(budget.has_value());
+  plan const first{normal, {8, 1, 1, 8}, {}};
+  check(budget->try_spend(first));
+  plan const conflicting{normal, {0, 7, 0, 1}, {}};
+  check(budget->assess(conflicting) ==
+        decision{status::refill, tick{125'000'000}});
+  check(!budget->try_spend(conflicting));
+  check(budget->try_spend({normal, {0, 7, 7, 0}, {}}));
+  check(budget->try_spend({rescue, {4, 4, 4, 4}, {}}));
+  check(!budget->try_spend(first));
+
+  // The actual ledger still has its initial credits and both permits.
+  auto const snapshot = setup.account.try_snapshot(at(), 0);
+  check(snapshot && snapshot->root.balance == traffic{12 * scale, 12 * scale,
+                                                      12 * scale, 12 * scale});
+  check(snapshot->active == 0);
+  segment real{setup.account, reserve_work(setup.control), first};
+  check(setup.account.try_commit(real, 0, at(), ready).status ==
+        status::committed);
+  check(setup.account.try_settle(real) == status::settled);
+
+  auto observe_policy = policy();
+  observe_policy.mode = mode::observe;
+  fixture observe{observe_policy};
+  auto shadow = observe.account.try_project_traffic(at());
+  check(shadow && shadow->try_spend(first) && shadow->try_spend(first));
+}
+
 void boundaries() {
   constexpr auto max = std::numeric_limits<std::uint64_t>::max();
   check(round_charge(129, 64) == 3);
@@ -466,6 +497,7 @@ int main(int argc, char **argv) {
     return 1;
   if (std::string_view{argv[1]} == "model") {
     boundaries();
+    speculative_traffic();
     transactions();
     reconfiguration();
     full_bucket_discards_fraction();

@@ -339,6 +339,93 @@ void targeted_parking() {
   task_agent.join();
 }
 
+void shared_refill_wakes(bool owner_can_dispatch) {
+  using enum admission::service_class;
+  admission::configuration_policy policy{};
+  policy.root = {{2, 0, 0, 2}, {1, 0, 0, 1}};
+  policy.classes[2] = policy.root;
+  std::array cores{admission::core_state{owner_can_dispatch ? 1U : 0U},
+                   admission::core_state{1}, admission::core_state{1}};
+  std::array lanes{workers::lane{0, owner_can_dispatch}, workers::lane{1, true},
+                   workers::lane{2, true}};
+  std::array<workers::slot, 3> queue{};
+  workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 1}, 2, {}, {});
+  std::array drivers{std::thread([&] { fabric.run(0); }),
+                     std::thread([&] { fabric.run(1); }),
+                     std::thread([&] { fabric.run(2); })};
+
+  auto until = [](auto predicate) {
+    auto const limit = workers::fabric::clock::now() + 4s;
+    while (!predicate()) {
+      check(workers::fabric::clock::now() < limit);
+      std::this_thread::yield();
+    }
+  };
+  auto all_parked = [&] {
+    return fabric.inspect_parking(0).parked &&
+           fabric.inspect_parking(1).parked && fabric.inspect_parking(2).parked;
+  };
+  auto wakes = [&] {
+    return fabric.inspect_parking(0).work_wakes +
+           fabric.inspect_parking(1).work_wakes +
+           fabric.inspect_parking(2).work_wakes;
+  };
+  struct event {
+    std::binary_semaphore entered{0};
+    std::binary_semaphore release{0};
+    bool hold{};
+  } drain, first, second;
+  first.hold = true;
+  second.hold = true;
+  auto publish = [&](event &entry) {
+    workers::work job{{normal, {1, 0, 0, 1}, {}},
+                      workers::placement::vector,
+                      &entry,
+                      +[](void *context) noexcept {
+                        auto &running = *static_cast<event *>(context);
+                        running.entered.release();
+                        if (running.hold)
+                          running.release.acquire();
+                      },
+                      +[](void *, workers::outcome result) noexcept {
+                        check(result == workers::outcome::value);
+                      }};
+    until([&] {
+      return fabric.publish(job, true) == workers::publication::accepted;
+    });
+  };
+
+  until(all_parked);
+  publish(drain);
+  check(drain.entered.try_acquire_for(4s));
+  until(all_parked);
+  auto const before_refill = wakes();
+  publish(first);
+  publish(second);
+  check(fabric.inspect_parking(0).timer.has_value());
+  check(!fabric.inspect_parking(1).timer && !fabric.inspect_parking(2).timer);
+  check(wakes() == before_refill);
+
+  event *running{};
+  until([&] {
+    if (first.entered.try_acquire())
+      running = &first;
+    else if (second.entered.try_acquire())
+      running = &second;
+    return running != nullptr;
+  });
+  check(wakes() - before_refill == (owner_can_dispatch ? 0U : 1U));
+  auto &waiting = running == &first ? second : first;
+  check(!waiting.entered.try_acquire());
+  // The next refill must arm even if the first segment hasn't settled.
+  check(waiting.entered.try_acquire_for(4s));
+  running->release.release();
+  waiting.release.release();
+  fabric.finish();
+  for (auto &driver : drivers)
+    driver.join();
+}
+
 void permit_turn_and_retirement() {
   using enum admission::service_class;
   std::array<admission::core_state, 2> cores{admission::core_state{1},
@@ -429,5 +516,7 @@ int main() {
   placement_skips_disabled_core();
   permit_turn_preserves_surplus();
   targeted_parking();
+  shared_refill_wakes(false);
+  shared_refill_wakes(true);
   permit_turn_and_retirement();
 }

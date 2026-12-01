@@ -35,7 +35,12 @@ global capacity. Dependency work retries on `ready()`.
 
 The queue gate protects park registration, wake flags, and timer ownership.
 Publication and resource transitions assign wakes only to parked lanes that
-can service queued work, limited by useful jobs and available permits.
+can service queued work. The plan accounts for both traffic and permits:
+it subtracts the imminent dispatch and each routed payload from a copy of
+the current class and root balances and core and global permit counts.
+An in-flight payload wake is counted in later plans until the worker
+rechecks or the item loses eligibility. No wake spends real ledger credits
+or acquires an active permit; only commit does that.
 Stop and RET acknowledgement can wake a control lane independently of
 payload permits. One parked lane owns the earliest actionable refill or
 deadline timeout; on expiry, an incompatible timer owner routes progress

@@ -204,20 +204,26 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
+auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
     -> readiness {
   readiness state;
+  auto const traffic =
+      ledger_.try_project_traffic(admission::accounting_time{logical_now_});
+  if (!traffic)
+    std::terminate();
+  state.traffic = *traffic;
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const capacity = ledger_.try_available(lanes_[worker].core);
     if (!capacity)
       std::terminate();
     state.global = capacity->global;
     state.core[worker] = capacity->core;
-    if (committing_core && lanes_[worker].core == *committing_core)
-      --state.core[worker];
   }
-  if (committing_core)
-    --state.global;
+  if (committing) {
+    if (!state.traffic.try_spend(committing->plan))
+      std::terminate();
+    spend_permit(state, committing->core);
+  }
 
   std::array<record *, admission::class_count> new_turns{};
   for (auto &candidate : slots_) {
@@ -239,6 +245,11 @@ auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
         ledger_.try_assess(entry.admitted_segment(), entry.fallback.core,
                            admission::accounting_time{logical_now_},
                            {entry.item.ready, true, true});
+    if (committing && (entry.assessed.status == status::refill ||
+                       entry.assessed.status == status::core_permits ||
+                       entry.assessed.status == status::global_permits ||
+                       entry.assessed.status == status::committed))
+      entry.assessed = state.traffic.assess(entry.item.plan);
     switch (entry.assessed.status) {
     case status::dependency:
       continue;
@@ -259,7 +270,10 @@ auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
       // The ledger is exclusive to this fabric and every access holds mutex_.
       if (entry.assessed.status == status::contended)
         std::terminate();
-      entry.result = outcome::rejected;
+      // A prospective commit can still miss its deadline. Its provisional
+      // budget result may route a wake but cannot set another item's outcome.
+      if (!committing)
+        entry.result = outcome::rejected;
       break;
     }
   }
@@ -268,6 +282,21 @@ auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
     if (new_turns[cls] != nullptr)
       accumulation_[cls] = new_turns[cls];
   }
+  // Keep work already routed to a parked lane covered across subsequent
+  // scans. A stopped/expired or otherwise displaced item releases the route
+  // and its worker can reuse the already-issued wake.
+  for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+    auto *payload = waiters_[worker].payload;
+    if (payload == nullptr)
+      continue;
+    auto const &entry = payload->occupied();
+    if (funded(entry) && state.global != 0 && state.core[worker] != 0 &&
+        state.traffic.try_spend(entry.item.plan)) {
+      spend_permit(state, lanes_[worker].core);
+    } else {
+      release_wake(worker);
+    }
+  }
   for (auto &candidate : slots_) {
     if (!candidate.entry || candidate.entry->active ||
         candidate.entry->retiring)
@@ -275,7 +304,8 @@ auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
     auto &entry = *candidate.entry;
     if (entry.assessed.status == status::refill && accumulation_allows(entry))
       earlier(state.wake, entry.assessed.retry_at);
-    if (!funded(entry) || !aged(entry) ||
+    if (entry.wake_worker || !funded(entry) || !aged(entry) ||
+        state.traffic.assess(entry.item.plan).status != status::committed ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
       continue;
     // Prefer a free compatible core serviced by a worker that is already
@@ -321,8 +351,9 @@ bool fabric::control_ready(record const &entry, lane where) const noexcept {
 
 bool fabric::runnable(record const &entry, std::size_t worker,
                       readiness const &current) const noexcept {
-  if (current.global == 0 || current.core[worker] == 0 ||
-      !matches(entry.item, lanes_[worker]) || !funded(entry))
+  if (current.global == 0 || current.core[worker] == 0 || entry.wake_worker ||
+      !matches(entry.item, lanes_[worker]) || !funded(entry) ||
+      current.traffic.assess(entry.item.plan).status != status::committed)
     return false;
   if (current.turn == nullptr || &current.turn->occupied() == &entry)
     return true;
@@ -399,10 +430,10 @@ void fabric::dispatch(selection selected, lane where,
     }
     if (realtime)
       logical_now_ = steady_now();
-    // Hide the chosen item and account for its permit in wake routing before
-    // commit, so dispatch needs no scheduler scan after the ledger commits.
+    // Hide the chosen item and account for its whole budget in wake routing
+    // before commit. No scheduler scan runs after the ledger commits.
     entry.active = true;
-    signal_change(where.core);
+    signal_change(pending_dispatch{where.core, entry.item.plan});
     if (realtime)
       logical_now_ = steady_now();
     auto const decision = ledger_.try_commit(
@@ -468,8 +499,22 @@ void fabric::dispatch(selection selected, lane where,
     signal_change();
 }
 
+void fabric::spend_permit(readiness &current, std::size_t core) const noexcept {
+  --current.global;
+  for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
+    if (lanes_[worker].core == core)
+      --current.core[worker];
+  }
+}
+
+void fabric::release_wake(std::size_t worker) noexcept {
+  auto *payload = std::exchange(waiters_[worker].payload, nullptr);
+  if (payload != nullptr)
+    payload->occupied().wake_worker.reset();
+}
+
 void fabric::signal_change(
-    std::optional<std::size_t> committing_core) noexcept {
+    std::optional<pending_dispatch> committing) noexcept {
   if (parked_ == 0)
     return;
   if (retired()) {
@@ -481,16 +526,15 @@ void fabric::signal_change(
   }
 
   logical_now_ = steady_now(); // Only steady-clock run() registers waiters.
-  auto const current = inspect(committing_core);
-  auto spare = current;
+  auto spare = inspect(committing);
   std::array<bool, max_lanes> assigned{};
   auto const start = wake_cursor_;
   auto const assign = [&](bool control_only) {
     for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
-      auto const &candidate = slots_[(next_ + offset) % slots_.size()];
+      auto &candidate = slots_[(next_ + offset) % slots_.size()];
       if (!candidate.entry)
         continue;
-      auto const &entry = *candidate.entry;
+      auto &entry = *candidate.entry;
       // Reuse a wake already in flight before issuing another. One wake is
       // assigned once per scan, with one available permit per useful entry.
       bool matched = false;
@@ -499,7 +543,7 @@ void fabric::signal_change(
           auto const worker = (start + step) % lanes_.size();
           auto &waiting = waiters_[worker];
           if (!waiting.parked || waiting.signaled != signaled ||
-              assigned[worker])
+              waiting.payload != nullptr || assigned[worker])
             continue;
           auto const where = lanes_[worker];
           if (control_only ? !control_ready(entry, where)
@@ -513,12 +557,13 @@ void fabric::signal_change(
             wake_cursor_ = (worker + 1) % lanes_.size();
           }
           if (!control_only) {
-            --spare.global;
-            for (std::size_t lane_index = 0; lane_index != lanes_.size();
-                 ++lane_index) {
-              if (lanes_[lane_index].core == where.core)
-                --spare.core[lane_index];
-            }
+            if (!spare.traffic.try_spend(entry.item.plan))
+              std::terminate();
+            spend_permit(spare, where.core);
+            waiting.payload = &candidate;
+            entry.wake_worker = worker;
+            if (spare.turn == &candidate)
+              spare.turn = nullptr;
           }
           matched = true;
           break;
@@ -530,7 +575,7 @@ void fabric::signal_change(
   };
   assign(true);
   assign(false);
-  update_timer(current.wake);
+  update_timer(spare.wake);
 }
 
 void fabric::update_timer(std::optional<tick> due) noexcept {
@@ -586,6 +631,7 @@ void fabric::park(std::size_t worker,
   }
   waiting.parked = false;
   waiting.signaled = false;
+  release_wake(worker);
   --parked_;
 }
 

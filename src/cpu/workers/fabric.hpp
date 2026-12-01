@@ -70,6 +70,7 @@ struct slot {
     bool retiring{};
     bool retirement_submitted{};
     bool retirement_acknowledged{};
+    std::optional<std::size_t> wake_worker{};
     outcome result{outcome::value};
     delivery *destination{};
     control::operation_control control;
@@ -132,14 +133,20 @@ private:
   struct readiness {
     std::array<std::uint32_t, max_lanes> core{};
     std::uint32_t global{};
+    admission::traffic_projection traffic{};
     std::optional<admission::tick> wake{};
     slot *turn{};
     std::size_t turn_core{};
+  };
+  struct pending_dispatch {
+    std::size_t core;
+    admission::plan const &plan;
   };
   struct waiter {
     std::condition_variable changed;
     bool parked{};
     bool signaled{};
+    slot *payload{};
     std::uint64_t work_wakes{};
   };
 
@@ -148,7 +155,7 @@ private:
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
   [[nodiscard]] readiness
-  inspect(std::optional<std::size_t> committing_core = {}) noexcept;
+  inspect(std::optional<pending_dispatch> committing = {}) noexcept;
   [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
   [[nodiscard]] bool funded(record const &entry) const noexcept;
   [[nodiscard]] bool control_ready(record const &entry,
@@ -159,7 +166,9 @@ private:
                                  readiness const &current) noexcept;
   void dispatch(selection selected, lane where,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
-  void signal_change(std::optional<std::size_t> committing_core = {}) noexcept;
+  void signal_change(std::optional<pending_dispatch> committing = {}) noexcept;
+  void spend_permit(readiness &current, std::size_t core) const noexcept;
+  void release_wake(std::size_t worker) noexcept;
   void update_timer(std::optional<admission::tick> due) noexcept;
   void park(std::size_t worker, std::unique_lock<std::mutex> &lock) noexcept;
   [[nodiscard]] auto timer_for(std::size_t worker) const noexcept
