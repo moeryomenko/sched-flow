@@ -219,7 +219,8 @@ struct transfer_control
       nothrow_routed_sender<Source, Env> &&
       nothrow_routed_sender<Schedule, Env> &&
       noexcept(schedule(source.template get<1>())))
-      : receiver(std::forward<Receiver>(downstream)),
+      : retirement(hold_child_retirement(downstream)),
+        receiver(std::forward<Receiver>(downstream)),
         target(execution::connect(
             schedule(source.template get<1>()),
             Target{this, &Target::template routes_for<transfer_control>})),
@@ -266,6 +267,7 @@ struct transfer_control
 
   void start() noexcept { execution::start(predecessor); }
 
+  [[no_unique_address]] child_retirement_t<env_of_t<R>> retirement;
   R receiver;
   std::optional<typename transfer_plan_t<S, env_of_t<R>>::storage> result;
   void (*deliver_result)(transfer_control &) noexcept = nullptr;

@@ -170,7 +170,8 @@ struct finally_control
       std::is_nothrow_constructible_v<R, Receiver> &&
       core::nothrow_routed_sender<Primary, Env> &&
       core::nothrow_routed_sender<Cleanup, Env>)
-      : receiver(std::forward<Receiver>(downstream)),
+      : scope_retirement(core::hold_child_retirement(downstream)),
+        receiver(std::forward<Receiver>(downstream)),
         cleanup(ex::connect(
             std::forward_like<S>(source.template get<3>()),
             CleanupReceiver{
@@ -210,6 +211,8 @@ struct finally_control
 
   void start() noexcept { ex::start(primary); }
 
+  [[no_unique_address]] core::child_retirement_t<ex::env_of_t<R>>
+      scope_retirement;
   R receiver;
   outcome_slot<Outcomes, R> outcome;
   CleanupOperation cleanup;
@@ -251,7 +254,8 @@ struct write_env_control
       std::is_nothrow_constructible_v<R, Receiver> &&
       std::is_nothrow_constructible_v<Local, part_t<S, 1>> &&
       core::nothrow_routed_sender<Child, Env>)
-      : receiver(std::forward<Receiver>(downstream)),
+      : scope_retirement(core::hold_child_retirement(downstream)),
+        receiver(std::forward<Receiver>(downstream)),
         local(std::forward_like<S>(source.template get<1>())),
         child(ex::connect(
             std::forward_like<S>(source.template get<2>()),
@@ -268,6 +272,8 @@ struct write_env_control
 
   void start() noexcept { ex::start(child); }
 
+  [[no_unique_address]] core::child_retirement_t<ex::env_of_t<R>>
+      scope_retirement;
   R receiver;
   Local local;
   Operation child;
@@ -446,7 +452,8 @@ struct resource_control
       std::is_nothrow_constructible_v<R, Receiver> &&
       std::is_nothrow_constructible_v<Factories, part_t<S, 1>> &&
       core::nothrow_routed_sender<Acquire, Env>)
-      : receiver(std::forward<Receiver>(downstream)),
+      : scope_retirement(core::hold_child_retirement(downstream)),
+        receiver(std::forward<Receiver>(downstream)),
         factories(std::forward_like<S>(source.template get<1>())),
         acquire(ex::connect(
             std::forward_like<S>(source.template get<2>()),
@@ -524,6 +531,8 @@ struct resource_control
 
   void start() noexcept { ex::start(acquire); }
 
+  [[no_unique_address]] core::child_retirement_t<ex::env_of_t<R>>
+      scope_retirement;
   R receiver;
   Factories factories;
   std::optional<typename Plan::Resource> handle;

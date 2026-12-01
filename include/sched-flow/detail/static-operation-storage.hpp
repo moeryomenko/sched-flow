@@ -26,6 +26,41 @@ enum class static_storage_error : std::uint8_t {
 
 namespace detail {
 
+// A scope's typed plan can retain several enclosing scopes. It is forwarded
+// alongside the use-child notification installed by with_resource.
+struct scoped_child_retirement_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+struct no_child_retirement {
+  constexpr no_child_retirement hold() const noexcept { return {}; }
+};
+
+template <class Env> auto child_retirement_plan(const Env &env) noexcept {
+  if constexpr (requires { env.query(scoped_child_retirement_query{}); }) {
+    return env.query(scoped_child_retirement_query{});
+  } else {
+    return no_child_retirement{};
+  }
+}
+
+template <class Env>
+using child_retirement_t =
+    decltype(child_retirement_plan(std::declval<Env>()).hold());
+
+template <class R>
+auto hold_child_retirement(const R &receiver) noexcept
+    -> child_retirement_t<env_of_t<R>> {
+  if constexpr (!std::same_as<child_retirement_t<env_of_t<R>>,
+                              no_child_retirement>) {
+    return child_retirement_plan(execution::get_env(receiver)).hold();
+  } else {
+    return {};
+  }
+}
+
 // Each concurrently live allocation gets room for its worst-case alignment
 // padding. A selected branch needs the maximum, not the sum, of alternatives.
 constexpr static_storage_requirements
@@ -138,6 +173,9 @@ public:
     offset_.store(0, std::memory_order_relaxed);
     return true;
   }
+
+  // Return an unused root claim before any objects were constructed.
+  void abandon_claim() noexcept { release(); }
 
   std::span<std::byte> backing() const noexcept { return backing_; }
 

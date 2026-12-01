@@ -213,6 +213,13 @@ boundary's private reservation; the opaque operation type does not
 describe those additional bytes. Separate scope and eager-spawn
 resources use their own checked preparation contracts.
 
+### Checked scopes and eager work
+
+The installed [scope extension](scope.md) provides checked scope binding,
+checked `spawn` and `spawn_future`, and STATIC `nest` through checked core
+connection. Scope control, eager producer and future result storage have
+separate lifetimes. Use the scope requirements queries before binding them.
+
 ### Lifetime of the backing
 
 The caller controls the bytes; the library owner controls the lifetimes of

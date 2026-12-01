@@ -406,3 +406,22 @@ target_compile_options(consumer-fan-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+string(JSON scope_backed GET "${features}" partial_modules SCOPE caller_backed)
+string(JSON scope_static_forms GET "${features}" partial_modules SCOPE static_forms)
+if(NOT scope_backed OR NOT scope_static_forms MATCHES "\"try_spawn_future\"")
+  message(FATAL_ERROR "Unexpected installed scope capability or target")
+endif()
+
+foreach(target IN ITEMS consumer-scope consumer-scope-no-exceptions)
+  add_executable("${target}" scope.cpp erased-allocation.cpp)
+  set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries("${target}" PRIVATE sched_flow::extensions)
+  add_test(NAME "${target}" COMMAND "${target}")
+  set_tests_properties("${target}" PROPERTIES TIMEOUT 15)
+endforeach()
+target_compile_definitions(consumer-scope-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-scope-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)

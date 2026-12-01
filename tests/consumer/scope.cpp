@@ -1,0 +1,343 @@
+#include <sched-flow/ext/scope.hpp>
+#include <sched-flow/hosted.hpp>
+
+#include <array>
+#include <cstdlib>
+#include <latch>
+#include <memory>
+#include <thread>
+
+namespace ex = sched_flow::execution;
+namespace ext = sched_flow::ext;
+
+namespace erased_test {
+extern bool fail_ordinary_allocation;
+}
+
+namespace {
+
+void check(bool condition) {
+  if (!condition) {
+    std::abort();
+  }
+}
+
+template <class Scheduler = ex::inline_scheduler> struct join_receiver {
+  using receiver_concept = ex::receiver_t;
+  Scheduler scheduler;
+  bool *joined;
+  bool *failed = nullptr;
+  const bool *destroyed = nullptr;
+  sched_flow::inplace_stop_token stop{};
+
+  auto get_env() const noexcept {
+    using sched_flow::get_stop_token_t;
+    struct env {
+      Scheduler scheduler;
+      sched_flow::inplace_stop_token stop;
+      Scheduler query(ex::get_scheduler_t) const noexcept { return scheduler; }
+      auto query(get_stop_token_t) const noexcept { return stop; }
+    };
+    return env{scheduler, stop};
+  }
+
+  void set_value() && noexcept {
+    check(failed == nullptr);
+    check(destroyed == nullptr || *destroyed);
+    *joined = true;
+  }
+  void set_error(ext::scope_join_error error) && noexcept {
+    check(error == ext::scope_join_error::delivery_failed);
+    check(failed != nullptr && destroyed != nullptr && *destroyed);
+    *failed = true;
+    *joined = true;
+  }
+};
+
+struct result_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+
+  void set_value(std::unique_ptr<int> &&value, int &&other) && noexcept {
+    *result = *value + other;
+  }
+  void set_stopped() && noexcept { std::abort(); }
+};
+
+void independent_result() {
+  using source_type = decltype(ex::just(std::make_unique<int>(40), 2));
+  constexpr auto scope_needs = ext::scope_requirements<ext::counting_scope>();
+  constexpr auto needs = *ext::spawn_future_requirements<source_type>();
+  alignas(scope_needs.alignment) std::array<std::byte, scope_needs.bytes>
+      scope{};
+  alignas(needs.operation.alignment)
+      std::array<std::byte, needs.operation.bytes>
+          operation{};
+  alignas(needs.result.alignment) std::array<std::byte, needs.result.bytes>
+      result{};
+  ext::scope_storage scope_backing{scope};
+  ext::scope_storage operation_backing{operation};
+  ext::scope_storage result_backing{result};
+
+  auto owner = ext::try_make_scope<ext::counting_scope>(scope_backing);
+  check(owner.has_value());
+  auto work = ex::just(std::make_unique<int>(40), 2);
+  erased_test::fail_ordinary_allocation = true;
+  auto future = ext::try_spawn_future(operation_backing, result_backing,
+                                      (**owner).get_token(), std::move(work));
+  check(future.has_value() && operation_backing.idle());
+  bool joined = false;
+  auto join = ex::connect((**owner).join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+  owner->reset();
+  check(scope_backing.idle() && !result_backing.idle());
+  int value = 0;
+  {
+    auto op = ex::connect(std::move(*future), result_receiver{&value});
+    ex::start(op);
+    check(value == 42);
+  }
+  check(result_backing.idle());
+  erased_test::fail_ordinary_allocation = false;
+}
+
+struct marker {
+  bool *destroyed;
+  explicit marker(bool &flag) noexcept : destroyed(&flag) {}
+  marker(marker &&other) noexcept
+      : destroyed(std::exchange(other.destroyed, nullptr)) {}
+  ~marker() {
+    if (destroyed != nullptr) {
+      *destroyed = true;
+    }
+  }
+};
+
+struct finish_child {
+  marker lifetime;
+  auto operator()() && noexcept { return ex::just(7); }
+};
+
+struct tail_receiver {
+  using receiver_concept = ex::receiver_t;
+  ex::static_operation *operation;
+  bool *destroyed;
+  std::latch *entered;
+  std::latch *resume;
+
+  void set_value(int &&value) && noexcept {
+    auto *flag = destroyed;
+    auto *entered_tail = entered;
+    auto *resume_tail = resume;
+    operation->reset();
+    check(!*flag && value == 7);
+    entered_tail->count_down();
+    resume_tail->wait();
+    check(!*flag && value == 7);
+  }
+
+  void set_stopped() && noexcept { std::abort(); }
+};
+
+void deferred_join_waits_for_destruction(bool fail_delivery) {
+  ex::manual_execution_context child_queue;
+  ex::manual_execution_context join_queue;
+  ext::simple_counting_scope scope;
+  bool destroyed = false;
+  auto child = scope.get_token().nest(
+      ex::let_value(ex::schedule(child_queue.get_scheduler()),
+                    finish_child{marker(destroyed)}));
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(child), tail_receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  std::latch entered_tail(1);
+  std::latch resume_tail(1);
+  alignas(ex::static_operation)
+      std::array<std::byte, sizeof(ex::static_operation)>
+          owner_bytes{};
+  auto *facade = reinterpret_cast<ex::static_operation *>(owner_bytes.data());
+  auto prepared = ex::try_prepare_static_connection(
+      storage, std::move(child),
+      tail_receiver{facade, &destroyed, &entered_tail, &resume_tail});
+  check(prepared.has_value());
+  facade = std::construct_at(facade, std::move(*prepared));
+  ex::start(*facade);
+
+  bool joined = false;
+  bool failed = false;
+  sched_flow::inplace_stop_source external_stop;
+  external_stop.request_stop();
+  if (fail_delivery) {
+    join_queue.finish();
+  }
+  auto join = ex::connect(scope.join(),
+                          join_receiver{join_queue.get_scheduler(), &joined,
+                                        fail_delivery ? &failed : nullptr,
+                                        &destroyed, external_stop.get_token()});
+  ex::start(join);
+  // An open, joining scope can still acquire work.
+  {
+    auto accepted_while_joining = scope.get_token().nest(ex::just());
+    scope.close();
+  }
+  std::jthread worker([&] { check(child_queue.run_one()); });
+  entered_tail.wait();
+  check(!destroyed && !joined && !join_queue.run_one());
+  resume_tail.count_down();
+  worker.join();
+  if (!fail_delivery) {
+    check(!joined && join_queue.run_one());
+  }
+  check(joined && failed == fail_delivery && storage.idle());
+  std::destroy_at(facade);
+}
+
+struct empty_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+  sched_flow::inplace_stop_token stop{};
+  auto get_env() const noexcept {
+    struct env {
+      sched_flow::inplace_stop_token token;
+      auto query(sched_flow::get_stop_token_t) const noexcept { return token; }
+    };
+    return env{stop};
+  }
+  void set_value() && noexcept { *result = 1; }
+  void set_stopped() && noexcept { *result = -1; }
+};
+
+void closed_nest_and_cancellation(bool use_scope_stop) {
+  ext::counting_scope scope;
+  ex::manual_execution_context queue;
+  sched_flow::inplace_stop_source external;
+  auto source = ex::schedule(queue.get_scheduler());
+  auto accepted = scope.get_token().nest(source);
+  scope.close();
+  auto rejected_copy = accepted;
+  auto rejected = ext::nest(source, scope.get_token());
+  auto run = [&](auto &&nested, bool should_queue) {
+    using Source = decltype(nested);
+    constexpr auto needs =
+        *ex::static_connection_requirements<Source, empty_receiver>();
+    alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+    ex::static_operation_storage storage{bytes};
+    int result = 0;
+    auto operation = ex::try_prepare_static_connection(
+        storage, std::forward<decltype(nested)>(nested),
+        empty_receiver{&result, external.get_token()});
+    check(operation.has_value());
+    ex::start(*operation);
+    if (should_queue) {
+      check(result == 0);
+      if (use_scope_stop) {
+        check(scope.request_stop());
+      } else {
+        check(external.request_stop());
+      }
+      check(queue.run_one());
+    }
+    check(result == -1 && !queue.run_one());
+  };
+  run(accepted, false); // Non-consuming connection requires a new association.
+  run(std::move(rejected_copy), false);
+  run(std::move(rejected), false);
+  run(std::move(accepted), true); // The existing association survives closure.
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+}
+
+void checked_spawn_rejects_before_start() {
+  ext::simple_counting_scope scope;
+  ex::manual_execution_context queue;
+  auto work = ex::schedule(queue.get_scheduler());
+  using Source = decltype(work);
+  constexpr auto needs =
+      *ext::spawn_future_requirements<Source &, ex::empty_env, false>();
+  alignas(needs.operation.alignment)
+      std::array<std::byte, needs.operation.bytes + 1>
+          bytes{};
+  alignas(needs.result.alignment) std::array<std::byte, needs.result.bytes>
+      cache_bytes{};
+  ext::scope_storage short_storage{
+      std::span{bytes}.first(needs.operation.bytes - 1)};
+  ext::scope_storage misaligned{std::span{bytes}.subspan(1)};
+  ext::scope_storage operation(bytes);
+  ext::scope_storage result(cache_bytes);
+  const auto token = scope.get_token();
+  auto short_spawn = ext::try_spawn_future(short_storage, result, token, work);
+  auto misaligned_spawn =
+      ext::try_spawn_future(misaligned, result, token, work);
+  check(!short_spawn &&
+        short_spawn.error().code == ext::scope_prepare_errc::short_backing);
+  check(!misaligned_spawn && misaligned_spawn.error().code ==
+                                 ext::scope_prepare_errc::misaligned_backing);
+  check(!queue.run_one() && result.idle());
+  {
+    auto accepted = ext::try_spawn_future(operation, result, token, work);
+    check(accepted.has_value() && !operation.idle() && !result.idle());
+    auto busy = ext::try_spawn_future(operation, result, token, work);
+    check(!busy && busy.error().code == ext::scope_prepare_errc::busy);
+    int outcome = 0;
+    sched_flow::inplace_stop_source consumer_stop;
+    auto await =
+        ex::connect(std::move(*accepted),
+                    empty_receiver{&outcome, consumer_stop.get_token()});
+    ex::start(await);
+    check(consumer_stop.request_stop());
+    check(outcome == 0 && !operation.idle());
+    check(queue.run_one() && outcome == -1 && operation.idle());
+  }
+  check(result.idle());
+  scope.close();
+  auto rejected = ext::try_spawn_future(operation, result, token, work);
+  check(!rejected && rejected.error().code == ext::scope_prepare_errc::closed);
+  check(operation.idle() && result.idle() && !queue.run_one());
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+}
+
+#ifndef TEST_WITHOUT_EXCEPTIONS
+void hosted_spawn() {
+  ext::simple_counting_scope scope;
+  ex::manual_execution_context queue;
+  int ran = 0;
+  auto spawned = ext::spawn(
+      scope.get_token(),
+      ex::then(ex::schedule(queue.get_scheduler()), [&]() noexcept { ++ran; }));
+  check(spawned.has_value() && ran == 0);
+  auto future = ext::spawn_future(scope.get_token(),
+                                  ex::just(std::make_unique<int>(40), 2));
+  check(future.has_value() && queue.run_one() && ran == 1);
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+  int value = 0;
+  auto result = ex::connect(std::move(*future), result_receiver{&value});
+  ex::start(result);
+  check(value == 42);
+}
+#endif
+
+} // namespace
+
+int main() {
+  static_assert(ext::async_scope<ext::simple_counting_scope>);
+  static_assert(ext::async_scope<ext::counting_scope>);
+  independent_result();
+  deferred_join_waits_for_destruction(false);
+  deferred_join_waits_for_destruction(true);
+  closed_nest_and_cancellation(false);
+  closed_nest_and_cancellation(true);
+  checked_spawn_rejects_before_start();
+#ifndef TEST_WITHOUT_EXCEPTIONS
+  hosted_spawn();
+#endif
+}

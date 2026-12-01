@@ -17,7 +17,7 @@
                      "sched-flow/ext/erased.hpp"@try_schedule_header@,
                      "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
                      "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp",
-                     "sched-flow/ext/cleanup.hpp"],
+                     "sched-flow/ext/cleanup.hpp", "sched-flow/ext/scope.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -46,6 +46,16 @@
       "fixed_thread_pool_storage": "fixed backing allocated at pool construction",
       "fixed_thread_pool_scheduler_views": ["task", "vector-placement"],
       "manual_clock": "explicit"
+    },
+    "SCOPE": {
+      "facilities": ["simple_counting_scope", "counting_scope", "nest", "close",
+                     "join", "spawn", "spawn_future"],
+      "static_forms": ["try_make_scope", "checked_nest", "nonthrowing_join",
+                       "try_spawn", "try_spawn_future"],
+      "profile_basis": "R10-NC23",
+      "profile_amendment_ids": ["A1", "A2"],
+      "caller_backed": true,
+      "allocator_policy": "checked caller backing, or hosted explicit environment then sender attributes then std::allocator"
     },
     "WAIT": {
       "facilities": ["into_variant", "stopped_as_optional", "stopped_as_error",

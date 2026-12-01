@@ -9,4 +9,6 @@ target_sources(sched-flow-extensions
     FILES
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/queue.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/cleanup.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/scope.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/scope-spawn.hpp"
 )

@@ -162,7 +162,8 @@ struct fan_control<S, R, std::index_sequence<I...>>
   explicit fan_control(S &&source, Receiver &&receiver) noexcept(
       std::is_nothrow_constructible_v<R, Receiver> &&
       (nothrow_routed_sender<Child<I>, Env> && ...))
-      : receiver(std::forward<Receiver>(receiver)),
+      : scope_retirement(hold_child_retirement(receiver)),
+        receiver(std::forward<Receiver>(receiver)),
         routes{fan_route<fan_control, I>{this}...} {
     (std::get<I>(children).emplace(
          fan_initializer{[&]() noexcept(nothrow_routed_sender<Child<I>, Env>) {
@@ -287,6 +288,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
   }
 
   enum class Outcome : std::uint8_t { value, stopped, error };
+  [[no_unique_address]] child_retirement_t<env_of_t<R>> scope_retirement;
   R receiver;
   inplace_stop_source stop;
   std::atomic<std::size_t> remaining{sizeof...(I) + 1};

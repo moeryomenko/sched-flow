@@ -82,3 +82,6 @@
 - Add FIFO bounded queues in `<sched-flow/ext/queue.hpp>` with asynchronous
   handoff, capped connection and delivery state, and checked caller-backed
   forms. Use the `extensions` package component (`sched_flow::extensions`).
+- Add `<sched-flow/ext/scope.hpp>` to `sched_flow::extensions` for counted
+  scopes, asynchronous join and eager spawning. Checked caller-backed forms
+  support exceptions-disabled consumers and independent future caches.

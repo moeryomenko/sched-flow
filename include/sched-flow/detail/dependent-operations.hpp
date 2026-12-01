@@ -313,7 +313,8 @@ struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
       std::is_nothrow_constructible_v<F, Data> &&
       noexcept(let_environment<Selected>(source)) &&
       nothrow_routed_sender<Child, InputEnv>)
-      : receiver(std::forward<Receiver>(downstream)),
+      : retirement(hold_child_retirement(downstream)),
+        receiver(std::forward<Receiver>(downstream)),
         callable(std::forward<Data>(function)),
         local(let_environment<Selected>(source)),
         predecessor(execution::connect(
@@ -355,6 +356,7 @@ struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
 
   void start() noexcept { execution::start(predecessor); }
 
+  [[no_unique_address]] child_retirement_t<env_of_t<R>> retirement;
   R receiver;
   F callable;
   Local local;
