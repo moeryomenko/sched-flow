@@ -6,3 +6,5 @@
   `sched_flow::core` target, version header, and package manifests.
 - Add `sched_flow::memory` for bounded, caller-backed root storage reservations
   and reuse-unit leases, including conservative one-hop imports across roots.
+- Add the stop-token vocabulary and allocation-free in-place stop state
+  in `<sched-flow/stop_token.hpp>`.

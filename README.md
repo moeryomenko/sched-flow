@@ -1,9 +1,9 @@
 # Sched-Flow
 
-Sched-Flow is a C++23 scheduling library in development. This bootstrap
-provides the CMake package, version header, and build manifests. The
-execution protocol and the HOSTED and STATIC profiles are not implemented
-by this package yet.
+Sched-Flow is a C++23 scheduling library in development. The package
+provides the version header, build manifests, and [stop-token support].
+The full execution protocol and the HOSTED and STATIC profiles are not
+implemented yet.
 
 ## Build, test, and install
 
@@ -39,8 +39,8 @@ consumer. The whole prefix may be moved; configure a fresh consumer with
 the new path. If your chosen `CMAKE_INSTALL_LIBDIR` is outside CMake's
 standard package search paths, set `sched-flow_DIR` to the installed
 directory containing `sched-flow-config.cmake`.
-`sched_flow::core` propagates C++23 and the public include path. It has no
-compiled objects or dependencies.
+`sched_flow::core` propagates C++23, the public include path, and the CMake
+Threads target. It has no compiled objects.
 
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
 `SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
@@ -50,8 +50,8 @@ no lifetime, threading, or error constraints.
 After `find_package`, `sched-flow_FEATURE_MANIFEST` and
 `sched-flow_TOOLCHAIN_MANIFEST` give the absolute paths of the installed
 JSON manifests. The feature manifest lists installed targets and headers,
-and identifies the scheduling profiles and modules actually enabled
-(currently none). The toolchain manifest describes the producer. Its
+and identifies the scheduling profiles and modules actually enabled.
+The toolchain manifest describes the producer. Its
 C++23, exceptions, and RTTI checks cover the selected build type, including
 an empty build type, or every configuration of a multi-config generator.
 Consumers use their own toolchain and optimization settings.
@@ -61,3 +61,5 @@ Tests install the package, move the prefix, and then configure, build and run
 an external consumer. This runtime test requires a native toolchain.
 First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 `/W4` with MSVC-style drivers, with warnings treated as errors.
+
+[stop-token support]: docs/api/stop_token.md

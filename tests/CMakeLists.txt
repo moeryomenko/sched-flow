@@ -1,3 +1,5 @@
+add_subdirectory(stop)
+
 add_executable(sched-flow-version-test)
 target_sources(sched-flow-version-test PRIVATE consumer/main.cpp)
 target_link_libraries(sched-flow-version-test PRIVATE sched_flow::core)

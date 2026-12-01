@@ -31,7 +31,8 @@ get_target_property(link_libraries sched_flow::core INTERFACE_LINK_LIBRARIES)
 get_target_property(include_dirs sched_flow::core INTERFACE_INCLUDE_DIRECTORIES)
 get_target_property(header_dirs sched_flow::core HEADER_DIRS)
 cmake_path(IS_PREFIX prefix "${header_dirs}" NORMALIZE relocated_headers)
-if(NOT "cxx_std_23" IN_LIST compile_features OR compile_options OR link_libraries OR
+if(NOT "cxx_std_23" IN_LIST compile_features OR compile_options OR
+   NOT link_libraries STREQUAL "Threads::Threads" OR
    NOT include_dirs OR NOT relocated_headers)
   message(FATAL_ERROR "Unexpected installed target usage requirements")
 endif()
@@ -42,13 +43,18 @@ string(JSON library_version GET "${features}" library_version)
 string(JSON status GET "${features}" implementation_status)
 string(JSON profile_count LENGTH "${features}" enabled_profiles)
 string(JSON module_count LENGTH "${features}" enabled_modules)
+string(JSON stop_module GET "${features}" enabled_modules 0)
+string(JSON stop_correction GET "${features}" correction_ids 0)
+string(JSON stop_header GET "${features}" public_headers 2)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
 string(JSON all_configurations GET "${toolchain}" producer_probe all_build_configurations)
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
-   NOT status STREQUAL "partial-implementation" OR profile_count OR module_count OR provider_count OR
+   NOT status STREQUAL "partial-implementation" OR profile_count OR provider_count OR
+   NOT module_count EQUAL 1 OR NOT stop_module STREQUAL "stop" OR
+   NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
@@ -62,3 +68,8 @@ target_compile_definitions(consumer PRIVATE "EXPECTED_VERSION=\"${sched-flow_VER
 
 enable_testing()
 add_test(NAME consumer.runs COMMAND consumer)
+
+add_executable(consumer-stop stop.cpp)
+set_target_properties(consumer-stop PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-stop PRIVATE sched_flow::core)
+add_test(NAME consumer.stop COMMAND consumer-stop)

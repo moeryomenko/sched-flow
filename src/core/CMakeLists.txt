@@ -5,13 +5,18 @@ configure_file(
   @ONLY
 )
 
+find_package(Threads REQUIRED)
+
 add_library(sched-flow INTERFACE)
 add_library(sched_flow::core ALIAS sched-flow)
 set_target_properties(sched-flow PROPERTIES EXPORT_NAME core)
 target_compile_features(sched-flow INTERFACE cxx_std_23)
+target_link_libraries(sched-flow INTERFACE Threads::Threads)
 target_sources(sched-flow
   INTERFACE
     FILE_SET HEADERS
-    BASE_DIRS "${generated_include_dir}"
-    FILES "${generated_include_dir}/sched-flow/version.hpp"
+    BASE_DIRS "${generated_include_dir}" "${PROJECT_SOURCE_DIR}/include"
+    FILES
+      "${generated_include_dir}/sched-flow/version.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/stop_token.hpp"
 )

@@ -4,12 +4,12 @@
   "design_revision": "1.1",
   "implementation_status": "partial-implementation",
   "profile_revision": null,
-  "correction_ids": [],
+  "correction_ids": ["ERR-C02"],
   "enabled_profiles": [],
-  "enabled_modules": [],
+  "enabled_modules": ["stop"],
   "providers": [],
   "targets": ["sched_flow::core", "sched_flow::memory"],
-  "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp"],
+  "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp", "sched-flow/stop_token.hpp"],
   "partial_modules": {
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",
