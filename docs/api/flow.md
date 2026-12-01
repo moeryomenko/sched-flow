@@ -3,6 +3,8 @@
 Include `<sched-flow/flow.hpp>` and link `sched_flow::flow` from
 `find_package(sched-flow CONFIG REQUIRED COMPONENTS flow)`. The namespace is
 `sched_flow::flow`. The installed manifest lists a partial `FLOW` module.
+The [optional Clang analyzer](../compiler.md) can generate the same
+description types from a checked recipe.
 
 ## Plan and storage
 

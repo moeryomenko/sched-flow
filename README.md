@@ -23,6 +23,9 @@ or `cmake --workflow --preset clang`. Select alternate toolchains and
 generators through a local `CMakeUserPresets.json` or a separate build
 directory.
 
+The [optional Clang recipe analyzer](docs/compiler.md) generates checked
+flow and built-in kernel descriptions from annotated C++23.
+
 ## Consume the installed package
 
 ```cmake

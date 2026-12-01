@@ -31,6 +31,9 @@
   module.
 - Add `sched_flow::flow` for caller-backed managed DAG validation, storage
   reservations, and bounded descendant rights during root-gate drain.
+- Add the optional [Clang recipe analyzer](docs/compiler.md) for checked
+  FLOW descriptions and built-in kernel manifests. Ordinary C++ registration
+  and flow descriptions remain available without compiler tooling.
 - Add `inline_scheduler`, `manual_execution_context` and the caller-driven
   `run_loop` in `<sched-flow/hosted.hpp>`, with manual timers, work-limited
   driving and exceptions-disabled forms. The run loop reads stop from the

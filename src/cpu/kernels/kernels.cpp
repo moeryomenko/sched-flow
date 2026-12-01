@@ -7,31 +7,6 @@
 namespace sched_flow::cpu {
 namespace {
 
-bool valid(kernel_manifest manifest) noexcept {
-  if (manifest.kind == kernel_kind::probe_u32)
-    return manifest.isa == vector_isa::avx2 &&
-           manifest.numerical == numerical_mode::split &&
-           manifest.stores == store_mode::temporal &&
-           manifest.probe_hops != 0 && manifest.probe_hops <= 64 &&
-           manifest.probe_rounds_per_segment != 0 &&
-           manifest.probe_rounds_per_segment <= manifest.probe_hops &&
-           manifest.probe_rounds_per_segment <= kernels::max_probe_rounds;
-  if (manifest.kind != kernel_kind::affine_f32 ||
-      (manifest.stores != store_mode::temporal &&
-       manifest.stores != store_mode::streaming) ||
-      manifest.probe_hops != 0 || manifest.probe_rounds_per_segment != 0 ||
-      manifest.prefetch_next)
-    return false;
-  switch (manifest.isa) {
-  case vector_isa::avx2:
-  case vector_isa::avx512f:
-    return manifest.numerical == numerical_mode::split;
-  case vector_isa::avx2_fma:
-    return manifest.numerical == numerical_mode::fused;
-  }
-  return false;
-}
-
 bool aligned(std::span<std::byte const> bytes, std::size_t unit) noexcept {
   return !bytes.empty() && bytes.size() % unit == 0 &&
          reinterpret_cast<std::uintptr_t>(bytes.data()) % unit == 0;
@@ -51,7 +26,7 @@ bool overlaps(std::span<std::byte const> left,
 auto detail::kernel_access::register_manifest(vector_scheduler scheduler,
                                               kernel_manifest manifest) noexcept
     -> std::expected<kernel_handle, kernel_error> {
-  if (!valid(manifest))
+  if (!kernels::valid_manifest(manifest))
     return std::unexpected(kernel_error::invalid_manifest);
   auto &owner = pool(scheduler);
   if (!kernels::supported(domain(owner), manifest.isa))

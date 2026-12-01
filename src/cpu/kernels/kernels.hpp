@@ -1,5 +1,6 @@
 #pragma once
 
+#include "manifest.hpp"
 #include "platform.hpp"
 
 #include "fabric.hpp"
@@ -32,7 +33,6 @@ namespace sched_flow::cpu::kernels {
 
 inline constexpr std::size_t affine_elements = 4096;
 inline constexpr std::size_t line_bytes = 64;
-inline constexpr std::size_t max_probe_rounds = 8;
 inline constexpr auto affine_lines =
     affine_elements * sizeof(float) / line_bytes;
 inline constexpr admission::traffic maximum_charge{2 * (affine_lines + 1),
