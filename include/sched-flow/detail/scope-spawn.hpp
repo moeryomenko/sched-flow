@@ -26,8 +26,8 @@ private:
   scope_detail::core::static_reservation reservation_;
 };
 
-enum class scope_region { scope, operation, result };
-enum class scope_prepare_errc {
+enum class scope_region : std::uint8_t { scope, operation, result };
+enum class scope_prepare_errc : std::uint8_t {
   closed,
   size_overflow,
   short_backing,
@@ -253,16 +253,17 @@ public:
                   !std::is_nothrow_constructible_v<Packet, Channel, Args...>) {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
       try {
-        result_.template emplace<Packet>(Channel{},
-                                         std::forward<Args>(args)...);
+        result_.emplace(std::in_place_type<Packet>, Channel{},
+                        std::forward<Args>(args)...);
       } catch (...) {
-        result_
-            .template emplace<std::tuple<ex::set_error_t, std::exception_ptr>>(
-                ex::set_error, std::current_exception());
+        result_.emplace(
+            std::in_place_type<std::tuple<ex::set_error_t, std::exception_ptr>>,
+            ex::set_error, std::current_exception());
       }
 #endif
     } else {
-      result_.template emplace<Packet>(Channel{}, std::forward<Args>(args)...);
+      result_.emplace(std::in_place_type<Packet>, Channel{},
+                      std::forward<Args>(args)...);
     }
     join_waiter waiter{};
     {
@@ -289,27 +290,35 @@ public:
       ex::set_stopped(std::move(receiver));
       return;
     }
-    std::visit(
-        [&receiver](auto &packet) noexcept {
-          if constexpr (std::same_as<std::remove_cvref_t<decltype(packet)>,
-                                     std::monostate>) {
-            std::terminate();
-          } else {
-            std::apply(
-                [&receiver](auto channel, auto &&...values) noexcept {
-                  channel(std::move(receiver), std::move(values)...);
-                },
-                std::move(packet));
-          }
-        },
-        result_);
+    deliver_packet(receiver, *result_);
   }
 
 private:
+  template <class R, class... Packet>
+  static void deliver_packet(R &receiver,
+                             std::variant<Packet...> &storage) noexcept {
+    const auto deliver = [&]<class T>() noexcept {
+      if constexpr (!std::same_as<T, std::monostate>) {
+        if (auto *packet = std::get_if<T>(&storage)) {
+          std::apply(
+              [&receiver](auto channel, auto &&...values) noexcept {
+                channel(std::move(receiver), std::move(values)...);
+              },
+              std::move(*packet));
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!(deliver.template operator()<Packet>() || ...)) {
+      std::terminate();
+    }
+  }
+
   core::hosted_mutex mutex_;
   bool ready_ = false;
   join_waiter waiter_{};
-  typename Plan::storage result_;
+  std::optional<typename Plan::storage> result_;
 };
 
 template <class Cache, class R> class future_operation {
@@ -425,6 +434,7 @@ struct eager_producer
   void launch() noexcept
     requires Static
   {
+    association_.accept();
     auto active = this->pin();
     ex::start(child_);
   }
@@ -432,6 +442,7 @@ struct eager_producer
   static void launch(const Owner &owner) noexcept
     requires(!Static)
   {
+    owner->association_.accept();
     owner->self_ = owner;
     ex::start(owner->child_);
   }
@@ -516,6 +527,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
     region.abandon_claim();
     return std::unexpected(closed_error);
   }
+  auto preparation_tail = claim.tail();
   auto &producer = region.construct<Producer>(
       true, std::move(claim), token.stop_token(), &region, no_result{},
       std::forward<S>(source), std::forward<Env>(env));
@@ -570,6 +582,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
     operation_region.abandon_claim();
     return std::unexpected(closed_error);
   }
+  auto preparation_tail = claim.tail();
   storage_owner<Cache> cache(result_region.construct<Cache>(true));
   auto &producer = operation_region.construct<Producer>(
       true, std::move(claim), token.stop_token(), &operation_region, cache,
@@ -592,6 +605,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
   if (!claim) {
     return std::unexpected(closed_error);
   }
+  auto preparation_tail = claim.tail();
   auto producer = std::allocate_shared<Producer>(
       allocator_for(source, env), std::move(claim), token.stop_token(), nullptr,
       no_result{}, std::forward<S>(source), std::forward<Env>(env));
@@ -614,6 +628,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
   if (!claim) {
     return std::unexpected(closed_error);
   }
+  auto preparation_tail = claim.tail();
   auto allocator = allocator_for(source, env);
   auto cache = std::allocate_shared<Cache>(allocator);
   auto producer = std::allocate_shared<Producer>(

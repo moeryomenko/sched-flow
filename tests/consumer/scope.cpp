@@ -303,7 +303,45 @@ void checked_spawn_rejects_before_start() {
   check(joined);
 }
 
+void checked_detached_spawn() {
+  ext::counting_scope scope;
+  bool ran = false;
+  auto work = ex::let_value(ex::just(), [&]() noexcept {
+    ran = true;
+    return ex::just();
+  });
+  constexpr auto needs = *ext::spawn_requirements<decltype(work)>();
+  static_assert(needs.result.bytes == 0);
+  alignas(needs.operation.alignment)
+      std::array<std::byte, needs.operation.bytes>
+          bytes{};
+  ext::scope_storage operation(bytes);
+  erased_test::fail_ordinary_allocation = true;
+  check(ext::try_spawn(operation, scope.get_token(), std::move(work))
+            .has_value());
+  check(ran && operation.idle());
+  erased_test::fail_ordinary_allocation = false;
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+}
+
 #ifndef TEST_WITHOUT_EXCEPTIONS
+void failed_hosted_spawn_releases_provisional_association() {
+  ext::simple_counting_scope scope;
+  erased_test::fail_ordinary_allocation = true;
+  bool failed = false;
+  try {
+    static_cast<void>(ext::spawn(scope.get_token(), ex::just()));
+  } catch (const std::bad_alloc &) {
+    failed = true;
+  }
+  erased_test::fail_ordinary_allocation = false;
+  check(failed);
+  // Neither allocation nor association acceptance succeeded; no join is owed.
+}
+
 void hosted_spawn() {
   ext::simple_counting_scope scope;
   ex::manual_execution_context queue;
@@ -337,7 +375,9 @@ int main() {
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
   checked_spawn_rejects_before_start();
+  checked_detached_spawn();
 #ifndef TEST_WITHOUT_EXCEPTIONS
+  failed_hosted_spawn_releases_provisional_association();
   hosted_spawn();
 #endif
 }

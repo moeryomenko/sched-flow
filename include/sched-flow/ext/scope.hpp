@@ -4,6 +4,7 @@
 #include <sched-flow/static-connect.hpp>
 
 #include <atomic>
+#include <cstdint>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -15,7 +16,7 @@
 
 namespace sched_flow::ext {
 
-enum class scope_join_error { delivery_failed };
+enum class scope_join_error : std::uint8_t { delivery_failed };
 
 namespace scope_detail {
 
@@ -41,8 +42,12 @@ public:
       return false;
     }
     increment();
-    used_ = true;
     return true;
+  }
+
+  void accept() noexcept {
+    const std::lock_guard lock(mutex_);
+    used_ = true;
   }
 
   // A tail extends an existing obligation and does not reopen admission.
@@ -126,6 +131,12 @@ public:
   }
 
   explicit operator bool() const noexcept { return state_ != nullptr; }
+
+  void accept() const noexcept {
+    if (state_ != nullptr) {
+      state_->accept();
+    }
+  }
 
   scope_state *state() const noexcept { return state_; }
 
@@ -361,7 +372,9 @@ public:
       association association, inplace_stop_token stop,
       Source &&source) noexcept(std::is_nothrow_constructible_v<S, Source>)
       : association_(std::move(association)), stop_(stop),
-        source_(std::forward<Source>(source)) {}
+        source_(std::forward<Source>(source)) {
+    association_.accept();
+  }
 
   nested_sender(nested_sender &&other) noexcept(
       std::is_nothrow_move_constructible_v<S>)
