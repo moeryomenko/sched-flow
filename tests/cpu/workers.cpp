@@ -711,6 +711,71 @@ void pending_read_recall_preserves_write_wake() {
   check(mixed.result == workers::outcome::value);
   check((order == std::array<unsigned, 3>{1, 2, 3}));
 }
+
+void grant_funded_vector_yield_reacquires_admission() {
+  constexpr auto normal = admission::service_class::normal;
+  constexpr auto scale = admission::credit_per_unit;
+  admission::configuration_policy policy{};
+  policy.root = {{1, 0, 0, 0}, {3, 0, 0, 0}};
+  policy.classes[static_cast<std::size_t>(normal)] = policy.root;
+  std::array cores{admission::core_state{1}};
+  std::array<workers::slot, 1> queue{};
+  std::array lanes{workers::lane{0, true}};
+  std::array<grants::slot, 1> backing{};
+  workers::service_policy service;
+  service.age = 100ms;
+  workers::fabric fabric(queue, cores, lanes, policy, {2, 0, 0, 0}, 1, service,
+                         {}, {backing, {1, 0, 0, 0}, {2, 0, 0, 0}});
+  auto const grant = fabric.issue_grant(0, normal, {2, 0, 0, 0}, 0ns);
+  check(grant.has_value());
+  struct observation {
+    unsigned steps{};
+    unsigned completions{};
+  } state;
+  workers::work item{.plan = {normal, {2, 0, 0, 0}, {}},
+                     .view = workers::placement::vector,
+                     .context = &state,
+                     .execute = nullptr,
+                     .complete =
+                         +[](void *context, workers::outcome result) noexcept {
+                           check(result == workers::outcome::value);
+                           ++static_cast<observation *>(context)->completions;
+                         },
+                     .core = 0,
+                     .step =
+                         +[](void *context) noexcept {
+                           return ++static_cast<observation *>(context)->steps <
+                                  2;
+                         },
+                     .grant = *grant};
+  check(fabric.publish(item) == workers::publication::accepted);
+  check(fabric.drive(0, {}).progressed);
+  check(state.steps == 1 && state.completions == 0);
+  check(fabric.publish(item) == workers::publication::full);
+  auto const deferred = fabric.drive(0, {});
+  check(!deferred.progressed && deferred.wake == 100ms);
+  auto const aged = fabric.drive(0, admission::tick{100ms});
+  check(!aged.progressed && !aged.wake);
+  auto const recalled = fabric.recalled_grant(0);
+  check(recalled && *recalled == *grant);
+
+  auto const spent = fabric.prepare_grant_report(*grant, false);
+  check(spent && spent->spent == admission::traffic{2 * scale, 0, 0, 0});
+  check(spent->unused == admission::traffic{});
+  check(fabric.settle_grant(*spent, 200ms) == grants::settlement::applied);
+  auto const after_report = fabric.drive(0, admission::tick{200ms});
+  check(!after_report.progressed && after_report.wake == 1200ms);
+  check(state.steps == 1 && state.completions == 0);
+  check(fabric.drive(0, admission::tick{1200ms}).progressed);
+  check(state.steps == 2 && state.completions == 1);
+
+  auto const release = fabric.prepare_grant_report(*grant, true);
+  check(release && release->spent == admission::traffic{} &&
+        release->unused == admission::traffic{});
+  check(fabric.settle_grant(*release, 1200ms) == grants::settlement::applied);
+  fabric.finish();
+  check(fabric.drive(0, admission::tick{1200ms}).retired);
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -718,6 +783,7 @@ int main(int argc, char **argv) {
     grant_dispatch_and_age_recall();
     grant_ack_wakes_closed_fabric();
     pending_read_recall_preserves_write_wake();
+    grant_funded_vector_yield_reacquires_admission();
     return 0;
   }
   check(argc == 1);

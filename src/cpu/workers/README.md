@@ -78,3 +78,7 @@ at construction. Such a provider owns the independent report service.
 Grant-funded work still follows the same selection and commit path. Report
 settlement can wake deferred work, and closing with live holders waits for
 final grant acknowledgements alongside the existing retirement conditions.
+A finite vector step that yields releases its permits. The next segment
+keeps the operation's placement and grant hint but acquires permits and
+pays the full charge again. It can use the central ledger if the grant
+was recalled or has insufficient usable credit.
