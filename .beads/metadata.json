@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "sched_flow",
+  "project_id": "1df27ec4-2f8a-4155-a751-87c36b1585e8"
+}
