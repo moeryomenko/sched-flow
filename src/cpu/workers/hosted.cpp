@@ -14,11 +14,16 @@ namespace {
 namespace admission = cpu::admission;
 namespace workers = cpu::workers;
 
+struct pool_size {
+  std::size_t threads;
+  std::size_t capacity;
+};
+
 struct backing {
-  backing(std::size_t count, std::size_t capacity)
-      : slots(capacity),
-        cores{admission::core_state{static_cast<std::uint32_t>(count)}},
-        lanes(count, workers::lane{0, true}) {}
+  explicit backing(pool_size size)
+      : slots(size.capacity),
+        cores{admission::core_state{static_cast<std::uint32_t>(size.threads)}},
+        lanes(size.threads, workers::lane{0, true}) {}
 
   std::vector<workers::slot> slots;
   admission::core_state cores[1];
@@ -27,13 +32,13 @@ struct backing {
 } // namespace
 
 struct fixed_thread_pool::impl {
-  impl(std::size_t count, std::size_t capacity)
-      : storage(count, capacity),
+  explicit impl(pool_size size)
+      : storage(size),
         fabric(storage.slots, storage.cores, storage.lanes, {}, {},
-               static_cast<std::uint32_t>(count), {}, {}) {
-    threads.reserve(count);
+               static_cast<std::uint32_t>(size.threads), {}, {}) {
+    threads.reserve(size.threads);
     try {
-      for (std::size_t index = 0; index != count; ++index)
+      for (std::size_t index = 0; index != size.threads; ++index)
         threads.emplace_back([this, index] { fabric.run(index); });
     } catch (...) {
       join();
@@ -61,7 +66,7 @@ fixed_thread_pool::fixed_thread_pool(std::size_t workers,
   if (workers == 0 || workers > cpu::workers::fabric::max_lanes ||
       capacity == 0 || capacity > cpu::workers::fabric::max_slots)
     throw std::invalid_argument("invalid fixed thread pool size");
-  impl_ = std::make_unique<impl>(workers, capacity);
+  impl_ = std::make_unique<impl>(pool_size{workers, capacity});
 }
 
 fixed_thread_pool::~fixed_thread_pool() = default;

@@ -57,6 +57,7 @@ struct slot {
 
     static void transfer(void *self) noexcept;
     static void acknowledge(void *self, control::progress phase) noexcept;
+    [[nodiscard]] auto admitted_segment() noexcept -> admission::segment &;
 
     fabric &owner;
     work item;
@@ -75,6 +76,7 @@ struct slot {
     std::optional<admission::segment> segment;
     admission::decision assessed{admission::status::inactive};
   };
+  [[nodiscard]] auto occupied() noexcept -> record &;
   std::optional<record> entry;
 };
 

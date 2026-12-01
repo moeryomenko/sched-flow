@@ -57,6 +57,18 @@ void slot::record::transfer(void *self) noexcept {
   *entry.destination = {entry.item.context, entry.item.complete, entry.result};
 }
 
+auto slot::record::admitted_segment() noexcept -> admission::segment & {
+  if (!segment)
+    std::terminate();
+  return *segment;
+}
+
+auto slot::occupied() noexcept -> record & {
+  if (!entry)
+    std::terminate();
+  return *entry;
+}
+
 fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
                std::span<lane const> lanes,
                admission::configuration_policy const &policy,
@@ -221,9 +233,10 @@ auto fabric::select(std::size_t worker) noexcept -> selection {
       earlier(result.wake, *deadline);
     auto const compatible = matches(entry.item, where);
     auto const location = compatible ? where : entry.fallback;
-    entry.assessed = ledger_.try_assess(
-        *entry.segment, location.core, admission::accounting_time{logical_now_},
-        {entry.item.ready, true, true});
+    entry.assessed =
+        ledger_.try_assess(entry.admitted_segment(), location.core,
+                           admission::accounting_time{logical_now_},
+                           {entry.item.ready, true, true});
     switch (entry.assessed.status) {
     case status::dependency:
     case status::core_permits:
@@ -276,22 +289,22 @@ auto fabric::select(std::size_t worker) noexcept -> selection {
     if (turn != nullptr && &entry != turn &&
         conflicts(entry.item.plan.charge, turn->item.plan.charge))
       continue;
-    if (aged(entry) &&
-        (permit_turn == nullptr || ranks_before(entry, *permit_turn->entry)))
+    if (aged(entry) && (permit_turn == nullptr ||
+                        ranks_before(entry, permit_turn->occupied())))
       permit_turn = &candidate;
     if (entry.assessed.status != status::committed ||
         !matches(entry.item, where))
       continue;
-    auto const *current = fitting[cls];
-    if (current == nullptr || ranks_before(entry, *current->entry) ||
-        (!aged(entry) && !ranks_before(*current->entry, entry) &&
+    auto *current = fitting[cls];
+    if (current == nullptr || ranks_before(entry, current->occupied()) ||
+        (!aged(entry) && !ranks_before(current->occupied(), entry) &&
          index % lanes_.size() == worker &&
          static_cast<std::size_t>(current - slots_.data()) % lanes_.size() !=
              worker))
       fitting[cls] = &candidate;
   }
   if (permit_turn != nullptr) {
-    auto const &entry = *permit_turn->entry;
+    auto const &entry = permit_turn->occupied();
     if (entry.assessed.status == status::committed &&
         matches(entry.item, where))
       return {permit_turn, true, {}};
@@ -320,7 +333,7 @@ void fabric::dispatch(selection selected, lane where,
                       std::unique_lock<std::mutex> &lock,
                       bool realtime) noexcept {
   auto &chosen = *selected.chosen;
-  auto &entry = *chosen.entry;
+  auto &entry = chosen.occupied();
   prefer_control_ = selected.execute;
   next_ =
       (static_cast<std::size_t>(&chosen - slots_.data()) + 1) % slots_.size();
@@ -338,8 +351,8 @@ void fabric::dispatch(selection selected, lane where,
     if (realtime)
       logical_now_ = steady_now();
     auto const decision = ledger_.try_commit(
-        *entry.segment, where.core, admission::accounting_time{logical_now_},
-        {true, true, true});
+        entry.admitted_segment(), where.core,
+        admission::accounting_time{logical_now_}, {true, true, true});
     if (decision.status == status::expired) {
       entry.result = outcome::expired;
       selected.execute = false;
@@ -360,7 +373,7 @@ void fabric::dispatch(selection selected, lane where,
     else if (entry.item.plan.deadline &&
              *entry.item.plan.deadline <= logical_now_)
       entry.result = outcome::expired;
-    if (ledger_.try_settle(*entry.segment) != status::settled)
+    if (ledger_.try_settle(entry.admitted_segment()) != status::settled)
       std::terminate();
   }
 
