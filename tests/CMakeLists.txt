@@ -1,4 +1,5 @@
 add_subdirectory(stop)
+add_subdirectory(execution)
 
 add_executable(sched-flow-version-test)
 target_sources(sched-flow-version-test PRIVATE consumer/main.cpp)

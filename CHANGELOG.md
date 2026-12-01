@@ -8,3 +8,6 @@
   and reuse-unit leases, including conservative one-hop imports across roots.
 - Add the stop-token vocabulary and allocation-free in-place stop state
   in `<sched-flow/stop_token.hpp>`.
+- Add the member-based sender/receiver leaf protocol in
+  `<sched-flow/execution.hpp>`, including stable construction of immovable
+  operation states, completion tags, and scheduler and signature checks.

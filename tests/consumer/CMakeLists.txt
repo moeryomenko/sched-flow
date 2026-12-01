@@ -46,6 +46,9 @@ string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON stop_module GET "${features}" enabled_modules 0)
 string(JSON stop_correction GET "${features}" correction_ids 0)
 string(JSON stop_header GET "${features}" public_headers 2)
+string(JSON execution_header GET "${features}" public_headers 3)
+string(JSON execution_facilities GET "${features}" partial_modules execution facilities)
+string(JSON execution_leaf GET "${execution_facilities}" 0)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
@@ -55,6 +58,8 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR profile_count OR provider_count OR
    NOT module_count EQUAL 1 OR NOT stop_module STREQUAL "stop" OR
    NOT stop_correction STREQUAL "ERR-C02" OR NOT stop_header STREQUAL "sched-flow/stop_token.hpp" OR
+   NOT execution_header STREQUAL "sched-flow/execution.hpp" OR
+   NOT execution_leaf STREQUAL "leaf_protocol" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
@@ -73,3 +78,19 @@ add_executable(consumer-stop stop.cpp)
 set_target_properties(consumer-stop PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(consumer-stop PRIVATE sched_flow::core)
 add_test(NAME consumer.stop COMMAND consumer-stop)
+
+add_executable(consumer-execution execution.cpp)
+set_target_properties(consumer-execution PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-execution PRIVATE sched_flow::core)
+add_test(NAME consumer.execution COMMAND consumer-execution)
+
+add_executable(consumer-execution-no-exceptions execution.cpp)
+set_target_properties(consumer-execution-no-exceptions PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-execution-no-exceptions PRIVATE sched_flow::core)
+target_compile_definitions(consumer-execution-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-execution-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
+add_test(NAME consumer.execution-no-exceptions COMMAND consumer-execution-no-exceptions)

@@ -1,9 +1,9 @@
 # Sched-Flow
 
-Sched-Flow is a C++23 scheduling library in development. The package
-provides the version header, build manifests, and [stop-token support].
-The full execution protocol and the HOSTED and STATIC profiles are not
-implemented yet.
+Sched-Flow is a C++23 scheduling library in development. The core package
+provides the version header, build manifests, [stop-token support], and the
+[sender/receiver leaf protocol]. The full R10-NC23, HOSTED, and STATIC
+profiles are not implemented yet.
 
 ## Build, test, and install
 
@@ -63,3 +63,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 `/W4` with MSVC-style drivers, with warnings treated as errors.
 
 [stop-token support]: docs/api/stop_token.md
+[sender/receiver leaf protocol]: docs/api/execution.md
