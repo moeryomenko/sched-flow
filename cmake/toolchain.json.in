@@ -19,5 +19,8 @@
     "exceptions": true,
     "rtti": true
   },
-  "optimization": "not applicable: package exports no compiled objects"
+  "compiled_components": {
+    "memory": {"exceptions": false, "rtti": true}
+  },
+  "optimization": "selected by the producer build configuration"
 }

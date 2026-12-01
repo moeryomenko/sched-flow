@@ -2,14 +2,22 @@
   "schema_version": 1,
   "library_version": "@PROJECT_VERSION@",
   "design_revision": "1.1",
-  "implementation_status": "package-bootstrap",
+  "implementation_status": "partial-implementation",
   "profile_revision": null,
   "correction_ids": [],
   "enabled_profiles": [],
   "enabled_modules": [],
   "providers": [],
-  "targets": ["sched_flow::core"],
-  "public_headers": ["sched-flow/version.hpp"],
+  "targets": ["sched_flow::core", "sched_flow::memory"],
+  "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp"],
+  "partial_modules": {
+    "MEMORY": {
+      "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",
+                     "one_hop_foreign_import"],
+      "caller_backed": true,
+      "exceptions": false
+    }
+  },
   "compatibility_adapter_schema": null,
   "decomposition_schema": null,
   "kernel_manifest_schema": null,
@@ -18,7 +26,7 @@
   "isa_os_state_requirements": [],
   "topology_policy": null,
   "numeric_model": null,
-  "allocator_policy": null,
-  "reclamation_policy": null,
+  "allocator_policy": "caller-owned memory and identity records",
+  "reclamation_policy": "explicit external reclamation after slot retirement",
   "debug_integrity": null
 }

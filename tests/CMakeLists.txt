@@ -47,3 +47,5 @@ if(CMAKE_GENERATOR MATCHES "^Ninja" AND
     PROPERTIES LABELS consumer TIMEOUT 180
   )
 endif()
+
+add_subdirectory(memory)

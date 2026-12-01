@@ -18,7 +18,6 @@ write_basic_package_version_file(
   "${package_build_dir}/sched-flow-config-version.cmake"
   VERSION "${PROJECT_VERSION}"
   COMPATIBILITY SemanticVersion
-  ARCH_INDEPENDENT
 )
 foreach(manifest IN ITEMS features toolchain)
   configure_file(
@@ -29,8 +28,9 @@ foreach(manifest IN ITEMS features toolchain)
 endforeach()
 
 install(
-  TARGETS sched-flow
+  TARGETS sched-flow sched-flow-memory
   EXPORT sched-flow-targets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
 )
 install(

@@ -48,7 +48,7 @@ string(JSON compiler_version GET "${toolchain}" compiler version)
 string(JSON all_configurations GET "${toolchain}" producer_probe all_build_configurations)
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
-   NOT status STREQUAL "package-bootstrap" OR profile_count OR module_count OR provider_count OR
+   NOT status STREQUAL "partial-implementation" OR profile_count OR module_count OR provider_count OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
