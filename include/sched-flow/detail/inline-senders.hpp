@@ -37,9 +37,8 @@ template <class Tag> struct inline_factory_connect {
   using nonthrowing_connection = void;
 
   template <class S, class R>
-    requires receiver_of<R, decltype(Tag::get_completion_signatures(
-                                std::declval<S>(),
-                                std::declval<env_of_t<R>>()))> &&
+    requires receiver_of<R, typename Tag::template signatures_for_env<
+                                S, env_of_t<R>>> &&
              sender_capture<decltype(std::declval<S>().template get<1>())>
   static constexpr auto connect(S &&source, R &&receiver) noexcept(
       std::is_nothrow_constructible_v<
@@ -73,10 +72,8 @@ struct immediate_factory : inline_factory_connect<Tag> {
   }
 
   template <class S, class Env>
-  static constexpr auto get_completion_signatures(S &&source, Env &&) noexcept
-      -> decltype(immediate_signatures<Completion>(source.template get<1>())) {
-    return {};
-  }
+  using signatures_for_env = decltype(immediate_signatures<Completion>(
+      std::declval<S>().template get<1>()));
 
   template <class Data, class R>
   static constexpr void complete(Data &data, R &receiver) noexcept {
@@ -159,11 +156,8 @@ struct read_env_t : detail::inline_factory_connect<read_env_t> {
   }
 
   template <class S, class Env>
-  static constexpr auto get_completion_signatures(S &&source, Env &&) noexcept
-      -> detail::read_signatures<
-          std::remove_cvref_t<decltype(source.template get<1>())>, Env> {
-    return {};
-  }
+  using signatures_for_env = detail::read_signatures<
+      std::remove_cvref_t<decltype(std::declval<S>().template get<1>())>, Env>;
 
   template <class Query, class R>
   static constexpr void complete(Query &query, R &receiver) noexcept {
@@ -315,7 +309,7 @@ template <class Selected, class F, class R> struct mapped_receiver {
   R *receiver;
 
   constexpr auto get_env() const noexcept {
-    return forwarding_env{execution::get_env(*receiver)};
+    return forwarding_env<env_of_t<R>>{execution::get_env(*receiver)};
   }
 
   template <class Channel, class... Args>
@@ -435,18 +429,13 @@ template <class Tag, class Selected> struct inline_adaptor {
   }
 
   template <class S, class Env>
-  static constexpr auto get_completion_signatures(S &&, Env &&) noexcept ->
-      typename mapped_signatures<
-          Selected, std::remove_cvref_t<sender_part_t<S, 1>>,
-          completion_signatures_of_t<sender_part_t<S, 2>,
-                                     forwarding_env<Env>>>::type {
-    return {};
-  }
+  using signatures_for_env = typename mapped_signatures<
+      Selected, std::remove_cvref_t<sender_part_t<S, 1>>,
+      completion_signatures_of_t<sender_part_t<S, 2>,
+                                 forwarding_env<Env>>>::type;
 
   template <class S, class R>
-    requires receiver_of<R, decltype(get_completion_signatures(
-                                std::declval<S>(),
-                                std::declval<env_of_t<R>>()))> &&
+    requires receiver_of<R, signatures_for_env<S, env_of_t<R>>> &&
              sender_capture<sender_part_t<S, 1>> && requires {
                typename connect_result_t<
                    sender_part_t<S, 2>,

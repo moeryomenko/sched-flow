@@ -888,14 +888,34 @@ using late_sender_t = late_transform_plan_t<S, Env>::result_type;
 template <class S, class Env>
 auto late_sender_expression() -> late_sender_t<S, Env>;
 
-template <class S, class Env>
-using member_signatures_t =
-    decltype(late_sender_expression<S, Env>().get_completion_signatures(
+template <class Tag, class Data, class... Children> struct sender_expression;
+
+template <class S> inline constexpr bool is_sender_expression = false;
+
+template <class Tag, class Data, class... Children>
+inline constexpr bool
+    is_sender_expression<sender_expression<Tag, Data, Children...>> = true;
+
+// Library expressions that depend on the exact environment result type can
+// query it without going through a second forwarding-reference deduction.
+template <class S, class Env, class ExactEnv>
+  requires is_sender_expression<std::remove_cvref_t<late_sender_t<S, Env>>>
+auto discover_signatures(int)
+    -> decltype(late_sender_expression<S, Env>()
+                    .template get_completion_signatures_for_env<ExactEnv>());
+
+template <class S, class Env, class ExactEnv>
+auto discover_signatures(long)
+    -> decltype(late_sender_expression<S, Env>().get_completion_signatures(
         std::declval<Env>()));
 
-template <class S, class Env>
-using nested_signatures_t =
-    std::remove_cvref_t<late_sender_t<S, Env>>::completion_signatures;
+template <class S, class Env, class ExactEnv>
+auto discover_signatures(...) ->
+    typename std::remove_cvref_t<late_sender_t<S, Env>>::completion_signatures;
+
+template <class S, class Env, class ExactEnv = Env>
+using discovered_signatures_t =
+    decltype(discover_signatures<S, Env, ExactEnv>(0));
 
 template <class R> struct connect_transformed_sender {
   R &&receiver;
@@ -918,34 +938,23 @@ template <class R> struct connect_transformed_sender {
 struct get_completion_signatures_t {
   template <sender S, class Env>
   constexpr auto operator()(S &&, Env &&) const
-      noexcept(noexcept(detail::member_signatures_t<S, Env>()))
-          -> decltype(detail::member_signatures_t<S, Env>()) {
-    return detail::member_signatures_t<S, Env>();
-  }
-
-  template <sender S, class Env>
-    requires(!requires { typename detail::member_signatures_t<S, Env>; })
-  constexpr auto operator()(S &&, Env &&) const
-      noexcept(noexcept(detail::nested_signatures_t<S, Env>()))
-          -> decltype(detail::nested_signatures_t<S, Env>()) {
-    return detail::nested_signatures_t<S, Env>();
+      noexcept(noexcept(detail::discovered_signatures_t<S, Env, Env &&>()))
+          -> decltype(detail::discovered_signatures_t<S, Env, Env &&>()) {
+    return detail::discovered_signatures_t<S, Env, Env &&>();
   }
 };
 
 inline constexpr get_completion_signatures_t get_completion_signatures{};
 
 template <class S, class Env = empty_env>
-concept sender_in =
-    sender<S> && std::destructible<Env> && requires(S &&s, Env &&env) {
-      requires detail::is_completion_signatures<
-          decltype(get_completion_signatures(std::forward<S>(s),
-                                             std::forward<Env>(env)))>;
-    };
+concept sender_in = sender<S> && std::destructible<Env> && requires {
+  requires detail::is_completion_signatures<
+      detail::discovered_signatures_t<S, Env>>;
+};
 
 template <class S, class Env = empty_env>
   requires sender_in<S, Env>
-using completion_signatures_of_t =
-    decltype(get_completion_signatures(std::declval<S>(), std::declval<Env>()));
+using completion_signatures_of_t = detail::discovered_signatures_t<S, Env>;
 
 struct connect_t {
   template <sender S, receiver R>
@@ -1140,8 +1149,8 @@ concept forwarding_query_type = requires {
   typename std::enable_if_t<sched_flow::forwarding_query(key)>;
 };
 
-// Rvalue environments are owned. An lvalue is borrowed only while its
-// original owner stays alive, typically the enclosing operation state.
+// Prvalue environments are owned. Reference results borrow from their
+// original owner, typically the enclosing operation state.
 template <class Env> struct forwarding_env {
   Env env;
 
@@ -1203,7 +1212,9 @@ template <class Tag, class Data, class... Children> struct sender_expression {
                           "get_attrs must be nonthrowing");
             return Tag::get_attrs(data, children...);
           } else if constexpr (sizeof...(Children) == 1) {
-            return (forwarding_env{execution::get_env(children)}, ...);
+            return (forwarding_env<env_of_t<Children>>{execution::get_env(
+                        children)},
+                    ...);
           } else {
             return empty_env{};
           }
@@ -1221,6 +1232,10 @@ template <class Tag, class Data, class... Children> struct sender_expression {
     return Hook::get_completion_signatures(std::forward<Self>(self),
                                            std::forward<Env>(env));
   }
+
+  template <class Env, class Self, class Hook = Tag>
+  auto get_completion_signatures_for_env(this Self &&) ->
+      typename Hook::template signatures_for_env<Self, Env>;
 
   template <class Self, receiver R, class Hook = Tag>
   constexpr auto connect(this Self &&self, R &&receiver) noexcept(noexcept(

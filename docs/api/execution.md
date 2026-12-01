@@ -174,12 +174,37 @@ value. The library does not start or invoke that result. A returned reference
 does not extend the referent's lifetime, including references into the query
 copy, receiver environment or operation state.
 
+`read_env` passes `get_env(receiver)` directly to the query. A query taking
+an immovable environment by value can accept a prvalue environment by
+guaranteed elision. For an xvalue environment, a reference-taking query can
+borrow the object; a by-value query that would need a deleted move is rejected
+at connection.
+
 The three continuation adaptors use the child's early domain and expose
 forwarding child attributes. They connect the child with the forwarding
-receiver environment; completion signatures are computed for that same
-environment and child category. The connection applies the protocol's late
-domain transformation. The default adaptors run inline with the child's
-completion and neither schedule nor block on the child's behalf.
+receiver environment. Forwarding views own prvalue environments and borrow
+both lvalue and xvalue reference results without copying or moving the
+referent. Completion signatures are computed for that same view and child
+category. The connection applies the protocol's late domain transformation.
+The default adaptors run inline with the child's completion and neither
+schedule nor block on the child's behalf.
+
+For these inline expressions, `sender_in<S, Env>` and
+`completion_signatures_of_t<S, Env>` treat `Env` as the exact environment
+result type. Use `env_of_t<R>` to match a receiver. A value type denotes a
+prvalue; `E&` and `E&&` denote an lvalue and an xvalue. The standalone
+`get_completion_signatures(sender, env)` CPO can only see the expression
+after binding its forwarding-reference parameter, so it treats an rvalue
+argument as an xvalue. Use the typed forms if the distinction affects a query.
+
+[P2300R10] `[exec.getcomplsigs]` defines the test as
+`decltype(new_sndr.get_completion_signatures(env))` with the original `env`
+expression. C++23 forwarding-reference deduction cannot reproduce a
+prvalue from that expression once bound. R10 `[exec.syn]` also defines
+`completion_signatures_of_t` through `call-result-t`, which supplies
+`declval<Env>()`, an xvalue for non-reference object types. The typed
+inline-expression behavior above follows the project requirement that
+signature discovery agree with the connected receiver's actual environment.
 
 With exceptions enabled, a throwing query copy, query call or selected
 continuation call completes with `std::exception_ptr`. The corresponding

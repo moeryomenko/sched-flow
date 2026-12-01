@@ -63,6 +63,56 @@ struct with_environment : observe {
   environment get_env() const noexcept { return {input}; }
 };
 
+struct immovable_environment {
+  mutable int value = 31;
+
+  immovable_environment() = default;
+  immovable_environment(immovable_environment &&) = delete;
+
+  int &query(const read_key &) const noexcept { return value; }
+};
+
+struct borrowed_environment_receiver : observe {
+  immovable_environment *env;
+  immovable_environment &&get_env() const noexcept { return std::move(*env); }
+};
+
+struct prvalue_environment_receiver : observe {
+  immovable_environment get_env() const noexcept { return {}; }
+};
+
+struct read_by_value {
+  int operator()(immovable_environment env) const noexcept { return env.value; }
+};
+
+struct read_by_reference {
+  int &operator()(immovable_environment &&env) const noexcept {
+    return env.value;
+  }
+};
+
+struct move_observed_environment {
+  int *identity;
+  unsigned *moves;
+
+  move_observed_environment(int &value, unsigned &moves) noexcept
+      : identity(&value), moves(&moves) {}
+
+  move_observed_environment(move_observed_environment &&other) noexcept(false)
+      : identity(other.identity), moves(other.moves) {
+    ++*moves;
+  }
+
+  int &query(const read_key &) const noexcept { return *identity; }
+};
+
+struct move_observed_receiver : observe {
+  move_observed_environment *env;
+  move_observed_environment &&get_env() const noexcept {
+    return std::move(*env);
+  }
+};
+
 struct twice {
   int operator()(int value) && noexcept { return value * 2; }
 };
@@ -87,6 +137,23 @@ struct no_call {
 template <class S, class R>
 concept connectable =
     requires { ex::connect(std::declval<S>(), std::declval<R>()); };
+
+using value_query_sender = decltype(ex::read_env(read_by_value{}));
+using reference_query_sender = decltype(ex::read_env(read_by_reference{}));
+static_assert(!ex::sender_in<value_query_sender,
+                             ex::env_of_t<borrowed_environment_receiver>>);
+static_assert(!connectable<value_query_sender, borrowed_environment_receiver>);
+static_assert(ex::sender_to<value_query_sender, prvalue_environment_receiver>);
+static_assert(
+    ex::sender_to<reference_query_sender, borrowed_environment_receiver>);
+static_assert(!std::invocable<ex::get_completion_signatures_t,
+                              value_query_sender, immovable_environment &&>);
+static_assert(std::invocable<ex::get_completion_signatures_t,
+                             reference_query_sender, immovable_environment &&>);
+static_assert(std::same_as<ex::completion_signatures_of_t<
+                               value_query_sender,
+                               ex::env_of_t<prvalue_environment_receiver>>,
+                           ex::completion_signatures<ex::set_value_t(int)>>);
 
 struct throwing_receiver : observe {
   throwing_receiver(throwing_receiver &&other) noexcept(false)
@@ -265,6 +332,38 @@ void environment_completion() {
   require(out.reference == &input && input == 10);
 }
 
+void environment_categories() {
+  result out;
+  immovable_environment env;
+  auto borrowed = borrowed_environment_receiver{{&out}, &env};
+  run(ex::read_env(read_by_reference{}), borrowed);
+  require(out.reference == &env.value);
+  run(ex::read_env(read_by_value{}), prvalue_environment_receiver{{&out}});
+  require(out.value == 31);
+
+  run(ex::read_env(read_key{}) | ex::then([](int &value) noexcept -> int & {
+        ++value;
+        return value;
+      }),
+      borrowed);
+  require(out.reference == &env.value && env.value == 32);
+
+  unsigned moves = 0;
+  move_observed_environment observed{out.value, moves};
+  auto receiver = move_observed_receiver{{&out}, &observed};
+  auto skipped = []() noexcept { std::abort(); };
+  using error_passthrough =
+      decltype(ex::read_env(read_key{}) | ex::upon_error(skipped));
+  using stopped_passthrough =
+      decltype(ex::read_env(read_key{}) | ex::upon_stopped(skipped));
+  static_assert(ex::sender_to<error_passthrough, move_observed_receiver>);
+  static_assert(ex::sender_to<stopped_passthrough, move_observed_receiver>);
+  run(ex::read_env(read_key{}) | ex::upon_error(skipped), receiver);
+  require(out.reference == &out.value && moves == 0);
+  run(ex::read_env(read_key{}) | ex::upon_stopped(skipped), receiver);
+  require(out.reference == &out.value && moves == 0);
+}
+
 struct self_destroying_receiver {
   using receiver_concept = ex::receiver_t;
 
@@ -301,6 +400,7 @@ int main() {
   inline_completion();
   mapped_completions();
   environment_completion();
+  environment_categories();
   test_inline_destruction(ex::just(7), 7);
   test_inline_destruction(
       ex::read_env([](ex::empty_env) noexcept { return 9; }), 9);
