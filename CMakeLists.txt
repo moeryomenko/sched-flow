@@ -7,6 +7,7 @@ include(CTest)
 include(cmake/Toolchain.cmake)
 add_subdirectory(src/core)
 add_subdirectory(src/memory)
+add_subdirectory(src/control)
 include(cmake/Install.cmake)
 
 if(BUILD_TESTING)
