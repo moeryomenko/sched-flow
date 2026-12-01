@@ -52,7 +52,8 @@ class fabric;
 struct slot {
   struct record {
     record(fabric &owner, admission::ledger &ledger, work descriptor,
-           admission::tick entered, lane fallback) noexcept;
+           admission::tick entered, lane fallback,
+           std::uint64_t order) noexcept;
 
     static void transfer(void *self) noexcept;
     static void acknowledge(void *self, control::progress phase) noexcept;
@@ -61,6 +62,7 @@ struct slot {
     work item;
     lane fallback;
     admission::tick entered;
+    std::uint64_t order;
     unsigned bypassed{};
     bool active{};
     bool stopped{};
@@ -124,7 +126,7 @@ private:
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
-  [[nodiscard]] selection select(lane where) noexcept;
+  [[nodiscard]] selection select(std::size_t worker) noexcept;
   void dispatch(selection selected, lane where,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
   void signal_change() noexcept;
@@ -142,11 +144,14 @@ private:
   clock::time_point const epoch_{clock::now()};
   admission::tick logical_now_;
   std::size_t next_{};
+  std::size_t publication_lane_{};
   std::size_t service_class_{};
   std::size_t occupied_{};
   std::size_t delivering_{};
   std::uint64_t generation_{};
+  std::uint64_t publication_order_{};
   std::atomic<bool> closed_{};
+  bool prefer_control_{true};
 };
 
 } // namespace sched_flow::cpu::workers

@@ -31,9 +31,9 @@ void earlier(std::optional<tick> &wake, tick candidate) noexcept {
 
 slot::record::record(fabric &fabric_owner, admission::ledger &ledger,
                      work descriptor, admission::tick entered_at,
-                     lane fallback_lane) noexcept
+                     lane fallback_lane, std::uint64_t insertion_order) noexcept
     : owner(fabric_owner), item(descriptor), fallback(fallback_lane),
-      entered(entered_at),
+      entered(entered_at), order(insertion_order),
       control({this, &record::acknowledge}, {this, &record::transfer}, 1) {
   auto publisher = control.try_publish();
   if (publisher.status() != control::admission::accepted)
@@ -107,15 +107,30 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   if (realtime)
     logical_now_ = steady_now();
   slot *available{};
-  for (auto &candidate : slots_) {
+  slot *local{};
+  auto preferred = lanes_.size();
+  for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
+    auto &candidate = slots_[offset];
     if (!candidate.entry) {
       if (available == nullptr)
         available = &candidate;
+      auto const home = offset % lanes_.size();
+      auto const distance =
+          (home + lanes_.size() - publication_lane_) % lanes_.size();
+      if (distance < preferred && matches(item, lanes_[home])) {
+        local = &candidate;
+        preferred = distance;
+      }
     } else if (candidate.entry->item.context == item.context) {
       return publication::invalid;
     }
   }
-  available->entry.emplace(*this, ledger_, item, logical_now_, *fallback);
+  if (local != nullptr)
+    available = local;
+  publication_lane_ =
+      (static_cast<std::size_t>(available - slots_.data()) + 1) % lanes_.size();
+  available->entry.emplace(*this, ledger_, item, logical_now_, *fallback,
+                           publication_order_++);
   ++occupied_;
   signal_change();
   return publication::accepted;
@@ -165,8 +180,8 @@ bool fabric::ranks_before(record const &left,
   auto const right_aged = aged(right);
   if (left_aged != right_aged)
     return left_aged;
-  if (left_aged && left.entered != right.entered)
-    return left.entered < right.entered;
+  if (left_aged)
+    return publication_order_ - left.order > publication_order_ - right.order;
   auto const left_deadline = left.item.plan.deadline.value_or(tick::max());
   auto const right_deadline = right.item.plan.deadline.value_or(tick::max());
   if (left_deadline != right_deadline)
@@ -174,10 +189,12 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-auto fabric::select(lane where) noexcept -> selection {
+auto fabric::select(std::size_t worker) noexcept -> selection {
+  auto const where = lanes_[worker];
   selection result;
   slot *control_work{};
   std::array<slot *, admission::class_count> fitting{};
+  std::array<record *, admission::class_count> new_turns{};
   std::size_t index = next_;
   for (std::size_t scanned = 0; scanned != slots_.size();
        ++scanned, index = (index + 1) % slots_.size()) {
@@ -213,8 +230,10 @@ auto fabric::select(lane where) noexcept -> selection {
       break;
     case status::refill: {
       earlier(result.wake, entry.assessed.retry_at);
-      auto *&turn = accumulation_[class_index(entry.item)];
-      if (turn == nullptr && aged(entry))
+      auto const cls = class_index(entry.item);
+      auto *&turn = new_turns[cls];
+      if (accumulation_[cls] == nullptr && aged(entry) &&
+          (turn == nullptr || ranks_before(entry, *turn)))
         turn = &entry;
       break;
     }
@@ -232,8 +251,13 @@ auto fabric::select(lane where) noexcept -> selection {
     }
   }
 
-  if (control_work != nullptr)
+  for (std::size_t cls = 0; cls != new_turns.size(); ++cls) {
+    if (new_turns[cls] != nullptr)
+      accumulation_[cls] = new_turns[cls];
+  }
+  if (control_work != nullptr && prefer_control_)
     return {control_work, false, {}};
+  result.chosen = control_work;
 
   slot *permit_turn{};
   index = next_;
@@ -258,7 +282,12 @@ auto fabric::select(lane where) noexcept -> selection {
     if (entry.assessed.status != status::committed ||
         !matches(entry.item, where))
       continue;
-    if (fitting[cls] == nullptr || ranks_before(entry, *fitting[cls]->entry))
+    auto const *current = fitting[cls];
+    if (current == nullptr || ranks_before(entry, *current->entry) ||
+        (!aged(entry) && !ranks_before(*current->entry, entry) &&
+         index % lanes_.size() == worker &&
+         static_cast<std::size_t>(current - slots_.data()) % lanes_.size() !=
+             worker))
       fitting[cls] = &candidate;
   }
   if (permit_turn != nullptr) {
@@ -292,6 +321,7 @@ void fabric::dispatch(selection selected, lane where,
                       bool realtime) noexcept {
   auto &chosen = *selected.chosen;
   auto &entry = *chosen.entry;
+  prefer_control_ = selected.execute;
   next_ =
       (static_cast<std::size_t>(&chosen - slots_.data()) + 1) % slots_.size();
   auto *&turn = accumulation_[class_index(entry.item)];
@@ -386,7 +416,7 @@ auto fabric::drive(std::size_t worker, tick now) noexcept -> drive_result {
   if (now < logical_now_ || worker >= lanes_.size())
     std::terminate();
   logical_now_ = now;
-  auto const action = select(lanes_[worker]);
+  auto const action = select(worker);
   if (action.chosen != nullptr) {
     dispatch(action, lanes_[worker], lock, false);
     return {true, retired(), {}};
@@ -406,7 +436,7 @@ void fabric::run(std::size_t worker) noexcept {
     std::terminate();
   while (!retired()) {
     logical_now_ = steady_now();
-    auto const action = select(lanes_[worker]);
+    auto const action = select(worker);
     auto const changed = [this, observed = generation_] {
       return generation_ != observed;
     };

@@ -18,9 +18,11 @@ validation and storage-account integration for managed-flow stages are
 separate integration work.
 
 Publication attempts the queue gate once and either reserves a slot or rejects
-the operation. There is one shared bounded slot array: there are no per-thread
-overflow lists and the implementation does not yet partition it into
-owner-local queues. Each drive has a bounded rotating scan. It considers
+the operation. The bounded slot array divides into interleaved owner queues.
+Remote publication rotates across compatible owners, using other free slots
+when their queues are full. Each drive has a bounded rotating scan of the
+shared index; a worker can take compatible work from another owner. A local
+queue wins only a tie between unaged requests. It considers
 control first, then deadline/priority within eligible classes with positive
 weighted quotas. Age or a bounded count of bypasses takes precedence over
 priority. An aged request waiting for refill reserves its class's conflicting

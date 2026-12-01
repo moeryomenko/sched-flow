@@ -181,6 +181,28 @@ void accumulation() {
   check((order == std::array<unsigned, 4>{0, 3, 1, 2}));
 }
 
+void local_selection_and_steal() {
+  using enum admission::service_class;
+  std::array<admission::core_state, 2> cores{admission::core_state{1},
+                                             admission::core_state{1}};
+  std::array<workers::slot, 2> queue{};
+  std::array lanes{workers::lane{0, false}, workers::lane{1, true}};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {});
+  std::array<unsigned, 3> order{};
+  unsigned count{};
+  event remote{0, order, &count}, local{1, order, &count},
+      vector{2, order, &count};
+  check(fabric.publish(remote.work(normal)) == workers::publication::accepted);
+  check(fabric.publish(local.work(normal)) == workers::publication::accepted);
+  check(fabric.drive(1, {}).progressed);
+  check(fabric.drive(1, {}).progressed);
+  check(fabric.publish(vector.work(normal, workers::placement::vector)) ==
+        workers::publication::accepted);
+  check(!fabric.drive(0, {}).progressed);
+  check(fabric.drive(1, {}).progressed);
+  check((order == std::array<unsigned, 3>{1, 0, 2}));
+}
+
 void permit_turn_and_retirement() {
   using enum admission::service_class;
   std::array<admission::core_state, 2> cores{admission::core_state{1},
@@ -267,5 +289,6 @@ int main() {
   native_refill();
   weighted_deadline_and_control();
   accumulation();
+  local_selection_and_steal();
   permit_turn_and_retirement();
 }
