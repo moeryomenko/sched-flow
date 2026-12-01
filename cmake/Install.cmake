@@ -57,17 +57,43 @@ if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
       "standard_library": "libstdc++ 16 (20260810)"
     }]=])
 endif()
-set(feature_manifest "${package_build_dir}/features.json")
 if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
   # Publish the opt-in manifest only after the provider's machine-code audit.
   set(selected_manifest "${package_build_dir}/features-selected.json")
   configure_file("${CMAKE_CURRENT_LIST_DIR}/features.json.in" "${selected_manifest}" @ONLY)
+  set(try_schedule_audit "${PROJECT_SOURCE_DIR}/src/try_schedule/audit.cmake")
   add_custom_command(OUTPUT "${feature_manifest}"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${feature_manifest}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-Dobjdump=${SCHED_FLOW_TRY_OBJDUMP}" "-Dartifact=$<TARGET_FILE:sched-flow-try-schedule>"
+      -P "${try_schedule_audit}"
     COMMAND "${CMAKE_COMMAND}" -E copy "${selected_manifest}" "${feature_manifest}"
-    DEPENDS sched-flow-try-schedule "${selected_manifest}"
+    DEPENDS sched-flow-try-schedule "${try_schedule_audit_stamp}" "${selected_manifest}"
     VERBATIM
   )
   add_custom_target(sched-flow-try-schedule-manifest ALL DEPENDS "${feature_manifest}")
+  install(CODE "
+    string(TOLOWER \"\${CMAKE_INSTALL_CONFIG_NAME}\" try_schedule_install_config)
+    if(NOT try_schedule_install_config STREQUAL \"release\")
+      message(FATAL_ERROR \"TRY-SCHEDULE requires a Release install; requested '\${CMAKE_INSTALL_CONFIG_NAME}'.\")
+    endif()
+    execute_process(COMMAND \"${CMAKE_COMMAND}\" -E compare_files
+      \"${selected_manifest}\" \"${feature_manifest}\" RESULT_VARIABLE manifest_check)
+    if(NOT manifest_check STREQUAL \"0\")
+      message(FATAL_ERROR \"TRY-SCHEDULE has no audited feature manifest for this configuration. Build before installing.\")
+    endif()
+    foreach(artifact IN ITEMS
+        \"$<TARGET_OBJECTS:sched-flow-try-schedule-start>\"
+        \"$<TARGET_FILE:sched-flow-try-schedule>\")
+      execute_process(COMMAND \"${CMAKE_COMMAND}\"
+        \"-Dobjdump=${SCHED_FLOW_TRY_OBJDUMP}\" \"-Dartifact=\${artifact}\"
+        -P \"${try_schedule_audit}\" RESULT_VARIABLE audit_result)
+      if(NOT audit_result STREQUAL \"0\")
+        file(REMOVE \"${feature_manifest}\")
+        message(FATAL_ERROR \"TRY-SCHEDULE install requires an audited provider.\")
+      endif()
+    endforeach()
+  ")
 else()
   configure_file("${CMAKE_CURRENT_LIST_DIR}/features.json.in" "${feature_manifest}" @ONLY)
 endif()

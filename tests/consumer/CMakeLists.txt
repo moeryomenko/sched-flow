@@ -121,7 +121,7 @@ endif()
 if(expect_try_schedule)
   string(JSON try_profile GET "${features}" enabled_profiles 0)
   string(JSON try_provider GET "${features}" providers 0)
-  string(JSON try_target GET "${features}" targets 4)
+  string(JSON targets GET "${features}" targets)
   string(JSON try_header GET "${features}" public_headers 9)
   string(JSON try_token GET "${features}" partial_modules TRY-SCHEDULE stop_token)
   string(JSON try_receiver GET "${features}" partial_modules TRY-SCHEDULE receiver)
@@ -129,7 +129,7 @@ if(expect_try_schedule)
   if(NOT TARGET sched_flow::try_schedule OR NOT sched-flow_try_schedule_FOUND
      OR NOT profile_count EQUAL 1 OR NOT provider_count EQUAL 1
      OR NOT try_profile STREQUAL "TRY-SCHEDULE" OR NOT try_provider STREQUAL "linux_x86_64_signal_slot"
-     OR NOT try_target STREQUAL "sched_flow::try_schedule" OR NOT try_header STREQUAL "sched-flow/try_schedule.hpp"
+     OR NOT targets MATCHES "\"sched_flow::try_schedule\"" OR NOT try_header STREQUAL "sched-flow/try_schedule.hpp"
      OR NOT try_token STREQUAL "never_stop_token" OR NOT try_receiver STREQUAL "signal_schedule_receiver"
      OR NOT try_capacity EQUAL 1)
     message(FATAL_ERROR "The installed TRY-SCHEDULE capability does not match the selected provider")

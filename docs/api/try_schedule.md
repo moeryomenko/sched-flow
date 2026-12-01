@@ -63,6 +63,11 @@ are GCC 16.2.1 or Clang 23.1.5, libstdc++ 16 (`__GLIBCXX__=20260810`),
 and glibc 2.44. The lab run used Arch Linux and GNU `objdump` 2.47. The
 static provider's exact `start` body is checked before archiving; code
 generation that differs from either audited sequence fails the build.
+Build before installing, including after reconfiguring an existing build
+tree. The opt-in package accepts only a Release install. A failed audit
+invalidates the build-tree feature manifest; correct the build flags and
+rebuild before trying the install again. Use a fresh install prefix when
+changing the option so files from a previous install cannot carry over.
 
 The native `SIGUSR1` fixture checks immediate value, full-slot error, and
 recovery after rearming, through both the build tree and a relocated

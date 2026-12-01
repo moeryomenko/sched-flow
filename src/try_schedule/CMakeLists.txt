@@ -36,12 +36,15 @@ target_compile_options(sched-flow-try-schedule-start PRIVATE
 
 set(audit_script "${CMAKE_CURRENT_SOURCE_DIR}/audit.cmake")
 set(audit_stamp "${CMAKE_CURRENT_BINARY_DIR}/start-audited")
+set(try_schedule_audit_stamp "${audit_stamp}" PARENT_SCOPE)
 add_custom_command(OUTPUT "${audit_stamp}"
+  COMMAND "${CMAKE_COMMAND}" -E rm -f "${feature_manifest}"
   COMMAND "${CMAKE_COMMAND}"
     "-Dobjdump=${SCHED_FLOW_TRY_OBJDUMP}" "-Dartifact=$<TARGET_OBJECTS:sched-flow-try-schedule-start>"
     -P "${audit_script}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${audit_stamp}"
-  DEPENDS $<TARGET_OBJECTS:sched-flow-try-schedule-start> "${audit_script}"
+  DEPENDS sched-flow-try-schedule-start
+    $<TARGET_OBJECTS:sched-flow-try-schedule-start> "${audit_script}"
   VERBATIM
 )
 add_custom_target(sched-flow-try-schedule-audit DEPENDS "${audit_stamp}")
@@ -56,11 +59,3 @@ target_sources(sched-flow-try-schedule PUBLIC
   BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
   FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/try_schedule.hpp"
 )
-install(CODE "
-  execute_process(COMMAND \"${CMAKE_COMMAND}\"
-    \"-Dobjdump=${SCHED_FLOW_TRY_OBJDUMP}\" \"-Dartifact=$<TARGET_OBJECTS:sched-flow-try-schedule-start>\"
-    -P \"${audit_script}\" COMMAND_ERROR_IS_FATAL ANY)
-  execute_process(COMMAND \"${CMAKE_COMMAND}\"
-    \"-Dobjdump=${SCHED_FLOW_TRY_OBJDUMP}\" \"-Dartifact=$<TARGET_FILE:sched-flow-try-schedule>\"
-    -P \"${audit_script}\" COMMAND_ERROR_IS_FATAL ANY)
-")

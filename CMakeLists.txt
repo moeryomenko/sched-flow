@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 4.4)
 project(SchedFlow VERSION 0.1.0 LANGUAGES CXX)
 
+option(SCHED_FLOW_ENABLE_TRY_SCHEDULE "Build the audited signal scheduling provider" OFF)
+set(feature_manifest "${PROJECT_BINARY_DIR}/package/features.json")
+if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
+  # A new configuration must earn its own public capability claim.
+  file(REMOVE "${feature_manifest}")
+endif()
+
 include(GNUInstallDirs)
 include(CTest)
 
@@ -12,7 +19,6 @@ add_subdirectory(src/control)
 add_subdirectory(src/flow)
 add_subdirectory(src/cpu/admission)
 add_subdirectory(src/cpu/workers)
-option(SCHED_FLOW_ENABLE_TRY_SCHEDULE "Build the audited signal scheduling provider" OFF)
 if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
   add_subdirectory(src/try_schedule)
 endif()
