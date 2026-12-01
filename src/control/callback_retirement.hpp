@@ -1,0 +1,162 @@
+#pragma once
+
+#include "operation_control.hpp"
+
+#include <sched-flow/stop_token.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+namespace sched_flow::control {
+
+// Only a bounded runtime flag publication/wake belongs in this thunk.
+struct stop_notification {
+  void *context;
+  void (*signal)(void *) noexcept;
+
+  void operator()() const noexcept { signal(context); }
+};
+
+// Private service with fixed storage and a lane independent of CPU and
+// management work. See README.md for lifetime and shutdown requirements.
+template <std::size_t Bytes, std::size_t Alignment>
+class callback_retirement_service {
+  static_assert(Bytes > 0);
+  static_assert(std::atomic<unsigned>::is_always_lock_free);
+
+  enum : std::uint8_t { free, reserved, queued };
+  static constexpr unsigned pending = 1U;
+  static constexpr unsigned stopping = 2U;
+
+  struct slot {
+    std::atomic<unsigned> state{free};
+    alignas(Alignment) std::byte storage[Bytes];
+    void *callback{};
+    void (*destroy)(void *) noexcept {};
+    std::optional<operation_control::drain_ref> acknowledgement;
+  };
+
+public:
+  class reservation {
+  public:
+    reservation(reservation &&other) noexcept
+        : service_(other.service_), slot_(std::exchange(other.slot_, nullptr)) {
+    }
+
+    ~reservation() {
+      if (slot_ == nullptr)
+        return;
+      if (slot_->destroy != nullptr)
+        std::terminate(); // A live callback must take the reserved path.
+      slot_->state.store(free, std::memory_order_release);
+    }
+
+    template <stoppable_token Token>
+    void register_callback(const Token &token, stop_notification notification) {
+      using callback_type = stop_callback_for_t<Token, stop_notification>;
+      static_assert(sizeof(callback_type) <= Bytes);
+      static_assert(alignof(callback_type) <= Alignment);
+      static_assert(std::is_nothrow_destructible_v<callback_type>);
+
+      if (slot_ == nullptr || slot_->destroy != nullptr ||
+          notification.signal == nullptr)
+        std::terminate();
+      // Registration can invoke notification inline. The caller must have
+      // initialized all stop-visible state before calling this function.
+      slot_->callback =
+          std::construct_at(reinterpret_cast<callback_type *>(slot_->storage),
+                            token, notification);
+      slot_->destroy = +[](void *callback) noexcept {
+        std::destroy_at(static_cast<callback_type *>(callback));
+      };
+    }
+
+    void retire(operation_control::drain_ref &&drain) && noexcept {
+      auto *record = std::exchange(slot_, nullptr);
+      if (record == nullptr || record->destroy == nullptr)
+        std::terminate();
+      record->acknowledgement.emplace(std::move(drain));
+      record->state.store(queued, std::memory_order_release);
+      service_->post(pending);
+    }
+
+  private:
+    friend class callback_retirement_service;
+    reservation(callback_retirement_service &service, slot &record) noexcept
+        : service_(&service), slot_(&record) {}
+
+    callback_retirement_service *service_;
+    slot *slot_;
+  };
+
+  explicit callback_retirement_service(std::size_t capacity)
+      : capacity_(capacity), slots_(std::make_unique<slot[]>(capacity)),
+        worker_([this] { run(); }) {}
+
+  ~callback_retirement_service() {
+    post(stopping);
+    worker_.join();
+    for (std::size_t i = 0; i < capacity_; ++i) {
+      if (slots_[i].state.load(std::memory_order_relaxed) != free)
+        std::terminate();
+    }
+  }
+
+  [[nodiscard]] std::optional<reservation> try_reserve() noexcept {
+    for (std::size_t i = 0; i < capacity_; ++i) {
+      auto &record = slots_[i];
+      unsigned expected = free;
+      if (record.state.compare_exchange_strong(expected, reserved,
+                                               std::memory_order_acquire,
+                                               std::memory_order_relaxed))
+        return reservation{*this, record};
+    }
+    return std::nullopt;
+  }
+
+private:
+  void post(unsigned event) noexcept {
+    // RMWs coalesce wakes while preserving publication from multiple posters.
+    wake_.fetch_or(event, std::memory_order_release);
+    wake_.notify_one();
+  }
+
+  void run() noexcept {
+    for (;;) {
+      wake_.wait(0, std::memory_order_relaxed);
+      if ((wake_.exchange(0, std::memory_order_acquire) & stopping) != 0)
+        return;
+      for (std::size_t i = 0; i < capacity_; ++i) {
+        auto &record = slots_[i];
+        if (record.state.load(std::memory_order_acquire) != queued)
+          continue;
+
+        record.destroy(record.callback); // May wait for the stop thread.
+        record.destroy = nullptr;
+        record.callback = nullptr;
+        if (!record.acknowledgement)
+          std::terminate();
+        auto acknowledgement = std::move(*record.acknowledgement);
+        record.acknowledgement.reset();
+        record.state.store(free, std::memory_order_release);
+        // Once cleanup is acknowledged the receiver may destroy its state.
+        // This thread only publishes readiness; it never invokes a receiver.
+        std::move(acknowledgement).complete();
+      }
+    }
+  }
+
+  const std::size_t capacity_;
+  const std::unique_ptr<slot[]> slots_;
+  std::atomic<unsigned> wake_{};
+  std::jthread worker_;
+};
+
+} // namespace sched_flow::control

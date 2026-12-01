@@ -96,3 +96,64 @@ preceding writes; finalizer claim observes those writes plus work and
 cleanup writes. Consumers still acquire the queue's own publication when
 taking live entries. There is no operation-control lock held during
 external callback delivery.
+
+## Generic stop callback retirement
+
+The private `callback_retirement_service<Bytes, Alignment>` implements the
+generic path in specification §§2.2 and 7. A service allocates its fixed slot
+array and starts one dedicated lane at construction. The runtime configures
+the number of outstanding registrations and the maximum callback size and
+alignment. Registration types that do not fit are rejected at compile time.
+The slots belong to the service, independently of public operation storage.
+Each operation control using this path supplies one drain ticket for one
+generic registration.
+
+1. Call `try_reserve` **before** constructing any generic external callback
+   or accepting the operation. It makes at most one claim attempt per slot
+   and returns an empty result if it reserves none. Map that result to the
+   operation's declared resource error without registering a callback.
+   Abandoning an unused reservation returns its slot.
+2. With the stop-visible fields and lifetime owners initialized, use
+   `register_callback` to construct the token's callback directly in stable
+   storage. The notification thunk may run inline or on the stop caller.
+   Its target must only publish bounded internal stop state and wake the
+   owner. Generic registration can wait or throw according to the token;
+   use a setup context that permits that, or prove registration separately
+   for the selected adapter. A failed constructor leaves the reservation
+   unused. Retain the reserved slot after a successful registration,
+   including when subsequent publication or acceptance fails.
+3. On either terminal or rejection paths, seal the operation, acquire its
+   `drain_ref` and finish the other drain/cleanup work. Move the ticket into
+   `retire`. This consumes the reservation, publishes the destructor and
+   acknowledgement to the dedicated lane, and signals it. The protected
+   caller performs no callback destruction, allocation, or wait. Dropping
+   a still-registered reservation is a contract error.
+4. The service destroys the registration, which may wait for a stop caller
+   on another thread. Only after the destructor returns does it return the
+   slot and acknowledge cleanup via `drain_ref::complete`. The finalizer
+   uses the existing reserved `progress::finalizer` path. It cannot deliver
+   until the acknowledgement and any remaining counted work have retired.
+   This also gates execution quiescence. The service never calls a receiver.
+
+The service publishes with a release slot store and a coalescing atomic
+wake. Acquire loads on the lane observe the initialized registration and
+ticket. The normal control protocol publishes destruction and cleanup writes
+to the finalizer. A pending retirement consumes its preowned slot, with no
+application queue entry, management worker, or fallback allocation. The one
+lane can remain blocked in a destructor; this can delay other retirement
+acknowledgements but never requires a protected owner to wait.
+
+Keep the callback context, borrowed token state and operation control
+valid through the acknowledgement. An inplace source has no automatic
+lifetime extension; concurrent callers of `request_stop` must also retain
+the source until their own calls return, independently of receiver delivery.
+Keep the control record and its notifier alive through notification tails,
+and keep the service alive through all submitter tails. Once reservations
+and acknowledgements are drained and callers are quiescent, destroy the
+service on a management/setup thread that can join the lane. Service
+destruction is potentially blocking and must not run on a protected owner.
+
+This path provides no nonblocking guarantee for the generic callback
+destructor itself. Ordinary generic composition can use the token's
+normal synchronization; a certified internal adapter can use its own
+bounded retirement protocol instead.
