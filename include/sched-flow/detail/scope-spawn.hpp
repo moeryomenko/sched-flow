@@ -412,11 +412,9 @@ struct eager_producer
 
   auto child_env() const noexcept -> producer_env_t<Static, Counting, Env> {
     if constexpr (Static) {
-      return nest_env<Counting>(
-          association_, stop_,
-          eager_env_t<true, Env>{{region_}, std::as_const(env_)});
+      return {association_.state(), stop_, {{{region_}, std::as_const(env_)}}};
     } else {
-      return nest_env<Counting>(association_, stop_, std::as_const(env_));
+      return {association_.state(), stop_, {std::as_const(env_)}};
     }
   }
 

@@ -890,16 +890,18 @@ auto late_sender_expression() -> late_sender_t<S, Env>;
 
 template <class Tag, class Data, class... Children> struct sender_expression;
 
-template <class S> inline constexpr bool is_sender_expression = false;
+template <class S> inline constexpr bool uses_typed_signature_discovery = false;
 
 template <class Tag, class Data, class... Children>
 inline constexpr bool
-    is_sender_expression<sender_expression<Tag, Data, Children...>> = true;
+    uses_typed_signature_discovery<sender_expression<Tag, Data, Children...>> =
+        true;
 
 // Library expressions that depend on the exact environment result type can
 // query it without going through a second forwarding-reference deduction.
 template <class S, class Env, class ExactEnv>
-  requires is_sender_expression<std::remove_cvref_t<late_sender_t<S, Env>>>
+  requires uses_typed_signature_discovery<
+      std::remove_cvref_t<late_sender_t<S, Env>>>
 auto discover_signatures(int)
     -> decltype(late_sender_expression<S, Env>()
                     .template get_completion_signatures_for_env<ExactEnv>());

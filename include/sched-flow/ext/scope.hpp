@@ -219,9 +219,16 @@ template <class Parent> struct retirement_plan {
   }
 };
 
-template <class Env> struct scope_retirement_env {
+template <bool Counting, class Env> struct nested_env_t {
   scope_state *state;
+  inplace_stop_token stop;
   core::forwarding_env<Env> parent;
+
+  auto query(get_stop_token_t) const noexcept
+    requires Counting
+  {
+    return combined_stop_token{stop, get_stop_token(parent.env)};
+  }
 
   auto query(core::scoped_child_retirement_query) const noexcept {
     return retirement_plan{core::child_retirement_plan(parent), state};
@@ -229,6 +236,7 @@ template <class Env> struct scope_retirement_env {
 
   template <core::forwarding_query_type Query, class... Args>
     requires(!std::same_as<Query, core::scoped_child_retirement_query>) &&
+            (!Counting || !std::same_as<Query, get_stop_token_t>) &&
             requires(const core::forwarding_env<Env> &env, const Query &key,
                      Args &&...args) {
               env.query(key, std::forward<Args>(args)...);
@@ -238,26 +246,6 @@ template <class Env> struct scope_retirement_env {
     return parent.query(key, std::forward<Args>(args)...);
   }
 };
-
-template <bool Counting, class Env>
-using nested_env_t = std::conditional_t<
-    Counting,
-    core::joined_env<
-        stop_environment<combined_stop_token<stop_token_of_t<Env>>>,
-        scope_retirement_env<Env>>,
-    scope_retirement_env<Env>>;
-
-template <bool Counting, class Env>
-auto nest_env(const association &claim, inplace_stop_token token,
-              Env &&env) noexcept -> nested_env_t<Counting, Env> {
-  if constexpr (Counting) {
-    auto external = get_stop_token(env);
-    return {{combined_stop_token{token, external}},
-            {claim.state(), {std::forward<Env>(env)}}};
-  } else {
-    return {claim.state(), {std::forward<Env>(env)}};
-  }
-}
 
 template <bool Counting, class S> class nested_sender;
 
@@ -334,7 +322,7 @@ struct nest_control
   }
 
   auto child_env() const noexcept -> Env {
-    return nest_env<Counting>(association_, stop_, ex::get_env(receiver_));
+    return {association_.state(), stop_, {ex::get_env(receiver_)}};
   }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
@@ -389,13 +377,13 @@ public:
                       other.source_) {}
 
   template <
-      class Self, class Env,
+      class Env, class Self,
       class Source = decltype(std::forward_like<Self>(std::declval<S &>())),
       class ChildEnv = nested_env_t<Counting, Env>>
     requires core::routed_sender<Source, ChildEnv> &&
              (core::execution_exceptions ||
               core::nothrow_routed_sender<Source, ChildEnv>)
-  auto get_completion_signatures(this Self &&, Env &&) noexcept
+  auto get_completion_signatures_for_env(this Self &&) noexcept
       -> nest_signatures<Source, ChildEnv> {
     return {};
   }
@@ -521,7 +509,7 @@ struct join_sender {
 
   template <class Env>
     requires join_environment<Env>
-  auto get_completion_signatures(Env &&) const noexcept -> join_signatures {
+  auto get_completion_signatures_for_env() const noexcept -> join_signatures {
     return {};
   }
 
@@ -600,6 +588,14 @@ auto nest(S &&source, const Token &token) noexcept(
 } // namespace sched_flow::ext
 
 namespace sched_flow::execution::detail {
+
+template <bool Counting, class S>
+inline constexpr bool uses_typed_signature_discovery<
+    ext::scope_detail::nested_sender<Counting, S>> = true;
+
+template <>
+inline constexpr bool
+    uses_typed_signature_discovery<ext::scope_detail::join_sender> = true;
 
 template <class R>
 struct operation_storage<ext::scope_detail::join_operation<R>> {

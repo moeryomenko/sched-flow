@@ -209,6 +209,49 @@ struct empty_receiver {
   void set_stopped() && noexcept { *result = -1; }
 };
 
+struct immovable_environment {
+  immovable_environment() = default;
+  immovable_environment(immovable_environment &&) = delete;
+};
+
+template <bool Borrowed> struct category_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+  immovable_environment *environment;
+
+  decltype(auto) get_env() const noexcept {
+    if constexpr (Borrowed) {
+      return std::move(*environment);
+    } else {
+      return immovable_environment{};
+    }
+  }
+  void set_value() && noexcept { *result = 1; }
+  void set_stopped() && noexcept { *result = -1; }
+};
+
+template <bool Borrowed> void nesting_preserves_environment_category() {
+  ext::counting_scope scope;
+  immovable_environment environment;
+  int outcome = 0;
+  auto child = scope.get_token().nest(ex::just());
+  using Receiver = category_receiver<Borrowed>;
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(child), Receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  auto operation = ex::try_prepare_static_connection(
+      storage, std::move(child), Receiver{&outcome, &environment});
+  check(operation.has_value());
+  ex::start(*operation);
+  check(outcome == 1);
+  operation->reset();
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+}
+
 void closed_nest_and_cancellation(bool use_scope_stop) {
   ext::counting_scope scope;
   ex::manual_execution_context queue;
@@ -374,6 +417,8 @@ int main() {
   deferred_join_waits_for_destruction(true);
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
+  nesting_preserves_environment_category<false>();
+  nesting_preserves_environment_category<true>();
   checked_spawn_rejects_before_start();
   checked_detached_spawn();
 #ifndef TEST_WITHOUT_EXCEPTIONS
