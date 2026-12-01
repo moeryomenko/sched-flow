@@ -40,8 +40,10 @@ storage directly. Start each immovable operation once and keep it alive to the
 beginning of its terminal invocation. The receiver can destroy it then. Queue
 and timer links are detached first, and both environment queries and completion
 run without a scheduler lock. Manual and run-loop work checks
-`get_stop_token(get_env(receiver))` when driven. The observed stop request
-completes stopped; a later request cannot replace the selected completion.
+`get_stop_token(get_env(receiver))` when driven. It samples the token as a
+const lvalue and destroys any query temporaries before terminal delivery.
+The observed stop request completes stopped; a later request cannot replace
+the selected completion.
 
 Contexts and operations are fixed-size typed storage (`sizeof` and `alignof`
 of the concrete type). Queue links and timer records live in the operations;
@@ -68,8 +70,10 @@ deadlines and nonpositive delays become ready immediately. If a positive
 delay cannot be represented in native ticks or cannot be added to `now()`,
 `start()` delivers `set_error_t(manual_timer_error)` inline, with the
 enumerator `manual_timer_error::invalid_deadline`. These member hooks are
-specific to the manual provider. Stop is sampled when the timer is driven;
-a stop request alone does not make an unexpired timer ready.
+specific to the manual provider. Deadline validation precedes admission,
+so `finish()` does not replace `invalid_deadline` with stopped. Stop is
+sampled when the timer is driven; a stop request alone does not make an
+unexpired timer ready.
 
 `run_one()` executes at most one ready operation and returns whether it
 executed one. `run_some(limit)` returns the number executed, at most `limit`;

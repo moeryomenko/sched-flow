@@ -37,7 +37,13 @@ template <class Scheduler, bool StoppedOnScheduler> struct schedule_attributes {
 };
 
 template <class Receiver> void complete_scheduled(Receiver &receiver) noexcept {
-  if (get_stop_token(get_env(receiver)).stop_requested()) {
+  bool stopped;
+  {
+    const auto &environment = get_env(receiver);
+    const auto &token = get_stop_token(environment);
+    stopped = token.stop_requested();
+  }
+  if (stopped) {
     execution::set_stopped(std::move(receiver));
   } else {
     execution::set_value(std::move(receiver));
@@ -346,9 +352,6 @@ private:
   template <timing When>
   admission submit(timed_work &item, schedule_offset<When> offset) noexcept {
     const std::lock_guard lock(mutex_);
-    if (closed_) {
-      return admission::closed;
-    }
     auto deadline = now_;
     if constexpr (When == timing::absolute) {
       deadline = time_point(offset);
@@ -357,6 +360,9 @@ private:
         return admission::invalid_deadline;
       }
       deadline = now_ + *offset;
+    }
+    if (closed_) {
+      return admission::closed;
     }
     if (deadline <= now_) {
       ready_.push(item);
