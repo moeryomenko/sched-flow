@@ -286,5 +286,24 @@ if(NOT hosted_links MATCHES "^sched_flow::core($|;)" OR
 endif()
 add_test(NAME consumer.fixed-pool COMMAND consumer-fixed-pool)
 set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)
-
 include(sync-wait.cmake)
+
+set(expected_child_facilities let_value let_error let_stopped starts_on continues_on schedule_from on)
+foreach(expected IN LISTS expected_child_facilities)
+  string(FIND "${execution_facilities}" "\"${expected}\"" facility_offset)
+  if(facility_offset EQUAL -1)
+    message(FATAL_ERROR "Missing dependent operation or transition facility: ${expected}")
+  endif()
+endforeach()
+
+foreach(target IN ITEMS consumer-child-operations consumer-child-operations-no-exceptions)
+  add_executable("${target}" child-operations.cpp)
+  set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries("${target}" PRIVATE sched_flow::core)
+  add_test(NAME "${target}" COMMAND "${target}")
+endforeach()
+target_compile_definitions(consumer-child-operations-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-child-operations-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)

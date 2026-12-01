@@ -53,3 +53,5 @@
   `<sched-flow/execution.hpp>` and the `sched_flow::this_thread` waits in
   `<sched-flow/sync_wait.hpp>`. Variant wait checks the normalized sender
   (ERR-C06); optional normalization checks the forwarded child (ERR-C07).
+- Add `let_value`, `let_error`, `let_stopped`, `starts_on`, `continues_on`,
+  `schedule_from`, and both forms of `on` for exception-enabled consumers.

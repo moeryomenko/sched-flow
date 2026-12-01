@@ -226,6 +226,67 @@ locking by the library. Caller and receiver duties follow the resource and
 lifetime rules above. The manifest advertises these as partial facilities and
 restricted STATIC forms.
 
+### Dependent operations and execution transitions
+
+These algorithms expose their corresponding `_t` types and CPO objects.
+They capture senders, schedulers and closures by decayed value. Construction
+does not start any work. The `let_*` and `continues_on` bound forms and
+`on(scheduler, closure)` can be applied directly or piped. Lvalue closures
+copy their captures; rvalue closures may move them.
+
+| API | Start and completion behavior |
+|---|---|
+| `let_value(sender, f)`, `let_error(sender, f)`, `let_stopped(sender, f)` | Start the predecessor on the calling agent. Retain decayed arguments of the selected completion and invoke `f` as an rvalue with lvalue references to the retained values. Connect and start the returned sender on that agent. The result takes its placement from the returned sender. Forward every unselected channel and argument category unchanged. |
+| `starts_on(scheduler, sender)` | Start the scheduler's work first. On successful scheduling, connect and start the child on that resource. Child completion can occur elsewhere. A scheduling error or stop is forwarded and the child is never started. |
+| `continues_on(sender, scheduler)`, `schedule_from(scheduler, sender)` | Start the sender on the calling agent. Retain the completed channel and decay its arguments. Start the target scheduling operation and, on its success, deliver the retained arguments as rvalues on the target. An error or stop from target scheduling replaces the retained result on the agent that reported it. |
+| `on(scheduler, sender)` | Require the receiver environment's current scheduler. Start the child on `scheduler`, then transfer its result back through the original scheduler. |
+| `on(sender, scheduler, closure)` | Remember the child's value-completion scheduler if available, otherwise require the receiver environment's current scheduler. Start the child on the calling agent with that remembered scheduler in its environment, transfer its result through `scheduler`, apply the closure in the target context and transfer the closure's result back through the remembered scheduler. |
+
+`let_*` selects the predecessor's early domain. The connected predecessor
+sees forwarding receiver queries. The returned child sees the selected
+predecessor completion scheduler as its current scheduler, or the
+predecessor's domain attribute when no such scheduler is advertised. This
+overrides the forwarding receiver environment. `starts_on` and
+`schedule_from` select the target scheduler's early domain. `continues_on`
+selects the sender's early domain and the target scheduler's late domain.
+The scheduler-first `on` form selects the target early domain; the
+closure form selects the sender's early domain. Both forms use late
+customization before lowering to the default transitions.
+
+Signatures use the connected sender category and effective environment.
+`let_*` merges the returned senders' signatures with the unselected
+predecessor channels. Transfers merge decayed source signatures with the
+target scheduling errors and stopped channel. A transfer advertises the
+target as value-completion scheduler; its stopped-completion scheduler
+is advertised when the target scheduling sender guarantees that
+placement. No error placement is promised. Scoped `on` does not advertise
+a receiver-independent completion scheduler. Missing origin and invalid
+child or closure compositions fail signature discovery and connection.
+
+During factory or connection, exceptions from captures, domain hooks,
+scheduler expressions or initial connections propagate to the caller.
+After `start`, a potentially throwing `let_*` argument capture, callable
+or returned-sender connection adds and can deliver `std::exception_ptr`.
+A transfer adds that signature only for a potentially throwing result
+capture; failure at that point completes on the predecessor agent
+without starting the target schedule. `starts_on` and `on` inherit the
+failure rules of their constituent operations. No adaptor originates a
+stop request or checks a stop token independently; forwarding queries
+make the receiver token available where the underlying operation
+supports stop. Work already performed by a sender is not undone by a
+subsequent capture or scheduling failure.
+
+These default forms use independent, immovable controls allocated at
+`connect`: one per `let_*` or `schedule_from`, including those used
+internally by transitions. Live controls retain their argument and child
+storage across `start` and terminal delivery even when a receiver
+destroys the public state. References to retained storage expire at
+delivery unless the referent has an independent owner. A connected
+operation and all scheduler resources must otherwise remain valid
+through their outstanding work. The adaptors do not block waiting for
+work. The default controls have no exceptions-disabled or STATIC form
+in the current partial implementation.
+
 [P2300R10]: https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2300r10.html
 [Sched-Flow revision 1.1]: ../../specs/sched_flow.spec.md
 [R10-NC23 amendment A1]: ../../specs/sched_flow.spec.md#12-source-priority-and-compatibility
