@@ -51,8 +51,10 @@ After `find_package`, `sched-flow_FEATURE_MANIFEST` and
 `sched-flow_TOOLCHAIN_MANIFEST` give the absolute paths of the installed
 JSON manifests. The feature manifest lists installed targets and headers,
 and identifies the scheduling profiles and modules actually enabled
-(currently none). The toolchain manifest describes the producer and its
-C++23 probe; consumers use their own toolchain and optimization settings.
+(currently none). The toolchain manifest describes the producer. Its
+C++23, exceptions, and RTTI checks cover the selected build type, including
+an empty build type, or every configuration of a multi-config generator.
+Consumers use their own toolchain and optimization settings.
 No stable cross-compiler C++ ABI is promised.
 
 Tests install the package, move the prefix, and then configure, build and run

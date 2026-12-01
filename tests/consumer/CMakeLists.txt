@@ -1,6 +1,21 @@
 cmake_minimum_required(VERSION 4.4)
 project(sched-flow-consumer LANGUAGES CXX)
 
+if(DEFINED producer_libdir)
+  # Verify ordinary installs through prefix discovery. For a custom layout,
+  # use the documented config directory inside the moved prefix.
+  set(prefix_search_libdirs lib share "lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+  get_property(search_lib64 GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS)
+  if(search_lib64 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    list(APPEND prefix_search_libdirs lib64)
+  endif()
+  list(TRANSFORM prefix_search_libdirs APPEND "/cmake/sched-flow" OUTPUT_VARIABLE prefix_search_dirs)
+  cmake_path(APPEND producer_libdir cmake sched-flow OUTPUT_VARIABLE expected_package_dir)
+  cmake_path(NORMAL_PATH expected_package_dir)
+  if(NOT expected_package_dir IN_LIST prefix_search_dirs)
+    set(sched-flow_DIR "${CMAKE_PREFIX_PATH}/${expected_package_dir}")
+  endif()
+endif()
 find_package(sched-flow CONFIG REQUIRED)
 
 set(prefix "${CMAKE_PREFIX_PATH}")
@@ -30,11 +45,13 @@ string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
+string(JSON all_configurations GET "${toolchain}" producer_probe all_build_configurations)
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "package-bootstrap" OR profile_count OR module_count OR provider_count OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
-   NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT std_expected)
+   NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
+   NOT std_expected)
   message(FATAL_ERROR "Unexpected installed package manifests")
 endif()
 

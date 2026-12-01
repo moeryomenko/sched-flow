@@ -28,11 +28,18 @@ endif()
 if(generator_toolset)
   list(APPEND generator_args -T "${generator_toolset}")
 endif()
+
+if(multi_config)
+  set(consumer_config_arg "-DCMAKE_CONFIGURATION_TYPES=${config}")
+else()
+  set(consumer_config_arg "-DCMAKE_BUILD_TYPE=${config}")
+endif()
 run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
   ${generator_args}
   "-DCMAKE_CXX_COMPILER=${compiler}"
-  "-DCMAKE_BUILD_TYPE=${config}"
+  "${consumer_config_arg}"
   "-DCMAKE_PREFIX_PATH=${moved_prefix}"
+  "-Dproducer_libdir=${producer_libdir}"
 )
 run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})
 run("${ctest}" --test-dir "${consumer_build}" ${ctest_config_args}

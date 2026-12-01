@@ -14,17 +14,36 @@ target_compile_options(sched-flow-version-test PRIVATE
 add_test(NAME sched-flow.version COMMAND sched-flow-version-test)
 set_tests_properties(sched-flow.version PROPERTIES LABELS unit TIMEOUT 10)
 
+get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 add_test(NAME sched-flow.installed-consumer
   COMMAND "${CMAKE_COMMAND}"
     "-Dproducer_build=${PROJECT_BINARY_DIR}"
+    "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
     "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
     "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
     "-Dgenerator=${CMAKE_GENERATOR}"
     "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
     "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+    "-Dmulti_config=${consumer_multi_config}"
     "-Dcompiler=${CMAKE_CXX_COMPILER}"
     "-Dconfig=$<CONFIG>"
     "-Dctest=${CMAKE_CTEST_COMMAND}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/installed-consumer.cmake"
 )
 set_tests_properties(sched-flow.installed-consumer PROPERTIES LABELS consumer TIMEOUT 180)
+
+if(CMAKE_GENERATOR MATCHES "^Ninja" AND
+   CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
+   CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU" AND NOT CMAKE_CROSSCOMPILING)
+  add_test(NAME sched-flow.package-configurations
+    COMMAND "${CMAKE_COMMAND}"
+      "-Dproject_source=${PROJECT_SOURCE_DIR}"
+      "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
+      "-Dcompiler=${CMAKE_CXX_COMPILER}"
+      "-Dctest=${CMAKE_CTEST_COMMAND}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/package-configurations.cmake"
+  )
+  set_tests_properties(sched-flow.package-configurations
+    PROPERTIES LABELS consumer TIMEOUT 180
+  )
+endif()

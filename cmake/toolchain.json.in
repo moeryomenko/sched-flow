@@ -13,6 +13,7 @@
     "pointer_bytes": @CMAKE_SIZEOF_VOID_P@
   },
   "producer_probe": {
+    "all_build_configurations": true,
     "cxx_standard": 23,
     "std_expected": true,
     "exceptions": true,
