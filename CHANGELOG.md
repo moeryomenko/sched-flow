@@ -32,3 +32,7 @@
   identities, checked memory lease ranges, and IPv4/IPv6 endpoint values.
   These facilities are usable with exceptions disabled and require no I/O
   provider.
+- Add explicit sender, receiver and scheduler erasure in
+  `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
+  operation storage. Checked caller-backed connections support
+  exceptions-disabled consumers; hosted protocol connections allocate.

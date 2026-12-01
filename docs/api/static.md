@@ -34,6 +34,10 @@ are outside the baseline STATIC inventory; a provider may only advertise
 such a combination under a separately documented and verified contract.
 There is no coroutine or implicit interoperability fallback.
 
+The optional [ERASED checked connection](erased.md) is available in
+exceptions-disabled consumers without advertising ERASED as a baseline
+STATIC facility.
+
 ### Nonthrowing operations and user code
 
 Factories, checked preparation, `connect`, `start`, receiver completions,

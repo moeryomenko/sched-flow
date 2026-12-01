@@ -13,7 +13,8 @@
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
-                     "sched-flow/io.hpp", "sched-flow/net.hpp"],
+                     "sched-flow/io.hpp", "sched-flow/net.hpp",
+                     "sched-flow/ext/erased.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -28,6 +29,17 @@
       "agent_modes": ["caller-driven"],
       "storage": "context controls and operation-owned ready and timer links",
       "manual_clock": "explicit"
+    },
+    "ERASED": {
+      "facilities": ["any_sender", "any_receiver", "any_scheduler",
+                     "checked_connection"],
+      "profile_basis": "R10-NC23",
+      "profile_amendment_ids": ["A1"],
+      "caller_backed": true,
+      "exceptions_disabled_forms": ["checked_connection"],
+      "sender_inline_bytes": 128,
+      "sender_inline_alignment": "alignof(std::max_align_t)",
+      "allocator_policy": "caller span for checked connection; global new for hosted connect"
     },
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",

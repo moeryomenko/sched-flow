@@ -60,6 +60,9 @@ string(JSON loop_stop_correction GET "${features}" correction_ids 1)
 string(JSON loop_finish_correction GET "${features}" correction_ids 2)
 string(JSON hosted_manual_clock GET "${features}" partial_modules HOSTED manual_clock)
 string(JSON hosted_static_loop GET "${features}" partial_modules HOSTED static_forms 2)
+string(JSON erased_header GET "${features}" public_headers 8)
+string(JSON erased_caller_backed GET "${features}" partial_modules ERASED caller_backed)
+string(JSON erased_no_exceptions GET "${features}" partial_modules ERASED exceptions_disabled_forms 0)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
@@ -82,6 +85,8 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT loop_finish_correction STREQUAL "ERR-C04" OR
    NOT hosted_manual_clock STREQUAL "explicit" OR
    NOT hosted_static_loop STREQUAL "run_loop.get_static_scheduler" OR
+   NOT erased_header STREQUAL "sched-flow/ext/erased.hpp" OR
+   NOT erased_caller_backed OR NOT erased_no_exceptions STREQUAL "checked_connection" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
@@ -178,6 +183,18 @@ foreach(target IN ITEMS consumer-hosted-regressions consumer-hosted-regressions-
 endforeach()
 target_compile_definitions(consumer-hosted-regressions-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
 target_compile_options(consumer-hosted-regressions-no-exceptions PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
+)
+
+foreach(target IN ITEMS consumer-erased consumer-erased-no-exceptions)
+  add_executable("${target}" erased.cpp erased-allocation.cpp)
+  set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  target_link_libraries("${target}" PRIVATE sched_flow::core)
+  add_test(NAME "${target}" COMMAND "${target}")
+endforeach()
+target_compile_definitions(consumer-erased-no-exceptions PRIVATE TEST_WITHOUT_EXCEPTIONS)
+target_compile_options(consumer-erased-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
