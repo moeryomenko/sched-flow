@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "cmake_version": "@CMAKE_VERSION@",
+  "compiler": {
+    "id": "@CMAKE_CXX_COMPILER_ID@",
+    "version": "@CMAKE_CXX_COMPILER_VERSION@",
+    "frontend": "@CMAKE_CXX_COMPILER_FRONTEND_VARIANT@"
+  },
+  "standard_library": "@SCHED_FLOW_STANDARD_LIBRARY@",
+  "target_abi": {
+    "system": "@CMAKE_SYSTEM_NAME@",
+    "processor": "@CMAKE_SYSTEM_PROCESSOR@",
+    "pointer_bytes": @CMAKE_SIZEOF_VOID_P@
+  },
+  "producer_probe": {
+    "cxx_standard": 23,
+    "std_expected": true,
+    "exceptions": true,
+    "rtti": true
+  },
+  "optimization": "not applicable: package exports no compiled objects"
+}

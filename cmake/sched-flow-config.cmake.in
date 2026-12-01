@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/sched-flow-targets.cmake")
+
+set(sched-flow_FEATURE_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/features.json")
+set(sched-flow_TOOLCHAIN_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/toolchain.json")
+
+check_required_components(sched-flow)

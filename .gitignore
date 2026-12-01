@@ -5,3 +5,9 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+/.agent/
+/.opencode
+/plans
+/.worktrees/
+/build/
+/CMakeUserPresets.json

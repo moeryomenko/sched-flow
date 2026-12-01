@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 4.4)
+
+string(RANDOM LENGTH 16 run_id)
+set(work_dir "${test_root}/installed-consumer-${run_id}")
+set(prefix "${work_dir}/original prefix")
+set(moved_prefix "${work_dir}/moved prefix")
+set(consumer_build "${work_dir}/build")
+file(MAKE_DIRECTORY "${work_dir}")
+
+function(run)
+  execute_process(COMMAND ${ARGV} COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
+
+set(config_args)
+set(ctest_config_args)
+if(NOT config STREQUAL "")
+  set(config_args --config "${config}")
+  set(ctest_config_args -C "${config}")
+endif()
+run("${CMAKE_COMMAND}" --install "${producer_build}" --prefix "${prefix}" ${config_args})
+file(RENAME "${prefix}" "${moved_prefix}")
+file(COPY "${consumer_source}" DESTINATION "${work_dir}")
+
+set(generator_args -G "${generator}")
+if(generator_platform)
+  list(APPEND generator_args -A "${generator_platform}")
+endif()
+if(generator_toolset)
+  list(APPEND generator_args -T "${generator_toolset}")
+endif()
+run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
+  ${generator_args}
+  "-DCMAKE_CXX_COMPILER=${compiler}"
+  "-DCMAKE_BUILD_TYPE=${config}"
+  "-DCMAKE_PREFIX_PATH=${moved_prefix}"
+)
+run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})
+run("${ctest}" --test-dir "${consumer_build}" ${ctest_config_args}
+  --output-on-failure --no-tests=error)
+file(REMOVE_RECURSE "${work_dir}")

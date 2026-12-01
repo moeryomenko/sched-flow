@@ -1,0 +1,61 @@
+# Sched-Flow
+
+Sched-Flow is a C++23 scheduling library in development. This bootstrap
+provides the CMake package, version header, and build manifests. The
+execution protocol and the HOSTED and STATIC profiles are not implemented
+by this package yet.
+
+## Build, test, and install
+
+Use CMake 4.4 or newer (the verified 4.4 patch release is 4.4.5), Ninja, and
+a GCC or Clang toolchain with C++23 `std::expected`, exceptions, and RTTI.
+
+```sh
+cmake --preset gcc
+cmake --build --preset gcc
+ctest --preset gcc
+cmake --install build/gcc --prefix "$PWD/build/prefix"
+```
+
+Use `clang` in place of `gcc` to select the Clang presets. To run configure,
+build, tests and TGZ packaging together, use `cmake --workflow --preset gcc`
+or `cmake --workflow --preset clang`. Select alternate toolchains and
+generators through a local `CMakeUserPresets.json` or a separate build
+directory.
+
+## Consume the installed package
+
+```cmake
+cmake_minimum_required(VERSION 4.4)
+project(example LANGUAGES CXX)
+
+find_package(sched-flow CONFIG REQUIRED)
+add_executable(example main.cpp)
+target_link_libraries(example PRIVATE sched_flow::core)
+```
+
+Point `CMAKE_PREFIX_PATH` at the installation prefix when configuring the
+consumer. The whole prefix may be moved; configure a fresh consumer with
+the new path. If your chosen `CMAKE_INSTALL_LIBDIR` is outside CMake's
+standard package search paths, set `sched-flow_DIR` to the installed
+directory containing `sched-flow-config.cmake`.
+`sched_flow::core` propagates C++23 and the public include path. It has no
+compiled objects or dependencies.
+
+`<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
+`SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
+`SCHED_FLOW_VERSION_PATCH` as integer macros. Reading these constants has
+no lifetime, threading, or error constraints.
+
+After `find_package`, `sched-flow_FEATURE_MANIFEST` and
+`sched-flow_TOOLCHAIN_MANIFEST` give the absolute paths of the installed
+JSON manifests. The feature manifest lists installed targets and headers,
+and identifies the scheduling profiles and modules actually enabled
+(currently none). The toolchain manifest describes the producer and its
+C++23 probe; consumers use their own toolchain and optimization settings.
+No stable cross-compiler C++ ABI is promised.
+
+Tests install the package, move the prefix, and then configure, build and run
+an external consumer. This runtime test requires a native toolchain.
+First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
+`/W4` with MSVC-style drivers, with warnings treated as errors.
