@@ -179,14 +179,14 @@ concept receiver_of =
     detail::accepts_completions<Completions, std::remove_cvref_t<R>>;
 
 struct get_completion_signatures_t {
-  template <class S, class Env>
+  template <sender S, class Env>
   constexpr auto operator()(S &&, Env &&) const
       noexcept(noexcept(detail::member_signatures_t<S, Env>()))
           -> decltype(detail::member_signatures_t<S, Env>()) {
     return detail::member_signatures_t<S, Env>();
   }
 
-  template <class S, class Env>
+  template <sender S, class Env>
     requires(!requires { typename detail::member_signatures_t<S, Env>; })
   constexpr auto operator()(S &&, Env &&) const
       noexcept(noexcept(detail::nested_signatures_t<S, Env>()))
