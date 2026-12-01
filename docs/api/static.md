@@ -42,7 +42,8 @@ The installed partial execution module advertises the exceptions-disabled
 forms of `just`, `just_error`, `just_stopped`, `read_env`, `then`,
 `upon_error`, `upon_stopped` and `sender_adaptor_closure`. See
 [inline senders and continuation adaptors](execution.md#inline-senders-and-continuation-adaptors)
-for their capture, dispatch and signature constraints.
+for their capture and dispatch constraints, including A2's exact environment
+types for typed signature discovery.
 
 ### Nonthrowing operations and user code
 

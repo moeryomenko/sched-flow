@@ -6,7 +6,7 @@ They implement the leaf and domain subset of [P2300R10] selected by
 [Sched-Flow revision 1.1] §§1–4, 6, A. The installed manifest lists
 `leaf_protocol`, `domains`, `environment_queries`, and
 `completion_signature_transforms` under `partial_modules.execution`. It
-records `R10-NC23` as the profile basis and `A1` as a profile amendment.
+records `R10-NC23` as the profile basis and `A1` and `A2` as profile amendments.
 
 | Declaration | Contract |
 |---|---|
@@ -17,7 +17,7 @@ records `R10-NC23` as the profile basis and `A1` as a profile amendment.
 | `receiver_of<R, Signatures>` | Requires `receiver<R>` and support for every listed completion on an unqualified receiver rvalue. |
 | `sender<S>` | Recognizes a marked, movable sender constructible from `S` with valid attributes. Opaque senders need no decomposition. |
 | `completion_signatures<Sigs...>` | A set of function types `set_value_t(Values...)`, `set_error_t(Error)`, or `set_stopped_t()`. Value and error parameters may be objects or references. |
-| `get_completion_signatures_t`, `get_completion_signatures`, `completion_signatures_of_t<S, Env = empty_env>` | Require a model of `sender<S>`. Discover the return type of the late-transformed sender's `get_completion_signatures(env)` member using the supplied cv/ref categories, or the nested `completion_signatures` type if the member expression is absent. The query evaluates neither the member nor the transformation. |
+| `get_completion_signatures_t`, `get_completion_signatures`, `completion_signatures_of_t<S, Env = empty_env>` | Require a model of `sender<S>`. Discover signatures after late transformation. For opaque senders, use the forwarded environment to select the `get_completion_signatures(env)` member, or use the nested `completion_signatures` type if the member expression is absent. Inline expressions use the A2 typed-discovery rule below. Discovery evaluates neither the member nor the transformation. |
 | `sender_in<S, Env = empty_env>`, `sender_to<S, R>` | Require valid completion signatures in `Env`, or in the receiver's environment with support for every signature and a valid connection, respectively. |
 | `connect_t`, `connect`, `connect_result_t<S, R>` | Read the receiver environment, apply the same late transformation used for signature discovery, and call the resulting sender's `connect` member with the forwarded receiver. Returns an `operation_state` without submitting it or moving a prvalue result. The exception specification accounts for the domain, transformation, and member call. |
 | `operation_state<O>`, `start_t`, `start` | The state is a marked object type with nonthrowing lvalue `start`. The CPO starts the actual lvalue state and preserves the member's result, which may be non-`void`. It requires no copy or move operations. |
@@ -189,13 +189,14 @@ category. The connection applies the protocol's late domain transformation.
 The default adaptors run inline with the child's completion and neither
 schedule nor block on the child's behalf.
 
-For these inline expressions, `sender_in<S, Env>` and
-`completion_signatures_of_t<S, Env>` treat `Env` as the exact environment
-result type. Use `env_of_t<R>` to match a receiver. A value type denotes a
-prvalue; `E&` and `E&&` denote an lvalue and an xvalue. The standalone
-`get_completion_signatures(sender, env)` CPO can only see the expression
-after binding its forwarding-reference parameter, so it treats an rvalue
-argument as an xvalue. Use the typed forms if the distinction affects a query.
+Under [R10-NC23 amendment A2], `sender_in<S, Env>` and
+`completion_signatures_of_t<S, Env>` use the exact environment result type
+for these inline expressions. Use `env_of_t<R>` to match a receiver. An object
+type `E` denotes a prvalue; `E&` and `E&&` denote an lvalue and an xvalue.
+The typed forms preserve cv-qualification. The standalone
+`get_completion_signatures(sender, env)` CPO uses ordinary C++23 forwarding
+and treats a forwarded rvalue as an xvalue. Use the typed forms if this
+distinction affects a query.
 
 [P2300R10] `[exec.getcomplsigs]` defines the test as
 `decltype(new_sndr.get_completion_signatures(env))` with the original `env`
@@ -203,8 +204,9 @@ expression. C++23 forwarding-reference deduction cannot reproduce a
 prvalue from that expression once bound. R10 `[exec.syn]` also defines
 `completion_signatures_of_t` through `call-result-t`, which supplies
 `declval<Env>()`, an xvalue for non-reference object types. The typed
-inline-expression behavior above follows the project requirement that
-signature discovery agree with the connected receiver's actual environment.
+inline-expression behavior above follows the connected receiver's actual
+environment. A2 leaves opaque sender signatures and `connect` domain
+selection unchanged.
 
 With exceptions enabled, a throwing query copy, query call or selected
 continuation call completes with `std::exception_ptr`. The corresponding
@@ -224,3 +226,4 @@ restricted STATIC forms.
 [P2300R10]: https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2024/p2300r10.html
 [Sched-Flow revision 1.1]: ../../specs/sched_flow.spec.md
 [R10-NC23 amendment A1]: ../../specs/sched_flow.spec.md#12-source-priority-and-compatibility
+[R10-NC23 amendment A2]: ../../specs/sched_flow.spec.md#41-signature-discovery

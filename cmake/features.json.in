@@ -25,7 +25,7 @@
                        "then", "upon_error", "upon_stopped",
                        "sender_adaptor_closure"],
       "profile_basis": "R10-NC23",
-      "profile_amendment_ids": ["A1"]
+      "profile_amendment_ids": ["A1", "A2"]
     },
     "HOSTED": {
       "facilities": ["inline_scheduler", "manual_execution_context", "run_loop"],

@@ -55,6 +55,7 @@ string(JSON execution_queries GET "${execution_facilities}" 2)
 string(JSON execution_signatures GET "${execution_facilities}" 3)
 string(JSON execution_profile_basis GET "${features}" partial_modules execution profile_basis)
 string(JSON execution_amendment GET "${features}" partial_modules execution profile_amendment_ids 0)
+string(JSON execution_typed_discovery GET "${features}" partial_modules execution profile_amendment_ids 1)
 string(JSON read_env_correction GET "${features}" correction_ids 3)
 string(JSON inline_static_forms GET "${features}" partial_modules execution static_forms)
 set(expected_inline_facilities just just_error just_stopped read_env then upon_error upon_stopped sender_adaptor_closure)
@@ -94,6 +95,7 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT execution_signatures STREQUAL "completion_signature_transforms" OR
    NOT execution_profile_basis STREQUAL "R10-NC23" OR
    NOT execution_amendment STREQUAL "A1" OR
+   NOT execution_typed_discovery STREQUAL "A2" OR
    NOT read_env_correction STREQUAL "ERR-C01" OR
    NOT hosted_header STREQUAL "sched-flow/hosted.hpp" OR
    NOT loop_stop_correction STREQUAL "ERR-C03" OR

@@ -40,3 +40,6 @@
 - Add `just`, `just_error`, `just_stopped`, `read_env` (ERR-C01), `then`,
   `upon_error` and `upon_stopped`, with pipeable continuation closures and
   constrained exceptions-disabled forms.
+- Record R10-NC23 amendment A2 for inline senders: `sender_in` and
+  `completion_signatures_of_t` preserve the receiver environment's exact
+  category. The standalone signature CPO forwards rvalues as xvalues.

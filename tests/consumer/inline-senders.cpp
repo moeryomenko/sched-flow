@@ -77,8 +77,11 @@ struct borrowed_environment_receiver : observe {
   immovable_environment &&get_env() const noexcept { return std::move(*env); }
 };
 
-struct prvalue_environment_receiver : observe {
+struct prvalue_environment_receiver {
+  using receiver_concept = ex::receiver_t;
+  result *out;
   immovable_environment get_env() const noexcept { return {}; }
+  void set_value(int value) && noexcept { out->value = value; }
 };
 
 struct read_by_value {
@@ -138,22 +141,83 @@ template <class S, class R>
 concept connectable =
     requires { ex::connect(std::declval<S>(), std::declval<R>()); };
 
+template <class S, class Env>
+concept has_typed_signatures =
+    requires { typename ex::completion_signatures_of_t<S, Env>; };
+
+template <class S>
+concept has_prvalue_cpo_signatures = requires {
+  ex::get_completion_signatures(std::declval<S>(), immovable_environment{});
+};
+
 using value_query_sender = decltype(ex::read_env(read_by_value{}));
 using reference_query_sender = decltype(ex::read_env(read_by_reference{}));
-static_assert(!ex::sender_in<value_query_sender,
-                             ex::env_of_t<borrowed_environment_receiver>>);
+using prvalue_env = ex::env_of_t<prvalue_environment_receiver>;
+using borrowed_env = ex::env_of_t<borrowed_environment_receiver>;
+using value_signatures = ex::completion_signatures<ex::set_value_t(int)>;
+using reference_signatures = ex::completion_signatures<ex::set_value_t(int &)>;
+
+static_assert(std::same_as<prvalue_env, immovable_environment>);
+static_assert(std::same_as<borrowed_env, immovable_environment &&>);
+static_assert(ex::sender_in<value_query_sender, prvalue_env>);
+static_assert(!ex::sender_in<value_query_sender, borrowed_env>);
+static_assert(ex::sender_in<reference_query_sender, prvalue_env>);
+static_assert(ex::sender_in<reference_query_sender, borrowed_env>);
+static_assert(
+    !ex::sender_in<reference_query_sender, const immovable_environment &&>);
+static_assert(std::same_as<
+              ex::completion_signatures_of_t<value_query_sender, prvalue_env>,
+              value_signatures>);
+static_assert(!has_typed_signatures<value_query_sender, borrowed_env>);
+static_assert(
+    std::same_as<
+        ex::completion_signatures_of_t<reference_query_sender, prvalue_env>,
+        reference_signatures>);
+static_assert(
+    std::same_as<
+        ex::completion_signatures_of_t<reference_query_sender, borrowed_env>,
+        reference_signatures>);
+
+static_assert(!has_prvalue_cpo_signatures<value_query_sender>);
+static_assert(!std::invocable<ex::get_completion_signatures_t,
+                              value_query_sender, borrowed_env>);
+static_assert(std::same_as<decltype(ex::get_completion_signatures(
+                               ex::read_env(read_by_reference{}),
+                               immovable_environment{})),
+                           reference_signatures>);
+static_assert(std::same_as<decltype(ex::get_completion_signatures(
+                               std::declval<reference_query_sender>(),
+                               std::declval<borrowed_env>())),
+                           reference_signatures>);
+
 static_assert(!connectable<value_query_sender, borrowed_environment_receiver>);
 static_assert(ex::sender_to<value_query_sender, prvalue_environment_receiver>);
 static_assert(
+    ex::sender_to<reference_query_sender, prvalue_environment_receiver>);
+static_assert(
     ex::sender_to<reference_query_sender, borrowed_environment_receiver>);
-static_assert(!std::invocable<ex::get_completion_signatures_t,
-                              value_query_sender, immovable_environment &&>);
-static_assert(std::invocable<ex::get_completion_signatures_t,
-                             reference_query_sender, immovable_environment &&>);
-static_assert(std::same_as<ex::completion_signatures_of_t<
-                               value_query_sender,
-                               ex::env_of_t<prvalue_environment_receiver>>,
-                           ex::completion_signatures<ex::set_value_t(int)>>);
+
+struct opaque_signature_sender {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = value_signatures;
+
+  auto get_completion_signatures(immovable_environment)
+      && -> ex::completion_signatures<ex::set_error_t(failure)>;
+};
+
+// Opaque senders still use forwarded member discovery and the nested fallback.
+static_assert(
+    std::same_as<
+        ex::completion_signatures_of_t<opaque_signature_sender, prvalue_env>,
+        value_signatures>);
+static_assert(
+    std::same_as<
+        ex::completion_signatures_of_t<opaque_signature_sender, borrowed_env>,
+        value_signatures>);
+static_assert(
+    std::same_as<decltype(ex::get_completion_signatures(
+                     opaque_signature_sender{}, immovable_environment{})),
+                 value_signatures>);
 
 struct throwing_receiver : observe {
   throwing_receiver(throwing_receiver &&other) noexcept(false)
@@ -338,7 +402,10 @@ void environment_categories() {
   auto borrowed = borrowed_environment_receiver{{&out}, &env};
   run(ex::read_env(read_by_reference{}), borrowed);
   require(out.reference == &env.value);
-  run(ex::read_env(read_by_value{}), prvalue_environment_receiver{{&out}});
+  run(ex::read_env(read_by_value{}), prvalue_environment_receiver{&out});
+  require(out.value == 31);
+  out.value = 0;
+  run(ex::read_env(read_by_reference{}), prvalue_environment_receiver{&out});
   require(out.value == 31);
 
   run(ex::read_env(read_key{}) | ex::then([](int &value) noexcept -> int & {
