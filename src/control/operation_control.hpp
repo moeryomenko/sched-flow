@@ -35,6 +35,14 @@ public:
         owner_->retire(work_unit);
     }
 
+    // Called at the commit point under the CPU admission gate. A no-change
+    // RMW orders the commit against seal() on this same control word.
+    [[nodiscard]] bool try_authorize_segment() const noexcept {
+      return owner_ != nullptr &&
+             (owner_->state_.fetch_or(0, std::memory_order_acq_rel) &
+              seal_flag) == 0;
+    }
+
   private:
     friend class operation_control;
     explicit work_ref(operation_control &owner) noexcept : owner_(&owner) {}

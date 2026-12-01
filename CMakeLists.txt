@@ -9,6 +9,7 @@ add_subdirectory(src/core)
 add_subdirectory(src/memory)
 add_subdirectory(src/control)
 add_subdirectory(src/flow)
+add_subdirectory(src/cpu/admission)
 include(cmake/Install.cmake)
 
 if(BUILD_TESTING)

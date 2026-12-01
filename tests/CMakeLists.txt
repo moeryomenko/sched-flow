@@ -57,3 +57,4 @@ endif()
 
 add_subdirectory(memory)
 add_subdirectory(flow)
+add_subdirectory(cpu)

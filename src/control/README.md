@@ -43,6 +43,10 @@ queue to a worker, or from the worker to a reserved administrative record.
    policy. On this record, bounded work or administrative continuations
    already holding references can transfer them after the seal; they cannot
    acquire new ones. The runtime provides the destinations before acceptance.
+   CPU segment execution uses `work_ref::try_authorize_segment` under the
+   ledger gate to order each useful commit against this same seal. See the
+   [CPU admission ledger](../cpu/admission/README.md) for settlement and
+   reference ownership.
 3. The last publisher or the seal operation signals `progress::drain`.
    The elected `drain_ref` authorizes taking the snapshot and performing
    cleanup. A cleanup obligation can carry this ticket across a reserved
