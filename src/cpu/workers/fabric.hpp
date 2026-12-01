@@ -147,7 +147,8 @@ private:
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
-  [[nodiscard]] readiness inspect() noexcept;
+  [[nodiscard]] readiness
+  inspect(std::optional<std::size_t> committing_core = {}) noexcept;
   [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
   [[nodiscard]] bool funded(record const &entry) const noexcept;
   [[nodiscard]] bool control_ready(record const &entry,

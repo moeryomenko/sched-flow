@@ -140,6 +140,8 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   }
   if (local != nullptr)
     available = local;
+  if (available == nullptr)
+    std::terminate(); // The occupied count left at least one free slot.
   publication_lane_ =
       (static_cast<std::size_t>(available - slots_.data()) + 1) % lanes_.size();
   available->entry.emplace(*this, ledger_, item, logical_now_, *fallback,
@@ -202,7 +204,8 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-auto fabric::inspect() noexcept -> readiness {
+auto fabric::inspect(std::optional<std::size_t> committing_core) noexcept
+    -> readiness {
   readiness state;
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const capacity = ledger_.try_available(lanes_[worker].core);
@@ -210,7 +213,11 @@ auto fabric::inspect() noexcept -> readiness {
       std::terminate();
     state.global = capacity->global;
     state.core[worker] = capacity->core;
+    if (committing_core && lanes_[worker].core == *committing_core)
+      --state.core[worker];
   }
+  if (committing_core)
+    --state.global;
 
   std::array<record *, admission::class_count> new_turns{};
   for (auto &candidate : slots_) {
@@ -474,15 +481,8 @@ void fabric::signal_change(
   }
 
   logical_now_ = steady_now(); // Only steady-clock run() registers waiters.
-  auto const current = inspect();
+  auto const current = inspect(committing_core);
   auto spare = current;
-  if (committing_core) {
-    --spare.global;
-    for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
-      if (lanes_[worker].core == *committing_core)
-        --spare.core[worker];
-    }
-  }
   std::array<bool, max_lanes> assigned{};
   auto const start = wake_cursor_;
   auto const assign = [&](bool control_only) {
