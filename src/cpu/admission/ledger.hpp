@@ -179,6 +179,9 @@ public:
   [[nodiscard]] auto try_commit(segment &item, std::size_t core,
                                 accounting_time time,
                                 eligibility eligible) noexcept -> decision;
+  [[nodiscard]] auto try_assess(segment const &item, std::size_t core,
+                                accounting_time time,
+                                eligibility eligible) noexcept -> decision;
   [[nodiscard]] auto try_settle(segment &item) noexcept -> status;
   [[nodiscard]] auto try_snapshot(accounting_time time,
                                   std::size_t core) noexcept
@@ -186,6 +189,9 @@ public:
 
 private:
   void advance(tick now) noexcept;
+  [[nodiscard]] auto assess(segment const &item, std::size_t core,
+                            accounting_time time, eligibility eligible,
+                            bool prefer_core) noexcept -> decision;
   [[nodiscard]] auto check_budget(std::size_t cls, traffic const &charge,
                                   tick now) const noexcept -> decision;
 

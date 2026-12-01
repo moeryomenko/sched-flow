@@ -16,7 +16,7 @@ if(DEFINED producer_libdir)
     set(sched-flow_DIR "${CMAKE_PREFIX_PATH}/${expected_package_dir}")
   endif()
 endif()
-find_package(sched-flow CONFIG REQUIRED)
+find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted)
 
 set(prefix "${CMAKE_PREFIX_PATH}")
 set(package_dir "${sched-flow_DIR}")
@@ -78,6 +78,8 @@ string(JSON hosted_static_loop GET "${features}" partial_modules HOSTED static_f
 string(JSON erased_header GET "${features}" public_headers 8)
 string(JSON erased_caller_backed GET "${features}" partial_modules ERASED caller_backed)
 string(JSON erased_no_exceptions GET "${features}" partial_modules ERASED exceptions_disabled_forms 0)
+string(JSON hosted_fixed_pool GET "${features}" partial_modules HOSTED facilities 3)
+string(JSON hosted_fixed_mode GET "${features}" partial_modules HOSTED agent_modes 1)
 string(JSON provider_count LENGTH "${features}" providers)
 string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
@@ -104,6 +106,8 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT hosted_static_loop STREQUAL "run_loop.get_static_scheduler" OR
    NOT erased_header STREQUAL "sched-flow/ext/erased.hpp" OR
    NOT erased_caller_backed OR NOT erased_no_exceptions STREQUAL "checked_connection" OR
+   NOT hosted_fixed_pool STREQUAL "fixed_thread_pool" OR
+   NOT hosted_fixed_mode STREQUAL "fixed-thread-pool-owned" OR
    NOT compiler_id STREQUAL CMAKE_CXX_COMPILER_ID OR
    NOT compiler_version STREQUAL CMAKE_CXX_COMPILER_VERSION OR NOT all_configurations OR
    NOT std_expected)
@@ -215,7 +219,6 @@ target_compile_options(consumer-hosted-regressions-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
-
 foreach(target IN ITEMS consumer-erased consumer-erased-no-exceptions)
   add_executable("${target}" erased.cpp erased-allocation.cpp)
   set_target_properties("${target}" PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
@@ -233,3 +236,15 @@ set_target_properties(consumer-erased-domain PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(consumer-erased-domain PRIVATE sched_flow::core)
 add_test(NAME consumer.erased-domain COMMAND consumer-erased-domain)
+
+add_executable(consumer-fixed-pool fixed-pool.cpp)
+set_target_properties(consumer-fixed-pool PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-fixed-pool PRIVATE sched_flow::hosted)
+get_target_property(hosted_links sched_flow::hosted INTERFACE_LINK_LIBRARIES)
+if(NOT hosted_links MATCHES "^sched_flow::core($|;)" OR
+   hosted_links MATCHES "sched-flow-cpu-admission")
+  message(FATAL_ERROR "Unexpected fixed pool link interface: ${hosted_links}")
+endif()
+add_test(NAME consumer.fixed-pool COMMAND consumer-fixed-pool)
+set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)

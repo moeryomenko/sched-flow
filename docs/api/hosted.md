@@ -1,7 +1,8 @@
-# Caller-driven execution resources
+# Hosted execution resources
 
-Include `<sched-flow/hosted.hpp>` and link `sched_flow::core`. All declarations
-are in `sched_flow::execution` and use the [execution protocol](execution.md).
+Include `<sched-flow/hosted.hpp>` and link `sched_flow::core` for the
+caller-driven resources in `sched_flow::execution`. The fixed thread pool
+below also uses the [execution protocol](execution.md).
 The installed manifest lists these facilities under `partial_modules.HOSTED`.
 See the [buildable example](../../examples/hosted.cpp).
 
@@ -108,3 +109,47 @@ The loop destructor does not call `finish()`, drive work, or join a thread.
 Ensure no driver or submitter is still using the loop before destroying it.
 An unused loop needs no call to `run()`; destruction with queued work
 terminates.
+
+## Fixed thread pool
+
+Include `<sched-flow/hosted.hpp>` and link `sched_flow::hosted` for
+`execution::fixed_thread_pool(workers, capacity)`. Construction starts exactly
+`workers` threads and allocates backing for `capacity` outstanding entries.
+The limits are 1–256 threads and 1–1024 entries; invalid sizes throw
+`std::invalid_argument`. Setup can throw allocation or thread-start errors;
+partially started threads are joined before construction fails.
+
+`get_scheduler()` returns `cpu::task_scheduler`, and
+`get_vector_scheduler()` returns `cpu::vector_scheduler`. Both use the same
+threads and entry capacity, model `execution::scheduler`, and advertise
+weakly parallel progress. The handles are nonthrowing copy, equality, swap
+and destruction values that borrow the pool. Sender attributes report the
+originating handle for successful completion. The vector view selects a
+placement route; its `schedule()` does not register a kernel, execute ISA
+specific instructions, or classify a receiver chain.
+
+Both `schedule()` senders connect lazily into caller-owned immovable
+operation storage and require nonthrowing receiver capture. `start()` makes
+one nonblocking publication attempt. A full pool returns
+`fixed_pool_error::queue_full`; contention returns `fixed_pool_error::busy`.
+These errors and rejection after `finish()` complete inline (closure uses
+`set_stopped`). Start each connected operation once. A caller that wants to
+retry a `busy` result must connect a new operation.
+
+Stop is observed before publication and again on the worker before value
+delivery. Stop is cooperative: it does not preempt a receiver, and a request
+after the last observation can race with value. The hosted sender does not
+register a stop callback or wake a worker solely on a stop request. An
+accepted operation may be destroyed from its terminal invocation; its queue
+entry and permit are retired before invoking the receiver, outside internal
+locks. A receiver can reenter the pool and must supply its own synchronization
+for concurrent calls on different workers.
+
+`finish()` seals both views, is idempotent and can run concurrently with
+submission. It preserves accepted work and does not join. `join()` calls
+`finish()` and waits for accepted work, including receiver calls, and all
+threads to return. Destruction also joins. Call `join()` or destroy the pool
+from an external coordinator; serialize calls to `join()` and keep the pool
+alive through every other call and every use of its handles and senders.
+Finite receiver work is necessary for drain. This standalone hosted resource
+is separate from the caller-driven contexts and the integrated runtime.

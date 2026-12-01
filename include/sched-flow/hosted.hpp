@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ratio>
@@ -36,14 +37,15 @@ template <class Scheduler, bool StoppedOnScheduler> struct schedule_attributes {
   }
 };
 
+template <class Receiver>
+bool schedule_stop_requested(Receiver const &receiver) noexcept {
+  const auto &environment = get_env(receiver);
+  const auto &token = get_stop_token(environment);
+  return token.stop_requested();
+}
+
 template <class Receiver> void complete_scheduled(Receiver &receiver) noexcept {
-  bool stopped;
-  {
-    const auto &environment = get_env(receiver);
-    const auto &token = get_stop_token(environment);
-    stopped = token.stop_requested();
-  }
-  if (stopped) {
+  if (schedule_stop_requested(receiver)) {
     execution::set_stopped(std::move(receiver));
   } else {
     execution::set_value(std::move(receiver));
@@ -536,5 +538,131 @@ private:
   bool finishing_ = false;
   bool retired_ = false;
 };
+
+enum class fixed_pool_error : std::uint8_t { queue_full, busy };
+
+class fixed_thread_pool;
+
+namespace detail {
+struct fixed_pool_work {
+  void (*complete)(fixed_pool_work &) noexcept;
+};
+
+enum class pool_publication : std::uint8_t { accepted, closed, full, busy };
+
+template <bool Vector> class pool_scheduler;
+} // namespace detail
+
+} // namespace sched_flow::execution
+
+namespace sched_flow::cpu {
+using task_scheduler = execution::detail::pool_scheduler<false>;
+using vector_scheduler = execution::detail::pool_scheduler<true>;
+} // namespace sched_flow::cpu
+
+namespace sched_flow::execution {
+
+class fixed_thread_pool {
+public:
+  fixed_thread_pool(std::size_t workers, std::size_t capacity);
+  ~fixed_thread_pool();
+  fixed_thread_pool(fixed_thread_pool const &) = delete;
+  auto operator=(fixed_thread_pool const &) -> fixed_thread_pool & = delete;
+
+  [[nodiscard]] auto get_scheduler() noexcept -> cpu::task_scheduler;
+  [[nodiscard]] auto get_vector_scheduler() noexcept -> cpu::vector_scheduler;
+  void finish() noexcept;
+  void join() noexcept;
+
+private:
+  template <bool> friend class detail::pool_scheduler;
+  auto submit(detail::fixed_pool_work &work, bool vector) noexcept
+      -> detail::pool_publication;
+
+  struct impl;
+  std::unique_ptr<impl> impl_;
+};
+
+namespace detail {
+template <bool Vector> class pool_scheduler {
+  using signatures = completion_signatures<set_value_t(), set_stopped_t(),
+                                           set_error_t(fixed_pool_error)>;
+
+  template <class Receiver> class operation : private fixed_pool_work {
+  public:
+    using operation_state_concept = operation_state_t;
+
+    template <class R>
+    operation(fixed_thread_pool &pool, R &&receiver) noexcept
+        : fixed_pool_work{&complete}, pool_(pool),
+          receiver_(std::forward<R>(receiver)) {}
+
+    operation(operation &&) = delete;
+
+    void start() & noexcept {
+      if (schedule_stop_requested(receiver_)) {
+        execution::set_stopped(std::move(receiver_));
+        return;
+      }
+      switch (pool_.submit(*this, Vector)) {
+      case pool_publication::accepted:
+        return;
+      case pool_publication::closed:
+        execution::set_stopped(std::move(receiver_));
+        return;
+      case pool_publication::full:
+        execution::set_error(std::move(receiver_),
+                             fixed_pool_error::queue_full);
+        return;
+      case pool_publication::busy:
+        execution::set_error(std::move(receiver_), fixed_pool_error::busy);
+        return;
+      }
+    }
+
+  private:
+    static void complete(fixed_pool_work &work) noexcept {
+      complete_scheduled(static_cast<operation &>(work).receiver_);
+    }
+
+    fixed_thread_pool &pool_;
+    Receiver receiver_;
+  };
+
+  class schedule_sender {
+  public:
+    using sender_concept = sender_t;
+    using completion_signatures = signatures;
+
+    explicit schedule_sender(fixed_thread_pool &pool) noexcept : pool_(&pool) {}
+
+    auto get_env() const noexcept {
+      return schedule_attributes<pool_scheduler, false>{pool_scheduler{*pool_}};
+    }
+
+    template <receiver_of<signatures> R>
+      requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R>
+    auto connect(R &&receiver) const noexcept {
+      return operation<std::remove_cvref_t<R>>(*pool_,
+                                               std::forward<R>(receiver));
+    }
+
+  private:
+    fixed_thread_pool *pool_;
+  };
+
+public:
+  using scheduler_concept = scheduler_t;
+
+  auto schedule() const noexcept { return schedule_sender{*pool_}; }
+  bool operator==(pool_scheduler const &) const noexcept = default;
+
+private:
+  friend class execution::fixed_thread_pool;
+  explicit pool_scheduler(fixed_thread_pool &pool) noexcept : pool_(&pool) {}
+
+  fixed_thread_pool *pool_;
+};
+} // namespace detail
 
 } // namespace sched_flow::execution

@@ -1,4 +1,4 @@
-add_library(sched-flow-cpu-admission STATIC ledger.cpp)
+add_library(sched-flow-cpu-admission OBJECT ledger.cpp)
 set_target_properties(sched-flow-cpu-admission PROPERTIES
   CXX_EXTENSIONS OFF
   CXX_SCAN_FOR_MODULES OFF

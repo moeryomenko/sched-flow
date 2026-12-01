@@ -11,6 +11,7 @@ add_subdirectory(src/io)
 add_subdirectory(src/control)
 add_subdirectory(src/flow)
 add_subdirectory(src/cpu/admission)
+add_subdirectory(src/cpu/workers)
 include(cmake/Install.cmake)
 
 if(BUILD_TESTING)

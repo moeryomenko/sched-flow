@@ -9,7 +9,7 @@
   "enabled_modules": ["stop"],
   "providers": [],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
-              "sched_flow::io"],
+              "sched_flow::io", "sched_flow::hosted"],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
@@ -28,11 +28,14 @@
       "profile_amendment_ids": ["A1", "A2"]
     },
     "HOSTED": {
-      "facilities": ["inline_scheduler", "manual_execution_context", "run_loop"],
+      "facilities": ["inline_scheduler", "manual_execution_context", "run_loop",
+                     "fixed_thread_pool"],
       "static_forms": ["inline_scheduler", "manual_execution_context",
                        "run_loop.get_static_scheduler"],
-      "agent_modes": ["caller-driven"],
+      "agent_modes": ["caller-driven", "fixed-thread-pool-owned"],
       "storage": "context controls and operation-owned ready and timer links",
+      "fixed_thread_pool_storage": "fixed backing allocated at pool construction",
+      "fixed_thread_pool_scheduler_views": ["task", "vector-placement"],
       "manual_clock": "explicit"
     },
     "ERASED": {

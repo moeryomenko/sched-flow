@@ -191,11 +191,9 @@ auto ledger::check_budget(std::size_t cls, traffic const &charge,
   return {status::committed};
 }
 
-auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
-                        eligibility eligible) noexcept -> decision {
-  gate_attempt const attempt{gate_};
-  if (!attempt.acquired)
-    return {status::contended};
+auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
+                    eligibility eligible, bool prefer_core) noexcept
+    -> decision {
   auto const cls = static_cast<std::size_t>(item.plan_.service);
   if (&item.owner_ != this || core >= cores_.size() || cls >= class_count)
     return {status::invalid_request};
@@ -221,18 +219,45 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
   advance(now);
   auto result = check_budget(cls, charge, now);
   if (result.status == status::committed) {
+    if (prefer_core && cores_[core].active_ == cores_[core].limit_)
+      return {status::core_permits};
     if (active_ == limit_)
       result = {status::global_permits};
     else if (cores_[core].active_ == cores_[core].limit_)
       result = {status::core_permits};
   }
+  return result;
+}
 
+auto ledger::try_assess(segment const &item, std::size_t core,
+                        accounting_time time, eligibility eligible) noexcept
+    -> decision {
+  gate_attempt const attempt{gate_};
+  if (!attempt.acquired)
+    return {status::contended};
+  return assess(item, core, time, eligible, true);
+}
+
+auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
+                        eligibility eligible) noexcept -> decision {
+  gate_attempt const attempt{gate_};
+  if (!attempt.acquired)
+    return {status::contended};
+  auto const result = assess(item, core, time, eligible, false);
+
+  if (result.status != status::committed && result.status != status::refill &&
+      result.status != status::zero_rate &&
+      result.status != status::clock_range &&
+      result.status != status::global_permits &&
+      result.status != status::core_permits)
+    return result;
   if (!item.work_.try_authorize_segment())
     return {status::sealed};
   if (result.status != status::committed)
     return result;
 
-  auto &service = classes_[cls];
+  auto const &charge = item.plan_.charge;
+  auto &service = classes_[static_cast<std::size_t>(item.plan_.service)];
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
     if (policy_.mode == mode::observe) {
       root_.observed[dim] +=

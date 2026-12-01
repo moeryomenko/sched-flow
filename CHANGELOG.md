@@ -43,3 +43,6 @@
 - Record R10-NC23 amendment A2 for inline senders: `sender_in` and
   `completion_signatures_of_t` preserve the receiver environment's exact
   category. The standalone signature CPO forwards rvalues as xvalues.
+- Add `sched_flow::hosted` and its bounded `fixed_thread_pool`. Task and
+  vector-placement scheduling views use the same worker threads. The hosted
+  scheduling senders do not register or execute vector kernels.
