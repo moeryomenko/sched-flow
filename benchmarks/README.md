@@ -61,6 +61,9 @@ The evaluation inputs are reserved for an independent replay of the fixed
 rules; no input, policy, or threshold is selected from their results.
 Only one reference policy runs in this calibration.
 
+See the [recorded local calibration](calibration-results.md) for all six
+run summaries and capture limitations.
+
 ## Measurement and decisions
 
 For each offered cohort and work class, report offered and submitted rates,
