@@ -39,5 +39,40 @@ int main() {
     return 5;
   }
   part->reset();
-  return slot.idle() && root.try_set_cap(0) ? 0 : 6;
+  if (!slot.idle()) {
+    return 6;
+  }
+  mem::reclamation_domain domain;
+  mem::arena arena(root);
+  mem::arena_descriptor const options{.bytes = 24, .alignment = 32};
+  auto const layout = arena.requirements(options);
+  if (!layout || layout->bytes != 32 || layout->alignment != 32 ||
+      !domain.start({.capacity = 32, .max_arenas = 1})) {
+    return 7;
+  }
+  auto const ready = domain.prepare(arena, options, backing);
+  if (!ready || domain.used() != 32) {
+    return 8;
+  }
+  auto result = arena.try_reserve(ready->generation);
+  if (!result || !arena.detach_returns() || domain.reclaim() != 0) {
+    return 9;
+  }
+  auto retained = result->materialize();
+  if (retained.root() != &root || retained.bytes().size() != options.bytes) {
+    return 10;
+  }
+  retained.reset();
+  if (domain.reclaim() != 1 || arena.state() != mem::arena_state::released ||
+      !domain.finish() || !root.try_set_cap(0)) {
+    return 11;
+  }
+  if (mem::reclamation_domain::service_supported() &&
+      (!domain.start(
+           {.max_arenas = 1,
+            .policy = mem::reclamation_policy::independent_service}) ||
+       !domain.finish())) {
+    return 12;
+  }
+  return 0;
 }

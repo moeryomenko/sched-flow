@@ -322,7 +322,7 @@ void lease::reset() noexcept {
       unit->references_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
     unit->source_.reset();
     unit->root_.charges_.fetch_sub(unit->charge_, std::memory_order_relaxed);
-    unit->busy_.store(false, std::memory_order_release);
+    unit->retire();
   }
 }
 
@@ -358,7 +358,15 @@ void reservation::reset() noexcept {
   if (auto *unit = std::exchange(unit_, nullptr); unit != nullptr) {
     unit->root_.charges_.fetch_sub(promised * unit->charge_,
                                    std::memory_order_relaxed);
-    unit->busy_.store(false, std::memory_order_release);
+    unit->retire();
+  }
+}
+
+void unit_slot::retire() noexcept {
+  if (arena_ != nullptr) {
+    arena_->retire_unit();
+  } else {
+    busy_.store(false, std::memory_order_release);
   }
 }
 

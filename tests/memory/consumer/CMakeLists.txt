@@ -14,15 +14,20 @@ get_target_property(includes sched_flow::memory INTERFACE_INCLUDE_DIRECTORIES)
 get_target_property(headers sched_flow::memory HEADER_DIRS)
 cmake_path(IS_PREFIX CMAKE_PREFIX_PATH "${headers}" NORMALIZE relocated_headers)
 if(NOT "cxx_std_23" IN_LIST features OR options OR NOT includes OR
-   NOT libraries STREQUAL "sched_flow::core" OR NOT relocated_headers)
+   NOT libraries STREQUAL "sched_flow::core;$<LINK_ONLY:Threads::Threads>" OR
+   NOT relocated_headers)
   message(FATAL_ERROR "Unexpected installed memory usage requirements")
 endif()
 
 file(READ "${sched-flow_FEATURE_MANIFEST}" manifest)
 string(JSON caller_backed GET "${manifest}" partial_modules MEMORY caller_backed)
 string(JSON exceptions GET "${manifest}" partial_modules MEMORY exceptions)
+string(JSON service GET "${manifest}" partial_modules MEMORY independent_arena_service)
+string(JSON native GET "${manifest}" partial_modules MEMORY native_linux_arena_backend)
 string(JSON profiles LENGTH "${manifest}" enabled_profiles)
-if(NOT caller_backed OR exceptions OR profiles)
+if(NOT caller_backed OR exceptions OR profiles OR
+   (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT service OR NOT native)) OR
+   (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (service OR native)))
   message(FATAL_ERROR "Unexpected memory feature manifest")
 endif()
 

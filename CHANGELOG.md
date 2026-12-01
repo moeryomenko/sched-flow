@@ -6,6 +6,9 @@
   `sched_flow::core` target, version header, and package manifests.
 - Add `sched_flow::memory` for bounded, caller-backed root storage reservations
   and reuse-unit leases, including conservative one-hop imports across roots.
+- Add checked arena preparation and execution-independent reclamation for
+  leases returned after agent shutdown. Linux also supports native arena
+  preparation and an explicitly configured maintenance service.
 - Add the stop-token vocabulary and allocation-free in-place stop state
   in `<sched-flow/stop_token.hpp>`.
 - Add the member-based sender/receiver leaf protocol in

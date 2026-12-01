@@ -28,7 +28,10 @@
     },
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",
-                     "one_hop_foreign_import"],
+                     "one_hop_foreign_import", "checked_arena_preparation",
+                     "detachable_arena_returns", "external_arena_reclamation"],
+      "independent_arena_service": @arena_linux_support@,
+      "native_linux_arena_backend": @arena_linux_support@,
       "caller_backed": true,
       "exceptions": false
     },
@@ -46,7 +49,7 @@
   "isa_os_state_requirements": [],
   "topology_policy": null,
   "numeric_model": null,
-  "allocator_policy": "caller-owned memory and identity records",
-  "reclamation_policy": "explicit external reclamation after slot retirement",
+  "allocator_policy": "caller-owned identity records; caller backing or explicit arena backend",
+  "reclamation_policy": "explicit external maintenance or supported independent arena service",
   "debug_integrity": null
 }

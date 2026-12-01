@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 add_library(sched-flow-memory STATIC)
 add_library(sched_flow::memory ALIAS sched-flow-memory)
 set_target_properties(sched-flow-memory PROPERTIES
@@ -7,14 +9,17 @@ set_target_properties(sched-flow-memory PROPERTIES
   COMPILE_WARNING_AS_ERROR ON
   POSITION_INDEPENDENT_CODE ON
 )
-target_link_libraries(sched-flow-memory PUBLIC sched_flow::core)
+target_link_libraries(sched-flow-memory
+  PUBLIC sched_flow::core
+  PRIVATE Threads::Threads
+)
 target_compile_features(sched-flow-memory PUBLIC cxx_std_23)
 target_compile_options(sched-flow-memory PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic;-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4;/EHs-;/EHc->"
 )
 target_sources(sched-flow-memory
-  PRIVATE account.cpp
+  PRIVATE account.cpp arena.cpp arena_native.cpp
   PUBLIC
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"

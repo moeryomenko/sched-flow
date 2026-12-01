@@ -14,6 +14,20 @@ target_compile_options(sched-flow-memory-test PRIVATE
 add_test(NAME sched-flow.memory COMMAND sched-flow-memory-test)
 set_tests_properties(sched-flow.memory PROPERTIES LABELS "unit;integration" TIMEOUT 20)
 
+add_executable(sched-flow-arena-test arena.cpp)
+target_link_libraries(sched-flow-arena-test PRIVATE sched_flow::memory Threads::Threads)
+set_target_properties(sched-flow-arena-test PROPERTIES
+  CXX_EXTENSIONS OFF
+  CXX_SCAN_FOR_MODULES OFF
+  COMPILE_WARNING_AS_ERROR ON
+)
+target_compile_options(sched-flow-arena-test PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+)
+add_test(NAME sched-flow.arena COMMAND sched-flow-arena-test)
+set_tests_properties(sched-flow.arena PROPERTIES LABELS "unit;integration" TIMEOUT 20)
+
 get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 add_test(NAME sched-flow.memory-installed-consumer
   COMMAND "${CMAKE_COMMAND}"

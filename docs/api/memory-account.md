@@ -20,6 +20,10 @@ address. Keep the root, slots and backing alive until all their reservations
 and access/reuse obligations end. A request descriptor need only live
 through `try_reserve`.
 
+Use [arena preparation and reclamation](arena.md) when a reuse unit needs
+checked setup, an allocated-capacity charge or detachment from execution
+before its last reservation or lease is returned.
+
 Call `root_account::configure(cap, quantum, max_batch)` once, with exclusive
 access before sharing the account. The cap and quantum are byte counts.
 `quantum` is a nonzero power of two, `max_batch` is positive, and `cap` is a
@@ -126,11 +130,13 @@ imports charge each destination unit independently; imports of imports
 are rejected so last release stays bounded.
 
 `lease::reset()` and destruction release one reference. Final release
-performs bounded reference/account updates and marks the slot idle. The
-caller is the reclamation owner: `unit_slot::idle()` acquires the retirement
+performs bounded reference/account updates and marks the slot idle. For
+standalone slots the caller is the reclamation owner:
+`unit_slot::idle()` acquires the retirement
 publication, but does not claim the slot. Before repurposing or reclaiming
 backing, exclude new admission for it and observe its retirement. No user
-callback, native release or arena maintenance runs inside this path.
+work, native release or arena maintenance runs inside this path. An open
+arena can issue its configured bounded online wake hint.
 Retention does not measure allocated, mapped, prepared, registered or
 resident capacity. A returned idle unit may still occupy allocated or
 registered storage. Active permits, mapping budgets, runtime-wide

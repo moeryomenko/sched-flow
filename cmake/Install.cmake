@@ -19,6 +19,10 @@ write_basic_package_version_file(
   VERSION "${PROJECT_VERSION}"
   COMPATIBILITY SemanticVersion
 )
+set(arena_linux_support false)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(arena_linux_support true)
+endif()
 foreach(manifest IN ITEMS features toolchain)
   configure_file(
     "${CMAKE_CURRENT_LIST_DIR}/${manifest}.json.in"
