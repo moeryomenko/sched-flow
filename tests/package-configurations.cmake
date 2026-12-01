@@ -35,7 +35,8 @@ expect_rejected("multi-custom-rtti" "Ninja Multi-Config" rtti Ship
 set(custom_build "${work_dir}/custom-layout")
 execute_process(
   COMMAND "${CMAKE_COMMAND}" ${configure_args} -B "${custom_build}" -G Ninja
-    -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE= -DCMAKE_TRY_COMPILE_CONFIGURATION=Release
+    -DBUILD_TESTING=ON -DSCHED_FLOW_ENABLE_BULK=OFF
+    -DCMAKE_BUILD_TYPE= -DCMAKE_TRY_COMPILE_CONFIGURATION=Release
     "-DCMAKE_CXX_FLAGS_DEBUG=-fno-rtti -fno-exceptions"
     "-DCMAKE_CXX_FLAGS_RELEASE=-fno-rtti -fno-exceptions"
     -DCMAKE_INSTALL_LIBDIR=nonstandard/libs

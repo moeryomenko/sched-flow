@@ -51,6 +51,7 @@ run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
   "${consumer_config_arg}"
   "-DCMAKE_PREFIX_PATH=${moved_prefix}"
   "-Dproducer_libdir=${producer_libdir}"
+  "-Dexpect_bulk=${expect_bulk}"
   ${try_schedule_arg}
 )
 run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})

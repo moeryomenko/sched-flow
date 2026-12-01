@@ -8,6 +8,27 @@ endif()
 set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/sched-flow")
 set(package_build_dir "${PROJECT_BINARY_DIR}/package")
 
+set(bulk_available FALSE)
+set(bulk_module "")
+set(bulk_header "")
+set(bulk_details "")
+if(SCHED_FLOW_ENABLE_BULK)
+  set(bulk_available TRUE)
+  set(bulk_module [=[, "BULK"]=])
+  set(bulk_header [=[, "sched-flow/ext/bulk.hpp"]=])
+  set(bulk_details [=[,
+    "BULK": {
+      "facilities": ["bulk", "bulk_chunked", "bulk_unchunked"],
+      "policies": ["seq", "unseq", "par", "par_unseq"],
+      "exceptions_disabled_forms": ["bulk", "bulk_chunked", "bulk_unchunked"],
+      "static_binding": "checked_static_connection",
+      "caller_backed": true,
+      "execution": "serial fallback on predecessor completion",
+      "max_live_chunks": 1,
+      "max_chunk_elements": 256
+    }]=])
+endif()
+
 configure_package_config_file(
   "${CMAKE_CURRENT_LIST_DIR}/sched-flow-config.cmake.in"
   "${package_build_dir}/sched-flow-config.cmake"

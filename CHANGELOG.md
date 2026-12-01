@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the optional `<sched-flow/ext/bulk.hpp>` policy-bearing sender
+  adaptors, with a bounded serial fallback and checked caller-backed forms.
 - Add core `when_all`, `when_all_with_variant`, `split` and `bulk`.
   Fan-in drains its children before delivery, `split` uses its shared source
   environment for result storage and signatures (ERR-C05), and core `bulk`

@@ -54,6 +54,9 @@ For the [hosted fixed thread pool], request the `hosted` component and link
 For [bounded queues], [environment and cleanup adaptors], and
 [timers, races, and repetition], request the
 `extensions` component and link `sched_flow::extensions`.
+For [policy-bearing bulk], request the `bulk` component and link the same
+target. Configure with `-DSCHED_FLOW_ENABLE_BULK=OFF` to omit the optional
+BULK component.
 
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
 `SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
@@ -84,3 +87,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 [hosted fixed thread pool]: docs/api/hosted.md#fixed-thread-pool
 [bounded queues]: docs/api/queue.md
 [timers, races, and repetition]: docs/api/time.md
+[policy-bearing bulk]: docs/api/bulk.md

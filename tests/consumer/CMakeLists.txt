@@ -16,11 +16,14 @@ if(DEFINED producer_libdir)
     set(sched-flow_DIR "${CMAKE_PREFIX_PATH}/${expected_package_dir}")
   endif()
 endif()
+set(package_components hosted extensions io)
 if(expect_try_schedule)
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions io try_schedule)
-else()
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions io)
+  list(APPEND package_components try_schedule)
 endif()
+if(expect_bulk)
+  list(APPEND package_components bulk)
+endif()
+find_package(sched-flow CONFIG REQUIRED COMPONENTS ${package_components})
 
 set(prefix "${CMAKE_PREFIX_PATH}")
 set(package_dir "${sched-flow_DIR}")
@@ -107,10 +110,14 @@ string(JSON compiler_id GET "${toolchain}" compiler id)
 string(JSON compiler_version GET "${toolchain}" compiler version)
 string(JSON all_configurations GET "${toolchain}" producer_probe all_build_configurations)
 string(JSON std_expected GET "${toolchain}" producer_probe std_expected)
+set(expected_module_count 3)
+if(expect_bulk)
+  math(EXPR expected_module_count "${expected_module_count} + 1")
+endif()
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR
    NOT profile_revision_type STREQUAL "NULL" OR
-   NOT module_count EQUAL 3 OR NOT stop_module STREQUAL "stop" OR
+   NOT module_count EQUAL expected_module_count OR NOT stop_module STREQUAL "stop" OR
    NOT queue_module STREQUAL "QUEUE" OR NOT queue_backed OR
    NOT cleanup_module STREQUAL "CLEANUP" OR
    NOT public_headers MATCHES "\"sched-flow/ext/queue.hpp\"" OR
@@ -424,7 +431,6 @@ target_compile_options(consumer-scope-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
-
 string(JSON time_facilities GET "${features}" partial_modules TIME facilities)
 foreach(facility IN ITEMS schedule_at schedule_after when_any timeout_after repeat_n)
   if(NOT time_facilities MATCHES "\"${facility}\"")
@@ -473,3 +479,5 @@ set_target_properties(consumer-handoff PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FO
 target_link_libraries(consumer-handoff PRIVATE sched_flow::extensions sched_flow::io)
 add_test(NAME consumer.handoff COMMAND consumer-handoff)
 set_tests_properties(consumer.handoff PROPERTIES TIMEOUT 15)
+
+include(bulk.cmake)

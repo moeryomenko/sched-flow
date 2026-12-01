@@ -39,7 +39,9 @@ connection with exceptions and independently allocated packet storage.
 
 The optional [ERASED checked connection](erased.md) is available in
 exceptions-disabled consumers without advertising ERASED as a baseline
-STATIC facility.
+STATIC facility. The [BULK serial fallback](bulk.md) likewise supports
+exceptions-disabled callers through the checked core connection with
+nonthrowing compositions.
 
 The installed partial execution module advertises the exceptions-disabled
 forms of `just`, `just_error`, `just_stopped`, `read_env`, `then`,

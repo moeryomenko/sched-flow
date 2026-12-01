@@ -14,3 +14,9 @@ target_sources(sched-flow-extensions
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/time.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/handoff.hpp"
 )
+if(SCHED_FLOW_ENABLE_BULK)
+  target_sources(sched-flow-extensions INTERFACE
+    FILE_SET HEADERS
+    FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/bulk.hpp"
+  )
+endif()

@@ -58,6 +58,7 @@ add_test(NAME sched-flow.installed-consumer
     "-Dtry_schedule_test_source=${CMAKE_CURRENT_SOURCE_DIR}/try_schedule"
     "-Dtry_schedule_audit_script=${try_schedule_audit_script}"
     "-Dexpect_try_schedule=${SCHED_FLOW_ENABLE_TRY_SCHEDULE}"
+    "-Dexpect_bulk=${SCHED_FLOW_ENABLE_BULK}"
     "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
     "-Dgenerator=${CMAKE_GENERATOR}"
     "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"

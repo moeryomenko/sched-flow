@@ -6,7 +6,7 @@
   "profile_revision": null,
   "correction_ids": ["ERR-C02", "ERR-C03", "ERR-C04", "ERR-C01", "ERR-C06", "ERR-C07", "ERR-C05"],
   "enabled_profiles": [@try_schedule_profile@],
-  "enabled_modules": ["stop", "QUEUE", "CLEANUP"],
+  "enabled_modules": ["stop", "QUEUE", "CLEANUP"@bulk_module@],
   "providers": [@try_schedule_provider@],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
               "sched_flow::io", "sched_flow::hosted", "sched_flow::extensions"@try_schedule_target@],
@@ -18,7 +18,7 @@
                      "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
                      "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp",
                      "sched-flow/ext/cleanup.hpp", "sched-flow/ext/scope.hpp",
-                     "sched-flow/ext/time.hpp", "sched-flow/ext/handoff.hpp"],
+                     "sched-flow/ext/time.hpp", "sched-flow/ext/handoff.hpp"@bulk_header@],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -137,7 +137,7 @@
                        "with_resource"],
       "static_constraints": "checked caller backing; nonthrowing connections, post-acquisition factories and outcome capture",
       "hosted_storage": "one retained control allocation per adaptor at connect; children have their own storage contracts"
-    }@try_schedule_details@
+    }@bulk_details@@try_schedule_details@
   },
   "queue": {
     "ordering": "cross-queue sequential consistency",

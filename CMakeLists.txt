@@ -3,6 +3,7 @@ project(SchedFlow VERSION 0.1.0 LANGUAGES CXX)
 
 option(SCHED_FLOW_ENABLE_TRY_SCHEDULE "Build the audited signal scheduling provider" OFF)
 option(SCHED_FLOW_ENABLE_COMPILER "Build the optional Clang recipe analyzer" OFF)
+option(SCHED_FLOW_ENABLE_BULK "Install the policy-bearing bulk extension" ON)
 set(feature_manifest "${PROJECT_BINARY_DIR}/package/features.json")
 if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
   # A new configuration must earn its own public capability claim.
