@@ -1,0 +1,432 @@
+#include "ring.hpp"
+
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+
+namespace sched_flow::io::uring {
+namespace {
+constexpr unsigned requested_setup_flags = IORING_SETUP_SINGLE_ISSUER |
+                                           IORING_SETUP_DEFER_TASKRUN |
+                                           IORING_SETUP_R_DISABLED;
+constexpr unsigned required_features = IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
+constexpr std::uint64_t wake_cancel = 1;
+
+[[noreturn]] void control_failure(const char *action, int error = 0) noexcept {
+  std::array<char, 128> message{};
+  const int length = std::snprintf(message.data(), message.size(),
+                                   "sched-flow ring: %s (%d)\n", action, error);
+  if (length > 0 && static_cast<std::size_t>(length) < message.size()) {
+    static_cast<void>(::write(STDERR_FILENO, message.data(),
+                              static_cast<std::size_t>(length)));
+  }
+  std::abort();
+}
+
+bool retry_enter(int result) noexcept {
+  return result == -EINTR || result == -EAGAIN || result == -EBUSY;
+}
+
+bool selected_kernel(std::string_view release) noexcept {
+  constexpr std::string_view prefix = "6.12.";
+  return release == "6.12" ||
+         (release.starts_with(prefix) && release.size() > prefix.size() &&
+          release[prefix.size()] >= '0' && release[prefix.size()] <= '9');
+}
+} // namespace
+
+ring_owner::ring_owner(ring_config config) noexcept
+    : config_{config}, owner_{std::this_thread::get_id()},
+      commands_{config.commands} {}
+
+ring_owner::~ring_owner() {
+  check_owner();
+  if (started_ && !closed_) {
+    control_failure("owner destroyed before close");
+  }
+}
+
+void ring_owner::check_owner() const noexcept {
+  if (std::this_thread::get_id() != owner_) {
+    control_failure("ring operation outside owner thread");
+  }
+}
+
+std::expected<ring_manifest, startup_error>
+ring_owner::start(baseline_pin pin) noexcept {
+  return start_impl(pin);
+}
+
+std::expected<ring_manifest, startup_error>
+ring_owner::start_development_probe() noexcept {
+  return start_impl(std::nullopt);
+}
+
+std::expected<ring_manifest, startup_error>
+ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
+  check_owner();
+  if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
+      !config_.commands || config_.commands > publication_gate::max_capacity ||
+      !config_.budgets.valid()) {
+    return std::unexpected(startup_error{startup_stage::configuration});
+  }
+
+  ring_manifest manifest{};
+  if (::uname(&manifest.kernel) < 0) {
+    return std::unexpected(
+        startup_error{startup_stage::kernel_identity, errno});
+  }
+  if (pin && (!selected_kernel(pin->kernel_release) ||
+              pin->kernel_release != manifest.kernel.release ||
+              pin->kernel_build != manifest.kernel.version)) {
+    return std::unexpected(startup_error{startup_stage::baseline_provisioning});
+  }
+  manifest.development = !pin.has_value();
+  manifest.liburing_major = io_uring_major_version();
+  manifest.liburing_minor = io_uring_minor_version();
+  if (IO_URING_VERSION_MAJOR != SCHED_FLOW_URING_MAJOR ||
+      IO_URING_VERSION_MINOR != SCHED_FLOW_URING_MINOR ||
+      manifest.liburing_major != SCHED_FLOW_URING_MAJOR ||
+      manifest.liburing_minor != SCHED_FLOW_URING_MINOR) {
+    return std::unexpected(startup_error{startup_stage::liburing_identity});
+  }
+
+  notifier_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (notifier_ < 0) {
+    return std::unexpected(startup_error{startup_stage::notifier, errno});
+  }
+  const auto fail = [this](startup_stage stage, int error = 0,
+                           int opcode = -1) {
+    release_native();
+    return std::unexpected(startup_error{stage, error, opcode});
+  };
+  io_uring_params params{};
+  params.flags = requested_setup_flags;
+  const int setup =
+      io_uring_queue_init_params(config_.entries, &ring_, &params);
+  if (setup < 0) {
+    return fail(startup_stage::setup, -setup);
+  }
+  ring_live_ = true;
+  manifest.setup_flags = params.flags;
+  manifest.features = params.features;
+  if ((params.features & required_features) != required_features) {
+    return fail(startup_stage::features);
+  }
+
+  const std::unique_ptr<io_uring_probe, decltype(&io_uring_free_probe)> probe{
+      io_uring_get_probe_ring(&ring_), io_uring_free_probe};
+  if (!probe) {
+    return fail(startup_stage::opcode_probe);
+  }
+  for (std::size_t i = 0; i != mandatory_opcodes.size(); ++i) {
+    auto opcode = mandatory_opcodes[i];
+    if (!io_uring_opcode_supported(probe.get(), opcode)) {
+      return fail(startup_stage::missing_opcode, 0, opcode);
+    }
+    manifest.supported[i] = true;
+  }
+  const int enabled = io_uring_enable_rings(&ring_);
+  if (enabled < 0) {
+    return fail(startup_stage::enable, -enabled);
+  }
+  if (!prepare_poll()) {
+    return fail(startup_stage::wake_poll, ENOSPC);
+  }
+  const int submitted = io_uring_submit(&ring_);
+  if (submitted != 1) {
+    return fail(startup_stage::wake_poll, submitted < 0 ? -submitted : EIO);
+  }
+  const int progressed = io_uring_get_events(&ring_);
+  if (progressed < 0) {
+    return fail(startup_stage::wake_poll, -progressed);
+  }
+  // Before exposure no publisher could have made the eventfd readable.
+  if (io_uring_cq_ready(&ring_)) {
+    io_uring_cqe *entry = nullptr;
+    const unsigned count = io_uring_peek_batch_cqe(&ring_, &entry, 1);
+    return fail(startup_stage::wake_poll,
+                count == 1 && entry->res < 0 ? -entry->res : EIO);
+  }
+  started_ = true;
+  online_.store(true, std::memory_order_release);
+  return manifest;
+}
+
+void ring_owner::release_native() noexcept {
+  if (ring_live_) {
+    io_uring_queue_exit(&ring_);
+    ring_live_ = false;
+  }
+  poll_live_ = false;
+  if (notifier_ >= 0) {
+    // Linux may already have released the descriptor when close returns EINTR.
+    static_cast<void>(::close(notifier_));
+    notifier_ = -1;
+  }
+}
+
+bool ring_owner::post(command &record) noexcept {
+  if (!online_.load(std::memory_order_acquire) || !publishers_.try_acquire()) {
+    return false;
+  }
+  const bool accepted = commands_.reserve();
+  if (accepted) {
+    commands_.publish(record);
+    signal();
+  }
+  publishers_.release();
+  return accepted;
+}
+
+bool ring_owner::notify() noexcept {
+  if (!online_.load(std::memory_order_acquire) || !publishers_.try_acquire()) {
+    return false;
+  }
+  signal();
+  publishers_.release();
+  return true;
+}
+
+void ring_owner::signal() noexcept {
+  // This is a park predicate, not a notification coalescer.
+  notified_.publish();
+  constexpr std::uint64_t one = 1;
+  for (;;) {
+    const auto written = ::write(notifier_, &one, sizeof(one));
+    if (written == sizeof(one)) {
+      return;
+    }
+    const int error = written < 0 ? errno : EIO;
+    if (error == EAGAIN) {
+      return;
+    }
+    if (error != EINTR) {
+      control_failure("eventfd write", error);
+    }
+  }
+}
+
+void ring_owner::drain_notifier() noexcept {
+  // Clear before draining. Concurrent publications after this exchange remain
+  // visible in the park recheck even if this read consumes their eventfd write.
+  static_cast<void>(notified_.take());
+  std::uint64_t value = 0;
+  for (;;) {
+    const auto read = ::read(notifier_, &value, sizeof(value));
+    if (read == sizeof(value)) {
+      return;
+    }
+    const int error = read < 0 ? errno : EIO;
+    if (error == EAGAIN) {
+      return;
+    }
+    if (error != EINTR) {
+      control_failure("eventfd read", error);
+    }
+  }
+}
+
+bool ring_owner::prepare_poll() noexcept {
+  if (poll_id_ == std::numeric_limits<std::uint64_t>::max()) {
+    control_failure("wake poll identity exhausted");
+  }
+  auto *sqe = io_uring_get_sqe(&ring_);
+  if (!sqe) {
+    return false;
+  }
+  io_uring_prep_poll_add(sqe, notifier_, POLLIN);
+  io_uring_sqe_set_data64(sqe, ++poll_id_);
+  poll_live_ = true;
+  return true;
+}
+
+void ring_owner::submit() noexcept {
+  if (io_uring_sq_ready(&ring_)) {
+    const int result = io_uring_submit(&ring_);
+    if (result < 0 && !retry_enter(result)) {
+      control_failure("SQ submission", -result);
+    }
+  }
+}
+
+bool ring_owner::progress() noexcept {
+  const int result = io_uring_get_events(&ring_);
+  if (result >= 0) {
+    return true;
+  }
+  if (!retry_enter(result)) {
+    control_failure("GETEVENTS progress", -result);
+  }
+  return false;
+}
+
+bool ring_owner::consume_one() noexcept {
+  // Do not call peek_cqe here: some liburing paths make an implicit kernel
+  // progress call on an empty CQ. The dedicated phase owns such entries.
+  if (!io_uring_cq_ready(&ring_)) {
+    return false;
+  }
+  io_uring_cqe *entry = nullptr;
+  if (io_uring_peek_batch_cqe(&ring_, &entry, 1) != 1) {
+    control_failure("CQ entry missing");
+  }
+  const auto identity = entry->user_data;
+  const auto flags = entry->flags;
+  const auto result = entry->res;
+  io_uring_cqe_seen(&ring_, entry);
+  if (identity == poll_id_ && poll_live_ && flags == 0) {
+    poll_live_ = false;
+    if (result == -ECANCELED && retiring_) {
+      return true;
+    }
+    if (result != POLLIN) {
+      control_failure("wake poll result", result);
+    }
+    drain_notifier();
+    ++wake_events_;
+    return true;
+  }
+  if (identity == wake_cancel && cancel_live_ && flags == 0) {
+    cancel_live_ = false;
+    if (result != 0 && result != -ENOENT && result != -EALREADY) {
+      control_failure("wake cancel result", result);
+    }
+    return true;
+  }
+  control_failure("invalid CQ identity or flags");
+}
+
+turn_result ring_owner::run_one(owner_work &work) noexcept {
+  check_owner();
+  if (!started_ || closed_ || retiring_ || in_turn_) {
+    control_failure("invalid owner turn");
+  }
+  in_turn_ = true;
+  bool progressed = false;
+  run_cycle(config_.budgets, [&](phase current) noexcept {
+    switch (current) {
+    case phase::commands:
+      return commands_.service_one();
+    case phase::cq:
+      return consume_one();
+    case phase::submit:
+      if (!poll_live_ && !prepare_poll()) {
+        control_failure("no SQE for reserved wake poll");
+      }
+      submit();
+      return true;
+    case phase::getevents:
+      progressed = progress();
+      return true;
+    default:
+      return work.service_one(current);
+    }
+  });
+
+  const auto deadline = work.deadline();
+  if (commands_sealed_ || !progressed || !poll_live_ ||
+      io_uring_sq_ready(&ring_) || io_uring_cq_ready(&ring_) ||
+      io_uring_cq_has_overflow(&ring_) || notified_.take() ||
+      commands_.pending() || work.pending()) {
+    in_turn_ = false;
+    return turn_result::active;
+  }
+  const auto now = clock::now();
+  if (deadline && *deadline <= now) {
+    in_turn_ = false;
+    return turn_result::deadline;
+  }
+
+  io_uring_cqe *entry = nullptr;
+  int waited = 0;
+  if (deadline) {
+    const auto remaining = *deadline - now;
+    const auto seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(remaining);
+    const auto nanoseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining -
+                                                             seconds);
+    __kernel_timespec timeout{seconds.count(), nanoseconds.count()};
+    waited = io_uring_wait_cqe_timeout(&ring_, &entry, &timeout);
+  } else {
+    waited = io_uring_wait_cqe(&ring_, &entry);
+  }
+  in_turn_ = false;
+  if (waited == 0) {
+    return turn_result::wake; // The bounded CQ phase adopts it next turn.
+  }
+  if (waited == -ETIME) {
+    return turn_result::deadline;
+  }
+  if (retry_enter(waited)) {
+    return turn_result::interrupted;
+  }
+  control_failure("GETEVENTS wait", -waited);
+}
+
+std::uint64_t ring_owner::wake_events() const noexcept {
+  check_owner();
+  return wake_events_;
+}
+
+void ring_owner::seal_commands() noexcept {
+  check_owner();
+  if (!commands_sealed_) {
+    commands_.seal();
+    commands_sealed_ = true;
+  }
+}
+
+close_result ring_owner::try_close() noexcept {
+  check_owner();
+  if (in_turn_) {
+    control_failure("close inside owner turn");
+  }
+  if (closed_) {
+    return close_result::closed;
+  }
+  if (!started_) {
+    closed_ = true;
+    return close_result::closed;
+  }
+  seal_commands();
+  if (!commands_.drained()) {
+    return close_result::commands_pending;
+  }
+  publishers_.seal();
+  if (!publishers_.drained()) {
+    return close_result::publishers_pending;
+  }
+  if (!retiring_) {
+    retiring_ = true;
+    if (poll_live_) {
+      auto *sqe = io_uring_get_sqe(&ring_);
+      if (!sqe) {
+        control_failure("no SQE for reserved wake cancellation");
+      }
+      io_uring_prep_cancel64(sqe, poll_id_, 0);
+      io_uring_sqe_set_data64(sqe, wake_cancel);
+      cancel_live_ = true;
+    }
+  }
+  for (unsigned i = 0; i != config_.budgets.cq && consume_one(); ++i) {
+  }
+  submit();
+  if (!progress() || poll_live_ || cancel_live_ || io_uring_sq_ready(&ring_) ||
+      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_)) {
+    return close_result::native_pending;
+  }
+  online_.store(false, std::memory_order_release);
+  release_native();
+  closed_ = true;
+  return close_result::closed;
+}
+
+} // namespace sched_flow::io::uring

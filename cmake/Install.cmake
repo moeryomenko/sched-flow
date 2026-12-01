@@ -23,6 +23,15 @@ set(arena_linux_support false)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(arena_linux_support true)
 endif()
+set(linux_liburing_manifest null)
+if(TARGET sched-flow-linux-uring)
+  string(CONCAT linux_liburing_manifest
+    "{\"interface_baseline\": \"Linux 6.12\", "
+    "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
+    "\"tested_exact_baseline_tuples\": [], "
+    "\"installed_provider\": false}"
+  )
+endif()
 foreach(manifest IN ITEMS features toolchain)
   configure_file(
     "${CMAKE_CURRENT_LIST_DIR}/${manifest}.json.in"

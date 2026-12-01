@@ -1,0 +1,150 @@
+#pragma once
+
+#include "owner_cycle.hpp"
+
+#include <liburing.h>
+#include <sys/utsname.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string_view>
+#include <thread>
+
+namespace sched_flow::io::uring {
+
+struct baseline_pin {
+  std::string_view kernel_release;
+  std::string_view kernel_build;
+};
+
+struct ring_config {
+  unsigned entries = 32;
+  std::uint32_t commands = 128;
+  phase_budgets budgets;
+};
+
+inline constexpr std::array mandatory_opcodes{
+    IORING_OP_READ,        IORING_OP_WRITE,  IORING_OP_CLOSE,
+    IORING_OP_FSYNC,       IORING_OP_SEND,   IORING_OP_RECV,
+    IORING_OP_CONNECT,     IORING_OP_ACCEPT, IORING_OP_POLL_ADD,
+    IORING_OP_ASYNC_CANCEL};
+
+struct ring_manifest {
+  utsname kernel;
+  int liburing_major;
+  int liburing_minor;
+  unsigned setup_flags; // Effective flags returned by liburing setup.
+  unsigned features;
+  std::array<bool, mandatory_opcodes.size()> supported;
+  bool development;
+};
+
+enum class startup_stage : std::uint8_t {
+  configuration,
+  kernel_identity,
+  baseline_provisioning,
+  liburing_identity,
+  notifier,
+  setup,
+  features,
+  opcode_probe,
+  missing_opcode,
+  enable,
+  wake_poll
+};
+
+struct startup_error {
+  startup_stage stage;
+  int native_error = 0; // Positive errno, if a native call failed.
+  int opcode = -1;      // Missing mandatory opcode, if applicable.
+};
+
+using clock = std::chrono::steady_clock;
+
+// Internal phase hooks. Each invocation may service one bounded unit. External
+// wake sources publish through their reserved lanes before calling notify().
+class owner_work {
+public:
+  virtual ~owner_work() = default;
+  virtual bool service_one(phase current) noexcept = 0;
+  virtual bool pending() noexcept = 0;
+  virtual std::optional<clock::time_point> deadline() noexcept = 0;
+};
+
+enum class turn_result : std::uint8_t { active, wake, deadline, interrupted };
+enum class close_result : std::uint8_t {
+  commands_pending,
+  publishers_pending,
+  native_pending,
+  closed
+};
+
+// The constructing thread owns startup, turns and teardown. Only post/notify
+// are remote entry points; their caller retains the ring_owner object itself.
+class ring_owner {
+public:
+  explicit ring_owner(ring_config config) noexcept;
+  ~ring_owner();
+
+  ring_owner(const ring_owner &) = delete;
+  ring_owner &operator=(const ring_owner &) = delete;
+
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start(baseline_pin pin) noexcept;
+
+  // Explicit local probe; never qualifies a host for the pinned baseline.
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start_development_probe() noexcept;
+
+  // False leaves the command with its producer. True transfers the record
+  // even when adoption races the notification tail.
+  [[nodiscard]] bool post(command &record) noexcept;
+  // False means no guard could be acquired. A caller that cannot lose a
+  // notification must use the declared offline/teardown path after refusal.
+  [[nodiscard]] bool notify() noexcept;
+
+  [[nodiscard]] turn_result run_one(owner_work &work) noexcept;
+  [[nodiscard]] std::uint64_t wake_events() const noexcept;
+
+  void seal_commands() noexcept;
+  // After external lanes quiesce, call until closed. Drive run_one() only
+  // for commands_pending; for other pending results retry try_close().
+  [[nodiscard]] close_result try_close() noexcept;
+
+private:
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start_impl(std::optional<baseline_pin> pin) noexcept;
+  void check_owner() const noexcept;
+  void release_native() noexcept;
+  void signal() noexcept;
+  void drain_notifier() noexcept;
+  [[nodiscard]] bool prepare_poll() noexcept;
+  void submit() noexcept;
+  [[nodiscard]] bool progress() noexcept;
+  [[nodiscard]] bool consume_one() noexcept;
+
+  const ring_config config_;
+  const std::thread::id owner_;
+  mailbox commands_;
+  publication_gate publishers_{publication_gate::max_capacity};
+  park_notification notified_;
+  std::atomic<bool> online_{false};
+  io_uring ring_{};
+  int notifier_ = -1;
+  bool ring_live_ = false;
+  bool started_ = false;
+  bool commands_sealed_ = false;
+  bool closed_ = false;
+  bool in_turn_ = false;
+  bool poll_live_ = false;
+  bool cancel_live_ = false;
+  bool retiring_ = false;
+  std::uint64_t poll_id_ = 1;
+  std::uint64_t wake_events_ = 0;
+};
+
+} // namespace sched_flow::io::uring

@@ -1,0 +1,209 @@
+#include "ring.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <latch>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <thread>
+
+namespace {
+std::optional<unsigned> effective_setup_flags;
+}
+
+// GNU-compatible --wrap requires these two exact linker symbol names.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_queue_init_params(unsigned entries, io_uring *ring,
+                                  io_uring_params *params) noexcept;
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_queue_init_params(unsigned entries, io_uring *ring,
+                                  io_uring_params *params) noexcept {
+  const int result = __real_io_uring_queue_init_params(entries, ring, params);
+  // Capture the output of the real call made by ring_owner, not another ring.
+  effective_setup_flags =
+      result == 0 ? std::optional{params->flags} : std::nullopt;
+  return result;
+}
+
+namespace {
+using namespace sched_flow::io::uring;
+using namespace std::chrono_literals;
+
+void check(bool value, const char *reason) {
+  if (!value) {
+    std::fprintf(stderr, "%s\n", reason);
+    std::abort();
+  }
+}
+
+void adopt(void *context) noexcept { ++*static_cast<unsigned *>(context); }
+
+class work_state final : public owner_work {
+public:
+  bool service_one(phase) noexcept override { return continuous; }
+
+  bool pending() noexcept override {
+    if (enter_park && !rendezvous_done) {
+      rendezvous_done = true;
+      enter_park->count_down();
+      posted->wait();
+      return false;
+    }
+    return continuous || (adopted && *adopted != 0);
+  }
+
+  std::optional<sched_flow::io::uring::clock::time_point>
+  deadline() noexcept override {
+    return end;
+  }
+
+  bool continuous = false;
+  std::latch *enter_park = nullptr;
+  std::latch *posted = nullptr;
+  bool rendezvous_done = false;
+  unsigned *adopted = nullptr;
+  std::optional<sched_flow::io::uring::clock::time_point> end;
+};
+
+int provisioning() {
+  ring_owner invalid{ring_config{.entries = 1, .commands = 1, .budgets = {}}};
+  const auto bad_config = invalid.start_development_probe();
+  check(!bad_config && bad_config.error().stage == startup_stage::configuration,
+        "invalid configuration reached native startup");
+  ring_owner ring{{}};
+  check(!ring.notify(), "notifier exposed before startup");
+  const auto refused =
+      ring.start({"6.12.0-sched-flow-nonexistent", "#unknown"});
+  check(!refused &&
+            refused.error().stage == startup_stage::baseline_provisioning,
+        "unprovisioned exact build accepted");
+  check(!ring.notify(), "notifier exposed after startup failure");
+  check(ring.try_close() == close_result::closed,
+        "failed startup retained an obligation");
+  std::puts("exact Linux 6.12 build pin unavailable: explicit refusal");
+  return 0;
+}
+
+int native(std::optional<baseline_pin> pin) {
+  ring_owner refused{
+      ring_config{.entries = std::numeric_limits<unsigned>::max(),
+                  .commands = 1,
+                  .budgets = {}}};
+  const auto invalid_depth = refused.start_development_probe();
+  check(!invalid_depth && invalid_depth.error().stage == startup_stage::setup &&
+            invalid_depth.error().native_error > 0 && !effective_setup_flags &&
+            !refused.notify() && refused.try_close() == close_result::closed,
+        "failed native setup did not unwind");
+
+  ring_owner ring{{}};
+  const auto started = pin ? ring.start(*pin) : ring.start_development_probe();
+  if (!started) {
+    const auto error = started.error();
+    std::fprintf(
+        stderr, "native startup refused: stage=%d errno=%d opcode=%d\n",
+        static_cast<int>(error.stage), error.native_error, error.opcode);
+    return 1;
+  }
+  check(started->development == !pin, "incorrect startup provenance");
+  if (!effective_setup_flags) {
+    std::fputs("successful native setup not captured\n", stderr);
+    std::abort();
+  }
+  std::fprintf(stderr, "startup manifest flags=0x%x; liburing returned=0x%x\n",
+               started->setup_flags, *effective_setup_flags);
+  check(started->setup_flags == *effective_setup_flags,
+        "startup manifest does not report the effective setup flags");
+  std::printf("%s: %s %s, liburing=%d.%d flags=0x%x features=0x%x\n",
+              pin ? "pinned" : "development", started->kernel.release,
+              started->kernel.version, started->liburing_major,
+              started->liburing_minor, started->setup_flags, started->features);
+  for (std::size_t i = 0; i != mandatory_opcodes.size(); ++i) {
+    check(started->supported[i], "mandatory opcode not probed");
+    std::printf("opcode %d supported\n", mandatory_opcodes[i]);
+  }
+
+  // Publish from another thread in the final park predicate, after the native
+  // checks and mailbox recheck. The active poll must retain the wake for wait.
+  unsigned calls = 0;
+  command record{adopt, &calls};
+  std::latch enter_park{1};
+  std::latch posted{1};
+  work_state work;
+  work.enter_park = &enter_park;
+  work.posted = &posted;
+  work.adopted = &calls;
+  work.end = sched_flow::io::uring::clock::now() + 1s;
+  std::jthread producer{[&] {
+    enter_park.wait();
+    check(ring.post(record), "park-racing post rejected");
+    posted.count_down();
+  }};
+  check(ring.run_one(work) == turn_result::wake, "park-racing wake lost");
+  producer.join();
+  check(ring.run_one(work) == turn_result::active && calls == 1,
+        "park-racing command was not adopted");
+
+  // Pending local work keeps the owner out of the wait path. Servicing a real
+  // deferred wake CQE in that state requires nonblocking GETEVENTS progress.
+  work.continuous = true;
+  const auto wakes = ring.wake_events();
+  std::jthread notifier{
+      [&] { check(ring.notify(), "remote notify rejected"); }};
+  notifier.join();
+  for (unsigned i = 0; i != 256; ++i) {
+    check(ring.run_one(work) == turn_result::active,
+          "continuous local work allowed park");
+  }
+  check(ring.wake_events() > wakes,
+        "deferred wake CQE starved under continuous work");
+
+  work.continuous = false;
+  work.adopted = nullptr;
+  work.end = sched_flow::io::uring::clock::now() + 2ms;
+  auto result = ring.run_one(work);
+  if (result == turn_result::active) {
+    result = ring.run_one(work);
+  }
+  check(result == turn_result::deadline, "one-completion wait missed timeout");
+
+  command last{adopt, &calls};
+  check(ring.post(last), "final command rejected before seal");
+  ring.seal_commands();
+  check(!ring.post(record), "sealed command gate accepted publication");
+  check(ring.try_close() == close_result::commands_pending,
+        "closed with pending command");
+  work.end = std::nullopt;
+  check(ring.run_one(work) == turn_result::active && calls == 2,
+        "accepted command was not drained after seal");
+
+  auto closing = ring.try_close();
+  for (unsigned i = 0; i != 256 && closing == close_result::native_pending;
+       ++i) {
+    closing = ring.try_close();
+  }
+  check(closing == close_result::closed && !ring.notify() &&
+            ring.try_close() == close_result::closed,
+        "wake poll, cancellation or notifier failed to retire");
+  std::puts(
+      "native wake publication, deferred progress, deadline and close passed");
+  return 0;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view{argv[1]} == "provisioning") {
+    return provisioning();
+  }
+  if (argc == 2 && std::string_view{argv[1]} == "local") {
+    return native(std::nullopt);
+  }
+  if (argc == 4 && std::string_view{argv[1]} == "pinned") {
+    return native(baseline_pin{argv[2], argv[3]});
+  }
+  return 2;
+}

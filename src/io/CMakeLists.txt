@@ -25,3 +25,8 @@ target_sources(sched-flow-io
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(sched-flow-io PRIVATE native_endpoint.cpp native_endpoint.hpp)
 endif()
+
+option(SCHED_FLOW_BUILD_URING "Build the private Linux ring baseline" OFF)
+if(SCHED_FLOW_BUILD_URING)
+  add_subdirectory(uring)
+endif()

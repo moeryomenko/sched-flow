@@ -70,7 +70,7 @@
   "decomposition_schema": null,
   "kernel_manifest_schema": null,
   "cost_model_version": null,
-  "linux_liburing": null,
+  "linux_liburing": @linux_liburing_manifest@,
   "isa_os_state_requirements": [],
   "topology_policy": null,
   "numeric_model": null,

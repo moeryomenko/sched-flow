@@ -104,3 +104,12 @@ Value operations and checked conversions do not allocate, block or throw.
 Separate values can be used concurrently. Synchronize modifications to a
 shared value or text output and follow MEMORY's synchronization and backing
 lifetime rules for lease and payload access.
+
+## Linux ring implementation status
+
+The [private Linux ring owner](../../src/io/uring/README.md) implements
+setup, command publication, wake polling and owner progress. It is an opt-in
+build target; `sched_flow::io` remains usable independently. The installed
+manifest can report the build-time liburing pin, but this implementation
+does not yet export `sched_flow::linux_uring` or claim a tested
+`LINUX-URING-6.12` profile.
