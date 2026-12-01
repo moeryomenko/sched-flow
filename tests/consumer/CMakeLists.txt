@@ -17,9 +17,9 @@ if(DEFINED producer_libdir)
   endif()
 endif()
 if(expect_try_schedule)
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions try_schedule)
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions io try_schedule)
 else()
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions)
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions io)
 endif()
 
 set(prefix "${CMAKE_PREFIX_PATH}")
@@ -406,7 +406,6 @@ target_compile_options(consumer-fan-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
-
 string(JSON scope_backed GET "${features}" partial_modules SCOPE caller_backed)
 string(JSON scope_static_forms GET "${features}" partial_modules SCOPE static_forms)
 if(NOT scope_backed OR NOT scope_static_forms MATCHES "\"try_spawn_future\"")
@@ -453,3 +452,24 @@ target_compile_options(consumer-time-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+string(JSON handoff_facility GET "${features}" partial_modules HAND facilities 0)
+string(JSON handoff_static_forms LENGTH "${features}" partial_modules HAND static_forms)
+string(JSON handoff_exceptions GET "${features}" partial_modules HAND exceptions)
+get_target_property(extension_headers sched_flow::extensions HEADER_SET)
+if(NOT public_headers MATCHES "\"sched-flow/ext/handoff.hpp\"" OR
+   NOT handoff_facility STREQUAL "deliver_on_preserving" OR handoff_static_forms OR
+   NOT handoff_exceptions)
+  message(FATAL_ERROR "Unexpected installed handoff capabilities")
+endif()
+foreach(header IN ITEMS queue cleanup scope time handoff)
+  if(NOT extension_headers MATCHES "/sched-flow/ext/${header}\\.hpp(;|$)")
+    message(FATAL_ERROR "Header missing from the installed extensions target: ${header}")
+  endif()
+endforeach()
+
+add_executable(consumer-handoff handoff.cpp)
+set_target_properties(consumer-handoff PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-handoff PRIVATE sched_flow::extensions sched_flow::io)
+add_test(NAME consumer.handoff COMMAND consumer-handoff)
+set_tests_properties(consumer.handoff PROPERTIES TIMEOUT 15)

@@ -88,3 +88,7 @@
 - Add `<sched-flow/ext/time.hpp>` to `sched_flow::extensions` for monotonic
   manual timers, first-terminal races, timeouts, and bounded-stack repetition.
   Nonthrowing forms support checked caller backing with exceptions disabled.
+- Add hosted `sched_flow::ext::deliver_on_preserving` in
+  `<sched-flow/ext/handoff.hpp>` via `sched_flow::extensions`. A typed
+  delivery error retains the original owned source outcome and scheduling
+  cause after operation destruction.

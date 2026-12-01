@@ -12,4 +12,5 @@ target_sources(sched-flow-extensions
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/scope.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/scope-spawn.hpp"
       "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/time.hpp"
+      "${PROJECT_SOURCE_DIR}/include/sched-flow/ext/handoff.hpp"
 )
