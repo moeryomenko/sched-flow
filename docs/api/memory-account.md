@@ -113,6 +113,16 @@ necessarily aligned to the unit's base alignment. Spans borrow the bytes:
 keep a corresponding lease alive for the entire access. Access modes bound
 what a handle can expose; they do not coordinate simultaneous writes.
 
+`buffer_lease` is an alias for `lease`. `const_buffer_lease` retains a
+read-only slice of a live lease. Its static `slice(source, offset, length)`
+and member `slice(offset, length)` use the same checked bounds as `lease`.
+They return `memory_error::invalid_range` on an empty source or an invalid
+range. `operator bool()` indicates whether it holds a lease, `identity()`
+reports the actual unit identity, and `bytes()` borrows the read-only
+range. Default construction and moving from a handle leave an empty
+value; copying preserves its reference. It exposes no writable span and
+does not freeze the backing against other handles.
+
 Copying, slicing, and moving within the same root do not acquire a second
 charge. Copying is nonthrowing and retains the unit; moving leaves the
 source empty. As with other lifetime owners, assignment settles the

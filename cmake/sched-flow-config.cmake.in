@@ -9,5 +9,6 @@ set(sched-flow_FEATURE_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/features.json")
 set(sched-flow_TOOLCHAIN_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/toolchain.json")
 set(sched-flow_memory_FOUND TRUE)
 set(sched-flow_flow_FOUND TRUE)
+set(sched-flow_io_FOUND TRUE)
 
 check_required_components(sched-flow)

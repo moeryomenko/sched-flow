@@ -1,0 +1,44 @@
+add_executable(sched-flow-io-test consumer/main.cpp)
+target_link_libraries(sched-flow-io-test PRIVATE sched_flow::io)
+add_test(NAME sched-flow.io-values COMMAND sched-flow-io-test)
+set_tests_properties(sched-flow.io-values PROPERTIES LABELS unit TIMEOUT 20)
+set(io_test_targets sched-flow-io-test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(sched-flow-native-endpoint-test native_endpoint.cpp)
+  target_link_libraries(sched-flow-native-endpoint-test PRIVATE sched_flow::io)
+  target_include_directories(sched-flow-native-endpoint-test PRIVATE "${PROJECT_SOURCE_DIR}/src/io")
+  add_test(NAME sched-flow.native-endpoint COMMAND sched-flow-native-endpoint-test)
+  set_tests_properties(sched-flow.native-endpoint PROPERTIES LABELS unit TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-native-endpoint-test)
+endif()
+
+foreach(target IN LISTS io_test_targets)
+  set_target_properties("${target}" PROPERTIES
+    CXX_EXTENSIONS OFF
+    CXX_SCAN_FOR_MODULES OFF
+    COMPILE_WARNING_AS_ERROR ON
+  )
+  target_compile_options("${target}" PRIVATE
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+  )
+endforeach()
+
+get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+add_test(NAME sched-flow.io-installed-consumer
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dproducer_build=${PROJECT_BINARY_DIR}"
+    "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+    "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
+    "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
+    "-Dgenerator=${CMAKE_GENERATOR}"
+    "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
+    "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+    "-Dmulti_config=${consumer_multi_config}"
+    "-Dcompiler=${CMAKE_CXX_COMPILER}"
+    "-Dconfig=$<CONFIG>"
+    "-Dctest=${CMAKE_CTEST_COMMAND}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake"
+)
+set_tests_properties(sched-flow.io-installed-consumer PROPERTIES LABELS consumer TIMEOUT 180)

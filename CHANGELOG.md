@@ -28,3 +28,7 @@
 - Add R10-NC23 sender domain selection, transformation and algorithm
   dispatch; profile-limited sender decomposition; environment queries;
   and completion-signature transforms and type traits.
+- Add `sched_flow::io` for portable I/O results, generation-aware
+  identities, checked memory lease ranges, and IPv4/IPv6 endpoint values.
+  These facilities are usable with exceptions disabled and require no I/O
+  provider.

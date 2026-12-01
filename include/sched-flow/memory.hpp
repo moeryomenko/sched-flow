@@ -95,6 +95,35 @@ private:
   access_mode mode_{access_mode::read_only};
 };
 
+using buffer_lease = lease;
+
+class const_buffer_lease {
+public:
+  const_buffer_lease() noexcept = default;
+
+  [[nodiscard]] static auto slice(buffer_lease const &source,
+                                  std::size_t offset,
+                                  std::size_t length) noexcept
+      -> std::expected<const_buffer_lease, memory_error>;
+  [[nodiscard]] auto slice(std::size_t offset,
+                           std::size_t length) const noexcept
+      -> std::expected<const_buffer_lease, memory_error> {
+    return slice(lease_, offset, length);
+  }
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return static_cast<bool>(lease_);
+  }
+  [[nodiscard]] auto identity() const noexcept -> unit_identity {
+    return lease_.identity();
+  }
+  [[nodiscard]] auto bytes() const noexcept -> std::span<std::byte const> {
+    return lease_.bytes();
+  }
+
+private:
+  lease lease_;
+};
+
 class reservation {
 public:
   reservation() noexcept = default;

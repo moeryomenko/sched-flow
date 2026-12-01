@@ -32,7 +32,7 @@ foreach(manifest IN ITEMS features toolchain)
 endforeach()
 
 install(
-  TARGETS sched-flow sched-flow-memory sched-flow-flow
+  TARGETS sched-flow sched-flow-memory sched-flow-flow sched-flow-io
   EXPORT sched-flow-targets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"

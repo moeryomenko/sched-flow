@@ -8,10 +8,12 @@
   "enabled_profiles": [],
   "enabled_modules": ["stop"],
   "providers": [],
-  "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow"],
+  "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
+              "sched_flow::io"],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
-                     "sched-flow/flow.hpp", "sched-flow/hosted.hpp"],
+                     "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
+                     "sched-flow/io.hpp", "sched-flow/net.hpp"],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -39,6 +41,11 @@
     "FLOW": {
       "facilities": ["lease_bound_dag", "fixed_frontier", "sealed_root_gate"],
       "caller_backed": true,
+      "exceptions": false
+    },
+    "IO": {
+      "facilities": ["effect_results", "request_and_resource_identities",
+                     "checked_buffer_leases", "ip_endpoints", "datagram_result"],
       "exceptions": false
     }
   },

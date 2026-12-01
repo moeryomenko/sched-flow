@@ -314,6 +314,18 @@ auto lease::slice(std::size_t offset, std::size_t length,
   return result;
 }
 
+auto const_buffer_lease::slice(buffer_lease const &source, std::size_t offset,
+                               std::size_t length) noexcept
+    -> std::expected<const_buffer_lease, memory_error> {
+  auto view = source.slice(offset, length, access_mode::read_only);
+  if (!view) {
+    return std::unexpected(view.error());
+  }
+  const_buffer_lease result;
+  result.lease_ = std::move(*view);
+  return result;
+}
+
 void lease::reset() noexcept {
   auto *unit = std::exchange(unit_, nullptr);
   range_ = {};

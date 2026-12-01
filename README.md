@@ -44,7 +44,8 @@ Threads target. It has no compiled objects.
 
 For caller-backed root storage, request the `memory` component and link
 `sched_flow::memory`. For [bounded managed flow frontiers], request the `flow`
-component and link `sched_flow::flow`.
+component and link `sched_flow::flow`. For [portable I/O values], request the
+`io` component and link `sched_flow::io`.
 
 `<sched-flow/version.hpp>` defines `SCHED_FLOW_VERSION` as a string and
 `SCHED_FLOW_VERSION_MAJOR`, `SCHED_FLOW_VERSION_MINOR`, and
@@ -70,3 +71,4 @@ First-party tests use `-Wall -Wextra -Wpedantic` with GNU-style drivers and
 [sender/receiver leaf protocol]: docs/api/execution.md
 [bounded managed flow frontiers]: docs/api/flow.md
 [caller-driven execution resources]: docs/api/hosted.md
+[portable I/O values]: docs/api/io.md
