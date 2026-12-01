@@ -86,6 +86,17 @@
       "exceptions": true,
       "allocator_policy": "global allocation at hosted connect; payload leases retain their original root charge"
     },
+    "GRANT": {
+      "facilities": ["paired_cpu_allowance_settlement", "acknowledged_recall",
+                     "pending_cap_reconciliation"],
+      "visibility": "private-cpu-provider",
+      "enabled_by_default": false,
+      "caller_backed": true,
+      "holder": "configured_core",
+      "max_holders": 256,
+      "max_pending_reports_per_holder": 1,
+      "performance_qualified": false
+    },
     "ERASED": {
       "facilities": ["any_sender", "any_receiver", "any_scheduler",
                      "checked_connection"],

@@ -1,10 +1,10 @@
 #pragma once
 
+#include "../grants/grants.hpp"
 #include "operation_control.hpp"
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -14,32 +14,19 @@
 namespace sched_flow::cpu::admission {
 
 // Private CPU admission contract. See README.md for storage and ordering.
-using quantity = std::uint64_t;
-using tick = std::chrono::duration<quantity, std::nano>;
-using traffic = std::array<quantity, 4>;
-inline constexpr quantity credit_per_unit = 1'000'000'000;
-
-enum class service_class : std::uint8_t {
-  critical,
-  interactive,
-  normal,
-  bulk,
-  background,
-  rescue,
-};
-inline constexpr std::size_t class_count = 6;
-
 enum class mode : std::uint8_t { fixed, observe };
 
 struct bucket_policy {
   traffic rate;
   traffic burst;
+  bool operator==(bucket_policy const &) const noexcept = default;
 };
 
 struct configuration_policy {
   admission::mode mode;
   bucket_policy root;
   std::array<bucket_policy, class_count> classes;
+  bool operator==(configuration_policy const &) const noexcept = default;
 };
 
 struct plan {
@@ -82,6 +69,9 @@ enum class error : std::uint8_t {
   contended,
   stale_time,
   drain_required,
+  grant_blocked,
+  grant_busy,
+  no_report,
 };
 
 enum class status : std::uint8_t {
@@ -102,6 +92,7 @@ enum class status : std::uint8_t {
   zero_rate,
   clock_range,
   refill,
+  grant_return,
 };
 
 struct decision {
@@ -113,20 +104,41 @@ struct decision {
 // A copy at one accounting timestamp. Spending here never changes the ledger.
 class traffic_projection {
 public:
-  [[nodiscard]] auto assess(plan const &item) const noexcept -> decision;
-  [[nodiscard]] bool try_spend(plan const &item) noexcept;
+  [[nodiscard]] auto
+  assess(plan const &item,
+         std::optional<grants::token> grant = {}) const noexcept -> decision;
+  [[nodiscard]] bool
+  try_spend(plan const &item, std::optional<grants::token> grant = {}) noexcept;
+  [[nodiscard]] bool grant_funds(plan const &item,
+                                 grants::token grant) const noexcept;
 
 private:
   friend class ledger;
+  struct grant_view {
+    std::optional<grants::token> grant;
+    service_class service{};
+    traffic usable{};
+  };
+  struct allowances {
+    allowances() noexcept : holders{}, root_outstanding{}, outstanding{} {}
+
+    std::array<grant_view, grants::max_holders> holders;
+    traffic root_outstanding;
+    std::array<traffic, class_count> outstanding;
+  };
+
   configuration_policy policy_{};
+  std::optional<configuration_policy> pending_envelope_;
   traffic root_{};
   std::array<traffic, class_count> classes_{};
+  std::optional<allowances> allowances_;
   tick now_{};
 };
 
 struct bucket_snapshot {
   traffic balance;
   traffic observed;
+  traffic outstanding{};
   bool operator==(bucket_snapshot const &) const noexcept = default;
 };
 
@@ -135,6 +147,8 @@ struct snapshot {
   std::array<bucket_snapshot, class_count> classes;
   std::uint32_t active;
   std::uint32_t core_active;
+  configuration_policy policy;
+  std::optional<configuration_policy> pending{};
   bool operator==(snapshot const &) const noexcept = default;
 };
 
@@ -142,8 +156,6 @@ struct snapshot {
     -> std::expected<quantity, error>;
 [[nodiscard]] auto to_tick(std::chrono::nanoseconds elapsed) noexcept
     -> std::expected<tick, error>;
-
-class ledger;
 
 class core_state {
 public:
@@ -192,14 +204,16 @@ public:
 
   [[nodiscard]] auto configure(configuration_policy const &policy,
                                traffic max_segment, std::uint32_t global_limit,
-                               std::span<core_state> cores, tick now) noexcept
+                               std::span<core_state> cores, tick now,
+                               grants::profile grants = {}) noexcept
       -> std::expected<void, error>;
   [[nodiscard]] auto try_reconfigure(configuration_policy const &policy,
                                      accounting_time time) noexcept
       -> std::expected<void, error>;
-  [[nodiscard]] auto try_commit(segment &item, std::size_t core,
-                                accounting_time time,
-                                eligibility eligible) noexcept -> decision;
+  [[nodiscard]] auto
+  try_commit(segment &item, std::size_t core, accounting_time time,
+             eligibility eligible,
+             std::optional<grants::token> grant = {}) noexcept -> decision;
   [[nodiscard]] auto try_assess(segment const &item, std::size_t core,
                                 accounting_time time,
                                 eligibility eligible) noexcept -> decision;
@@ -212,16 +226,54 @@ public:
   [[nodiscard]] auto try_project_traffic(accounting_time time) noexcept
       -> std::expected<traffic_projection, error>;
 
+  [[nodiscard]] auto try_issue_grant(std::size_t core, service_class service,
+                                     traffic const &amount,
+                                     accounting_time time) noexcept
+      -> std::expected<grants::token, error>;
+  [[nodiscard]] auto try_recall_grants() noexcept -> std::expected<void, error>;
+  [[nodiscard]] auto try_recall_conflicting(plan const &item) noexcept
+      -> std::expected<bool, error>;
+  [[nodiscard]] auto try_recalled_grant(std::size_t core) noexcept
+      -> std::expected<std::optional<grants::token>, error>;
+  [[nodiscard]] auto try_prepare_grant_report(grants::token grant,
+                                              bool release) noexcept
+      -> std::expected<grants::report, error>;
+  [[nodiscard]] auto try_settle_grant(grants::report const &report,
+                                      accounting_time time) noexcept
+      -> grants::settlement;
+
 private:
+  struct gate_attempt {
+    std::atomic_flag &gate;
+    bool acquired{!gate.test_and_set(std::memory_order_acquire)};
+    ~gate_attempt() {
+      if (acquired)
+        gate.clear(std::memory_order_release);
+    }
+  };
+
+  struct transition {
+    configuration_policy target;
+    configuration_policy envelope;
+  };
+  [[nodiscard]] auto effective_policy() const noexcept
+      -> configuration_policy const &;
+  void clamp_classes() noexcept;
+  void clamp_to(configuration_policy const &policy) noexcept;
+  void recall_all() noexcept;
+  [[nodiscard]] auto grant_slot(grants::token grant) noexcept -> grants::slot *;
   void advance(tick now) noexcept;
   [[nodiscard]] auto assess(segment const &item, std::size_t core,
                             accounting_time time, eligibility eligible,
-                            bool prefer_core) noexcept -> decision;
+                            bool prefer_core,
+                            std::optional<grants::token> grant = {}) noexcept
+      -> decision;
   [[nodiscard]] auto check_budget(std::size_t cls, traffic const &charge,
                                   tick now) const noexcept -> decision;
 
   std::atomic_flag gate_{};
   configuration_policy policy_{};
+  std::optional<transition> pending_;
   bucket_snapshot root_{};
   std::array<bucket_snapshot, class_count> classes_{};
   std::span<core_state> cores_;
@@ -229,6 +281,8 @@ private:
   tick last_{};
   std::uint32_t limit_{};
   std::uint32_t active_{};
+  grants::profile grants_{};
+  std::size_t live_grants_{};
 };
 
 } // namespace sched_flow::cpu::admission

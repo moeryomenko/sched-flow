@@ -41,6 +41,7 @@ struct work {
   void (*retire)(void *, control::operation_control::drain_ref &&) noexcept {};
   // Return true to enqueue another independently admitted segment in this slot.
   bool (*step)(void *) noexcept {};
+  std::optional<grants::token> grant{};
 };
 
 struct delivery {
@@ -100,7 +101,8 @@ public:
          std::span<lane const> lanes,
          admission::configuration_policy const &policy,
          admission::traffic maximum, std::uint32_t permits,
-         service_policy service, admission::tick now);
+         service_policy service, admission::tick now,
+         grants::profile grants = {});
   ~fabric();
   fabric(fabric const &) = delete;
   auto operator=(fabric const &) -> fabric & = delete;
@@ -110,6 +112,28 @@ public:
   [[nodiscard]] bool ready(void const *identity) noexcept;
   [[nodiscard]] bool stop(void const *identity) noexcept;
   void finish() noexcept;
+
+  // Provider control path. Use the same clock as drive(), or omit time for
+  // the steady-clock run() mode.
+  [[nodiscard]] auto
+  issue_grant(std::size_t core, admission::service_class service,
+              admission::traffic const &amount,
+              std::optional<admission::tick> now = {}) noexcept
+      -> std::expected<grants::token, admission::error>;
+  void recall_grants() noexcept;
+  [[nodiscard]] auto recalled_grant(std::size_t core) noexcept
+      -> std::expected<std::optional<grants::token>, admission::error>;
+  [[nodiscard]] auto prepare_grant_report(grants::token grant,
+                                          bool release) noexcept
+      -> std::expected<grants::report, admission::error>;
+  [[nodiscard]] auto
+  settle_grant(grants::report const &report,
+               std::optional<admission::tick> now = {}) noexcept
+      -> grants::settlement;
+  [[nodiscard]] auto
+  reconfigure(admission::configuration_policy const &policy,
+              std::optional<admission::tick> now = {}) noexcept
+      -> std::expected<void, admission::error>;
 
   // Caller-driven: keep time monotonic and drive each lane exclusively.
   // Drive again on publication, readiness, settlement or the returned timer.
@@ -131,6 +155,7 @@ private:
   struct selection {
     slot *chosen{};
     bool execute{};
+    std::optional<grants::token> grant{};
   };
   struct readiness {
     std::array<std::uint32_t, max_lanes> core{};
@@ -143,6 +168,7 @@ private:
   struct pending_dispatch {
     std::size_t core;
     admission::plan const &plan;
+    std::optional<grants::token> grant;
   };
   struct waiter {
     std::condition_variable changed;
@@ -157,7 +183,8 @@ private:
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
   [[nodiscard]] readiness
-  inspect(std::optional<pending_dispatch> committing = {}) noexcept;
+  inspect(std::optional<pending_dispatch> committing = {},
+          bool allow_recall = true) noexcept;
   [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
   [[nodiscard]] bool funded(record const &entry) const noexcept;
   [[nodiscard]] bool control_ready(record const &entry,
@@ -177,6 +204,8 @@ private:
       -> std::optional<admission::tick>;
   [[nodiscard]] bool retired() const noexcept;
   [[nodiscard]] admission::tick steady_now() const noexcept;
+  [[nodiscard]] admission::accounting_time
+  control_time(std::optional<admission::tick> now) noexcept;
 
   std::span<slot> slots_;
   std::span<admission::core_state const> cores_;
@@ -198,6 +227,7 @@ private:
   std::size_t service_class_{};
   std::size_t occupied_{};
   std::size_t delivering_{};
+  std::size_t live_grants_{};
   std::uint64_t publication_order_{};
   std::atomic<bool> closed_{};
   bool prefer_control_{true};

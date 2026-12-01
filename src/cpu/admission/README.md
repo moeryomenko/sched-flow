@@ -117,4 +117,6 @@ reported resource reason. For `contended` (including settlement), the
 integration must have a bounded timed retry on a live independent service
 path. It must not depend on an unrelated permit release to make progress.
 The worker owns wake/park rechecks, fair selection and accumulation turns;
-the central ledger does not implement a worker loop or distributed grants.
+the central ledger does not implement a worker loop. A provider can opt into
+[per-core allowance grants](../grants/README.md) using the same gate. A
+`grant_return` deferral rechecks on grant settlement or configuration change.

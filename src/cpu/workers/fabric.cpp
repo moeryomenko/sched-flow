@@ -73,7 +73,7 @@ fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
                std::span<lane const> lanes,
                admission::configuration_policy const &policy,
                admission::traffic maximum, std::uint32_t permits,
-               service_policy service, tick now)
+               service_policy service, tick now, grants::profile grants)
     : slots_(slots), cores_(cores), lanes_(lanes), service_(service),
       remaining_(service.weight), logical_now_(now) {
   if (slots.empty() || slots.size() > max_slots || lanes.empty() ||
@@ -85,7 +85,7 @@ fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
       std::ranges::any_of(
           lanes,
           [cores](lane worker) { return worker.core >= cores.size(); }) ||
-      !ledger_.configure(policy, maximum, permits, cores, now))
+      !ledger_.configure(policy, maximum, permits, cores, now, grants))
     throw std::invalid_argument("invalid CPU worker fabric configuration");
 }
 
@@ -112,7 +112,8 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
     return publication::full;
   if (item.complete == nullptr || item.context == nullptr ||
       class_index(item) >= admission::class_count ||
-      (item.execute != nullptr && item.step != nullptr))
+      (item.execute != nullptr && item.step != nullptr) ||
+      (item.grant && item.core != item.grant->core()))
     return publication::invalid;
   auto const fallback = std::ranges::find_if(
       lanes_, [this, &item](lane worker) { return matches(item, worker); });
@@ -182,7 +183,81 @@ bool fabric::stop(void const *identity) noexcept {
 void fabric::finish() noexcept {
   std::lock_guard lock(mutex_);
   closed_.store(true, std::memory_order_release);
+  if (live_grants_ != 0 && !ledger_.try_recall_grants())
+    std::terminate();
   signal_change();
+}
+
+auto fabric::control_time(std::optional<tick> now) noexcept
+    -> admission::accounting_time {
+  auto const sample = now ? *now : steady_now();
+  logical_now_ = std::max(logical_now_, sample);
+  return admission::accounting_time{sample};
+}
+
+auto fabric::issue_grant(std::size_t core, admission::service_class service,
+                         admission::traffic const &amount,
+                         std::optional<tick> now) noexcept
+    -> std::expected<grants::token, admission::error> {
+  std::lock_guard lock(mutex_);
+  if (closed_.load(std::memory_order_relaxed))
+    return std::unexpected(admission::error::grant_blocked);
+  auto const cls = static_cast<std::size_t>(service);
+  if (cls < accumulation_.size() && accumulation_[cls] != nullptr &&
+      conflicts(accumulation_[cls]->item.plan.charge, amount))
+    return std::unexpected(admission::error::grant_blocked);
+  auto result =
+      ledger_.try_issue_grant(core, service, amount, control_time(now));
+  if (result) {
+    ++live_grants_;
+    signal_change();
+  }
+  return result;
+}
+
+void fabric::recall_grants() noexcept {
+  std::lock_guard lock(mutex_);
+  if (!ledger_.try_recall_grants())
+    std::terminate();
+  signal_change();
+}
+
+auto fabric::recalled_grant(std::size_t core) noexcept
+    -> std::expected<std::optional<grants::token>, admission::error> {
+  std::lock_guard lock(mutex_);
+  return ledger_.try_recalled_grant(core);
+}
+
+auto fabric::prepare_grant_report(grants::token grant, bool release) noexcept
+    -> std::expected<grants::report, admission::error> {
+  std::lock_guard lock(mutex_);
+  auto result = ledger_.try_prepare_grant_report(grant, release);
+  if (result && release)
+    signal_change();
+  return result;
+}
+
+auto fabric::settle_grant(grants::report const &report,
+                          std::optional<tick> now) noexcept
+    -> grants::settlement {
+  std::lock_guard lock(mutex_);
+  auto const result = ledger_.try_settle_grant(report, control_time(now));
+  if (result == grants::settlement::applied) {
+    if (report.release)
+      --live_grants_;
+    signal_change();
+  }
+  return result;
+}
+
+auto fabric::reconfigure(admission::configuration_policy const &policy,
+                         std::optional<tick> now) noexcept
+    -> std::expected<void, admission::error> {
+  std::lock_guard lock(mutex_);
+  auto const result = ledger_.try_reconfigure(policy, control_time(now));
+  if (result || result.error() == admission::error::drain_required)
+    signal_change();
+  return result;
 }
 
 bool fabric::aged(record const &entry) const noexcept {
@@ -205,8 +280,8 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
-    -> readiness {
+auto fabric::inspect(std::optional<pending_dispatch> committing,
+                     bool allow_recall) noexcept -> readiness {
   readiness state;
   auto const traffic =
       ledger_.try_project_traffic(admission::accounting_time{logical_now_});
@@ -221,7 +296,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
     state.core[worker] = capacity->core;
   }
   if (committing) {
-    if (!state.traffic.try_spend(committing->plan))
+    if (!state.traffic.try_spend(committing->plan, committing->grant))
       std::terminate();
     spend_permit(state, committing->core);
   }
@@ -246,20 +321,28 @@ auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
         ledger_.try_assess(entry.admitted_segment(), entry.fallback.core,
                            admission::accounting_time{logical_now_},
                            {entry.item.ready, true, true});
-    if (committing && (entry.assessed.status == status::refill ||
-                       entry.assessed.status == status::core_permits ||
-                       entry.assessed.status == status::global_permits ||
-                       entry.assessed.status == status::committed))
-      entry.assessed = state.traffic.assess(entry.item.plan);
+    auto const reason = entry.assessed.status;
+    if ((committing || entry.item.grant) &&
+        (reason == status::refill || reason == status::grant_return ||
+         reason == status::core_permits || reason == status::global_permits ||
+         reason == status::committed || reason == status::zero_rate ||
+         reason == status::clock_range))
+      entry.assessed = state.traffic.assess(entry.item.plan, entry.item.grant);
     switch (entry.assessed.status) {
     case status::dependency:
       continue;
     case status::refill:
+    case status::grant_return:
     case status::core_permits:
     case status::global_permits:
     case status::committed: {
       auto const cls = class_index(entry.item);
       auto *&turn = new_turns[cls];
+      if (live_grants_ != 0 && !aged(entry) &&
+          (entry.assessed.status == status::grant_return ||
+           entry.assessed.status == status::refill) &&
+          service_.age <= tick::max() - entry.entered)
+        earlier(state.wake, entry.entered + service_.age);
       if (accumulation_[cls] == nullptr && aged(entry) &&
           std::ranges::any_of(entry.item.plan.charge,
                               [](auto charge) { return charge != 0; }) &&
@@ -283,6 +366,21 @@ auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
     if (new_turns[cls] != nullptr)
       accumulation_[cls] = new_turns[cls];
   }
+  if (allow_recall && !committing && live_grants_ != 0) {
+    bool recalled = false;
+    for (auto *turn : accumulation_) {
+      if (turn == nullptr || turn->active || turn->retiring ||
+          (turn->assessed.status != status::grant_return &&
+           turn->assessed.status != status::refill))
+        continue;
+      auto const result = ledger_.try_recall_conflicting(turn->item.plan);
+      if (!result)
+        std::terminate();
+      recalled |= *result;
+    }
+    if (recalled)
+      return inspect({}, false);
+  }
   // Keep work already routed to a parked lane covered across subsequent
   // scans. A stopped/expired or otherwise displaced item releases the route
   // and its worker can reuse the already-issued wake.
@@ -292,7 +390,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
       continue;
     auto const &entry = payload->occupied();
     if (funded(entry) && state.global != 0 && state.core[worker] != 0 &&
-        state.traffic.try_spend(entry.item.plan)) {
+        state.traffic.try_spend(entry.item.plan, entry.item.grant)) {
       spend_permit(state, lanes_[worker].core);
     } else {
       release_wake(worker);
@@ -306,7 +404,8 @@ auto fabric::inspect(std::optional<pending_dispatch> committing) noexcept
     if (entry.assessed.status == status::refill && accumulation_allows(entry))
       earlier(state.wake, entry.assessed.retry_at);
     if (entry.wake_worker || !funded(entry) || !aged(entry) ||
-        state.traffic.assess(entry.item.plan).status != status::committed ||
+        state.traffic.assess(entry.item.plan, entry.item.grant).status !=
+            status::committed ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
       continue;
     // Prefer a free compatible core serviced by a worker that is already
@@ -347,14 +446,15 @@ bool fabric::control_ready(record const &entry, lane where) const noexcept {
   auto const reason = entry.assessed.status;
   return reason != status::committed && reason != status::global_permits &&
          reason != status::core_permits && reason != status::refill &&
-         reason != status::dependency;
+         reason != status::grant_return && reason != status::dependency;
 }
 
 bool fabric::runnable(record const &entry, std::size_t worker,
                       readiness const &current) const noexcept {
   if (current.global == 0 || current.core[worker] == 0 || entry.wake_worker ||
       !matches(entry.item, lanes_[worker]) || !funded(entry) ||
-      current.traffic.assess(entry.item.plan).status != status::committed)
+      current.traffic.assess(entry.item.plan, entry.item.grant).status !=
+          status::committed)
     return false;
   if (current.turn == nullptr || &current.turn->occupied() == &entry)
     return true;
@@ -364,6 +464,12 @@ bool fabric::runnable(record const &entry, std::size_t worker,
 
 auto fabric::select(std::size_t worker, readiness const &current) noexcept
     -> selection {
+  auto const choose = [&current](slot *chosen) {
+    auto const &item = chosen->occupied().item;
+    auto const use_grant =
+        item.grant && current.traffic.grant_funds(item.plan, *item.grant);
+    return selection{chosen, true, use_grant ? item.grant : std::nullopt};
+  };
   slot *control_work{};
   std::array<slot *, admission::class_count> fitting{};
   auto index = next_;
@@ -390,7 +496,7 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
     return {control_work, false};
   if (current.turn != nullptr &&
       runnable(current.turn->occupied(), worker, current))
-    return {current.turn, true};
+    return choose(current.turn);
   if (std::ranges::all_of(fitting,
                           [](slot *entry) { return entry == nullptr; }))
     return {control_work, false};
@@ -402,7 +508,7 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
         --remaining_[cls];
         service_class_ =
             remaining_[cls] != 0 ? cls : (cls + 1) % fitting.size();
-        return {fitting[cls], true};
+        return choose(fitting[cls]);
       }
     }
     remaining_ = service_.weight;
@@ -434,12 +540,14 @@ void fabric::dispatch(selection selected, lane where,
     // Hide the chosen item and account for its whole budget in wake routing
     // before commit. No scheduler scan runs after the ledger commits.
     entry.active = true;
-    signal_change(pending_dispatch{where.core, entry.item.plan});
+    signal_change(
+        pending_dispatch{where.core, entry.item.plan, selected.grant});
     if (realtime)
       logical_now_ = steady_now();
-    auto const decision = ledger_.try_commit(
-        entry.admitted_segment(), where.core,
-        admission::accounting_time{logical_now_}, {true, true, true});
+    auto const decision =
+        ledger_.try_commit(entry.admitted_segment(), where.core,
+                           admission::accounting_time{logical_now_},
+                           {true, true, true}, selected.grant);
     if (decision.status == status::expired) {
       entry.result = outcome::expired;
       selected.execute = false;
@@ -575,7 +683,7 @@ void fabric::signal_change(
             wake_cursor_ = (worker + 1) % lanes_.size();
           }
           if (!control_only) {
-            if (!spare.traffic.try_spend(entry.item.plan))
+            if (!spare.traffic.try_spend(entry.item.plan, entry.item.grant))
               std::terminate();
             spend_permit(spare, where.core);
             waiting.payload = &candidate;
@@ -663,7 +771,7 @@ auto fabric::inspect_parking(std::size_t worker) noexcept -> parking {
 
 bool fabric::retired() const noexcept {
   return closed_.load(std::memory_order_relaxed) && occupied_ == 0 &&
-         delivering_ == 0;
+         delivering_ == 0 && live_grants_ == 0;
 }
 
 auto fabric::drive(std::size_t worker, tick now) noexcept -> drive_result {

@@ -157,3 +157,5 @@ from an external coordinator; serialize calls to `join()` and keep the pool
 alive through every other call and every use of its handles and senders.
 Finite receiver work is necessary for drain. This standalone hosted resource
 is separate from the caller-driven contexts and the integrated runtime.
+It uses central CPU admission; distributed allowance settlement is a private
+provider facility with no fixed-pool configuration option.

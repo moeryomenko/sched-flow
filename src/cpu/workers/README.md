@@ -72,3 +72,9 @@ preserves accepted work until all slots and detached receivers retire. This is
 conditional on finite active work, readiness/cancellation of deferred work,
 and callback retirement progress. It does not preempt application code or
 join any caller-owned agent.
+
+A private provider may bind [per-core allowance grants](../grants/README.md)
+at construction. Such a provider owns the independent report service.
+Grant-funded work still follows the same selection and commit path. Report
+settlement can wake deferred work, and closing with live holders waits for
+final grant acknowledgements alongside the existing retirement conditions.
