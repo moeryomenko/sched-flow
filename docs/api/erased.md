@@ -61,14 +61,26 @@ For `any_sender` and the sender returned by `schedule(any_scheduler)`:
   error identifies the affected region or source: `empty_sender` for an
   already moved-from or consumed sender, `size_overflow` for layout or range
   overflow, `short_backing` for insufficient extent, and
-  `misaligned_backing` for an invalid base alignment. Failure leaves the
-  sender and receiver arguments untouched and allows retry where applicable.
+  `misaligned_backing` for an invalid base alignment. On failure neither
+  argument is consumed, no outer domain transform runs, and the caller can
+  retry with valid arguments and corrected backing.
 - In an exception-enabled consumer, `execution::connect(std::move(sender),
-  receiver)` uses the global throwing allocator for a single region,
-  selecting aligned allocation when required. Preparation failure reports
-  `std::bad_alloc` before consuming either argument. There is no implicit
-  fallback from `connect_checked` to this route. Compile translation units
-  sharing erased types with consistent exception settings.
+  receiver)` performs the ordinary outer domain selection and
+  transformation before calling the sender's member. If it reaches the
+  erased allocating member, that member uses the global throwing allocator
+  for one region, selecting aligned allocation when required. Its
+  `std::bad_alloc` is raised before the member consumes the erased sender
+  or captures the receiver. A default or identity transform that leaves
+  both arguments untouched permits retry after allocation failure. A user
+  transform can consume the original sender or have other side effects
+  before allocation; the CPO cannot undo those effects. There is no
+  implicit fallback from `connect_checked` to this route. Compile
+  translation units sharing erased types with consistent exception settings.
+
+After storage preparation succeeds on either path, the concrete model
+connects through `execution::connect` using the contracted receiver
+environment. This concrete domain dispatch is separate from the outer
+domain dispatch for the hosted CPO.
 
 Construction and connection require nonthrowing sender capture, model move,
 receiver capture, concrete connection, and destruction. Successful

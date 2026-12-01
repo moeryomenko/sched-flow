@@ -35,4 +35,5 @@
 - Add explicit sender, receiver and scheduler erasure in
   `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
   operation storage. Checked caller-backed connections support
-  exceptions-disabled consumers; hosted protocol connections allocate.
+  exceptions-disabled consumers. The erased hosted `connect` members
+  allocate after the ordinary outer domain transform.

@@ -39,7 +39,7 @@
       "exceptions_disabled_forms": ["checked_connection"],
       "sender_inline_bytes": 128,
       "sender_inline_alignment": "alignof(std::max_align_t)",
-      "allocator_policy": "caller span for checked connection; global new for hosted connect"
+      "allocator_policy": "caller span for checked connection; global new in erased hosted connect members"
     },
     "MEMORY": {
       "facilities": ["root_retention", "reuse_unit_reservations", "reuse_unit_leases",

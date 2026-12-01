@@ -198,3 +198,9 @@ target_compile_options(consumer-erased-no-exceptions PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fno-exceptions>"
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHs-;/EHc->"
 )
+
+add_executable(consumer-erased-domain erased-domain.cpp erased-allocation.cpp)
+set_target_properties(consumer-erased-domain PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_link_libraries(consumer-erased-domain PRIVATE sched_flow::core)
+add_test(NAME consumer.erased-domain COMMAND consumer-erased-domain)
