@@ -10,8 +10,12 @@ extend `std`.
 | `stoppable_token<Token>` | Checks for a nested `callback_type<Fn>` alias template, two `const` nonthrowing `bool` queries, nonthrowing copy construction, copyability, equality, and swapping. A modeling token compares by stop-state identity and implements the selected R10 registration and synchronization rules. |
 | `unstoppable_token<Token>` | Refines `stoppable_token` when `!token.stop_possible()` is a constant expression that is true for the concept's `const Token` operand. |
 | `stop_callback_for_t<Token, Fn>` | The type `Token::callback_type<Fn>`. This is the public alias spelling selected by ERR-C02. |
+| `forwarding_query_t`, `forwarding_query` | Asks whether a query should cross a queryable adaptor. Uses `q.query(forwarding_query)` where available. That customization must be nonthrowing, return `bool`, and be usable in constant expressions when `q` is a constant expression. Otherwise the result is true exactly when the query type satisfies `std::derived_from<Q, forwarding_query_t>`. |
 | `get_stop_token_t`, `get_stop_token` | Forwarding query. Calls `env.query(get_stop_token)` on a const lvalue view of the environment if the expression is well-formed; the expression must be nonthrowing and yield a `stoppable_token`. Otherwise returns `never_stop_token{}`. The customization owns its own result construction and resource behavior. |
 | `stop_token_of_t<Env>` | The cv/ref-stripped type of `get_stop_token(std::declval<Env>())`. |
+
+The two query objects pass the canonical `sched_flow` object to a
+customization, even when the caller uses a copy of the object.
 
 A `std::stop_token` without the selected nested callback interface requires
 an explicit adapter. No standard-library token adapter is supplied here.

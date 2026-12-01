@@ -54,7 +54,26 @@ public:
   bool operator==(const never_stop_token &) const = default;
 };
 
-struct forwarding_query_t;
+struct forwarding_query_t {
+  template <class Query>
+  constexpr bool operator()(const Query &query) const noexcept;
+};
+
+inline constexpr forwarding_query_t forwarding_query{};
+
+template <class Query>
+constexpr bool
+forwarding_query_t::operator()(const Query &query) const noexcept {
+  if constexpr (requires { query.query(forwarding_query); }) {
+    static_assert(noexcept(query.query(forwarding_query)),
+                  "forwarding_query customization must be noexcept");
+    static_assert(std::same_as<decltype(query.query(forwarding_query)), bool>,
+                  "forwarding_query customization must return bool");
+    return query.query(forwarding_query);
+  } else {
+    return std::derived_from<Query, forwarding_query_t>;
+  }
+}
 
 struct get_stop_token_t {
   static constexpr bool query(const forwarding_query_t &) noexcept {
@@ -62,20 +81,24 @@ struct get_stop_token_t {
   }
 
   template <class Env>
-  constexpr auto operator()(const Env &env) const noexcept -> decltype(auto) {
-    if constexpr (requires { env.query(*this); }) {
-      static_assert(noexcept(env.query(*this)),
-                    "get_stop_token query must be noexcept");
-      static_assert(stoppable_token<decltype(env.query(*this))>,
-                    "get_stop_token query must return a stoppable_token");
-      return env.query(*this);
-    } else {
-      return never_stop_token{};
-    }
-  }
+  constexpr decltype(auto) operator()(const Env &env) const noexcept;
 };
 
 inline constexpr get_stop_token_t get_stop_token{};
+
+template <class Env>
+constexpr decltype(auto)
+get_stop_token_t::operator()(const Env &env) const noexcept {
+  if constexpr (requires { env.query(get_stop_token); }) {
+    static_assert(noexcept(env.query(get_stop_token)),
+                  "get_stop_token query must be noexcept");
+    static_assert(stoppable_token<decltype(env.query(get_stop_token))>,
+                  "get_stop_token query must return a stoppable_token");
+    return env.query(get_stop_token);
+  } else {
+    return never_stop_token{};
+  }
+}
 
 template <class Env>
 using stop_token_of_t =
