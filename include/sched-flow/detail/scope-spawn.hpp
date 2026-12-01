@@ -290,6 +290,9 @@ public:
       ex::set_stopped(std::move(receiver));
       return;
     }
+    if (!result_) {
+      std::terminate();
+    }
     deliver_packet(receiver, *result_);
   }
 

@@ -333,7 +333,7 @@ void failed_hosted_spawn_releases_provisional_association() {
   erased_test::fail_ordinary_allocation = true;
   bool failed = false;
   try {
-    static_cast<void>(ext::spawn(scope.get_token(), ex::just()));
+    check(!ext::spawn(scope.get_token(), ex::just()).has_value());
   } catch (const std::bad_alloc &) {
     failed = true;
   }
