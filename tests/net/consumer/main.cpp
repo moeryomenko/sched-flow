@@ -1,4 +1,9 @@
 #include <sched-flow/linux_uring/net.hpp>
+#include <sched-flow/memory.hpp>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -6,8 +11,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <list>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -143,6 +150,253 @@ void tcp(linux_uring_context &context, bool prefer_zero_copy = false) {
         "premature EOF did not preserve the portable error and byte prefix");
   run(context, close(server.socket));
   run(context, close(client));
+}
+
+auto tcp_streams(linux_uring_context &context) -> received_chunk {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto address = run<endpoint>(context, context.local_endpoint(listener));
+  auto accepts = run<accept_stream>(context, open_accept_stream(listener));
+  result<accepted_socket> raw_accept;
+  auto raw = execution::connect(accept(listener),
+                                receiver<accepted_socket>{&raw_accept});
+  execution::start(raw);
+  drive(context, raw_accept);
+  check(raw_accept.error &&
+            raw_accept.error->code == std::errc::device_or_resource_busy,
+        "raw accept was not excluded by the accept stream");
+
+  inplace_stop_source stop;
+  result<std::optional<accepted_socket>> cancelled;
+  auto first = execution::connect(
+      next(accepts),
+      receiver<std::optional<accepted_socket>>{&cancelled, stop.get_token()});
+  execution::start(first);
+  result<std::optional<accepted_socket>> duplicate;
+  auto second = execution::connect(
+      next(accepts), receiver<std::optional<accepted_socket>>{&duplicate});
+  execution::start(second);
+  drive(context, duplicate);
+  check(duplicate.error &&
+            duplicate.error->code == std::errc::device_or_resource_busy,
+        "second pending next was not rejected");
+  check(stop.request_stop(), "could not cancel pending accept consumer");
+  drive(context, cancelled);
+  check(cancelled.stopped, "accept next did not detach");
+
+  auto client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
+  run(context, connect(client, address));
+  auto accepted = run<std::optional<accepted_socket>>(context, next(accepts));
+  check(accepted && accepted->peer ==
+                        run<endpoint>(context, context.local_endpoint(client)),
+        "accept stream lost the accepted connection or its peer");
+
+  auto abandoned_client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
+  const auto count_descriptors = [] {
+    return std::ranges::distance(
+        std::filesystem::directory_iterator("/proc/self/fd"),
+        std::filesystem::directory_iterator{});
+  };
+  const auto without_queued = count_descriptors();
+  run(context, connect(abandoned_client, address));
+  const auto limit = linux_uring_context::clock::now() + 2s;
+  while (count_descriptors() == without_queued &&
+         linux_uring_context::clock::now() < limit)
+    context.run_one(linux_uring_context::clock::now() + 5ms);
+  check(count_descriptors() == without_queued + 1,
+        "accept stream did not prefetch a second accepted descriptor");
+  run(context, close(accepts));
+  check(count_descriptors() == without_queued - 1,
+        "closing accept stream did not close its undelivered descriptor");
+  run(context, close(abandoned_client));
+  check(!run<std::optional<accepted_socket>>(context, next(accepts)),
+        "closed accept stream did not report end");
+
+  auto receives =
+      run<receive_stream>(context, open_receive_stream(accepted->socket));
+  std::array<std::byte, 1> raw_buffer{};
+  result<io::transfer_result> raw_receive;
+  auto borrowing =
+      execution::connect(receive_some(accepted->socket, raw_buffer),
+                         receiver<io::transfer_result>{&raw_receive});
+  execution::start(borrowing);
+  drive(context, raw_receive);
+  check(raw_receive.error &&
+            raw_receive.error->code == std::errc::device_or_resource_busy,
+        "raw receive was not excluded by the receive stream");
+
+  inplace_stop_source stop_read;
+  result<std::optional<received_chunk>> detached;
+  auto reading = execution::connect(next(receives),
+                                    receiver<std::optional<received_chunk>>{
+                                        &detached, stop_read.get_token()});
+  execution::start(reading);
+  context.run_one(linux_uring_context::clock::now());
+  std::jthread notifier([&] {
+    check(stop_read.request_stop(),
+          "could not cancel pending receive consumer");
+  });
+  drive(context, detached);
+  check(detached.stopped, "receive next did not detach");
+
+  std::array first_payload{std::byte{1}};
+  run<io::transfer_result>(context, send_all(client, first_payload));
+  auto first_chunk =
+      run<std::optional<received_chunk>>(context, next(receives));
+  check(first_chunk && first_chunk->bytes().size() == 1 &&
+            first_chunk->bytes().front() == first_payload.front(),
+        "receive stream lost data after consumer stop");
+
+  // Use the claimed socket's independent send lane while a receive chunk is
+  // retained and a second next is pending.
+  std::array reply{std::byte{0x65}};
+  memory::root_account account;
+  check(account.configure(reply.size(), 1, 1).has_value(),
+        "could not configure owned send account");
+  memory::unit_slot unit{account};
+  memory::reservation reservation;
+  const memory::reserve_request request{&unit, reply, reply.size()};
+  check(account.try_reserve(std::span{&request, 1}, std::span{&reservation, 1})
+            .has_value(),
+        "could not reserve owned send payload");
+  auto lease = memory::const_buffer_lease::slice(reservation.materialize(), 0,
+                                                 reply.size());
+  check(lease.has_value(), "could not take owned send lease");
+  result<io::transfer_result> sent;
+  auto sending =
+      execution::connect(send_owned(accepted->socket, std::move(*lease),
+                                    {.prefer_zero_copy_send = true}),
+                         receiver<io::transfer_result>{&sent});
+  check(!unit.idle(), "connected send did not retain its payload");
+  result<std::optional<received_chunk>> received;
+  auto receiving = execution::connect(
+      next(receives), receiver<std::optional<received_chunk>>{&received});
+  execution::start(receiving);
+  execution::start(sending);
+  std::array<std::byte, 1> echo{};
+  check(
+      run<io::transfer_result>(context, receive_exactly(client, echo)).bytes ==
+              echo.size() &&
+          echo == reply,
+      "owned send on the stream socket did not reach its peer");
+
+  std::array second_payload{std::byte{2}};
+  run<io::transfer_result>(context, send_all(client, second_payload));
+  run(context, shutdown_send(client));
+  drive(context, sent);
+  check(sent.value && sent.value->bytes == reply.size() && unit.idle(),
+        "owned send completion did not establish payload reuse");
+  drive(context, received);
+  check(received.value.has_value(), "second next did not deliver a value");
+  auto second_chunk = std::move(*received.value);
+  check(second_chunk && second_chunk->bytes().size() == 1 &&
+            second_chunk->bytes().front() == second_payload.front(),
+        "receive stream lost ordering or reused a live chunk");
+  for (int i = 0; i != 2; ++i)
+    check(!run<std::optional<received_chunk>>(context, next(receives)),
+          "receive stream did not replay EOF");
+  run(context, close(receives));
+  run(context, close(client));
+  check(first_chunk->bytes().front() == first_payload.front() &&
+            second_chunk->bytes().front() == second_payload.front(),
+        "close invalidated delivered chunk leases");
+  return *first_chunk;
+}
+
+void stream_queued_data_precedes_reset(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto address = run<endpoint>(context, context.local_endpoint(listener));
+  const int peer = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  check(peer >= 0, "could not create process-local peer");
+  sockaddr_in target{};
+  target.sin_family = AF_INET;
+  target.sin_port = htons(address.port());
+  target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  check(::connect(peer, reinterpret_cast<sockaddr const *>(&target),
+                  sizeof(target)) == 0,
+        "could not connect process-local peer");
+  auto connection = run<accepted_socket>(context, accept(listener));
+  auto stream =
+      run<receive_stream>(context, open_receive_stream(connection.socket));
+
+  constexpr std::byte sent{0x73};
+  check(::send(peer, &sent, sizeof(sent), MSG_NOSIGNAL) == sizeof(sent),
+        "could not send the stream prefix");
+  // Drive the independent stream with no next consumer before sending RST.
+  context.run_one(linux_uring_context::clock::now() + 10ms);
+  context.run_one(linux_uring_context::clock::now() + 10ms);
+  constexpr linger abortive{1, 0};
+  check(::setsockopt(peer, SOL_SOCKET, SO_LINGER, &abortive,
+                     sizeof(abortive)) == 0 &&
+            ::close(peer) == 0,
+        "could not reset process-local peer");
+  context.run_one(linux_uring_context::clock::now() + 10ms);
+  context.run_one(linux_uring_context::clock::now() + 10ms);
+
+  auto bytes = run<std::optional<received_chunk>>(context, next(stream));
+  check(bytes && bytes->bytes().size() == 1 && bytes->bytes().front() == sent,
+        "terminal reset took precedence over queued TCP data");
+  std::optional<io::io_error> terminal;
+  for (int i = 0; i != 2; ++i) {
+    result<std::optional<received_chunk>> finished;
+    auto reading = execution::connect(
+        next(stream), receiver<std::optional<received_chunk>>{&finished});
+    execution::start(reading);
+    drive(context, finished);
+    check(finished.error &&
+              finished.error->code == std::errc::connection_reset &&
+              (!terminal || terminal->identity == finished.error->identity),
+          "receive stream did not replay the same terminal error");
+    terminal = finished.error;
+  }
+  run(context, close(stream));
+  run(context, close(listener));
+}
+
+void stream_leases_bound_buffer_reuse(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
+  run(context, connect(client, run<endpoint>(
+                                   context, context.local_endpoint(listener))));
+  auto connection = run<accepted_socket>(context, accept(listener));
+  auto stream =
+      run<receive_stream>(context, open_receive_stream(connection.socket));
+
+  // Every context has eight ordinary buffer IDs. Keep a copied lease for
+  // each while successive receives verify that no live storage is overwritten.
+  std::array<std::optional<received_chunk>, 8> held;
+  for (std::size_t i = 0; i != held.size(); ++i) {
+    const std::array payload{static_cast<std::byte>(i)};
+    run<io::transfer_result>(context, send_all(client, payload));
+    auto current = run<std::optional<received_chunk>>(context, next(stream));
+    check(current && current->bytes().size() == 1 &&
+              current->bytes().front() == payload.front(),
+          "one-shot receive did not deliver the expected byte");
+    held[i] = current;
+  }
+  for (std::size_t i = 0; i != held.size(); ++i)
+    check(held[i]->bytes().front() == static_cast<std::byte>(i),
+          "provided buffer reused before its lease was released");
+
+  const std::array pending{std::byte{0x31}};
+  run<io::transfer_result>(context, send_all(client, pending));
+  result<std::optional<received_chunk>> resumed;
+  auto reading = execution::connect(
+      next(stream), receiver<std::optional<received_chunk>>{&resumed});
+  execution::start(reading);
+  context.run_one(linux_uring_context::clock::now() + 10ms);
+  check(!resumed.ready(), "full buffer pool did not suspend the stream");
+  std::jthread returner(
+      [first = std::move(held.front())]() mutable { first.reset(); });
+  drive(context, resumed);
+  check(resumed.value && *resumed.value &&
+            (*resumed.value)->bytes().front() == pending.front(),
+        "returning the last lease did not make its ID reusable");
+  run(context, close(stream));
+  run(context, close(client));
+  run(context, close(listener));
 }
 
 void udp_and_stop(linux_uring_context &context) {
@@ -311,34 +565,76 @@ void close_quota_is_reserved_at_connection(linux_uring_context &context) {
 }
 } // namespace
 
-int main() try {
-  auto opened = linux_uring_context::start_development_probe();
+int main(int argc, char **argv) try {
+  const bool pinned = argc == 4 && std::string_view(argv[1]) == "pinned";
+  if (argc != 1 && !pinned) {
+    std::fputs("usage: net-consumer [pinned RELEASE BUILD]\n", stderr);
+    return 2;
+  }
+  auto opened = pinned ? linux_uring_context::start(argv[2], argv[3])
+                       : linux_uring_context::start_development_probe();
   if (!opened) {
-    std::fprintf(stderr, "development ring startup: %s\n",
+    std::fprintf(stderr, "%s ring startup: %s\n",
+                 pinned ? "pinned" : "development",
                  opened.error().message().c_str());
     return 1;
   }
   check(!(**opened).zero_copy_send_enabled(),
         "default development probe enabled experimental SEND_ZC");
   tcp(**opened, true); // A preference falls back when the context is disabled.
+  stream_queued_data_precedes_reset(**opened);
+  stream_leases_bound_buffer_reuse(**opened);
+  auto retained = tcp_streams(**opened);
   udp_and_stop(**opened);
   close_with_delayed_operation_terminal(**opened);
   close_quota_is_reserved_at_connection(**opened);
   auto idle = run<socket_handle>(
       **opened, (**opened).make_tcp_socket(address_family::ipv4));
+  auto listener = run<socket_handle>(**opened, (**opened).listen(loopback, 4));
+  auto stream = run<accept_stream>(**opened, open_accept_stream(listener));
+  result<std::optional<accepted_socket>> next_on_shutdown;
+  auto pending = execution::connect(
+      next(stream),
+      receiver<std::optional<accepted_socket>>{&next_on_shutdown});
+  execution::start(pending);
+  (**opened).run_one(linux_uring_context::clock::now());
+  check(!next_on_shutdown.ready(),
+        "idle accept stream did not wait for a peer");
   result<> late;
   auto after_exit =
       execution::connect(close(idle), receiver<std::monostate>{&late});
   while (!(**opened).try_close()) {
     (**opened).run_one(linux_uring_context::clock::now());
   }
+  check(next_on_shutdown.value && !*next_on_shutdown.value,
+        "context shutdown did not retire an outstanding stream next");
+  inplace_stop_source stop_after_shutdown;
+  result<std::optional<accepted_socket>> next_after_shutdown;
+  auto too_late = execution::connect(
+      next(stream), receiver<std::optional<accepted_socket>>{
+                        &next_after_shutdown, stop_after_shutdown.get_token()});
+  execution::start(too_late);
+  check(next_after_shutdown.error &&
+            next_after_shutdown.error->stop == io::stop_reason::shutdown,
+        "next after context shutdown did not complete with shutdown error");
   opened->reset();
+  check(retained.bytes().size() == 1 &&
+            retained.bytes().front() == std::byte{1},
+        "context teardown invalidated a delivered chunk");
   execution::start(after_exit);
   check(late.value.has_value(),
         "retired close did not resolve after owner exit");
-  auto experimental = linux_uring_context::start_development_zero_copy_probe();
-  check(experimental.has_value(), "optional send probe prevented startup");
-  tcp(**experimental, true);
+  if (!pinned) {
+    auto experimental =
+        linux_uring_context::start_development_zero_copy_probe();
+    check(experimental.has_value(), "optional send probe prevented startup");
+    tcp(**experimental, true);
+    auto experimental_chunk = tcp_streams(**experimental);
+    experimental->reset();
+    check(experimental_chunk.bytes().size() == 1 &&
+              experimental_chunk.bytes().front() == std::byte{1},
+          "SEND_ZC context teardown invalidated a delivered receive chunk");
+  }
 } catch (std::exception const &error) {
   std::fprintf(stderr, "public NET consumer: %s\n", error.what());
   return 1;

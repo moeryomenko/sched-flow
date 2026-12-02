@@ -12,6 +12,8 @@
   registered AVX2 affine → FILE pipeline, timed I/O-owner scheduling, and
   coordinated shutdown. Supports caller-driven and explicitly authorized
   runtime-owned agents; result leases can outlive joining and destruction.
+- Add [Linux receive and accept streams](docs/api/net.md) with cancellable
+  `next` consumers, bounded one-shot prefetch, and retained receive chunks.
 - Add the optional `<sched-flow/ext/bulk.hpp>` policy-bearing sender
   adaptors, with a bounded serial fallback and checked caller-backed forms.
 - Add core `when_all`, `when_all_with_variant`, `split` and `bulk`.

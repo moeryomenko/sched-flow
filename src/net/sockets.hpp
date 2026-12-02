@@ -45,6 +45,7 @@ struct accepted_socket {
 
 class receive_lane {
 public:
+  receive_lane() noexcept = default;
   receive_lane(receive_lane &&) noexcept = default;
   auto operator=(receive_lane &&) noexcept -> receive_lane & = default;
 
@@ -54,6 +55,29 @@ private:
   explicit receive_lane(std::shared_ptr<detail::socket_state> socket) noexcept
       : socket_(std::move(socket)) {}
   std::shared_ptr<detail::socket_state> socket_;
+};
+
+struct provided_buffer {
+  const std::uint16_t group;
+  const std::uint16_t id;
+  io::mutable_buffer bytes{};
+  memory::unit_identity allocation{};
+  bool selected{};
+
+  // Called on the socket owner while the publication and target are live.
+  void observe(unsigned flags, int result) noexcept;
+};
+
+class accept_reservation {
+public:
+  accept_reservation();
+  accept_reservation(accept_reservation &&) noexcept = default;
+  auto operator=(accept_reservation &&) noexcept
+      -> accept_reservation & = default;
+
+private:
+  friend class operation;
+  std::shared_ptr<detail::socket_state> resource_;
 };
 
 struct stopped {};
@@ -125,10 +149,14 @@ private:
   friend auto connect(socket_handle const &, endpoint, deadline) noexcept
       -> operation;
   friend auto accept(socket_handle const &, deadline) -> operation;
+  friend auto accept(receive_lane const &, accept_reservation) noexcept
+      -> operation;
   friend auto receive_some(socket_handle const &, io::mutable_buffer,
                            deadline) noexcept -> operation;
   friend auto receive_some(receive_lane const &, io::mutable_buffer,
                            deadline) noexcept -> operation;
+  friend auto receive_some(receive_lane const &, provided_buffer &) noexcept
+      -> operation;
   friend auto receive_exactly(socket_handle const &, io::mutable_buffer,
                               deadline) noexcept -> operation;
   friend auto send_some(socket_handle const &, io::const_buffer, deadline,
@@ -148,8 +176,14 @@ private:
       : kind_(kind), socket_(socket.state_), deadline_(limit) {}
   operation(action kind, deadline limit);
   explicit operation(receive_lane const &lane, deadline limit) noexcept
-      : kind_(action::receive_some), socket_(lane.socket_), deadline_(limit),
+      : operation(action::receive_some, lane, limit) {}
+  operation(action kind, receive_lane const &lane, deadline limit) noexcept
+      : kind_(kind), socket_(lane.socket_), deadline_(limit),
         stream_receive_(true) {}
+  operation(receive_lane const &lane, accept_reservation reserve) noexcept
+      : operation(action::accept, lane, {}) {
+    accepted_ = std::move(reserve.resource_);
+  }
   action kind_;
   std::shared_ptr<detail::socket_state> socket_;
   deadline deadline_;
@@ -158,6 +192,7 @@ private:
   io::const_buffer input_;
   std::optional<memory::const_buffer_lease> owned_;
   std::shared_ptr<detail::socket_state> accepted_;
+  provided_buffer *provided_{};
   bool stream_receive_{};
   bool prefer_zero_copy_send_{};
   address_family family_{};
@@ -176,10 +211,14 @@ private:
 [[nodiscard]] auto connect(socket_handle const &, endpoint,
                            deadline = {}) noexcept -> operation;
 [[nodiscard]] auto accept(socket_handle const &, deadline = {}) -> operation;
+[[nodiscard]] auto accept(receive_lane const &, accept_reservation) noexcept
+    -> operation;
 [[nodiscard]] auto receive_some(socket_handle const &, io::mutable_buffer,
                                 deadline = {}) noexcept -> operation;
 [[nodiscard]] auto receive_some(receive_lane const &, io::mutable_buffer,
                                 deadline = {}) noexcept -> operation;
+[[nodiscard]] auto receive_some(receive_lane const &,
+                                provided_buffer &) noexcept -> operation;
 [[nodiscard]] auto receive_exactly(socket_handle const &, io::mutable_buffer,
                                    deadline = {}) noexcept -> operation;
 [[nodiscard]] auto send_some(socket_handle const &, io::const_buffer,
@@ -227,6 +266,12 @@ public:
   // socket close; destroying a claim cannot silently discard stream state.
   [[nodiscard]] auto claim_receive_lane(socket_handle const &) noexcept
       -> std::expected<receive_lane, io::io_error>;
+  using lane_retirement = void (*)(void *) noexcept;
+  [[nodiscard]] auto claim_stream_lane(socket_handle const &, bool accepting,
+                                       lane_retirement, void *) noexcept
+      -> std::expected<receive_lane, io::io_error>;
+  [[nodiscard]] bool lane_open(receive_lane const &) const noexcept;
+  [[nodiscard]] bool has_public_operations() const noexcept;
 
   [[nodiscard]] auto post(operation, completion, void *,
                           std::atomic<bool> const *requested = nullptr) noexcept

@@ -137,6 +137,11 @@ public:
   commit_client(io_uring_sqe const &, bool management) noexcept;
   [[nodiscard]] bool client_published(std::uint64_t ticket) const noexcept;
 
+  // Owner-only ordinary provided-buffer registrations for the socket client.
+  static constexpr std::size_t provided_groups = 8;
+  [[nodiscard]] auto open_buffer_group(std::uint16_t group) noexcept
+      -> std::expected<io_uring_buf_ring *, int>;
+
   void seal_commands() noexcept;
   // After external lanes quiesce, call until closed. Drive run_one() only
   // for commands_pending or service_pending; for other pending results retry
@@ -169,6 +174,7 @@ private:
   park_notification notified_;
   std::atomic<bool> online_{false};
   io_uring ring_{};
+  std::array<io_uring_buf_ring *, provided_groups> buffer_groups_{};
   int notifier_ = -1;
   bool ring_live_ = false;
   bool started_ = false;

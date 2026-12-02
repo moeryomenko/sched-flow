@@ -2,16 +2,19 @@ if(TARGET sched_flow::linux_uring)
   # FILE owns the common optional target and export. NET contributes its
   # sources and public header without exporting another native library.
   target_sources(sched-flow-linux-uring
-    PRIVATE sockets.cpp consumer.cpp
+    PRIVATE sockets.cpp consumer.cpp streams/streams.cpp
     PUBLIC
       FILE_SET HEADERS
       BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
       FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/linux_uring/net.hpp"
   )
-  target_include_directories(sched-flow-linux-uring PRIVATE "${PROJECT_SOURCE_DIR}/src/io")
+  target_include_directories(sched-flow-linux-uring PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/io"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
   add_library(sched-flow-linux-net ALIAS sched-flow-linux-uring)
 else()
-  add_library(sched-flow-linux-net STATIC sockets.cpp consumer.cpp)
+  add_library(sched-flow-linux-net STATIC sockets.cpp consumer.cpp streams/streams.cpp)
   target_link_libraries(sched-flow-linux-net PUBLIC sched-flow-linux-uring)
   target_include_directories(sched-flow-linux-net
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"

@@ -1,7 +1,7 @@
 #include <sched-flow/linux_uring/net.hpp>
 
 #include "callback_retirement.hpp"
-#include "sockets.hpp"
+#include "streams/streams.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,13 +13,8 @@ namespace sched_flow::net {
 namespace native = linux_native;
 namespace ring = io::uring;
 
+namespace detail {
 namespace {
-class provider_context;
-
-struct provider_link {
-  std::atomic<provider_context *> owner{};
-};
-
 struct recorded_stop_token;
 
 // Keep receiver-specific callback storage in the connected operation. The
@@ -81,6 +76,7 @@ auto new_limits() noexcept -> native::socket_limits {
     }
   }
 }
+} // namespace
 
 class provider_context : public ring::owner_work {
 public:
@@ -91,26 +87,30 @@ public:
   }
 
   bool service_one(ring::phase phase) noexcept override {
-    if (phase != ring::phase::delivery)
-      return false;
-    for (auto &delivery : deliveries) {
-      if (!delivery)
-        continue;
-      if (auto final = delivery->try_take_finalizer()) {
-        delivery = nullptr;
-        std::move(*final).deliver();
-        return true;
+    if (phase == ring::phase::delivery) {
+      for (auto &delivery : deliveries) {
+        if (!delivery)
+          continue;
+        if (auto final = delivery->try_take_finalizer()) {
+          delivery = nullptr;
+          std::move(*final).deliver();
+          return true;
+        }
       }
     }
-    return false;
+    return streams.service_one(phase);
   }
 
   // Retirement acknowledgements notify the ring independently of the
   // operation. The configured delivery budget covers all reserved slots.
-  bool pending() noexcept override { return false; }
-  auto deadline() noexcept -> native::deadline override { return latest_wake; }
+  bool pending() noexcept override { return streams.pending(); }
+  auto deadline() noexcept -> native::deadline override {
+    const auto next = streams.deadline();
+    return next ? std::min(latest_wake, *next) : latest_wake;
+  }
   [[nodiscard]] bool has_waiters() const noexcept {
-    return std::ranges::any_of(deliveries, [](auto *slot) { return slot; });
+    return streams.has_waiters() ||
+           std::ranges::any_of(deliveries, [](auto *slot) { return slot; });
   }
   [[nodiscard]] bool on_owner() const noexcept {
     return owner_thread == std::this_thread::get_id();
@@ -120,6 +120,7 @@ public:
   const std::thread::id owner_thread = std::this_thread::get_id();
   ring::ring_owner owner{{}};
   native::socket_service sockets{owner, new_limits()};
+  stream_service streams{owner, sockets};
   retirement_service retirement{limits.operations};
   std::array<control::operation_control *, limits.operations> deliveries{};
   ring::clock::time_point latest_wake{};
@@ -129,6 +130,7 @@ public:
   bool native_retiring{};
 };
 
+namespace {
 auto setup_failure(ring::startup_error failure) noexcept -> std::error_code {
   if (failure.native_error)
     return {failure.native_error, std::generic_category()};
@@ -138,37 +140,6 @@ auto setup_failure(ring::startup_error failure) noexcept -> std::error_code {
 auto native_family(address_family family) noexcept -> native::address_family {
   return static_cast<native::address_family>(family);
 }
-} // namespace
-
-namespace detail {
-struct socket_control {
-  std::shared_ptr<provider_link> link;
-  native::socket_handle socket;
-};
-
-struct socket_access {
-  static auto handle(std::shared_ptr<socket_control> control) noexcept {
-    return socket_handle{std::move(control)};
-  }
-
-  static auto control(socket_handle const &socket) noexcept {
-    return socket.control_;
-  }
-
-  template <class R = io::transfer_result, bool Stoppable = true>
-  static auto sender_with(socket_request request) noexcept {
-    return socket_sender<R, Stoppable>{std::move(request)};
-  }
-
-  template <class R = io::transfer_result, bool Stoppable = true>
-  static auto sender_for(socket_handle const &socket,
-                         socket_request request) noexcept {
-    request.control = socket.control_;
-    return sender_with<R, Stoppable>(std::move(request));
-  }
-};
-
-namespace {
 auto operation_type(socket_action action) noexcept -> io::operation_kind {
   using enum socket_action;
   switch (action) {
@@ -182,9 +153,13 @@ auto operation_type(socket_action action) noexcept -> io::operation_kind {
   case connect:
     return io::operation_kind::connect;
   case accept:
+  case open_accept_stream:
+  case next_accept:
     return io::operation_kind::accept;
   case receive_some:
   case receive_exactly:
+  case open_receive_stream:
+  case next_receive:
     return io::operation_kind::receive;
   case send_some:
   case send_all:
@@ -240,6 +215,10 @@ auto prepare(socket_request request) -> native::operation {
   case shutdown_send:
     return native::shutdown_send(socket, deadline);
   case close:
+  case open_receive_stream:
+  case open_accept_stream:
+  case next_receive:
+  case next_accept:
     std::terminate();
   }
   std::terminate();
@@ -249,8 +228,11 @@ auto prepare(socket_request request) -> native::operation {
 struct socket_storage::state {
   state(socket_request request, stop_binding stop, completion done,
         void *target)
-      : resource(request.control), action(request.action), binding(stop),
-        complete(done), target(target) {
+      : resource(request.stream ? request.stream->source : request.control),
+        stream(std::move(request.stream)), action(request.action),
+        binding(stop), complete(done), target(target),
+        stream_consumer{requested, request.options.deadline, stream_done,
+                        this} {
     if (action == socket_action::close) {
       const native::socket_handle empty;
       closing.emplace(resource ? resource->socket : empty, native_done, this);
@@ -258,6 +240,21 @@ struct socket_storage::state {
     }
     if (!resource)
       return;
+    if (action == socket_action::open_receive_stream ||
+        action == socket_action::open_accept_stream) {
+      stream = std::make_shared<stream_state>(
+          resource, action == socket_action::open_accept_stream);
+      return;
+    }
+    if (action == socket_action::next_receive ||
+        action == socket_action::next_accept) {
+      if (action == socket_action::next_accept)
+        accept_credit_record.emplace(
+            accept_credit{{},
+                          std::make_shared<socket_control>(
+                              socket_control{resource->link, {}})});
+      return;
+    }
     if (action == socket_action::accept)
       accepted =
           std::make_shared<socket_control>(socket_control{resource->link, {}});
@@ -280,7 +277,10 @@ struct socket_storage::state {
     }
     owner = context;
     if (context->on_owner()) {
-      on_adopt();
+      if (context->closed || context->native_retiring)
+        finish(error(std::errc::operation_canceled, io::stop_reason::shutdown));
+      else
+        on_adopt();
       return;
     }
     if (!context->owner.post(command))
@@ -312,6 +312,23 @@ struct socket_storage::state {
         finish(stopped{});
         return;
       }
+    }
+    using enum socket_action;
+    if (action == open_receive_stream || action == open_accept_stream) {
+      if (stream_consumer.deadline &&
+          *stream_consumer.deadline <= ring::clock::now()) {
+        finish(error(std::errc::timed_out, io::stop_reason::deadline));
+        return;
+      }
+      finish(owner->streams.open(stream));
+      return;
+    }
+    if (action == next_receive || action == next_accept) {
+      auto ready = owner->streams.attach(*stream, stream_consumer,
+                                         std::move(accept_credit_record));
+      if (ready)
+        finish(std::move(*ready));
+      return;
     }
     if (!operation)
       std::terminate();
@@ -359,9 +376,15 @@ struct socket_storage::state {
     }
   }
 
+  static void stream_done(void *record, socket_outcome result) noexcept {
+    static_cast<state *>(record)->finish(std::move(result));
+  }
+
   void finish(socket_outcome result) noexcept {
     operation.reset();
     resource.reset();
+    stream.reset();
+    accept_credit_record.reset();
     accepted.reset();
     if (!progress) {
       complete(target, std::move(result));
@@ -395,6 +418,7 @@ struct socket_storage::state {
   }
 
   std::shared_ptr<socket_control> resource;
+  std::shared_ptr<stream_state> stream;
   const socket_action action;
   const stop_binding binding;
   completion complete;
@@ -404,6 +428,8 @@ struct socket_storage::state {
   std::optional<native::close_waiter> closing;
   provider_context *owner{};
   std::atomic<bool> requested{};
+  stream_waiter stream_consumer;
+  std::optional<accept_credit> accept_credit_record;
   ring::command command{adopt, this};
   std::optional<control::operation_control> progress;
   std::optional<retirement_service::reservation> retirement;
@@ -417,7 +443,7 @@ socket_storage::~socket_storage() = default;
 void socket_storage::start() noexcept { state_->start(); }
 } // namespace detail
 
-struct linux_uring_context::state : provider_context {};
+struct linux_uring_context::state : detail::provider_context {};
 
 linux_uring_context::linux_uring_context()
     : state_(std::make_unique<state>()) {}
@@ -432,15 +458,24 @@ linux_uring_context::~linux_uring_context() {
   state_->owner.seal_commands();
   state_->sockets.request_shutdown();
   for (;;) {
+    if (!state_->streams.seal_returns())
+      continue;
     switch (state_->owner.try_close()) {
     case ring::close_result::closed:
+      state_->streams.retire_buffers();
       return;
     case ring::close_result::native_pending:
     case ring::close_result::publishers_pending:
       break;
     case ring::close_result::commands_pending:
-    case ring::close_result::service_pending:
       std::terminate();
+    case ring::close_result::service_pending:
+      if (!state_->streams.has_streams() ||
+          state_->sockets.has_public_operations())
+        std::terminate();
+      state_->latest_wake = clock::now();
+      static_cast<void>(state_->owner.run_one(*state_));
+      break;
     }
   }
 }
@@ -451,8 +486,11 @@ auto linux_uring_context::start(std::string_view kernel_release,
   std::unique_ptr<linux_uring_context> context{new linux_uring_context};
   auto started = context->state_->owner.start({kernel_release, kernel_build});
   if (!started)
-    return std::unexpected(setup_failure(started.error()));
+    return std::unexpected(detail::setup_failure(started.error()));
   context->state_->started = true;
+  if (auto streams = context->state_->streams.start(); !streams)
+    return std::unexpected(
+        std::error_code{streams.error(), std::generic_category()});
   return context;
 }
 
@@ -476,8 +514,11 @@ auto linux_uring_context::start_development(bool enable_zero_copy_send)
   auto started =
       context->state_->owner.start_development_probe(enable_zero_copy_send);
   if (!started)
-    return std::unexpected(setup_failure(started.error()));
+    return std::unexpected(detail::setup_failure(started.error()));
   context->state_->started = true;
+  if (auto streams = context->state_->streams.start(); !streams)
+    return std::unexpected(
+        std::error_code{streams.error(), std::generic_category()});
   return context;
 }
 
@@ -503,16 +544,19 @@ bool linux_uring_context::try_close() noexcept {
     return true;
   state_->owner.seal_commands();
   state_->sockets.request_shutdown();
-  if (state_->has_waiters())
+  if (!state_->streams.seal_returns() || state_->has_waiters())
     return false;
   const auto status = state_->owner.try_close();
   state_->native_retiring = status == ring::close_result::native_pending;
   state_->closed = status == ring::close_result::closed;
+  if (state_->closed)
+    state_->streams.retire_buffers();
   return state_->closed;
 }
 
 namespace {
-auto setup_sender(provider_context &context, detail::socket_request request) {
+auto setup_sender(detail::provider_context &context,
+                  detail::socket_request request) {
   request.control = std::make_shared<detail::socket_control>(
       detail::socket_control{context.link, {}});
   return detail::socket_access::sender_with<socket_handle>(std::move(request));
@@ -658,6 +702,50 @@ auto close(socket_handle const &socket) noexcept
     -> detail::socket_sender<void, false> {
   return detail::socket_access::sender_for<void, false>(
       socket, {.action = detail::socket_action::close});
+}
+
+auto open_receive_stream(socket_handle const &socket,
+                         socket_options options) noexcept
+    -> detail::socket_sender<receive_stream> {
+  return detail::socket_access::sender_for<receive_stream>(
+      socket, {.action = detail::socket_action::open_receive_stream,
+               .options = options});
+}
+
+auto open_accept_stream(socket_handle const &socket,
+                        socket_options options) noexcept
+    -> detail::socket_sender<accept_stream> {
+  return detail::socket_access::sender_for<accept_stream>(
+      socket, {.action = detail::socket_action::open_accept_stream,
+               .options = options});
+}
+
+auto next(receive_stream const &stream, socket_options options) noexcept
+    -> detail::socket_sender<std::optional<received_chunk>> {
+  return detail::socket_access::sender_for_stream<
+      std::optional<received_chunk>>(
+      stream,
+      {.action = detail::socket_action::next_receive, .options = options});
+}
+
+auto next(accept_stream const &stream, socket_options options) noexcept
+    -> detail::socket_sender<std::optional<accepted_socket>> {
+  return detail::socket_access::sender_for_stream<
+      std::optional<accepted_socket>>(
+      stream,
+      {.action = detail::socket_action::next_accept, .options = options});
+}
+
+auto close(receive_stream const &stream) noexcept
+    -> detail::socket_sender<void, false> {
+  return detail::socket_access::sender_for_stream<void, false>(
+      stream, {.action = detail::socket_action::close});
+}
+
+auto close(accept_stream const &stream) noexcept
+    -> detail::socket_sender<void, false> {
+  return detail::socket_access::sender_for_stream<void, false>(
+      stream, {.action = detail::socket_action::close});
 }
 
 } // namespace sched_flow::net

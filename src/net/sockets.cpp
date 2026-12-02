@@ -74,6 +74,8 @@ struct detail::socket_state {
   unsigned pending{};
   bool shutdown_pending{};
   bool stream_receive{};
+  socket_service::lane_retirement stream_retired{};
+  void *stream_context{};
   bool ip = true;
   bool zero_copy_eligible{};
   io::uring::ring_owner *ring{};
@@ -287,6 +289,14 @@ auto accept(socket_handle const &socket, deadline limit) -> operation {
   return op;
 }
 
+accept_reservation::accept_reservation()
+    : resource_(std::make_shared<detail::socket_state>()) {}
+
+auto accept(receive_lane const &lane, accept_reservation reservation) noexcept
+    -> operation {
+  return operation{lane, std::move(reservation)};
+}
+
 auto receive_some(socket_handle const &socket, io::mutable_buffer bytes,
                   deadline limit) noexcept -> operation {
   operation op{operation::action::receive_some, socket, limit};
@@ -298,6 +308,13 @@ auto receive_some(receive_lane const &lane, io::mutable_buffer bytes,
                   deadline limit) noexcept -> operation {
   operation op{lane, limit};
   op.output_ = bytes;
+  return op;
+}
+
+auto receive_some(receive_lane const &lane, provided_buffer &buffer) noexcept
+    -> operation {
+  operation op{lane, deadline{}};
+  op.provided_ = &buffer;
   return op;
 }
 
@@ -430,12 +447,23 @@ auto inspect_stream(int descriptor, native_endpoint &peer) noexcept -> int {
 
 auto socket_service::claim_receive_lane(socket_handle const &socket) noexcept
     -> std::expected<receive_lane, io::io_error> {
+  return claim_stream_lane(socket, false, nullptr, nullptr);
+}
+
+auto socket_service::claim_stream_lane(socket_handle const &socket,
+                                       bool accepting, lane_retirement retired,
+                                       void *context) noexcept
+    -> std::expected<receive_lane, io::io_error> {
   check_owner();
-  constexpr auto operation = io::operation_kind::receive;
+  const auto operation =
+      accepting ? io::operation_kind::accept : io::operation_kind::receive;
   auto state = socket.state_;
-  if (!owns(state.get()) || state->kind != role::stream ||
-      (state->phase != socket_phase::established &&
-       state->phase != socket_phase::send_half_closed))
+  if (!owns(state.get()) ||
+      state->waiters.load(std::memory_order_acquire) != nullptr ||
+      (accepting ? state->kind != role::listener
+                 : (state->kind != role::stream ||
+                    (state->phase != socket_phase::established &&
+                     state->phase != socket_phase::send_half_closed))))
     return std::unexpected(system_error(ENOTCONN, operation));
   if (state->stream_receive ||
       std::ranges::any_of(records_, [&](auto const &slot) {
@@ -444,7 +472,24 @@ auto socket_service::claim_receive_lane(socket_handle const &socket) noexcept
       }))
     return std::unexpected(system_error(EBUSY, operation));
   state->stream_receive = true;
+  state->stream_retired = retired;
+  state->stream_context = context;
   return receive_lane{std::move(state)};
+}
+
+bool socket_service::lane_open(receive_lane const &lane) const noexcept {
+  check_owner();
+  return lane.socket_ && !shutting_down_ &&
+         lane.socket_->phase != socket_phase::closing &&
+         lane.socket_->phase != socket_phase::closed &&
+         lane.socket_->waiters.load(std::memory_order_acquire) == nullptr;
+}
+
+bool socket_service::has_public_operations() const noexcept {
+  check_owner();
+  return ready_close_ || std::ranges::any_of(records_, [](auto const &slot) {
+           return slot && !slot->op.stream_receive_;
+         });
 }
 
 auto socket_service::direction(action op) noexcept -> lane {
@@ -566,6 +611,8 @@ auto socket_service::post(operation op, completion done, void *context,
   } else if (op.kind_ == action::accept) {
     if (state->kind != role::listener || !op.accepted_)
       return reject(EINVAL);
+    if (op.stream_receive_ != state->stream_receive)
+      return reject(EBUSY);
   } else if (op.kind_ == action::send_to || op.kind_ == action::receive_from) {
     if (state->kind != role::datagram ||
         (op.kind_ == action::send_to && state->family != family(op.peer_)))
@@ -579,6 +626,10 @@ auto socket_service::post(operation op, completion done, void *context,
       return reject(ENOTCONN);
     if (dir == lane::receive && op.stream_receive_ != state->stream_receive)
       return reject(EBUSY);
+    if (op.provided_ &&
+        (op.provided_->bytes.empty() ||
+         op.provided_->bytes.size() > limits_.stream_segment_bytes))
+      return reject(EINVAL);
     if (op.owned_ && !*op.owned_)
       return reject(EINVAL);
     if (dir == lane::send &&
@@ -635,6 +686,8 @@ void socket_service::seal(detail::socket_state &state) noexcept {
     state.close_error = system_error(errno, io::operation_kind::close);
     state.close_error->effects = io::effect_state::unknown;
   }
+  if (state.stream_retired)
+    std::exchange(state.stream_retired, nullptr)(state.stream_context);
   // Publish the cached result only after the actual close has returned.
   auto *waiter = state.waiters.exchange(&close_waiter::retired_,
                                         std::memory_order_acq_rel);
@@ -934,7 +987,7 @@ bool socket_service::admit_one() noexcept {
     const auto receive =
         type == action::receive_some || type == action::receive_exactly;
     const auto send = type == action::send_some || type == action::send_all;
-    if ((receive && request.output_.empty()) ||
+    if ((receive && request.output_.empty() && !request.provided_) ||
         (send && request.input_.empty())) {
       op.result = io::transfer_result{};
       return true;
@@ -960,6 +1013,13 @@ bool socket_service::admit_one() noexcept {
       break;
     case action::receive_some:
     case action::receive_exactly:
+      if (auto *provided = request.provided_) {
+        op.offered = static_cast<unsigned>(provided->bytes.size());
+        io_uring_prep_recv(&sqe, fd, nullptr, op.offered, 0);
+        sqe.flags |= IOSQE_BUFFER_SELECT;
+        sqe.buf_group = provided->group;
+        break;
+      }
       op.offered = static_cast<unsigned>(std::min<std::size_t>(
           request.output_.size() - op.progress, limits_.stream_segment_bytes));
       io_uring_prep_recv(&sqe, fd, request.output_.data() + op.progress,
@@ -1041,6 +1101,7 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   if (result < 0) {
     if (op.step == native_step::transfer &&
         (result == -EAGAIN || result == -EWOULDBLOCK) &&
+        (!op.op.provided_ || !op.op.provided_->selected) &&
         type != action::connect && type != action::shutdown_send) {
       op.step = native_step::readiness;
     } else if (type == action::connect &&
@@ -1163,6 +1224,8 @@ void socket_service::complete(io::uring::client_event event) noexcept {
       if (op.target_zero_copy) {
         if (send_requests_.observe(event) != io::uring::send_event::transfer)
           control_failure("untracked zero-copy send result");
+      } else if (op.step == native_step::transfer && op.op.provided_) {
+        op.op.provided_->observe(flags, result);
       } else if (flags & ~receive_hints) {
         control_failure("unexpected socket target flags",
                         static_cast<int>(flags));

@@ -5,11 +5,13 @@
 #include <sched-flow/net.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -21,6 +23,8 @@ namespace sched_flow::net {
 namespace detail {
 struct socket_control;
 struct socket_access;
+struct stream_state;
+class stream_buffers;
 template <class Result, bool Stoppable> class socket_sender;
 } // namespace detail
 
@@ -56,6 +60,58 @@ struct socket_options {
   // Used by TCP send_some, send_all and send_owned on an enabled context.
   // Borrowed payloads must remain unchanged until terminal completion.
   bool prefer_zero_copy_send = false;
+};
+
+// Ordinary receives produce one immutable slice. Copies retain the same
+// publication and can outlive the stream, socket and context.
+class received_chunk {
+public:
+  received_chunk(received_chunk const &) noexcept = default;
+  received_chunk(received_chunk &&) noexcept = default;
+  auto operator=(received_chunk const &) noexcept -> received_chunk &;
+  auto operator=(received_chunk &&) noexcept -> received_chunk &;
+  ~received_chunk();
+
+  [[nodiscard]] auto bytes() const noexcept -> std::span<std::byte const> {
+    return lease_.bytes();
+  }
+
+private:
+  friend class detail::stream_buffers;
+  received_chunk(std::shared_ptr<detail::stream_buffers>,
+                 memory::const_buffer_lease) noexcept;
+  std::shared_ptr<detail::stream_buffers> buffers_;
+  memory::const_buffer_lease lease_;
+};
+
+// Move-only controls for the claimed socket lanes. Close the stream explicitly
+// or drain its context. Synchronize moves/destruction of the same handle.
+class receive_stream {
+public:
+  receive_stream() noexcept = default;
+  receive_stream(receive_stream &&) noexcept = default;
+  auto operator=(receive_stream &&) noexcept -> receive_stream & = default;
+
+private:
+  friend struct detail::socket_access;
+  friend struct detail::stream_state;
+  explicit receive_stream(std::shared_ptr<detail::stream_state> state) noexcept
+      : state_(std::move(state)) {}
+  std::shared_ptr<detail::stream_state> state_;
+};
+
+class accept_stream {
+public:
+  accept_stream() noexcept = default;
+  accept_stream(accept_stream &&) noexcept = default;
+  auto operator=(accept_stream &&) noexcept -> accept_stream & = default;
+
+private:
+  friend struct detail::socket_access;
+  friend struct detail::stream_state;
+  explicit accept_stream(std::shared_ptr<detail::stream_state> state) noexcept
+      : state_(std::move(state)) {}
+  std::shared_ptr<detail::stream_state> state_;
 };
 
 // Manual owner context for ordinary Linux socket operations. Creation, local
@@ -122,7 +178,11 @@ enum class socket_action : std::uint8_t {
   receive_from,
   send_to,
   shutdown_send,
-  close
+  close,
+  open_receive_stream,
+  open_accept_stream,
+  next_receive,
+  next_accept
 };
 
 struct socket_request {
@@ -135,13 +195,15 @@ struct socket_request {
   io::const_buffer input{};
   memory::const_buffer_lease lease{};
   socket_options options{};
+  std::shared_ptr<stream_state> stream{};
 };
 
 struct stopped {};
 using socket_outcome =
     std::variant<std::monostate, io::transfer_result, datagram_result,
-                 accepted_socket, socket_handle, endpoint, io::io_error,
-                 stopped>;
+                 accepted_socket, socket_handle, endpoint, receive_stream,
+                 accept_stream, std::optional<received_chunk>,
+                 std::optional<accepted_socket>, io::io_error, stopped>;
 
 struct stop_notification {
   void (*notify)(void *) noexcept;
@@ -322,6 +384,21 @@ private:
                                  socket_options = {}) noexcept
     -> detail::socket_sender<void>;
 [[nodiscard]] auto close(socket_handle const &) noexcept
+    -> detail::socket_sender<void, false>;
+
+[[nodiscard]] auto open_receive_stream(socket_handle const &,
+                                       socket_options = {}) noexcept
+    -> detail::socket_sender<receive_stream>;
+[[nodiscard]] auto open_accept_stream(socket_handle const &,
+                                      socket_options = {}) noexcept
+    -> detail::socket_sender<accept_stream>;
+[[nodiscard]] auto next(receive_stream const &, socket_options = {}) noexcept
+    -> detail::socket_sender<std::optional<received_chunk>>;
+[[nodiscard]] auto next(accept_stream const &, socket_options = {}) noexcept
+    -> detail::socket_sender<std::optional<accepted_socket>>;
+[[nodiscard]] auto close(receive_stream const &) noexcept
+    -> detail::socket_sender<void, false>;
+[[nodiscard]] auto close(accept_stream const &) noexcept
     -> detail::socket_sender<void, false>;
 
 } // namespace sched_flow::net

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace sched_flow::io::uring {
 namespace {
@@ -188,6 +189,14 @@ bool ring_owner::zero_copy_send_enabled() const noexcept {
 
 void ring_owner::release_native() noexcept {
   if (ring_live_) {
+    for (std::size_t i = 0; i != buffer_groups_.size(); ++i) {
+      if (auto *group = std::exchange(buffer_groups_[i], nullptr)) {
+        const auto result =
+            io_uring_free_buf_ring(&ring_, group, 1, static_cast<int>(i));
+        if (result < 0)
+          control_failure("retiring socket buffer group", -result);
+      }
+    }
     io_uring_queue_exit(&ring_);
     ring_live_ = false;
   }
@@ -197,6 +206,20 @@ void ring_owner::release_native() noexcept {
     static_cast<void>(::close(notifier_));
     notifier_ = -1;
   }
+}
+
+auto ring_owner::open_buffer_group(std::uint16_t group) noexcept
+    -> std::expected<io_uring_buf_ring *, int> {
+  check_owner();
+  if (!client_accepting() || group >= buffer_groups_.size() ||
+      buffer_groups_[group])
+    control_failure("invalid socket buffer group registration");
+  int error{};
+  auto *buffer = io_uring_setup_buf_ring(&ring_, 1, group, 0, &error);
+  if (!buffer)
+    return std::unexpected(-error);
+  buffer_groups_[group] = buffer;
+  return buffer;
 }
 
 bool ring_owner::post(command &record) noexcept {

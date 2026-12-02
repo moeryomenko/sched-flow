@@ -15,7 +15,8 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 
 `sched_flow::net::linux_uring_context::start(release, build)` checks the
 provisioned exact kernel identity, liburing pairing, and mandatory ring
-capabilities. `start_development_probe()` omits only the exact kernel
+capabilities, including ordinary provided-buffer registration.
+`start_development_probe()` omits only the exact kernel
 identity check; this development entry does not certify the host. Startup
 returns an owning context or `std::error_code` and can allocate and start
 the socket management and stop-callback retirement threads. Startup never
@@ -59,6 +60,49 @@ Keep driving with `run_one` until `try_close()` returns true. Idle context
 destruction retires remaining idle handles and its wake request. Moving
 or destroying a handle requires synchronization with accesses
 to that handle; each connected operation retains the resource independently.
+
+### Receive and accept streams
+
+- `open_receive_stream(socket[, options])` claims an idle receive lane of an
+  established TCP socket and produces a `receive_stream`. The send lane remains
+  available. `open_accept_stream(listener[, options])` claims an idle accept
+  lane and produces an `accept_stream`. Raw receive or raw accept on a claimed
+  lane reports `std::errc::device_or_resource_busy`.
+- `next(stream[, options])` produces `std::optional<received_chunk>` or
+  `std::optional<accepted_socket>`, respectively. An empty optional means clean
+  end or explicit close. An attached consumer waits for its own data, end,
+  error or stop decision; a second concurrent attachment reports busy.
+  Stopping or timing out a consumer before delivery detaches it. The stream
+  continues to own its request and queued results. Deadline expiry reports
+  `std::errc::timed_out` with `stop_reason::deadline`.
+- `received_chunk` owns one immutable slice in the ordinary one-shot backend.
+  `bytes()` borrows the exact completed range while a chunk copy is alive.
+  Copies retain the same slice and can be dropped on any thread, including
+  after context teardown. Synchronize modification and access to the same
+  chunk object; different copies can be read or dropped concurrently.
+- The stream delivers queued items in order before a stored error or EOF.
+  Once drained, further consumers observe the same terminal condition.
+  `close(stream)` discards undelivered results and joins safe closure of the
+  underlying descriptor. It has no stopped channel. Already delivered
+  accepted sockets and chunks remain independently owned. As with raw socket
+  close, retirement of an independent consumer callback can finish later.
+
+The factories only capture their arguments. Connecting a sender can allocate
+stable operation state and reserve close or accept capacity. Starting a sender
+does not wait for native credits. Stream operations can start remotely under
+the context and handle lifetime rules above. Streams stay owned by the context
+until explicit close or teardown; dropping a stream handle does not reopen a
+raw lane.
+
+The provider caps live streams at eight per context and queues at most two
+completed results per stream. Receive streams share eight 4 KiB
+provided-buffer entries; an exhausted pool pauses receives until a chunk
+lease returns. Each one-shot accept has an event slot and a preallocated
+accepted-resource and cleanup record. Open supplies the first accept credit;
+an attached `next` can supply a subsequent credit when the stream has room.
+The receive path validates selected-buffer CQE metadata even on EOF and
+error, and reuses an ID only after the target, any cancellation acknowledgement,
+and all leases of the previous publication retire.
 
 ### Provider implementation
 
@@ -203,8 +247,10 @@ an operation may still be retiring its stop callback when close completes.
 Keep borrowed buffers and operation states until their own terminal
 completion. Dropping the last handle has no observable close error.
 
-The focused local test uses process-owned IPv4 loopback endpoints and Unix
-socket pairs. CTest invokes the development ring probe. An exact provisioned
-host can run `sched-flow-net-test pinned RELEASE BUILD` with its approved
-kernel and liburing tuple. Local evidence does not establish exact profile
-certification.
+The focused local tests use process-owned IPv4 loopback endpoints and Unix
+socket pairs. CTest invokes the development ring probe, including the
+installed and relocated stream consumer. An exact provisioned
+host can run `sched-flow-net-test pinned RELEASE BUILD` for native socket
+checks and `net-consumer pinned RELEASE BUILD` from the external NET consumer
+build for the public sender checks, using its approved kernel and liburing
+tuple. Local development evidence does not establish exact profile certification.
