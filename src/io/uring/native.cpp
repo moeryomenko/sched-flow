@@ -1008,18 +1008,28 @@ bool native_service::try_admit(record &r) noexcept {
     more_control_ = true;
     return false;
   }
+  if (op.fixed_buffer_ &&
+      !port_.registrations()->acquire(*op.fixed_buffer_, r.buffer_access,
+                                      op.buffer_.first(length),
+                                      op.kind_ == operation_kind::read)) {
+    device_.release(size);
+    drop_turn(r);
+    r.outcome =
+        error(r, std::errc::device_or_resource_busy, effect_state::none);
+    return true;
+  }
   observe(r, transfer_transition::eligible, size);
   sqe.user_data = identity();
   const auto ticket = port_.commit(sqe, false);
   if (!ticket) {
+    if (op.fixed_buffer_)
+      port_.registrations()->release(*op.fixed_buffer_, r.buffer_access);
     op.control_.fetch_and(reason_mask, std::memory_order_release);
     device_.release(size);
     return false;
   }
   r.target = sqe.user_data;
   r.target_ticket = *ticket;
-  if (op.fixed_buffer_)
-    port_.registrations()->acquire(*op.fixed_buffer_);
   ++active_;
   device_.admissions_.fetch_add(1, std::memory_order_relaxed);
   drop_turn(r);
@@ -1235,21 +1245,20 @@ bool native_service::deliver() noexcept {
         file.write_failure_ = error(r, std::errc::operation_canceled,
                                     effect_state::none, op.reason());
     }
-    if (r.target) {
+    if (r.target)
       --active_;
-      if (op.fixed_buffer_)
-        port_.registrations()->release(*op.fixed_buffer_);
-    }
     if (!op.buffer_.empty())
       payloads_.release();
     if (op.options_.deadline)
       timers_.release();
-    op.access_.reset();
     file.transfers_.release();
     more_control_ = true;
     deliveries_.release();
     operations_.release();
     observe(r, transfer_transition::retired);
+    if (r.target && op.fixed_buffer_)
+      port_.registrations()->release(*op.fixed_buffer_, r.buffer_access);
+    op.access_.reset();
     r = {};
     std::move(*finalizer).deliver();
     return true;

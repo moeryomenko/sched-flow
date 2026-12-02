@@ -8,7 +8,8 @@
   One-shot `accept` remains available with peer metadata.
 - Add opt-in whole-table fixed-buffer cloning for Linux FILE on the A3
   tuple. The new ring gets local tokens and retains the shared backing
-  independently. Application access rules and default startup are unchanged.
+  independently. The paired rings reject overlapping fixed transfers when
+  either writes to the shared bytes. Default startup is unchanged.
 
 - Add explicit fixed-file and fixed-buffer registration for the installed
   Linux FILE provider on the qualified A3 tuple. Registrations use

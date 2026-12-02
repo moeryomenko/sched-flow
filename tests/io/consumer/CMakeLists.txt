@@ -104,6 +104,11 @@ if(expect_linux_uring)
   endif()
   add_executable(io-linux-files files.cpp)
   target_link_libraries(io-linux-files PRIVATE sched_flow::linux_uring)
+  # The submission observer reads liburing SQEs; keep the installed target
+  # responsible for linking the actual liburing implementation.
+  target_include_directories(io-linux-files SYSTEM PRIVATE
+    "$<TARGET_PROPERTY:PkgConfig::SchedFlowLiburing,INTERFACE_INCLUDE_DIRECTORIES>")
+  target_link_options(io-linux-files PRIVATE "LINKER:--wrap=io_uring_submit")
   set_target_properties(io-linux-files PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
   if(named_uring)
     add_test(NAME consumer.linux-files-named COMMAND io-linux-files pinned "${release}" "${build}")

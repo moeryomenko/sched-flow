@@ -47,6 +47,8 @@ public:
 
   std::optional<std::uint64_t> commit(io_uring_sqe const &sqe,
                                       bool) noexcept override {
+    if (std::exchange(refuse_commit, false))
+      return std::nullopt;
     check(prepared < entries.size(), "script exhausted");
     entries[prepared++] = sqe;
     return progress.ticket(prepared - submitted);
@@ -85,6 +87,7 @@ public:
   unsigned prepared = 0;
   unsigned submitted = 0;
   unsigned wakes = 0;
+  bool refuse_commit{};
 };
 
 struct observations {
@@ -768,6 +771,102 @@ void fixed_generations_and_retirement() {
             "cancel, failed updates, and teardown retry passed");
 }
 
+void clone_access_retirement(registration_table &source, fixed_buffer original,
+                             registration_table &destination,
+                             fixed_buffer copied,
+                             sched_flow::memory::buffer_lease const &lease) {
+  const auto close = [](std::FILE *file) { std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close)> fixture{std::tmpfile(), close};
+  check(fixture != nullptr, "could not create access-retirement fixture");
+  const native_descriptor fd{::fileno(fixture.get()),
+                             descriptor_kind::ordinary};
+  scripted_port first, second;
+  first.fixed = &source;
+  second.fixed = &destination;
+  device_group first_device{{2, 32}, {&first}};
+  device_group second_device{{2, 32}, {&second}};
+  native_service first_service{first, first_device};
+  native_service second_service{second, second_device};
+  native_resource first_file, second_file;
+  check(first_service.attach(first_file, fd) &&
+            second_service.attach(second_file, fd),
+        "could not attach access-retirement fixtures");
+
+  observations active, accepted, rejected, retry;
+  native_transfer writer{
+      first_file, original,      lease,  operation_kind::read,
+      0,          transfer_done, &active};
+  native_transfer before_commit{
+      second_file, copied,        lease,    operation_kind::read,
+      0,           transfer_done, &accepted};
+  native_transfer while_canceling{
+      second_file, copied,        lease,    operation_kind::read,
+      0,           transfer_done, &rejected};
+  native_transfer after_cancel{
+      second_file, copied,        lease, operation_kind::read,
+      0,           transfer_done, &retry};
+  const auto enqueue = [](native_service &service, scripted_port &port,
+                          native_transfer &op) {
+    check(service.post(op) == start_result::accepted, "could not post access");
+    adopt(port);
+  };
+  enqueue(first_service, first, writer);
+  first.refuse_commit = true;
+  check(!first_service.service_one(phase::admission) && !first.prepared,
+        "could not model an unavailable SQ slot");
+  enqueue(second_service, second, before_commit);
+  drain(second_service, phase::admission);
+  check(second.prepared == 1, "failed commitment leaked an access claim");
+  second.submit(1);
+  second.finish(second_service, 0, 0);
+  drain(second_service, phase::delivery);
+  static_cast<void>(outcome<transfer_result>(accepted.transfer));
+
+  drain(first_service, phase::admission);
+  check(first.prepared == 1, "source could not acquire after retry");
+  first.submit(1);
+  first_service.stop(writer);
+  first_service.request_cleanup(first_file);
+  drain(first_service, phase::control);
+  check(first.prepared == 2 &&
+            first.entries[1].opcode == IORING_OP_ASYNC_CANCEL,
+        "fixed cancel was not independently committed");
+  first.submit(1);
+  first.finish(first_service, 0, -ECANCELED);
+  drain(first_service, phase::delivery);
+  drain(first_service, phase::control);
+  enqueue(second_service, second, while_canceling);
+  drain(second_service, phase::admission);
+  drain(second_service, phase::delivery);
+  check(!active.transfer && first.prepared == 2 && second.prepared == 1 &&
+            outcome<io_error>(rejected.transfer).code ==
+                std::errc::device_or_resource_busy,
+        "target CQE released access before cancel CQE and delivery");
+  first.finish(first_service, 1, -ENOENT);
+  drain(first_service, phase::delivery);
+  check(outcome<io_error>(active.transfer).stop == stop_reason::requested,
+        "cancel did not settle the earlier operation");
+  enqueue(second_service, second, after_cancel);
+  drain(second_service, phase::admission);
+  check(second.prepared == 2, "cancellation delivery did not release access");
+  second.submit(1);
+  second.finish(second_service, 1, 0);
+  drain(second_service, phase::delivery);
+  static_cast<void>(outcome<transfer_result>(retry.transfer));
+
+  second_service.request_cleanup(second_file);
+  drain(first_service, phase::control);
+  drain(second_service, phase::control);
+  first.submit(1);
+  second.submit(1);
+  first.finish(first_service, 2, 0);
+  second.finish(second_service, 2, 0);
+  check(first_service.quiescent() && second_service.quiescent(),
+        "modeled accesses left outstanding close obligations");
+  std::puts(
+      "scripted CLONE access: failed SQ commitment and cancel retirement");
+}
+
 void clone_failure_and_delayed_release() {
   using namespace sched_flow::memory;
   root_account root;
@@ -796,6 +895,7 @@ void clone_failure_and_delayed_release() {
   check(destination.clone_buffers_from(source) == 0, "could not retry clone");
   const auto copied = destination.cloned_buffer(0);
   check(copied && *copied != *original, "retry published no local generation");
+  clone_access_retirement(source, *original, destination, *copied, lease);
   lease.reset();
 
   check(source.remove_buffer(*original).has_value() &&

@@ -189,3 +189,8 @@ and writes on both rings, and both destruction orders. The clone has no
 resource tags of its own. Its backing leases retire after service quiescence
 and successful synchronous unregistration. The retirement model separately
 injects clone failures, interrupted unregistration and delayed source tags.
+The source and clone share one owner-driven access ledger with entries
+embedded in the bounded native request records. Conflicting fixed ranges
+return a busy error before SQE commitment and retire their claims at
+application delivery. The consumer counts fixed SQEs while each owner is
+polled independently.

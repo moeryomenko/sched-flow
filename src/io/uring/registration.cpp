@@ -70,6 +70,8 @@ int registration_table::initialize(bool clone_destination) noexcept {
     files_.resize(config_.files);
     if (!clone_destination)
       buffers_.resize(config_.buffers);
+    if (!buffers_.empty())
+      buffer_accesses_ = std::make_shared<buffer_accesses>();
   } catch (std::bad_alloc const &) {
     return ENOMEM;
   }
@@ -96,9 +98,9 @@ int registration_table::initialize(bool clone_destination) noexcept {
 std::expected<unsigned, std::error_code>
 registration_table::clone_source_count() const noexcept {
   check_owner();
-  if (sealed_ || incoming_clone_ || buffers_.empty())
+  if (sealed_ || cloned_ || buffers_.empty())
     return failure(EOPNOTSUPP);
-  if (!outgoing_clone_.expired())
+  if (buffer_accesses_.use_count() > 1)
     return failure(EBUSY);
   return static_cast<unsigned>(buffers_.size());
 }
@@ -115,10 +117,8 @@ int registration_table::clone_buffers_from(
     return EINVAL;
 
   std::vector<buffer_slot> snapshot;
-  std::shared_ptr<clone_claim> claim;
   try {
     snapshot.resize(*count);
-    claim = std::make_shared<clone_claim>();
   } catch (std::bad_alloc const &) {
     return ENOMEM;
   }
@@ -138,15 +138,15 @@ int registration_table::clone_buffers_from(
   if (result != 0)
     control_failure("unexpected buffer clone result", result);
   buffers_.swap(snapshot);
-  source.outgoing_clone_ = claim;
-  incoming_clone_ = std::move(claim);
+  buffer_accesses_ = source.buffer_accesses_;
+  cloned_ = true;
   return 0;
 }
 
 std::expected<fixed_buffer, std::error_code>
 registration_table::cloned_buffer(unsigned index) const noexcept {
   check_owner();
-  if (!incoming_clone_ || sealed_)
+  if (!cloned_ || sealed_)
     return failure(EOPNOTSUPP);
   if (index >= buffers_.size())
     return failure(EINVAL);
@@ -159,6 +159,7 @@ void registration_table::abandon_startup() noexcept {
   // The fail path has not exposed the ring, so there are no installed entries.
   files_.clear();
   buffers_.clear();
+  buffer_accesses_.reset();
 }
 
 bool registration_table::eligible(
@@ -326,7 +327,7 @@ std::expected<fixed_buffer, std::error_code>
 registration_table::register_buffer(
     unsigned index, memory::buffer_lease const &region) noexcept {
   check_owner();
-  if (sealed_ || buffers_.empty() || incoming_clone_)
+  if (sealed_ || buffers_.empty() || cloned_)
     return failure(EOPNOTSUPP);
   if (index >= buffers_.size())
     return failure(EINVAL);
@@ -339,7 +340,7 @@ std::expected<fixed_buffer, std::error_code>
 registration_table::update_buffer(fixed_buffer old,
                                   memory::buffer_lease const &region) noexcept {
   check_owner();
-  if (sealed_ || buffers_.empty() || incoming_clone_)
+  if (sealed_ || buffers_.empty() || cloned_)
     return failure(EOPNOTSUPP);
   if (!find(old))
     return failure(ESTALE);
@@ -349,7 +350,7 @@ registration_table::update_buffer(fixed_buffer old,
 std::expected<void, std::error_code>
 registration_table::remove_buffer(fixed_buffer buffer) noexcept {
   check_owner();
-  if (buffers_.empty() || incoming_clone_)
+  if (buffers_.empty() || cloned_)
     return failure(EOPNOTSUPP);
   if (!find(buffer))
     return failure(ESTALE);
@@ -382,17 +383,46 @@ std::errc registration_table::validate(fixed_buffer key,
   return {};
 }
 
-void registration_table::acquire(fixed_buffer buffer) noexcept {
+bool registration_table::acquire(fixed_buffer buffer, buffer_access &access,
+                                 std::span<std::byte const> bytes,
+                                 bool writes) noexcept {
   auto *slot = find(buffer);
-  if (!slot || slot->active == std::numeric_limits<unsigned>::max())
+  if (!slot || !buffer_accesses_ || !access.bytes.empty() || bytes.empty() ||
+      slot->active == std::numeric_limits<unsigned>::max())
     control_failure("invalid fixed buffer acquisition");
+  auto &head = buffer_accesses_->head;
+  // Track preexisting source work so it participates immediately when
+  // cloning succeeds. Ordinary unpaired FIXED retains its access contract.
+  if (cloned_ || buffer_accesses_.use_count() > 1) {
+    const auto start = reinterpret_cast<std::uintptr_t>(bytes.data());
+    for (auto *peer = head; peer; peer = peer->next) {
+      if (!writes && !peer->writes)
+        continue;
+      const auto other = reinterpret_cast<std::uintptr_t>(peer->bytes.data());
+      const bool overlaps = start <= other ? other - start < bytes.size()
+                                           : start - other < peer->bytes.size();
+      if (overlaps)
+        return false;
+    }
+  }
+  access = {head, bytes, writes};
+  head = &access;
   ++slot->active;
+  return true;
 }
 
-void registration_table::release(fixed_buffer buffer) noexcept {
+void registration_table::release(fixed_buffer buffer,
+                                 buffer_access &access) noexcept {
   auto *slot = find(buffer);
-  if (!slot || !slot->active)
+  if (!slot || !slot->active || !buffer_accesses_ || access.bytes.empty())
     control_failure("invalid fixed buffer release");
+  auto **link = &buffer_accesses_->head;
+  while (*link && *link != &access)
+    link = &(*link)->next;
+  if (!*link)
+    control_failure("fixed access missing from registration ledger");
+  *link = access.next;
+  access = {};
   --slot->active;
 }
 
@@ -430,8 +460,7 @@ registration_shutdown registration_table::shutdown() noexcept {
     return registration_shutdown::draining;
   // Explicitly remove tagged entries before table teardown. This retains
   // backing through release and avoids relying on whole-table tag behavior.
-  for (; !incoming_clone_ && shutdown_buffer_ < buffers_.size();
-       ++shutdown_buffer_) {
+  for (; !cloned_ && shutdown_buffer_ < buffers_.size(); ++shutdown_buffer_) {
     if (!buffers_[shutdown_buffer_].live)
       continue;
     if (const auto removed = change_buffer(shutdown_buffer_, nullptr); !removed)
@@ -458,7 +487,7 @@ registration_shutdown registration_table::shutdown() noexcept {
     if (const int result = io_uring_unregister_buffers(&ring_); result != 0)
       return shutdown_error(-result);
     buffers_.clear();
-    incoming_clone_.reset();
+    buffer_accesses_.reset();
   }
   if (!files_.empty()) {
     if (const int result = io_uring_unregister_files(&ring_); result != 0)

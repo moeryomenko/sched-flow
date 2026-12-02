@@ -86,8 +86,10 @@ private:
   std::unique_ptr<state> state_;
 };
 
-// The access lease is independent of the registration and covers exactly the
-// requested slice. Coordinate conflicting application access until completion.
+// The access lease is independent of registration. A cloned table and its
+// paired source reject overlapping fixed I/O when either request writes to
+// memory, with a no-effects device_or_resource_busy error until completion.
+// The application coordinates other conflicting accesses.
 [[nodiscard]] auto
 read_fixed_some_at(file_handle const &file, fixed_buffer_registration buffer,
                    memory::buffer_lease access, std::uint64_t offset,

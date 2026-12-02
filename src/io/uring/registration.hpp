@@ -4,9 +4,11 @@
 
 #include <liburing.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -76,6 +78,16 @@ private:
     std::uint64_t generation{}, retired_generation{};
     unsigned active{};
   };
+  // Embedded in each bounded native operation record. Paired tables share
+  // the head and are both driven by the same thread.
+  struct buffer_access {
+    buffer_access *next{};
+    std::span<std::byte const> bytes;
+    bool writes{};
+  };
+  struct buffer_accesses {
+    buffer_access *head{};
+  };
   enum class file_close : std::uint8_t { ready, waiting, progressed };
 
   void check_owner() const noexcept;
@@ -93,8 +105,10 @@ private:
   [[nodiscard]] std::errc validate(fixed_buffer key,
                                    memory::buffer_lease const &access,
                                    bool write_to_memory) noexcept;
-  void acquire(fixed_buffer buffer) noexcept;
-  void release(fixed_buffer buffer) noexcept;
+  [[nodiscard]] bool acquire(fixed_buffer buffer, buffer_access &access,
+                             std::span<std::byte const> bytes,
+                             bool writes) noexcept;
+  void release(fixed_buffer buffer, buffer_access &access) noexcept;
 
   io_uring &ring_;
   const fixed_config config_;
@@ -102,12 +116,11 @@ private:
   const std::thread::id thread_;
   std::vector<file_slot> files_;
   std::vector<buffer_slot> buffers_;
-  struct clone_claim {};
-  std::weak_ptr<clone_claim> outgoing_clone_;
-  std::shared_ptr<clone_claim> incoming_clone_;
+  std::shared_ptr<buffer_accesses> buffer_accesses_;
   unsigned pending_{};
   unsigned shutdown_file_{};
   unsigned shutdown_buffer_{};
+  bool cloned_{};
   bool sealed_{};
 };
 

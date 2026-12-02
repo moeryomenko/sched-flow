@@ -2,6 +2,7 @@
 #include <sched-flow/linux_uring.hpp>
 
 #include <fcntl.h>
+#include <liburing.h>
 #include <unistd.h>
 
 #include <array>
@@ -21,6 +22,24 @@
                                     __has_include("callback_retirement.hpp")
 #error Private provider headers are visible to the installed consumer
 #endif
+
+namespace {
+unsigned fixed_submissions{};
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_submit(io_uring *ring) noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_submit(io_uring *ring) noexcept {
+  for (auto cursor = ring->sq.sqe_head; cursor != ring->sq.sqe_tail; ++cursor) {
+    const auto opcode = ring->sq.sqes[cursor & ring->sq.ring_mask].opcode;
+    if (opcode == IORING_OP_READ_FIXED || opcode == IORING_OP_WRITE_FIXED)
+      ++fixed_submissions;
+  }
+  return __real_io_uring_submit(ring);
+}
 
 namespace {
 namespace sf = sched_flow;
@@ -65,6 +84,53 @@ auto transfer(context &owner, auto sender) {
   if (!result)
     fail("file operation timed out");
   return std::move(*result);
+}
+
+struct fixed_completion {
+  std::optional<io::transfer_result> value;
+  std::optional<io::io_error> error;
+
+  bool done() const { return value || error; }
+  void wait(context &owner) const {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!done() && std::chrono::steady_clock::now() < deadline)
+      owner.poll();
+    check(done(), "clone access completion timed out");
+  }
+};
+
+void check_pending_access(context &first, context &second, auto first_sender,
+                          auto make_second_sender, bool conflict) {
+  fixed_completion active, challenger;
+  auto first_op = sf::execution::connect(
+      std::move(first_sender), receiver{&active.value, &active.error});
+  auto second_op = sf::execution::connect(
+      make_second_sender(), receiver{&challenger.value, &challenger.error});
+  const auto before = fixed_submissions;
+  sf::execution::start(first_op);
+  first.poll();
+  check(fixed_submissions == before + 1 && !active.done(),
+        "first fixed operation did not submit and stay pending");
+  sf::execution::start(second_op);
+  challenger.wait(second);
+  check(!active.done(), "polling the second owner completed the first");
+  const auto after = fixed_submissions;
+  active.wait(first);
+  check(active.value.has_value(), "first fixed operation failed");
+  if (conflict) {
+    check(after == before + 1 && !challenger.value && challenger.error &&
+              challenger.error->code == std::errc::device_or_resource_busy &&
+              challenger.error->effects == io::effect_state::none &&
+              challenger.error->confirmed_bytes == 0 &&
+              challenger.error->identity.native_id == 0,
+          "overlapping fixed access reached native submission or lacked busy "
+          "error");
+    static_cast<void>(transfer(second, make_second_sender()));
+    check(fixed_submissions == after + 1, "fixed access could not retry");
+  } else {
+    check(after == before + 2 && challenger.value && !challenger.error,
+          "non-conflicting fixed access was not admitted");
+  }
 }
 
 void fixed_consumer(char const *release, char const *build) {
@@ -253,8 +319,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
     reject_read(*original_first, first_access, std::errc::invalid_argument);
   }
 
-  // Keep the shared bytes exclusively owned by one transfer at a time.
-  // Each receiver completes before the next conflicting access starts.
+  // Verify content on both rings before the pending-access cases.
   const auto write = [&](context &owner, auto const &file, auto token,
                          auto const &access, auto offset) {
     check(
@@ -277,18 +342,84 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
             third_bytes == std::array{std::byte{1}, std::byte{2}, std::byte{3}},
         "clone did not preserve shared bytes across fixed SQEs");
 
+  {
+    const auto alias = source->register_buffer(1, first_access);
+    const auto left = first_access.slice(0, 2, access_mode::read_write);
+    const auto overlap = first_access.slice(1, 2, access_mode::read_write);
+    const auto right = first_access.slice(2, 1, access_mode::read_write);
+    check(alias && left && overlap && right && !destination->cloned_buffer(1),
+          "could not expose an independent source alias and access slices");
+    // Both memory-writing reads are beyond EOF, even if the guard regresses.
+    constexpr auto eof = 4096U;
+    check_pending_access(
+        *source, *destination,
+        fixed::read_fixed_some_at(*first_file, *original_first, *left, eof),
+        [&] {
+          return fixed::read_fixed_some_at(*second_file, *cloned_first,
+                                           *overlap, eof);
+        },
+        true);
+    check_pending_access(
+        *destination, *source,
+        fixed::read_fixed_some_at(*second_file, *cloned_first, *overlap, eof),
+        [&] {
+          return fixed::write_fixed_some_at(*first_file, *alias, *left, 8);
+        },
+        true);
+    check_pending_access(
+        *source, *destination,
+        fixed::write_fixed_some_at(*first_file, *original_first, *left, 8),
+        [&] {
+          return fixed::read_fixed_some_at(*second_file, *cloned_first,
+                                           *overlap, eof);
+        },
+        true);
+    check_pending_access(
+        *source, *destination,
+        fixed::read_fixed_some_at(*first_file, *original_first, *left, eof),
+        [&] {
+          return fixed::read_fixed_some_at(*second_file, *cloned_first, *right,
+                                           eof);
+        },
+        false);
+    check_pending_access(
+        *destination, *source,
+        fixed::write_fixed_some_at(*second_file, *cloned_first, *overlap, 16),
+        [&] {
+          return fixed::write_fixed_some_at(*first_file, *original_first, *left,
+                                            8);
+        },
+        false);
+  }
+
   auto &earlier = source_first ? source : destination;
   auto &later = source_first ? destination : source;
   if (!earlier || !later)
     fail("clone fixture context missing before teardown");
   auto &survivor = *later;
   auto &earlier_file = source_first ? first_file : second_file;
-  transfer<std::monostate>(*earlier, io::close(*earlier_file));
-  earlier_file = {};
-  earlier.reset();
   auto &later_file = source_first ? second_file : first_file;
-  read(survivor, *later_file, source_first ? *cloned_first : *original_first,
-       first_access, 0U);
+  const auto survivor_token = source_first ? *cloned_first : *original_first;
+  {
+    fixed_completion pending;
+    auto op = sf::execution::connect(
+        fixed::read_fixed_some_at(*later_file, survivor_token, first_access,
+                                  4096),
+        receiver{&pending.value, &pending.error});
+    const auto before = fixed_submissions;
+    sf::execution::start(op);
+    survivor.poll();
+    check(fixed_submissions == before + 1 && !pending.done(),
+          "surviving ring did not hold an application-pending access");
+    transfer<std::monostate>(*earlier, io::close(*earlier_file));
+    earlier_file = {};
+    earlier.reset();
+    check(!pending.done(), "peer teardown delivered unrelated fixed access");
+    pending.wait(survivor);
+    check(pending.value && pending.value->bytes == 0,
+          "surviving registration lost its pending fixed read");
+  }
+  read(survivor, *later_file, survivor_token, first_access, 0U);
   check(first_bytes == third_bytes, "first teardown invalidated surviving I/O");
 
   first_access.reset();

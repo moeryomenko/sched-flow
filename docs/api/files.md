@@ -238,8 +238,20 @@ while that claim is held), and a destination cannot be cloned again.
 
 Either context can close first. Source leases follow tagged retirement;
 destination leases survive until its native requests finish and the cloned
-table unregisters. The same bytes back both registrations. Each transfer
-still requires its own access lease, and the application must serialize
-overlapping access whenever either operation writes the bytes, including
-access by application code. A read from a file into shared memory is a
-write to those bytes. Ordinary and development startup do not clone.
+table unregisters. Fixed transfers on a paired source and destination
+reserve their submitted byte ranges in a shared, bounded ledger. A file read
+writes those bytes; a file write only reads them. Overlapping ranges may be
+held together when both operations only read, and disjoint ranges may be
+held independently. If admission finds an overlapping claim and either
+operation writes the bytes, the new operation completes with `io_error`
+(`device_or_resource_busy`, no effects, zero confirmed bytes, no native
+request ID). It submits no SQE
+and may be retried after the conflicting operation completes.
+
+Each claim remains held until the provider is ready to deliver application
+completion, including any cancel and callback retirement. The destination
+continues enforcing this rule for its own fixed transfers if the source
+closes first. Each transfer still requires its own access lease. The
+application coordinates accesses outside this ledger, including direct byte
+access, ordinary I/O, and I/O in unrelated contexts. Ordinary and
+development startup do not clone.

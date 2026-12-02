@@ -336,6 +336,7 @@ private:
     std::uint64_t confirmed{};
     std::uint64_t request_size{};
     std::optional<transfer_outcome> outcome;
+    registration_table::buffer_access buffer_access;
     bool target_retired = false;
   };
 

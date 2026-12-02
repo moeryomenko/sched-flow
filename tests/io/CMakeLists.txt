@@ -74,7 +74,9 @@ if(TARGET sched-flow-linux-uring)
     PROPERTIES LABELS integration TIMEOUT 20)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_executable(sched-flow-uring-clone-test consumer/files.cpp)
-    target_link_libraries(sched-flow-uring-clone-test PRIVATE sched-flow-linux-uring)
+    target_link_libraries(sched-flow-uring-clone-test PRIVATE
+      sched-flow-linux-uring PkgConfig::SchedFlowLiburing)
+    target_link_options(sched-flow-uring-clone-test PRIVATE "LINKER:--wrap=io_uring_submit")
     add_test(NAME sched-flow.uring-clone-named
       COMMAND sched-flow-uring-clone-test clone-pinned "${uring_baseline_release}" "${uring_baseline_build}")
     set_tests_properties(sched-flow.uring-clone-named PROPERTIES LABELS named-uring TIMEOUT 20)
