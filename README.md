@@ -52,6 +52,10 @@ component and link `sched_flow::flow`. For [portable I/O values], request the
 For native [Linux file transfers](docs/api/files.md), build with
 `-DSCHED_FLOW_BUILD_URING=ON` and an exact `SCHED_FLOW_LIBURING_VERSION`,
 then request the `linux_uring` component and link `sched_flow::linux_uring`.
+On Linux x86-64, the same provider build includes the
+[managed runtime](docs/api/runtime.md). Request the `runtime` component
+and link `sched_flow::runtime` for the FILE → vector → FILE pipeline,
+caller-backed startup, and coordinated shutdown.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
 For [bounded queues], [environment and cleanup adaptors], and

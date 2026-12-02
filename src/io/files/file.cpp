@@ -251,8 +251,7 @@ auto close(file_handle const &file) noexcept -> detail::file_sender<void> {
 }
 
 namespace files {
-auto attach(uring::native_service &service, int fd)
-    -> std::expected<file_handle, io_error> {
+auto inspect_file(int fd) noexcept -> std::expected<file_profile, io_error> {
   const auto error = [](std::error_code code) {
     return std::unexpected(
         io_error{code, operation_kind::open, {}, 0, effect_state::none});
@@ -289,10 +288,24 @@ auto attach(uring::native_service &service, int fd)
     profile.offset_alignment = info.stx_dio_offset_align;
   }
 
-  auto control = std::make_shared<detail::file_control>(service, access);
+  return file_profile{profile, access, (flags & O_DIRECT) != 0};
+}
+
+auto attach(uring::native_service &service, int fd)
+    -> std::expected<file_handle, io_error> {
+  auto const profile = inspect_file(fd);
+  if (!profile)
+    return std::unexpected(profile.error());
+  auto control =
+      std::make_shared<detail::file_control>(service, profile->access);
   if (!service.attach(control->resource, {fd, uring::descriptor_kind::ordinary},
-                      profile, control))
-    return error(std::make_error_code(std::errc::no_buffer_space));
+                      profile->positional, control))
+    return std::unexpected(
+        io_error{std::make_error_code(std::errc::no_buffer_space),
+                 operation_kind::open,
+                 {},
+                 0,
+                 effect_state::none});
   return detail::file_access::handle(std::move(control));
 }
 } // namespace files

@@ -1,0 +1,28 @@
+add_executable(sched-flow-runtime-test contract.cpp)
+target_link_libraries(sched-flow-runtime-test PRIVATE sched_flow::runtime)
+set_target_properties(sched-flow-runtime-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-runtime-test PRIVATE
+  -Wall -Wextra -Wpedantic -fno-exceptions)
+add_test(NAME sched-flow.runtime COMMAND sched-flow-runtime-test)
+set_tests_properties(sched-flow.runtime PROPERTIES LABELS integration TIMEOUT 20)
+add_subdirectory(consumer)
+
+get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+add_test(NAME sched-flow.runtime-installed-consumer
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dproducer_build=${PROJECT_BINARY_DIR}"
+    "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+    "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
+    "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
+    "-Dgenerator=${CMAKE_GENERATOR}"
+    "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
+    "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+    "-Dmulti_config=${consumer_multi_config}"
+    "-Dcompiler=${CMAKE_CXX_COMPILER}"
+    "-Dconfig=$<CONFIG>"
+    "-Dctest=${CMAKE_CTEST_COMMAND}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake"
+)
+set_tests_properties(sched-flow.runtime-installed-consumer
+  PROPERTIES LABELS consumer TIMEOUT 120)

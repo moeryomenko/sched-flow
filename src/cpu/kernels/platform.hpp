@@ -25,5 +25,7 @@ struct capabilities {
 // Setup-only topology lookup. An empty result means unavailable.
 [[nodiscard]] auto distinct_cpus(std::size_t count) -> std::vector<int>;
 [[nodiscard]] auto pin_worker(int cpu) noexcept -> std::optional<capabilities>;
+[[nodiscard]] auto inspect_pinned_worker(int cpu) noexcept
+    -> std::optional<capabilities>;
 
 } // namespace sched_flow::cpu::kernels

@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
+#include <new>
 
 namespace sched_flow::io::uring {
 namespace {
@@ -130,14 +130,18 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     return fail(startup_stage::features);
   }
 
-  const std::unique_ptr<io_uring_probe, decltype(&io_uring_free_probe)> probe{
-      io_uring_get_probe_ring(&ring_), io_uring_free_probe};
-  if (!probe) {
-    return fail(startup_stage::opcode_probe);
-  }
+  constexpr auto opcodes = 256;
+  alignas(io_uring_probe)
+      std::array<std::byte,
+                 sizeof(io_uring_probe) + opcodes * sizeof(io_uring_probe_op)>
+          probe_bytes{};
+  auto *probe = ::new (probe_bytes.data()) io_uring_probe;
+  if (const auto status = io_uring_register_probe(&ring_, probe, opcodes);
+      status < 0)
+    return fail(startup_stage::opcode_probe, -status);
   for (std::size_t i = 0; i != mandatory_opcodes.size(); ++i) {
     auto opcode = mandatory_opcodes[i];
-    if (!io_uring_opcode_supported(probe.get(), opcode)) {
+    if (!io_uring_opcode_supported(probe, opcode)) {
       return fail(startup_stage::missing_opcode, 0, opcode);
     }
     manifest.supported[i] = true;
@@ -147,7 +151,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   manifest.zero_copy_send =
       enable_zero_copy_send && manifest.development && notifications &&
       params.cq_entries >= native_burst + client_burst + notifications &&
-      io_uring_opcode_supported(probe.get(), IORING_OP_SEND_ZC);
+      io_uring_opcode_supported(probe, IORING_OP_SEND_ZC);
   const int enabled = io_uring_enable_rings(&ring_);
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
@@ -406,7 +410,7 @@ bool ring_owner::consume_one() noexcept {
   control_failure("invalid CQ identity or flags");
 }
 
-turn_result ring_owner::run_one(owner_work &work) noexcept {
+turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   check_owner();
   if (!started_ || closed_ || retiring_ || in_turn_) {
     control_failure("invalid owner turn");
@@ -415,12 +419,21 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
   in_turn_ = true;
   client_first_ = !client_first_;
   bool progressed = false;
+  bool serviced = false;
   run_cycle(config_.budgets, [&](phase current) noexcept {
     switch (current) {
     case phase::commands:
-      return commands_.service_one();
+      if (commands_.service_one()) {
+        serviced = true;
+        return true;
+      }
+      return false;
     case phase::cq:
-      return consume_one();
+      if (consume_one()) {
+        serviced = true;
+        return true;
+      }
+      return false;
     case phase::submit:
       if (!poll_live_ && !prepare_poll()) {
         control_failure("no SQE for reserved wake poll");
@@ -431,15 +444,18 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
       progressed = progress();
       return true;
     default:
-      if (client_first_ && client_ && client_->service_one(current))
+      if ((client_first_ && client_ && client_->service_one(current)) ||
+          (service_ && service_->service_one(current)) ||
+          (!client_first_ && client_ && client_->service_one(current)) ||
+          work.service_one(current)) {
+        serviced = true;
         return true;
-      if (service_ && service_->service_one(current))
-        return true;
-      if (!client_first_ && client_ && client_->service_one(current))
-        return true;
-      return work.service_one(current);
+      }
+      return false;
     }
   });
+  if (did_work)
+    *did_work = serviced;
 
   auto deadline = work.deadline();
   if (service_) {

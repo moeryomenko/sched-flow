@@ -72,12 +72,25 @@ auto distinct_cpus(std::size_t count) -> std::vector<int> {
 
 auto pin_worker(int cpu) noexcept -> std::optional<capabilities> {
 #if SCHED_FLOW_NATIVE_VECTOR
+  if (cpu < 0 || cpu >= CPU_SETSIZE)
+    return std::nullopt;
   cpu_set_t requested{};
   CPU_SET(cpu, &requested);
+  if (sched_setaffinity(0, sizeof(requested), &requested) == 0)
+    return inspect_pinned_worker(cpu);
+#else
+  static_cast<void>(cpu);
+#endif
+  return std::nullopt;
+}
+
+auto inspect_pinned_worker(int cpu) noexcept -> std::optional<capabilities> {
+#if SCHED_FLOW_NATIVE_VECTOR
+  if (cpu < 0 || cpu >= CPU_SETSIZE)
+    return std::nullopt;
   cpu_set_t effective{};
-  if (sched_setaffinity(0, sizeof(requested), &requested) != 0 ||
-      sched_getaffinity(0, sizeof(effective), &effective) != 0 ||
-      !CPU_EQUAL(&effective, &requested) || sched_getcpu() != cpu)
+  if (sched_getaffinity(0, sizeof(effective), &effective) != 0 ||
+      CPU_COUNT(&effective) != 1 || !CPU_ISSET(cpu, &effective))
     return std::nullopt;
   unsigned int eax{}, ebx{}, ecx{}, edx{};
   if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0)

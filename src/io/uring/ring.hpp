@@ -126,7 +126,8 @@ public:
   // notification must use the declared offline/teardown path after refusal.
   [[nodiscard]] bool notify() noexcept;
 
-  [[nodiscard]] turn_result run_one(owner_work &work) noexcept;
+  [[nodiscard]] turn_result run_one(owner_work &work,
+                                    bool *did_work = nullptr) noexcept;
   [[nodiscard]] std::uint64_t wake_events() const noexcept;
 
   // Owner-only binding before startup and unbinding after quiescence.

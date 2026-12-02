@@ -2,11 +2,18 @@
 
 #include <sched-flow/files.hpp>
 
-namespace sched_flow::io::uring {
-class native_service;
-}
+#include "native.hpp"
 
 namespace sched_flow::io::files {
+struct file_profile {
+  uring::positional_file positional;
+  unsigned access;
+  bool direct;
+};
+
+[[nodiscard]] auto inspect_file(int fd) noexcept
+    -> std::expected<file_profile, io_error>;
+
 // Provider setup entry point. On success the control takes exclusive
 // ownership of fd; on failure the caller retains it.
 [[nodiscard]] auto attach(uring::native_service &service, int fd)

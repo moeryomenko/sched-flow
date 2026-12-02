@@ -28,23 +28,29 @@ auto detail::kernel_access::register_manifest(vector_scheduler scheduler,
     -> std::expected<kernel_handle, kernel_error> {
   if (!kernels::valid_manifest(manifest))
     return std::unexpected(kernel_error::invalid_manifest);
-  auto &owner = pool(scheduler);
-  if (!kernels::supported(domain(owner), manifest.isa))
+  const auto &binding = scheduler.pool_;
+  kernels::capabilities domain{};
+  if (binding.pool)
+    domain = hosted_domain(*binding.pool);
+  else if (binding.backend)
+    domain = binding.backend->domain(binding.backend->context);
+  if (!kernels::supported(domain, manifest.isa))
     return std::unexpected(kernel_error::unsupported);
-  return kernel_handle(owner, manifest);
+  return kernel_handle(std::move(scheduler), manifest);
 }
 
 auto register_kernel(vector_scheduler scheduler,
                      kernel_manifest manifest) noexcept
     -> std::expected<kernel_handle, kernel_error> {
-  return detail::kernel_access::register_manifest(scheduler, manifest);
+  return detail::kernel_access::register_manifest(std::move(scheduler),
+                                                  manifest);
 }
 
-auto detail::kernel_access::start(vector_scheduler scheduler,
-                                  kernel_work &work) noexcept
+auto detail::kernel_access::start(vector_scheduler const &scheduler,
+                                  kernel_work &work,
+                                  workers::fabric *reserved_fabric) noexcept
     -> kernel_publication {
-  auto &owner = pool(scheduler);
-  if (work.handle.pool_ != &owner)
+  if (work.handle.scheduler_ != scheduler)
     return kernel_publication::wrong_pool;
   auto const manifest = work.handle.manifest_;
   auto const input = work.bindings.input.bytes();
@@ -70,21 +76,29 @@ auto detail::kernel_access::start(vector_scheduler scheduler,
     return kernel_publication::invalid_bindings;
   }
   work.output = *output;
-  auto const result = publish(
-      owner,
-      {.plan = {admission::service_class::normal, charge, {}},
-       .view = workers::placement::vector,
-       .context = &work,
-       .execute = nullptr,
-       .complete =
-           +[](void *context, workers::outcome outcome) noexcept {
-             auto &item = *static_cast<kernel_work *>(context);
-             if (outcome != workers::outcome::value &&
-                 outcome != workers::outcome::stopped)
-               std::terminate(); // The setup-fixed plan has no deferred error.
-             item.complete(item, outcome == workers::outcome::stopped);
-           },
-       .step = &step});
+  workers::work const descriptor{
+      .plan = {admission::service_class::normal, charge, {}},
+      .view = workers::placement::vector,
+      .context = &work,
+      .execute = nullptr,
+      .complete =
+          +[](void *context, workers::outcome outcome) noexcept {
+            auto &item = *static_cast<kernel_work *>(context);
+            if (outcome != workers::outcome::value &&
+                outcome != workers::outcome::stopped)
+              std::terminate(); // The setup-fixed plan has no deferred error.
+            item.complete(item, outcome == workers::outcome::stopped);
+          },
+      .step = &step,
+      .reserved = reserved_fabric != nullptr};
+  auto const &binding = scheduler.pool_;
+  auto result = workers::publication::closed;
+  if (reserved_fabric)
+    result = reserved_fabric->publish(descriptor, true);
+  else if (binding.pool)
+    result = hosted_publish(*binding.pool, descriptor);
+  else if (binding.backend)
+    result = binding.backend->publish(binding.backend->context, descriptor);
   switch (result) {
   case workers::publication::accepted:
     return kernel_publication::accepted;
@@ -100,7 +114,7 @@ auto detail::kernel_access::start(vector_scheduler scheduler,
   std::terminate();
 }
 
-auto detail::publish_kernel(vector_scheduler scheduler,
+auto detail::publish_kernel(vector_scheduler const &scheduler,
                             kernel_work &work) noexcept -> kernel_publication {
   return kernel_access::start(scheduler, work);
 }

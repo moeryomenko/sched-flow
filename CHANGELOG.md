@@ -6,6 +6,10 @@
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings
   must account for the added member.
+- Add `sched_flow::runtime` for a caller-backed managed buffered FILE →
+  registered AVX2 affine → FILE pipeline, timed I/O-owner scheduling, and
+  coordinated shutdown. Supports caller-driven and explicitly authorized
+  runtime-owned agents; result leases can outlive joining and destruction.
 - Add the optional `<sched-flow/ext/bulk.hpp>` policy-bearing sender
   adaptors, with a bounded serial fallback and checked caller-backed forms.
 - Add core `when_all`, `when_all_with_variant`, `split` and `bulk`.

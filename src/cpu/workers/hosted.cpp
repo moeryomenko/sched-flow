@@ -162,7 +162,7 @@ auto fixed_thread_pool::submit(detail::fixed_pool_work &work,
          if (outcome != workers::outcome::value)
            std::terminate();
          auto &scheduled = *static_cast<detail::fixed_pool_work *>(context);
-         scheduled.complete(scheduled);
+         scheduled.complete(scheduled, false);
        }},
       true);
   switch (result) {
@@ -184,18 +184,14 @@ auto fixed_thread_pool::submit(detail::fixed_pool_work &work,
 
 namespace sched_flow::cpu::detail {
 
-auto kernel_access::pool(vector_scheduler scheduler) noexcept
-    -> execution::fixed_thread_pool & {
-  return *scheduler.pool_;
-}
-
-auto kernel_access::domain(execution::fixed_thread_pool const &pool) noexcept
+auto kernel_access::hosted_domain(
+    execution::fixed_thread_pool const &pool) noexcept
     -> kernels::capabilities {
   return pool.impl_->domain;
 }
 
-auto kernel_access::publish(execution::fixed_thread_pool &pool,
-                            workers::work const &work) noexcept
+auto kernel_access::hosted_publish(execution::fixed_thread_pool &pool,
+                                   workers::work const &work) noexcept
     -> workers::publication {
   return pool.impl_->fabric.publish(work, true);
 }

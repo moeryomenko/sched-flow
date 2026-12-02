@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 4.4)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(SchedFlowRuntimeConsumer LANGUAGES CXX)
+  enable_testing()
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS runtime)
+endif()
+
+add_executable(sched-flow-runtime-flight-test flight.cpp)
+target_link_libraries(sched-flow-runtime-flight-test PRIVATE sched_flow::runtime)
+set_target_properties(sched-flow-runtime-flight-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-runtime-flight-test PRIVATE
+  -Wall -Wextra -Wpedantic -fno-exceptions)
+target_link_options(sched-flow-runtime-flight-test PRIVATE
+  "LINKER:--wrap=malloc" "LINKER:--wrap=calloc" "LINKER:--wrap=realloc"
+  "LINKER:--wrap=_Znwm" "LINKER:--wrap=_Znam"
+  "LINKER:--wrap=_ZnwmSt11align_val_t" "LINKER:--wrap=_ZnamSt11align_val_t"
+  "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join"
+)
+foreach(scenario IN ITEMS caller owned cancel)
+  add_test(NAME "sched-flow.runtime-${scenario}"
+    COMMAND sched-flow-runtime-flight-test "${scenario}")
+  set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES
+    LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
+endforeach()

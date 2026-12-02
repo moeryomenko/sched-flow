@@ -11,18 +11,22 @@
 namespace sched_flow::cpu::detail {
 
 struct kernel_access {
-  static auto pool(vector_scheduler scheduler) noexcept
-      -> execution::fixed_thread_pool &;
-  static auto domain(execution::fixed_thread_pool const &pool) noexcept
+  template <bool Vector>
+  static auto bind(execution::detail::pool_backend &backend) noexcept {
+    return execution::detail::pool_scheduler<Vector>{
+        execution::detail::pool_link{backend}};
+  }
+  static auto hosted_domain(execution::fixed_thread_pool const &pool) noexcept
       -> kernels::capabilities;
-  static auto publish(execution::fixed_thread_pool &pool,
-                      workers::work const &work) noexcept
+  static auto hosted_publish(execution::fixed_thread_pool &pool,
+                             workers::work const &work) noexcept
       -> workers::publication;
 
   static auto register_manifest(vector_scheduler scheduler,
                                 kernel_manifest manifest) noexcept
       -> std::expected<kernel_handle, kernel_error>;
-  static auto start(vector_scheduler scheduler, kernel_work &work) noexcept
+  static auto start(vector_scheduler const &scheduler, kernel_work &work,
+                    workers::fabric *reserved_fabric = nullptr) noexcept
       -> kernel_publication;
   static bool step(void *context) noexcept;
 };

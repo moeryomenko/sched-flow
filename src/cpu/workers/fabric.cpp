@@ -73,10 +73,26 @@ fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
                std::span<lane const> lanes,
                admission::configuration_policy const &policy,
                admission::traffic maximum, std::uint32_t permits,
-               service_policy service, tick now, grants::profile grants)
-    : slots_(slots), cores_(cores), lanes_(lanes), service_(service),
-      remaining_(service.weight), logical_now_(now) {
-  if (slots.empty() || slots.size() > max_slots || lanes.empty() ||
+               service_policy service, tick now, grants::profile grants,
+               std::size_t reserved_slots)
+    : fabric(checked{}, slots, cores, lanes, policy, maximum, permits, service,
+             now, grants, reserved_slots) {
+  if (!valid())
+    throw std::invalid_argument("invalid CPU worker fabric configuration");
+}
+
+fabric::fabric(checked, std::span<slot> slots,
+               std::span<admission::core_state> cores,
+               std::span<lane const> lanes,
+               admission::configuration_policy const &policy,
+               admission::traffic maximum, std::uint32_t permits,
+               service_policy service, tick now, grants::profile grants,
+               std::size_t reserved_slots) noexcept
+    : slots_(slots), reserved_slots_(reserved_slots), cores_(cores),
+      lanes_(lanes), service_(service), remaining_(service.weight),
+      logical_now_(now) {
+  if (slots.empty() || slots.size() > max_slots ||
+      reserved_slots > slots.size() || lanes.empty() ||
       lanes.size() > max_lanes || service.age == tick{} ||
       service.bypass == 0 ||
       std::ranges::find(service.weight, 0U) != service.weight.end() ||
@@ -86,7 +102,8 @@ fabric::fabric(std::span<slot> slots, std::span<admission::core_state> cores,
           lanes,
           [cores](lane worker) { return worker.core >= cores.size(); }) ||
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
-    throw std::invalid_argument("invalid CPU worker fabric configuration");
+    return;
+  valid_ = true;
 }
 
 fabric::~fabric() {
@@ -108,6 +125,8 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
     return publication::busy;
   if (closed_.load(std::memory_order_relaxed))
     return publication::closed;
+  if (application_cancelled_ && !item.reserved)
+    return publication::closed;
   if (occupied_ == slots_.size())
     return publication::full;
   if (item.complete == nullptr || item.context == nullptr ||
@@ -127,6 +146,8 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
     auto &candidate = slots_[offset];
     if (!candidate.entry) {
+      if (item.reserved != (offset < reserved_slots_))
+        continue;
       if (available == nullptr)
         available = &candidate;
       auto const home = offset % lanes_.size();
@@ -143,7 +164,7 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   if (local != nullptr)
     available = local;
   if (available == nullptr)
-    std::terminate(); // The occupied count left at least one free slot.
+    return publication::full;
   publication_lane_ =
       (static_cast<std::size_t>(available - slots_.data()) + 1) % lanes_.size();
   available->entry.emplace(*this, ledger_, item, logical_now_, *fallback,
@@ -185,6 +206,21 @@ void fabric::finish() noexcept {
   closed_.store(true, std::memory_order_release);
   if (live_grants_ != 0 && !ledger_.try_recall_grants())
     std::terminate();
+  signal_change();
+}
+
+void fabric::cancel_application() noexcept {
+  const std::lock_guard lock(mutex_);
+  if (application_cancelled_)
+    return;
+  application_cancelled_ = true;
+  for (auto &candidate : slots_) {
+    if (candidate.entry && !candidate.entry->item.reserved &&
+        !candidate.entry->retiring) {
+      candidate.entry->stopped = true;
+      candidate.entry->control.seal();
+    }
+  }
   signal_change();
 }
 
@@ -776,13 +812,24 @@ bool fabric::retired() const noexcept {
 
 auto fabric::drive(std::size_t worker, tick now) noexcept -> drive_result {
   std::unique_lock lock(mutex_);
+  return drive_locked(worker, now, lock, false);
+}
+
+auto fabric::drive_steady(std::size_t worker) noexcept -> drive_result {
+  std::unique_lock lock(mutex_);
+  return drive_locked(worker, steady_now(), lock, true);
+}
+
+auto fabric::drive_locked(std::size_t worker, tick now,
+                          std::unique_lock<std::mutex> &lock,
+                          bool realtime) noexcept -> drive_result {
   if (now < logical_now_ || worker >= lanes_.size())
     std::terminate();
   logical_now_ = now;
   auto const current = inspect();
   auto const action = select(worker, current);
   if (action.chosen != nullptr) {
-    dispatch(action, lanes_[worker], lock, false);
+    dispatch(action, lanes_[worker], lock, realtime);
     return {true, retired(), {}};
   }
   return {false, retired(), current.wake};

@@ -33,6 +33,9 @@ set(linux_uring_available FALSE)
 set(linux_uring_target "")
 set(linux_uring_headers "")
 set(linux_liburing_manifest null)
+set(runtime_target "")
+set(runtime_header "")
+set(runtime_details "")
 if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
@@ -45,6 +48,19 @@ if(TARGET sched-flow-linux-uring)
     "\"facilities\": [\"FILE\"], "
     "\"development_probe\": \"explicit\"}"
   )
+endif()
+if(TARGET sched-flow-runtime)
+  set(runtime_target [=[, "sched_flow::runtime"]=])
+  set(runtime_header [=[, "sched-flow/runtime.hpp"]=])
+  set(runtime_details [=[,
+    "RT": {
+      "facilities": ["managed_file_affine", "schedule", "schedule_at",
+                     "request_shutdown", "when_quiescent", "join"],
+      "agent_modes": ["caller-driven", "runtime-owned"],
+      "caller_backed": true,
+      "exceptions_disabled_forms": true,
+      "limits": {"managed_flows": 1, "io_shards": 1, "cpu_workers": 1}
+    }]=])
 endif()
 
 configure_package_config_file(
@@ -161,8 +177,12 @@ install(
   DESTINATION "${package_dir}"
 )
 if(linux_uring_available)
+  set(native_targets sched-flow-linux-uring)
+  if(TARGET sched-flow-runtime)
+    list(APPEND native_targets sched-flow-runtime)
+  endif()
   install(
-    TARGETS sched-flow-linux-uring
+    TARGETS ${native_targets}
     EXPORT sched-flow-linux-uring-targets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"

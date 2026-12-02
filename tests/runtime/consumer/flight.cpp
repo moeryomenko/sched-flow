@@ -1,0 +1,463 @@
+#include <sched-flow/runtime.hpp>
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <source_location>
+#include <thread>
+
+namespace sf = sched_flow;
+namespace ex = sf::execution;
+using namespace std::chrono_literals;
+
+namespace {
+std::atomic<unsigned> allocations{};
+std::atomic<unsigned> starts{};
+std::atomic<unsigned> joins{};
+} // namespace
+
+extern "C" {
+void *__real_malloc(std::size_t);
+void *__wrap_malloc(std::size_t n) {
+  ++allocations;
+  return __real_malloc(n);
+}
+void *__real_calloc(std::size_t, std::size_t);
+void *__wrap_calloc(std::size_t n, std::size_t bytes) {
+  ++allocations;
+  return __real_calloc(n, bytes);
+}
+void *__real_realloc(void *, std::size_t);
+void *__wrap_realloc(void *ptr, std::size_t n) {
+  ++allocations;
+  return __real_realloc(ptr, n);
+}
+void *__real__Znwm(std::size_t);
+void *__wrap__Znwm(std::size_t n) {
+  ++allocations;
+  return __real__Znwm(n);
+}
+void *__real__Znam(std::size_t);
+void *__wrap__Znam(std::size_t n) {
+  ++allocations;
+  return __real__Znam(n);
+}
+void *__real__ZnwmSt11align_val_t(std::size_t, std::align_val_t);
+void *__wrap__ZnwmSt11align_val_t(std::size_t n, std::align_val_t alignment) {
+  ++allocations;
+  return __real__ZnwmSt11align_val_t(n, alignment);
+}
+void *__real__ZnamSt11align_val_t(std::size_t, std::align_val_t);
+void *__wrap__ZnamSt11align_val_t(std::size_t n, std::align_val_t alignment) {
+  ++allocations;
+  return __real__ZnamSt11align_val_t(n, alignment);
+}
+int __real_pthread_create(pthread_t *, pthread_attr_t const *,
+                          void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *thread, pthread_attr_t const *attr,
+                          void *(*entry)(void *), void *context) {
+  const auto status = __real_pthread_create(thread, attr, entry, context);
+  if (!status)
+    ++starts;
+  return status;
+}
+int __real_pthread_join(pthread_t, void **);
+int __wrap_pthread_join(pthread_t thread, void **result) {
+  const auto status = __real_pthread_join(thread, result);
+  if (!status)
+    ++joins;
+  return status;
+}
+}
+
+namespace {
+void check(bool good,
+           std::source_location where = std::source_location::current()) {
+  if (!good) {
+    std::fprintf(stderr, "%s:%u runtime assertion failed\n", where.file_name(),
+                 where.line());
+    std::abort();
+  }
+}
+
+struct observations {
+  sf::runtime *runtime{};
+  sf::file_transform_result result{};
+  std::optional<sf::file_transform_error> failure{};
+  std::optional<sf::runtime_error> rejection{};
+  unsigned deliveries{};
+  sf::runtime_join self_join{};
+};
+
+struct file_receiver {
+  using receiver_concept = ex::receiver_t;
+  observations *state;
+
+  void set_value(sf::file_transform_result result) && noexcept {
+    state->self_join = state->runtime->join();
+    state->result = std::move(result);
+    ++state->deliveries;
+  }
+  void set_error(sf::file_transform_error error) && noexcept {
+    state->self_join = state->runtime->join();
+    state->failure = std::move(error);
+    ++state->deliveries;
+  }
+  void set_error(sf::runtime_error error) && noexcept {
+    state->rejection = error;
+    ++state->deliveries;
+  }
+};
+
+struct wait_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+  void set_value() && noexcept { *result = 1; }
+  void set_error(sf::runtime_error error) && noexcept {
+    *result = error == sf::runtime_error::self_dependency ? -2 : -1;
+  }
+};
+
+struct schedule_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+  sf::runtime *self{};
+  void set_value() && noexcept {
+    if (self) {
+      check(self->join() == sf::runtime_join::would_deadlock);
+      auto observer =
+          ex::connect(self->when_quiescent(), wait_receiver{result});
+      ex::start(observer);
+      check(*result == -2);
+    }
+    *result = 1;
+  }
+  void set_stopped() && noexcept { *result = -1; }
+  template <class Error> void set_error(Error) && noexcept { *result = -2; }
+};
+
+struct arenas {
+  alignas(64) std::array<float, 4096> input{};
+  alignas(64) std::array<float, 4096> output{};
+  sf::memory::root_account root;
+  sf::memory::arena read{root};
+  sf::memory::arena write{root};
+  sf::memory::reclamation_domain reclamation;
+  std::uint64_t read_generation{};
+  std::uint64_t write_generation{};
+
+  arenas() {
+    check(root.configure(2 * sizeof(input), 64, 2).has_value());
+    check(reclamation.start({2 * sizeof(input), 2}).has_value());
+    const sf::memory::arena_descriptor descriptor{sizeof(input), 64};
+    auto a = reclamation.prepare(read, descriptor,
+                                 std::as_writable_bytes(std::span{input}));
+    auto b = reclamation.prepare(write, descriptor,
+                                 std::as_writable_bytes(std::span{output}));
+    check(a.has_value() && b.has_value());
+    read_generation = a->generation;
+    write_generation = b->generation;
+  }
+
+  ~arenas() {
+    check(read.detach_returns() && write.detach_returns());
+    static_cast<void>(reclamation.reclaim());
+    check(reclamation.finish().has_value());
+  }
+
+  auto binding() noexcept -> sf::runtime_storage {
+    return {&root, &reclamation, &read, &write};
+  }
+};
+
+void drive_to_retirement(sf::runtime &runtime) {
+  constexpr std::array lanes{sf::runtime_lane::io, sf::runtime_lane::cpu,
+                             sf::runtime_lane::retirement};
+  auto const limit = std::chrono::steady_clock::now() + 5s;
+  std::array<bool, lanes.size()> detached{};
+  for (;;) {
+    unsigned retired = 0;
+    for (std::size_t index = 0; index != lanes.size(); ++index) {
+      if (!detached[index]) {
+        const auto progress = runtime.drive(lanes[index], 4);
+        check(progress != sf::runtime_progress::wrong_agent);
+        detached[index] = progress == sf::runtime_progress::retired;
+      }
+      retired += detached[index];
+    }
+    if (retired == lanes.size())
+      return;
+    check(std::chrono::steady_clock::now() < limit);
+    std::this_thread::yield();
+  }
+}
+
+auto verify_startup(sf::runtime_config &config)
+    -> std::expected<sf::runtime_owner, sf::initialization_error> {
+  const auto full = config.backing;
+  config.backing = full.first(full.size() - 2);
+  const auto short_backing = sf::make_runtime(config);
+  check(!short_backing && short_backing.error().cause ==
+                              sf::initialization_failure::short_backing);
+  config.backing = full.subspan(1);
+  const auto misaligned = sf::make_runtime(config);
+  check(!misaligned && misaligned.error().cause ==
+                           sf::initialization_failure::misaligned_backing);
+  config.backing = full.first(full.size() - 1);
+  auto *original_control = config.control;
+  config.control = std::construct_at(
+      reinterpret_cast<sf::runtime_control *>(config.backing.data()));
+  const auto overlapping = sf::make_runtime(config);
+  check(!overlapping && overlapping.error().cause ==
+                            sf::initialization_failure::overlapping_backing);
+  std::destroy_at(config.control);
+  config.control = original_control;
+
+  constexpr std::array steps{sf::runtime_startup_step::bind_control,
+                             sf::runtime_startup_step::start_cpu,
+                             sf::runtime_startup_step::start_retirement,
+                             sf::runtime_startup_step::start_io,
+                             sf::runtime_startup_step::ready_io};
+  config.checkpoint = +[](void *context,
+                          sf::runtime_startup_step step) noexcept {
+    return step == *static_cast<sf::runtime_startup_step *>(context) ? EAGAIN
+                                                                     : 0;
+  };
+  for (auto step : steps) {
+    config.checkpoint_context = &step;
+    const auto prior_starts = starts.load();
+    const auto prior_joins = joins.load();
+    auto failed = sf::make_runtime(config);
+    check(!failed && config.control->idle());
+    const auto expected =
+        config.agent_mode == sf::runtime_agent_mode::caller_driven
+            ? 0U
+            : std::min(static_cast<unsigned>(step), 3U);
+    check(starts.load() == prior_starts + expected);
+    check(joins.load() == prior_joins + expected);
+    if (failed.error().native_status != EAGAIN) {
+      // Unsupported local native environment. The earlier checkpoints
+      // exercised pre-publication unwind even without a usable ring.
+      check(failed.error().field == sf::runtime_field::native_io);
+      check(failed.error().cause == sf::initialization_failure::unsupported ||
+            failed.error().native_status == EPERM ||
+            failed.error().native_status == EACCES ||
+            failed.error().native_status == ENOSYS ||
+            failed.error().native_status == EOPNOTSUPP);
+      config.checkpoint = nullptr;
+      config.checkpoint_context = nullptr;
+      return failed;
+    }
+  }
+  config.checkpoint = nullptr;
+  config.checkpoint_context = nullptr;
+  const auto prior_starts = starts.load();
+  const auto prior_joins = joins.load();
+  auto runtime = sf::make_runtime(config);
+  check(runtime.has_value());
+  check(starts.load() == prior_starts + config.authorized_threads);
+  check(joins.load() == prior_joins);
+  return runtime;
+}
+
+int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
+  arenas memory;
+  sf::runtime_control identity;
+  sf::runtime_config config{
+      .agent_mode = mode,
+      .cpu = cpu,
+      .authorized_threads =
+          mode == sf::runtime_agent_mode::runtime_owned ? 3U : 0U,
+      .development_probe = true,
+      .storage = memory.binding(),
+      .control = &identity,
+  };
+  auto layout = sf::runtime_requirements(config);
+  check(layout.has_value() && layout->notifier_descriptors == 1 &&
+        layout->file_descriptors == 2 &&
+        layout->control_bytes == sizeof(sf::runtime_control) &&
+        layout->control_alignment == alignof(sf::runtime_control));
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment, layout->bytes + 1) ==
+        0);
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  const auto heap_before = allocations.load();
+  auto runtime = verify_startup(config);
+  if (!runtime) {
+    std::fprintf(
+        stderr,
+        "native runtime unavailable: cause=%u field=%u errno=%d stage=%d\n",
+        static_cast<unsigned>(runtime.error().cause),
+        static_cast<unsigned>(runtime.error().field),
+        runtime.error().native_status, runtime.error().provider_stage);
+    std::free(allocation);
+    return 77;
+  }
+  auto io = (*runtime)->io_scheduler();
+  auto cpu_scheduler = (*runtime)->task_scheduler();
+  auto late = (*runtime)->when_quiescent();
+  int timer_result = 0;
+  int observed = 0;
+  auto timer = ex::connect(io.schedule_after(cancel ? 1h : 5ms),
+                           schedule_receiver{&timer_result});
+  auto observer = ex::connect(late, wait_receiver{&observed});
+  ex::start(timer);
+  ex::start(observer);
+  std::array<int, 7> waiting{};
+  auto extra_timers = [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+    return std::array{ex::connect(io.schedule_after(1h),
+                                  schedule_receiver{&waiting[Index]})...};
+  }(std::make_index_sequence<waiting.size()>{});
+  if (cancel) {
+    for (auto &pending : extra_timers)
+      ex::start(pending);
+    int exhausted = 0;
+    auto overflow =
+        ex::connect(io.schedule_after(1h), schedule_receiver{&exhausted});
+    ex::start(overflow);
+    check(exhausted == -2);
+  }
+  int invalid_deadline = 0;
+  auto overflow = ex::connect(io.schedule_after(std::chrono::hours::max()),
+                              schedule_receiver{&invalid_deadline});
+  ex::start(overflow);
+  check(invalid_deadline == -2);
+  int cpu_result = 0;
+  auto cpu_work = ex::connect(ex::schedule(cpu_scheduler),
+                              schedule_receiver{&cpu_result, &**runtime});
+  if (mode == sf::runtime_agent_mode::caller_driven) {
+    ex::start(cpu_work);
+    check((*runtime)->join() == sf::runtime_join::would_deadlock);
+    check((*runtime)->drive(sf::runtime_lane::cpu, 4) ==
+          sf::runtime_progress::progress);
+    check(cpu_result == 1);
+  }
+
+  const int input = ::memfd_create("sched-flow runtime input", MFD_CLOEXEC);
+  const int output = ::memfd_create("sched-flow runtime output", MFD_CLOEXEC);
+  const int result_fd = ::dup(output);
+  check(input >= 0 && output >= 0 && result_fd >= 0);
+  std::array<float, 4096> values;
+  for (std::size_t index = 0; index != values.size(); ++index)
+    values[index] = static_cast<float>(index);
+  check(::pwrite(input, values.data(), sizeof(values), 0) == sizeof(values));
+  auto input_file = sf::runtime_file::inspect(input);
+  auto output_file = sf::runtime_file::inspect(output);
+  auto buffer = memory.read.try_reserve(memory.read_generation);
+  auto result = memory.write.try_reserve(memory.write_generation);
+  check(input_file && output_file && buffer && result);
+
+  observations work{.runtime = &**runtime};
+  auto operation = ex::connect(
+      (*runtime)->transform_file({*input_file,
+                                  *output_file,
+                                  buffer->materialize(),
+                                  result->materialize(),
+                                  0,
+                                  0,
+                                  {2.0F, 1.0F},
+                                  std::chrono::steady_clock::now() + 5s}),
+      file_receiver{&work});
+  ex::start(operation);
+  if (cancel) {
+    // Let READ publish and register its stop callback before cancelling.
+    check((*runtime)->drive(sf::runtime_lane::io, 2) ==
+          sf::runtime_progress::progress);
+  }
+  (*runtime)->request_shutdown(cancel ? sf::shutdown_mode::cancel
+                                      : sf::shutdown_mode::drain);
+  int rejected_cpu = 0;
+  auto rejected_work = ex::connect(ex::schedule(cpu_scheduler),
+                                   schedule_receiver{&rejected_cpu});
+  ex::start(rejected_work);
+  check(rejected_cpu == -1);
+  observations rejected{};
+  auto rejected_root =
+      ex::connect((*runtime)->transform_file({}), file_receiver{&rejected});
+  ex::start(rejected_root);
+  check(rejected.deliveries == 1 &&
+        rejected.rejection == sf::runtime_error::closed);
+
+  if (mode == sf::runtime_agent_mode::caller_driven) {
+    drive_to_retirement(**runtime);
+    check(cpu_result == 1);
+  }
+  check((*runtime)->join() == sf::runtime_join::joined);
+  check(starts.load() == joins.load());
+  check(observed == 1 && timer_result == (cancel ? -1 : 1));
+  if (cancel) {
+    for (auto value : waiting)
+      check(value == -1);
+  }
+  check(work.deliveries == 1 &&
+        work.self_join == sf::runtime_join::would_deadlock);
+  check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
+  check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
+  runtime = std::unexpected(sf::initialization_error{});
+  std::free(allocation);
+  check(!identity.idle());
+  int late_result = 0;
+  auto late_observer = ex::connect(late, wait_receiver{&late_result});
+  ex::start(late_observer);
+  check(late_result == 1);
+  auto late_io = ex::connect(ex::schedule(io), schedule_receiver{&late_result});
+  ex::start(late_io);
+  check(late_result == -1);
+  auto late_cpu =
+      ex::connect(ex::schedule(cpu_scheduler), schedule_receiver{&late_result});
+  ex::start(late_cpu);
+  check(late_result == -1);
+
+  if (cancel) {
+    check(work.failure.has_value());
+    const auto &cause = work.failure->cause;
+    if (const auto *error = std::get_if<sf::io::io_error>(&cause))
+      check(error->stop == sf::io::stop_reason::shutdown);
+    else
+      check(std::get<sf::io::stop_reason>(cause) ==
+            sf::io::stop_reason::shutdown);
+    check(!work.failure->cleanup_errors[0] && !work.failure->cleanup_errors[1]);
+  } else {
+    check(!work.failure && work.result.read.bytes == sizeof(values) &&
+          work.result.written.bytes == sizeof(values));
+    check(memory.reclamation.reclaim() == 1);
+    check(memory.root.try_usage()->retained == sizeof(values));
+    check(::pread(result_fd, values.data(), sizeof(values), 0) ==
+          sizeof(values));
+    for (std::size_t index = 0; index != values.size(); ++index)
+      check(values[index] == static_cast<float>(index) * 2.0F + 1.0F &&
+            memory.output[index] == values[index]);
+    work.result.output.reset();
+    check(memory.reclamation.reclaim() == 1);
+    check(memory.root.try_usage()->retained == 0);
+  }
+  check(::close(result_fd) == 0);
+  check(allocations.load() == heap_before);
+  return 0;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  check(argc == 2);
+  const std::string_view scenario = argv[1];
+  const bool owned = scenario == "owned";
+  const int cpu = ::sched_getcpu();
+  check(cpu >= 0);
+  if (!owned) {
+    cpu_set_t allowed{};
+    CPU_SET(cpu, &allowed);
+    check(::sched_setaffinity(0, sizeof(allowed), &allowed) == 0);
+  }
+  return flight(owned ? sf::runtime_agent_mode::runtime_owned
+                      : sf::runtime_agent_mode::caller_driven,
+                cpu, scenario == "cancel");
+}

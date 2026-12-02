@@ -56,6 +56,18 @@ bool has_room(std::uint64_t state, device_limit limit, std::uint64_t bytes,
 }
 } // namespace
 
+auto next_context_generation() noexcept -> std::uint64_t {
+  static std::atomic<std::uint64_t> last{};
+  auto generation = last.load(std::memory_order_relaxed);
+  for (;;) {
+    if (generation == std::numeric_limits<std::uint64_t>::max())
+      control_failure("native context generation exhausted");
+    if (last.compare_exchange_weak(generation, generation + 1,
+                                   std::memory_order_relaxed))
+      return generation + 1;
+  }
+}
+
 void submission_progress::observe(unsigned before, unsigned after,
                                   int result) noexcept {
   if (after > before ||
@@ -76,9 +88,19 @@ bool submission_progress::published(std::uint64_t ticket) const noexcept {
 
 device_group::device_group(device_limit limit,
                            std::initializer_list<native_port *> participants)
-    : limit_(limit), participants_(participants) {
-  if (!limit.operations || limit.operations > operation_mask || !limit.bytes ||
-      limit.bytes > byte_mask || participants_.empty() ||
+    : limit_(limit), owned_participants_(participants),
+      participants_(owned_participants_) {
+  validate();
+}
+
+device_group::device_group(device_limit limit, native_port &port) noexcept
+    : limit_(limit), single_(&port), participants_(&single_, 1) {
+  validate();
+}
+
+void device_group::validate() const noexcept {
+  if (!limit_.operations || limit_.operations > operation_mask ||
+      !limit_.bytes || limit_.bytes > byte_mask || participants_.empty() ||
       participants_.size() > std::numeric_limits<std::uint16_t>::max()) {
     control_failure("invalid device limits");
   }
@@ -229,12 +251,33 @@ native_service::native_service(native_port &port, device_group &device,
       operations_(limits.operations), sync_reservations_(limits.operations),
       payloads_(limits.payloads), timers_(limits.timers),
       deliveries_(limits.deliveries), close_waiters_(limits.close_waiters),
-      callbacks_(limits.stop_callbacks), records_(limits.operations),
-      sync_epochs_(limits.operations), resources_(limits.resources) {
+      owned_callbacks_(std::in_place, limits.stop_callbacks),
+      callbacks_(*owned_callbacks_), owned_records_(limits.operations),
+      sync_epochs_(limits.operations), owned_resources_(limits.resources),
+      records_(owned_records_), resources_(owned_resources_) {
+  bind();
+}
+
+native_service::native_service(native_port &port, device_group &device,
+                               native_limits limits, static_backing &backing,
+                               native_callback_retirement &callbacks) noexcept
+    : port_(port), device_(device), limits_(limits),
+      owner_slot_(device.index(port)), thread_(std::this_thread::get_id()),
+      operations_(limits.operations), sync_reservations_(0),
+      payloads_(limits.payloads), timers_(limits.timers),
+      deliveries_(limits.deliveries), close_waiters_(limits.close_waiters),
+      callbacks_(callbacks), records_(backing.records),
+      resources_(backing.resources) {
+  bind();
+}
+
+void native_service::bind() noexcept {
+  auto const &limits = limits_;
   if (!limits.operations || !limits.resources || !limits.native_requests ||
       !limits.deliveries || !limits.close_waiters || !limits.bypass_limit ||
       !limits.foreground_weight || !limits.background_weight ||
-      !limits.context_generation ||
+      !limits.context_generation || limits.operations != records_.size() ||
+      limits.resources != resources_.size() ||
       std::max({limits.operations, limits.payloads, limits.timers,
                 limits.deliveries, limits.close_waiters}) >
           publication_gate::max_capacity) {
@@ -331,8 +374,8 @@ start_result native_service::post(native_transfer &op) noexcept {
   return start_result::capacity;
 }
 
-void native_service::stop(native_transfer &op) noexcept {
-  op.record_stop(stop_reason::requested);
+void native_service::stop(native_transfer &op, stop_reason reason) noexcept {
+  op.record_stop(reason);
   port_.wake();
 }
 

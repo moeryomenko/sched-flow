@@ -3,9 +3,6 @@
 #include "file_provider.hpp"
 #include "ring.hpp"
 
-#include <atomic>
-#include <cstdint>
-#include <limits>
 #include <optional>
 #include <utility>
 
@@ -20,24 +17,13 @@ public:
   }
 };
 
-auto next_generation() noexcept -> std::uint64_t {
-  static std::atomic<std::uint64_t> last{};
-  auto generation = last.load(std::memory_order_relaxed);
-  for (;;) {
-    if (generation == std::numeric_limits<std::uint64_t>::max())
-      uring::control_failure("file context generation exhausted");
-    if (last.compare_exchange_weak(generation, generation + 1,
-                                   std::memory_order_relaxed))
-      return generation + 1;
-  }
-}
 } // namespace
 
 struct file_context::state {
   uring::ring_owner ring{{}};
   uring::device_group device{{8, std::uint64_t{64} * 1024}, {&ring}};
   uring::native_service service{
-      ring, device, {.context_generation = next_generation()}};
+      ring, device, {.context_generation = uring::next_context_generation()}};
   polling_work work;
 
   static auto start(std::optional<uring::baseline_pin> pin)

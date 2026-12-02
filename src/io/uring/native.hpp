@@ -7,12 +7,14 @@
 
 #include <liburing.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -61,8 +63,10 @@ class device_group {
 public:
   device_group(device_limit limit,
                std::initializer_list<native_port *> participants);
+  device_group(device_limit limit, native_port &port) noexcept;
 
 private:
+  void validate() const noexcept;
   friend class native_service;
   [[nodiscard]] unsigned index(native_port const &port) const noexcept;
   [[nodiscard]] bool fits(std::uint64_t bytes, unsigned owner) const noexcept;
@@ -73,7 +77,9 @@ private:
   void notify() const noexcept;
 
   const device_limit limit_;
-  const std::vector<native_port *> participants_;
+  const std::vector<native_port *> owned_participants_;
+  native_port *single_{};
+  const std::span<native_port *const> participants_;
   std::atomic<std::uint64_t> state_{};
   std::atomic<std::uint64_t> admissions_{};
 };
@@ -233,8 +239,12 @@ struct native_limits {
 
 class native_service {
 public:
+  struct static_backing;
   native_service(native_port &port, device_group &device,
                  native_limits limits = {});
+  native_service(native_port &port, device_group &device, native_limits limits,
+                 static_backing &backing,
+                 native_callback_retirement &callbacks) noexcept;
   ~native_service();
   native_service(native_service const &) = delete;
   native_service &operator=(native_service const &) = delete;
@@ -246,7 +256,7 @@ public:
   // Pre-start reservation: a started waiter has no capacity failure path.
   [[nodiscard]] bool reserve(native_close &) noexcept;
   [[nodiscard]] start_result post(native_transfer &) noexcept;
-  void stop(native_transfer &) noexcept;
+  void stop(native_transfer &, stop_reason = stop_reason::requested) noexcept;
   void start(native_close &) noexcept;
   // Last-handle cleanup can use existing resource storage without a waiter.
   void request_cleanup(native_resource &) noexcept;
@@ -281,6 +291,14 @@ private:
     bool target_retired = false;
   };
 
+public:
+  struct static_backing {
+    std::array<record, 1> records{};
+    std::array<native_resource *, 2> resources{};
+  };
+
+private:
+  void bind() noexcept;
   void check_owner() const noexcept;
   void adopt(native_transfer &) noexcept;
   void adopt_sync(record &) noexcept;
@@ -322,10 +340,13 @@ private:
   publication_gate timers_;
   publication_gate deliveries_;
   publication_gate close_waiters_;
-  native_callback_retirement callbacks_;
-  std::vector<record> records_;
+  std::optional<native_callback_retirement> owned_callbacks_;
+  native_callback_retirement &callbacks_;
+  std::vector<record> owned_records_;
   std::vector<native_sync_epoch> sync_epochs_;
-  std::vector<native_resource *> resources_;
+  std::vector<native_resource *> owned_resources_;
+  std::span<record> records_;
+  std::span<native_resource *> resources_;
   static native_close retired_;
   native_close *ready_close_{};
   record *turn_{};
@@ -342,5 +363,6 @@ private:
 };
 
 [[noreturn]] void control_failure(const char *action, int error = 0) noexcept;
+[[nodiscard]] auto next_context_generation() noexcept -> std::uint64_t;
 
 } // namespace sched_flow::io::uring

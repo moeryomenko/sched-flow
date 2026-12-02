@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -44,6 +45,10 @@ class callback_retirement_service {
   };
 
 public:
+  struct static_backing {
+    slot record{};
+  };
+
   class reservation {
   public:
     reservation(reservation &&other) noexcept
@@ -111,21 +116,25 @@ public:
   };
 
   explicit callback_retirement_service(std::size_t capacity)
-      : capacity_(capacity), slots_(std::make_unique<slot[]>(capacity)),
-        worker_([this] { run(); }) {}
+      : owned_(std::make_unique<slot[]>(capacity)),
+        slots_(owned_.get(), capacity), worker_([this] { run(); }) {}
+
+  explicit callback_retirement_service(static_backing &backing) noexcept
+      : slots_(&backing.record, 1) {}
 
   ~callback_retirement_service() {
-    post(stopping);
-    worker_.join();
-    for (std::size_t i = 0; i < capacity_; ++i) {
-      if (slots_[i].state.load(std::memory_order_relaxed) != free)
+    if (worker_.joinable()) {
+      post(stopping);
+      worker_.join();
+    }
+    for (auto &record : slots_) {
+      if (record.state.load(std::memory_order_relaxed) != free)
         std::terminate();
     }
   }
 
   [[nodiscard]] std::optional<reservation> try_reserve() noexcept {
-    for (std::size_t i = 0; i < capacity_; ++i) {
-      auto &record = slots_[i];
+    for (auto &record : slots_) {
       unsigned expected = free;
       if (record.state.compare_exchange_strong(expected, reserved,
                                                std::memory_order_acquire,
@@ -133,6 +142,25 @@ public:
         return reservation{*this, record};
     }
     return std::nullopt;
+  }
+
+  // Exactly one driver, independent of the protected execution agent.
+  [[nodiscard]] bool drive_one() noexcept {
+    for (auto &record : slots_) {
+      if (record.state.load(std::memory_order_acquire) != queued)
+        continue;
+      record.destroy(record.callback);
+      record.destroy = nullptr;
+      record.callback = nullptr;
+      if (!record.acknowledgement)
+        std::terminate();
+      auto acknowledgement = std::move(*record.acknowledgement);
+      record.acknowledgement.reset();
+      record.state.store(free, std::memory_order_release);
+      std::move(acknowledgement).complete();
+      return true;
+    }
+    return false;
   }
 
 private:
@@ -147,28 +175,13 @@ private:
       wake_.wait(0, std::memory_order_relaxed);
       if ((wake_.exchange(0, std::memory_order_acquire) & stopping) != 0)
         return;
-      for (std::size_t i = 0; i < capacity_; ++i) {
-        auto &record = slots_[i];
-        if (record.state.load(std::memory_order_acquire) != queued)
-          continue;
-
-        record.destroy(record.callback); // May wait for the stop thread.
-        record.destroy = nullptr;
-        record.callback = nullptr;
-        if (!record.acknowledgement)
-          std::terminate();
-        auto acknowledgement = std::move(*record.acknowledgement);
-        record.acknowledgement.reset();
-        record.state.store(free, std::memory_order_release);
-        // Once cleanup is acknowledged the receiver may destroy its state.
-        // This thread only publishes readiness; it never invokes a receiver.
-        std::move(acknowledgement).complete();
+      while (drive_one()) {
       }
     }
   }
 
-  const std::size_t capacity_;
-  const std::unique_ptr<slot[]> slots_;
+  const std::unique_ptr<slot[]> owned_;
+  const std::span<slot> slots_;
   std::atomic<unsigned> wake_{};
   std::jthread worker_;
 };

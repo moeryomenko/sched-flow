@@ -550,8 +550,9 @@ enum class fixed_pool_error : std::uint8_t { queue_full, busy };
 class fixed_thread_pool;
 
 namespace detail {
+struct pool_backend;
 struct fixed_pool_work {
-  void (*complete)(fixed_pool_work &) noexcept;
+  void (*complete)(fixed_pool_work &, bool) noexcept;
 };
 
 enum class pool_publication : std::uint8_t { accepted, closed, full, busy };
@@ -562,6 +563,13 @@ template <bool Vector> class pool_scheduler;
 } // namespace sched_flow::execution
 
 namespace sched_flow::cpu {
+namespace workers {
+struct work;
+enum class publication : std::uint8_t;
+} // namespace workers
+namespace kernels {
+struct capabilities;
+}
 namespace detail {
 struct kernel_access;
 }
@@ -570,6 +578,58 @@ using vector_scheduler = execution::detail::pool_scheduler<true>;
 } // namespace sched_flow::cpu
 
 namespace sched_flow::execution {
+
+namespace detail {
+// A borrowed hosted pool and a retained managed binding share scheduler types.
+struct pool_backend {
+  void *context{};
+  void (*retain)(void *) noexcept {};
+  void (*release)(void *) noexcept {};
+  pool_publication (*submit)(void *, fixed_pool_work &, bool) noexcept {};
+  cpu::kernels::capabilities (*domain)(void *) noexcept {};
+  cpu::workers::publication (*publish)(void *,
+                                       cpu::workers::work const &) noexcept {};
+};
+
+class pool_link {
+public:
+  explicit pool_link(fixed_thread_pool &pool) noexcept : pool(&pool) {}
+  explicit pool_link(pool_backend &binding) noexcept : backend(&binding) {
+    backend->retain(backend->context);
+  }
+  pool_link(pool_link const &other) noexcept
+      : pool(other.pool), backend(other.backend) {
+    if (backend)
+      backend->retain(backend->context);
+  }
+  pool_link(pool_link &&other) noexcept
+      : pool(other.pool), backend(std::exchange(other.backend, nullptr)) {}
+  auto operator=(pool_link const &other) noexcept -> pool_link & {
+    if (this != &other) {
+      pool_link copy{other};
+      std::swap(pool, copy.pool);
+      std::swap(backend, copy.backend);
+    }
+    return *this;
+  }
+  auto operator=(pool_link &&other) noexcept -> pool_link & {
+    if (this != &other) {
+      pool_link moved{std::move(other)};
+      std::swap(pool, moved.pool);
+      std::swap(backend, moved.backend);
+    }
+    return *this;
+  }
+  ~pool_link() {
+    if (backend)
+      backend->release(backend->context);
+  }
+  bool operator==(pool_link const &) const noexcept = default;
+
+  fixed_thread_pool *pool{};
+  pool_backend *backend{};
+};
+} // namespace detail
 
 enum class fixed_pool_placement : std::uint8_t { portable, pinned_vector };
 
@@ -607,7 +667,7 @@ template <bool Vector> class pool_scheduler {
     using operation_state_concept = operation_state_t;
 
     template <class R>
-    operation(fixed_thread_pool &pool, R &&receiver) noexcept
+    operation(pool_link const &pool, R &&receiver) noexcept
         : fixed_pool_work{&complete}, pool_(pool),
           receiver_(std::forward<R>(receiver)) {}
 
@@ -618,7 +678,12 @@ template <bool Vector> class pool_scheduler {
         execution::set_stopped(std::move(receiver_));
         return;
       }
-      switch (pool_.submit(*this, Vector)) {
+      auto result = pool_publication::closed;
+      if (pool_.pool)
+        result = pool_.pool->submit(*this, Vector);
+      else if (pool_.backend)
+        result = pool_.backend->submit(pool_.backend->context, *this, Vector);
+      switch (result) {
       case pool_publication::accepted:
         return;
       case pool_publication::closed:
@@ -635,11 +700,15 @@ template <bool Vector> class pool_scheduler {
     }
 
   private:
-    static void complete(fixed_pool_work &work) noexcept {
-      complete_scheduled(static_cast<operation &>(work).receiver_);
+    static void complete(fixed_pool_work &work, bool stopped) noexcept {
+      auto &receiver = static_cast<operation &>(work).receiver_;
+      if (stopped)
+        execution::set_stopped(std::move(receiver));
+      else
+        complete_scheduled(receiver);
     }
 
-    fixed_thread_pool &pool_;
+    pool_link pool_;
     Receiver receiver_;
   };
 
@@ -648,35 +717,36 @@ template <bool Vector> class pool_scheduler {
     using sender_concept = sender_t;
     using completion_signatures = signatures;
 
-    explicit schedule_sender(fixed_thread_pool &pool) noexcept : pool_(&pool) {}
+    explicit schedule_sender(pool_link const &pool) noexcept : pool_(pool) {}
 
     auto get_env() const noexcept {
-      return schedule_attributes<pool_scheduler, false>{pool_scheduler{*pool_}};
+      return schedule_attributes<pool_scheduler, false>{pool_scheduler{pool_}};
     }
 
     template <receiver_of<signatures> R>
       requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R>
     auto connect(R &&receiver) const noexcept {
-      return operation<std::remove_cvref_t<R>>(*pool_,
+      return operation<std::remove_cvref_t<R>>(pool_,
                                                std::forward<R>(receiver));
     }
 
   private:
-    fixed_thread_pool *pool_;
+    pool_link pool_;
   };
 
 public:
   using scheduler_concept = scheduler_t;
 
-  auto schedule() const noexcept { return schedule_sender{*pool_}; }
+  auto schedule() const noexcept { return schedule_sender{pool_}; }
   bool operator==(pool_scheduler const &) const noexcept = default;
 
 private:
   friend class execution::fixed_thread_pool;
   friend struct cpu::detail::kernel_access;
-  explicit pool_scheduler(fixed_thread_pool &pool) noexcept : pool_(&pool) {}
+  explicit pool_scheduler(fixed_thread_pool &pool) noexcept : pool_(pool) {}
+  explicit pool_scheduler(pool_link const &pool) noexcept : pool_(pool) {}
 
-  fixed_thread_pool *pool_;
+  pool_link pool_;
 };
 } // namespace detail
 

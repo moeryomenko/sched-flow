@@ -51,11 +51,10 @@ struct dispatch_options {
 // Setup returns a pool-bound, immutable certificate. It borrows the pool.
 class kernel_handle {
   friend struct detail::kernel_access;
-  kernel_handle(execution::fixed_thread_pool &pool,
-                kernel_manifest manifest) noexcept
-      : pool_(&pool), manifest_(manifest) {}
+  kernel_handle(vector_scheduler scheduler, kernel_manifest manifest) noexcept
+      : scheduler_(std::move(scheduler)), manifest_(manifest) {}
 
-  execution::fixed_thread_pool *pool_;
+  vector_scheduler scheduler_;
   kernel_manifest manifest_;
 };
 
@@ -88,7 +87,7 @@ struct kernel_work {
   } probe{};
 };
 
-[[nodiscard]] auto publish_kernel(vector_scheduler scheduler,
+[[nodiscard]] auto publish_kernel(vector_scheduler const &scheduler,
                                   kernel_work &work) noexcept
     -> kernel_publication;
 
@@ -165,8 +164,8 @@ public:
 
   kernel_sender(vector_scheduler scheduler, kernel_handle handle,
                 kernel_bindings bindings, dispatch_options options) noexcept
-      : scheduler_(scheduler), handle_(handle), bindings_(std::move(bindings)),
-        options_(options) {}
+      : scheduler_(std::move(scheduler)), handle_(std::move(handle)),
+        bindings_(std::move(bindings)), options_(options) {}
 
   auto get_env() const noexcept {
     return execution::detail::schedule_attributes<vector_scheduler, false>{
@@ -192,7 +191,8 @@ private:
                                    kernel_handle handle,
                                    kernel_bindings bindings,
                                    dispatch_options options = {}) noexcept {
-  return detail::kernel_sender(scheduler, handle, std::move(bindings), options);
+  return detail::kernel_sender(std::move(scheduler), std::move(handle),
+                               std::move(bindings), options);
 }
 
 } // namespace sched_flow::cpu

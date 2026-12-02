@@ -42,6 +42,7 @@ struct work {
   // Return true to enqueue another independently admitted segment in this slot.
   bool (*step)(void *) noexcept {};
   std::optional<grants::token> grant{};
+  bool reserved{};
 };
 
 struct delivery {
@@ -102,7 +103,16 @@ public:
          admission::configuration_policy const &policy,
          admission::traffic maximum, std::uint32_t permits,
          service_policy service, admission::tick now,
-         grants::profile grants = {});
+         grants::profile grants = {}, std::size_t reserved_slots = 0);
+  // The checked provider constructor leaves an invalid fabric inert.
+  struct checked {};
+  fabric(checked, std::span<slot> slots, std::span<admission::core_state> cores,
+         std::span<lane const> lanes,
+         admission::configuration_policy const &policy,
+         admission::traffic maximum, std::uint32_t permits,
+         service_policy service, admission::tick now, grants::profile grants,
+         std::size_t reserved_slots) noexcept;
+  [[nodiscard]] bool valid() const noexcept { return valid_; }
   ~fabric();
   fabric(fabric const &) = delete;
   auto operator=(fabric const &) -> fabric & = delete;
@@ -111,6 +121,7 @@ public:
                                     bool realtime = false) noexcept;
   [[nodiscard]] bool ready(void const *identity) noexcept;
   [[nodiscard]] bool stop(void const *identity) noexcept;
+  void cancel_application() noexcept;
   void finish() noexcept;
 
   // Provider control path. Use the same clock as drive(), or omit time for
@@ -139,6 +150,7 @@ public:
   // Drive again on publication, readiness, settlement or the returned timer.
   [[nodiscard]] drive_result drive(std::size_t worker,
                                    admission::tick now) noexcept;
+  [[nodiscard]] drive_result drive_steady(std::size_t worker) noexcept;
   // Runtime-owned: an explicitly started worker uses the steady-clock mode.
   void run(std::size_t worker) noexcept;
 
@@ -203,11 +215,16 @@ private:
   [[nodiscard]] auto timer_for(std::size_t worker) const noexcept
       -> std::optional<admission::tick>;
   [[nodiscard]] bool retired() const noexcept;
+  [[nodiscard]] drive_result drive_locked(std::size_t worker,
+                                          admission::tick now,
+                                          std::unique_lock<std::mutex> &lock,
+                                          bool realtime) noexcept;
   [[nodiscard]] admission::tick steady_now() const noexcept;
   [[nodiscard]] admission::accounting_time
   control_time(std::optional<admission::tick> now) noexcept;
 
   std::span<slot> slots_;
+  std::size_t reserved_slots_;
   std::span<admission::core_state const> cores_;
   std::span<lane const> lanes_;
   service_policy service_;
@@ -231,6 +248,8 @@ private:
   std::uint64_t publication_order_{};
   std::atomic<bool> closed_{};
   bool prefer_control_{true};
+  bool valid_{};
+  bool application_cancelled_{};
 };
 
 } // namespace sched_flow::cpu::workers

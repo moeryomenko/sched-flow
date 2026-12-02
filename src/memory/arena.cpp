@@ -209,6 +209,31 @@ auto reclamation_domain::prepare(arena &record,
   return prepare_impl(record, descriptor, &backend, {}, signal);
 }
 
+auto reclamation_domain::validate_runtime_binding(
+    root_account const &root, arena const &input, arena const &output,
+    std::span<std::byte const> execution,
+    std::span<std::byte const> control) const noexcept
+    -> std::expected<void, memory_error> {
+  const maintenance_guard guard{maintenance_};
+  if (&input == &output || &input.slot_.root_ != &root ||
+      &output.slot_.root_ != &root || input.state() != arena_state::ready ||
+      output.state() != arena_state::ready)
+    return std::unexpected(memory_error::invalid_configuration);
+
+  bool found_input = false;
+  bool found_output = false;
+  for (auto *attached = head_; attached; attached = attached->next_) {
+    found_input = found_input || attached == &input;
+    found_output = found_output || attached == &output;
+    if (overlaps(execution, attached->backing_) ||
+        overlaps(control, attached->backing_))
+      return std::unexpected(memory_error::overlapping_backing);
+  }
+  if (!found_input || !found_output)
+    return std::unexpected(memory_error::invalid_configuration);
+  return {};
+}
+
 auto reclamation_domain::prepare_impl(arena &record,
                                       arena_descriptor const &descriptor,
                                       arena_backend const *backend,

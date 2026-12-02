@@ -7,6 +7,10 @@
 #include <expected>
 #include <span>
 
+namespace sched_flow::runtime_detail {
+struct state;
+}
+
 namespace sched_flow::memory {
 
 enum class memory_error : std::uint8_t {
@@ -326,6 +330,9 @@ public:
                arena_backend const *backend = nullptr) const noexcept
       -> std::expected<arena_layout, memory_error>;
   [[nodiscard]] auto state() const noexcept -> arena_state;
+  [[nodiscard]] bool owns(lease const &value) const noexcept {
+    return value.identity().owner == &slot_;
+  }
   [[nodiscard]] auto
   try_reserve(std::uint64_t generation,
               access_mode mode = access_mode::read_write) noexcept
@@ -398,6 +405,12 @@ private:
                arena_backend const *backend, std::span<std::byte> backing,
                arena_return_signal signal) noexcept
       -> std::expected<arena_preparation, arena_issue>;
+  friend struct sched_flow::runtime_detail::state;
+  [[nodiscard]] auto
+  validate_runtime_binding(root_account const &, arena const &, arena const &,
+                           std::span<std::byte const> execution,
+                           std::span<std::byte const> control) const noexcept
+      -> std::expected<void, memory_error>;
   [[nodiscard]] auto reclaim_closed() noexcept -> std::size_t;
   [[nodiscard]] auto start_native_service() noexcept -> int;
   [[nodiscard]] auto join_native_service() noexcept -> int;

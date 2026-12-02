@@ -1,0 +1,551 @@
+#pragma once
+
+#include <sched-flow/cpu.hpp>
+#include <sched-flow/flow.hpp>
+#include <sched-flow/io.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <ratio>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+namespace sched_flow {
+
+enum class shutdown_mode : std::uint8_t { drain, cancel };
+enum class runtime_agent_mode : std::uint8_t {
+  unspecified,
+  caller_driven,
+  runtime_owned,
+};
+enum class runtime_lane : std::uint8_t { cpu, retirement, io };
+enum class runtime_progress : std::uint8_t {
+  idle,
+  progress,
+  retired,
+  wrong_agent
+};
+enum class runtime_join : std::uint8_t { joined, would_deadlock };
+enum class runtime_error : std::uint8_t {
+  closed,
+  busy,
+  capacity,
+  invalid_request,
+  invalid_deadline,
+  invalid_shard,
+  self_dependency,
+};
+enum class runtime_field : std::uint8_t {
+  agent_mode,
+  cpu,
+  provider,
+  backing,
+  control,
+  storage,
+  retirement,
+  native_io,
+};
+enum class initialization_failure : std::uint8_t {
+  invalid_configuration,
+  overflow,
+  short_backing,
+  misaligned_backing,
+  overlapping_backing,
+  busy,
+  unsupported,
+  native_failure,
+};
+
+struct initialization_error {
+  initialization_failure cause{};
+  runtime_field field{};
+  int native_status{};
+  int provider_stage{-1};
+};
+
+struct runtime_layout {
+  std::size_t bytes{};
+  std::size_t alignment{};
+  std::size_t control_bytes{};
+  std::size_t control_alignment{};
+  std::size_t threads{};
+  unsigned ring_entries{};
+  unsigned notifier_descriptors{};
+  unsigned file_descriptors{};
+  std::size_t cpu_application_slots{};
+  std::size_t io_application_slots{};
+  std::size_t quiescence_slots{};
+};
+
+class runtime;
+class runtime_owner;
+class runtime_control;
+struct runtime_config;
+
+namespace runtime_detail {
+struct state;
+class transform_sender;
+struct observer {
+  void *context;
+  void (*complete)(void *, std::optional<runtime_error>) noexcept;
+};
+struct io_work {
+  std::chrono::steady_clock::time_point deadline;
+  void *context;
+  void (*complete)(void *, std::optional<runtime_error>, bool) noexcept;
+  bool (*stopping)(void *) noexcept;
+};
+} // namespace runtime_detail
+
+// Keep this independent caller-owned identity alive until idle, including
+// after join if any scheduler, sender, observer or kernel handle survives.
+class runtime_control {
+public:
+  runtime_control() noexcept = default;
+  ~runtime_control();
+  runtime_control(runtime_control const &) = delete;
+  auto operator=(runtime_control const &) -> runtime_control & = delete;
+  [[nodiscard]] bool idle() const noexcept;
+
+private:
+  friend struct runtime_detail::state;
+  friend class runtime_owner;
+  friend class runtime;
+  friend class runtime_reference;
+  friend class runtime_detail::transform_sender;
+  friend auto make_runtime(runtime_config const &) noexcept
+      -> std::expected<runtime_owner, initialization_error>;
+
+  void retain() noexcept;
+  void release() noexcept;
+  bool enter() noexcept;
+  void leave() noexcept;
+  void observe(runtime_detail::observer) noexcept;
+  auto submit(runtime_detail::io_work const &) noexcept
+      -> std::optional<runtime_error>;
+
+  std::atomic<unsigned> references_{};
+  std::atomic<unsigned> gate_{};
+  std::atomic<bool> quiescent_{};
+  std::atomic<bool> detached_{};
+  execution::detail::hosted_mutex observers_mutex_;
+  std::array<runtime_detail::observer, 8> observers_{};
+  runtime_detail::state *state_{};
+  execution::detail::pool_backend cpu_{};
+};
+
+class runtime_reference {
+public:
+  explicit runtime_reference(runtime_control &control) noexcept
+      : control_(&control) {
+    control_->retain();
+  }
+  runtime_reference(runtime_reference const &other) noexcept
+      : runtime_reference(*other.control_) {}
+  auto operator=(runtime_reference const &other) noexcept
+      -> runtime_reference & {
+    if (this != &other) {
+      other.control_->retain();
+      control_->release();
+      control_ = other.control_;
+    }
+    return *this;
+  }
+  ~runtime_reference() { control_->release(); }
+  bool operator==(runtime_reference const &) const noexcept = default;
+
+  void observe(runtime_detail::observer observer) const noexcept {
+    control_->observe(observer);
+  }
+  auto submit(runtime_detail::io_work const &work) const noexcept {
+    return control_->submit(work);
+  }
+
+private:
+  friend struct runtime_detail::state;
+  friend class runtime_detail::transform_sender;
+  friend class runtime;
+  runtime_control *control_;
+};
+
+namespace io {
+using shard_id = std::uint32_t;
+class scheduler;
+
+namespace detail {
+class runtime_schedule_sender {
+  using signatures =
+      execution::completion_signatures<execution::set_value_t(),
+                                       execution::set_error_t(runtime_error),
+                                       execution::set_stopped_t()>;
+
+  template <class Receiver> class operation {
+  public:
+    using operation_state_concept = execution::operation_state_t;
+    template <class R>
+    operation(runtime_schedule_sender const &sender, R &&receiver) noexcept
+        : ref_(sender.ref_), deadline_(sender.deadline_), id_(sender.id_),
+          receiver_(std::forward<R>(receiver)) {}
+    operation(operation &&) = delete;
+
+    void start() & noexcept {
+      if (id_ != 0) {
+        complete(this, runtime_error::invalid_shard, false);
+      } else if (!deadline_) {
+        complete(this, runtime_error::invalid_deadline, false);
+      } else if (stopping(this)) {
+        complete(this, {}, true);
+      } else if (auto error =
+                     ref_.submit({*deadline_, this, complete, stopping})) {
+        complete(this, error, *error == runtime_error::closed);
+      }
+    }
+
+  private:
+    static bool stopping(void *context) noexcept {
+      return execution::detail::schedule_stop_requested(
+          static_cast<operation *>(context)->receiver_);
+    }
+    static void complete(void *context, std::optional<runtime_error> error,
+                         bool stopped) noexcept {
+      auto &receiver = static_cast<operation *>(context)->receiver_;
+      if (stopped)
+        execution::set_stopped(std::move(receiver));
+      else if (error)
+        execution::set_error(std::move(receiver), *error);
+      else
+        execution::set_value(std::move(receiver));
+    }
+    runtime_reference ref_;
+    std::optional<std::chrono::steady_clock::time_point> deadline_;
+    shard_id id_;
+    Receiver receiver_;
+  };
+
+public:
+  using sender_concept = execution::sender_t;
+  using completion_signatures = signatures;
+  auto get_env() const noexcept;
+
+  template <execution::receiver_of<signatures> R>
+    requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R> &&
+             std::is_nothrow_destructible_v<std::remove_cvref_t<R>>
+  auto connect(R &&receiver) const noexcept {
+    return operation<std::remove_cvref_t<R>>{*this, std::forward<R>(receiver)};
+  }
+
+private:
+  friend class io::scheduler;
+  runtime_schedule_sender(
+      runtime_reference const &ref,
+      std::optional<std::chrono::steady_clock::time_point> deadline,
+      shard_id id) noexcept
+      : ref_(ref), deadline_(deadline), id_(id) {}
+
+  runtime_reference ref_;
+  std::optional<std::chrono::steady_clock::time_point> deadline_;
+  shard_id id_;
+};
+} // namespace detail
+
+class scheduler {
+public:
+  using scheduler_concept = execution::scheduler_t;
+  using clock = std::chrono::steady_clock;
+  auto schedule_at(clock::time_point deadline) const noexcept {
+    return detail::runtime_schedule_sender{ref_, deadline, id_};
+  }
+  auto schedule() const noexcept {
+    return schedule_at(clock::time_point::min());
+  }
+  template <std::integral Rep, class Period>
+    requires std::convertible_to<std::chrono::duration<Rep, Period>,
+                                 clock::duration>
+  auto schedule_after(std::chrono::duration<Rep, Period> delay) const noexcept {
+    const auto now = clock::now();
+    if (delay <= decltype(delay)::zero())
+      return schedule_at(now);
+    using scale = std::ratio_divide<Period, clock::period>;
+    const auto ticks = static_cast<std::uintmax_t>(delay.count());
+    const auto limit =
+        static_cast<std::uintmax_t>(clock::duration::max().count());
+    if (ticks > limit / scale::num)
+      return detail::runtime_schedule_sender{ref_, std::nullopt, id_};
+    const clock::duration elapsed{static_cast<clock::rep>(ticks * scale::num)};
+    if (now > clock::time_point::max() - elapsed)
+      return detail::runtime_schedule_sender{ref_, std::nullopt, id_};
+    return schedule_at(now + elapsed);
+  }
+  bool operator==(scheduler const &) const noexcept = default;
+
+private:
+  friend class sched_flow::runtime;
+  friend class detail::runtime_schedule_sender;
+  scheduler(runtime_reference const &ref, shard_id id) noexcept
+      : ref_(ref), id_(id) {}
+  runtime_reference ref_;
+  shard_id id_;
+};
+
+inline auto detail::runtime_schedule_sender::get_env() const noexcept {
+  return execution::detail::schedule_attributes<scheduler, false>{
+      scheduler{ref_, id_}};
+}
+} // namespace io
+
+// Two application-prepared arenas from the declared account and reclamation
+// domain. The binding is exclusive to this runtime through return detachment.
+struct runtime_storage {
+  memory::root_account *account{};
+  memory::reclamation_domain *reclamation{};
+  memory::arena *input{};
+  memory::arena *output{};
+};
+
+enum class runtime_startup_step : std::uint8_t {
+  bind_control,
+  start_cpu,
+  start_retirement,
+  start_io,
+  ready_io,
+};
+
+struct runtime_config {
+  runtime_agent_mode agent_mode{};
+  int cpu{-1};
+  std::size_t authorized_threads{};
+  std::string_view kernel_release{};
+  std::string_view kernel_build{};
+  bool development_probe{};
+  runtime_storage storage{};
+  runtime_control *control{};
+  std::span<std::byte> backing{};
+  // Optional external setup checkpoint. Return a positive status to fail.
+  void *checkpoint_context{};
+  int (*checkpoint)(void *, runtime_startup_step) noexcept {};
+};
+
+// A validated, still caller-owned buffered descriptor. Keep it open and its
+// status flags unchanged until admission decides whether ownership transfers.
+class runtime_file {
+public:
+  [[nodiscard]] static auto inspect(int descriptor) noexcept
+      -> std::expected<runtime_file, io::io_error>;
+
+private:
+  friend struct runtime_detail::state;
+  int fd_{-1};
+  std::uint64_t max_request_{};
+  unsigned access_{};
+};
+
+struct file_transform_request {
+  runtime_file input;
+  runtime_file output;
+  memory::buffer_lease read_buffer;
+  memory::buffer_lease output_buffer;
+  std::uint64_t input_offset{};
+  std::uint64_t output_offset{};
+  cpu::dispatch_options affine{};
+  std::optional<std::chrono::steady_clock::time_point> deadline{};
+};
+
+struct file_transform_result {
+  io::transfer_result read;
+  io::transfer_result written;
+  memory::buffer_lease output;
+};
+
+enum class file_transform_stage : std::uint8_t { read, vector, write, close };
+// Emitted only after acceptance. Cleanup errors do not erase I/O effects.
+struct file_transform_error {
+  file_transform_stage stage{};
+  std::variant<io::io_error, cpu::dispatch_error, io::stop_reason> cause;
+  io::transfer_result read;
+  io::transfer_result written;
+  std::array<std::optional<io::io_error>, 2> cleanup_errors;
+};
+
+namespace runtime_detail {
+using transform_outcome =
+    std::variant<file_transform_result, file_transform_error, runtime_error>;
+using transform_done = void (*)(void *, transform_outcome) noexcept;
+
+class transform_sender {
+  using signatures = execution::completion_signatures<
+      execution::set_value_t(file_transform_result),
+      execution::set_error_t(file_transform_error),
+      execution::set_error_t(runtime_error)>;
+
+  static void submit(runtime_reference const &ref,
+                     file_transform_request &request, inplace_stop_token token,
+                     transform_done, void *) noexcept;
+
+  template <class Receiver> class operation {
+  public:
+    using operation_state_concept = execution::operation_state_t;
+    template <class R>
+    operation(transform_sender &&sender, R &&receiver) noexcept
+        : ref_(sender.ref_), request_(std::move(sender.request_)),
+          receiver_(std::forward<R>(receiver)) {}
+    operation(operation &&) = delete;
+    void start() & noexcept {
+      const auto &token =
+          get_stop_token(execution::get_env(std::as_const(receiver_)));
+      if constexpr (std::same_as<std::remove_cvref_t<decltype(token)>,
+                                 inplace_stop_token>)
+        submit(ref_, request_, token, &complete, this);
+      else
+        submit(ref_, request_, {}, &complete, this);
+    }
+
+  private:
+    static void complete(void *context, transform_outcome result) noexcept {
+      auto &receiver = static_cast<operation *>(context)->receiver_;
+      std::visit(
+          [&receiver]<class T>(T &&value) noexcept {
+            if constexpr (std::same_as<T, file_transform_result>)
+              execution::set_value(std::move(receiver), std::forward<T>(value));
+            else
+              execution::set_error(std::move(receiver), std::forward<T>(value));
+          },
+          std::move(result));
+    }
+    runtime_reference ref_;
+    file_transform_request request_;
+    Receiver receiver_;
+  };
+
+public:
+  using sender_concept = execution::sender_t;
+  using completion_signatures = signatures;
+
+  template <execution::receiver_of<signatures> R>
+    requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R> &&
+             std::is_nothrow_destructible_v<std::remove_cvref_t<R>> &&
+             (std::same_as<stop_token_of_t<execution::env_of_t<
+                               std::remove_cvref_t<R> const &>>,
+                           never_stop_token> ||
+              std::same_as<stop_token_of_t<execution::env_of_t<
+                               std::remove_cvref_t<R> const &>>,
+                           inplace_stop_token>)
+  auto connect(R &&receiver) && noexcept {
+    return operation<std::remove_cvref_t<R>>{std::move(*this),
+                                             std::forward<R>(receiver)};
+  }
+
+private:
+  friend class sched_flow::runtime;
+  transform_sender(runtime_reference const &ref,
+                   file_transform_request request) noexcept
+      : ref_(ref), request_(std::move(request)) {}
+  runtime_reference ref_;
+  file_transform_request request_;
+};
+
+class quiescence_sender {
+  using signatures =
+      execution::completion_signatures<execution::set_value_t(),
+                                       execution::set_error_t(runtime_error)>;
+
+  template <class Receiver> class operation {
+  public:
+    using operation_state_concept = execution::operation_state_t;
+    template <class R>
+    operation(runtime_reference const &ref, R &&receiver) noexcept
+        : ref_(ref), receiver_(std::forward<R>(receiver)) {}
+    operation(operation &&) = delete;
+    void start() & noexcept { ref_.observe({this, &complete}); }
+
+  private:
+    static void complete(void *context,
+                         std::optional<runtime_error> error) noexcept {
+      auto &receiver = static_cast<operation *>(context)->receiver_;
+      if (error)
+        execution::set_error(std::move(receiver), *error);
+      else
+        execution::set_value(std::move(receiver));
+    }
+    runtime_reference ref_;
+    Receiver receiver_;
+  };
+
+public:
+  using sender_concept = execution::sender_t;
+  using completion_signatures = signatures;
+  explicit quiescence_sender(runtime_reference const &ref) noexcept
+      : ref_(ref) {}
+
+  template <execution::receiver_of<signatures> R>
+    requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R> &&
+             std::is_nothrow_destructible_v<std::remove_cvref_t<R>>
+  auto connect(R &&receiver) const noexcept {
+    return operation<std::remove_cvref_t<R>>{ref_, std::forward<R>(receiver)};
+  }
+
+private:
+  runtime_reference ref_;
+};
+} // namespace runtime_detail
+
+class runtime {
+public:
+  runtime(runtime const &) = delete;
+  auto operator=(runtime const &) -> runtime & = delete;
+
+  [[nodiscard]] auto task_scheduler() const noexcept -> cpu::task_scheduler;
+  [[nodiscard]] auto vector_scheduler() const noexcept -> cpu::vector_scheduler;
+  [[nodiscard]] auto io_scheduler(io::shard_id shard = 0) const noexcept
+      -> io::scheduler {
+    return io::scheduler{ref_, shard};
+  }
+  [[nodiscard]] auto transform_file(file_transform_request request) noexcept {
+    return runtime_detail::transform_sender{ref_, std::move(request)};
+  }
+  void request_shutdown(shutdown_mode mode) noexcept;
+  [[nodiscard]] auto when_quiescent() const noexcept {
+    return runtime_detail::quiescence_sender{ref_};
+  }
+  [[nodiscard]] auto drive(runtime_lane lane, std::size_t limit) noexcept
+      -> runtime_progress;
+  [[nodiscard]] auto join() noexcept -> runtime_join;
+
+private:
+  friend struct runtime_detail::state;
+  explicit runtime(runtime_control &control) noexcept : ref_(control) {}
+  runtime_reference ref_;
+};
+
+class runtime_owner {
+public:
+  runtime_owner(runtime_owner &&) noexcept;
+  auto operator=(runtime_owner &&) noexcept -> runtime_owner &;
+  ~runtime_owner();
+  [[nodiscard]] auto operator->() const noexcept -> runtime *;
+  [[nodiscard]] auto operator*() const noexcept -> runtime & {
+    return *operator->();
+  }
+
+private:
+  friend auto make_runtime(runtime_config const &) noexcept
+      -> std::expected<runtime_owner, initialization_error>;
+  explicit runtime_owner(runtime_detail::state *state) noexcept
+      : state_(state) {}
+  runtime_detail::state *state_;
+};
+
+[[nodiscard]] auto runtime_requirements(runtime_config const &) noexcept
+    -> std::expected<runtime_layout, initialization_error>;
+[[nodiscard]] auto make_runtime(runtime_config const &) noexcept
+    -> std::expected<runtime_owner, initialization_error>;
+
+} // namespace sched_flow
