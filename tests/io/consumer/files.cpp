@@ -467,8 +467,10 @@ int main(int argc, char **argv) {
   auto &owner = *active;
   const auto polling = owner.polling();
   check(!polling.sqpoll && !polling.iopoll &&
-            !polling.minimum_wait.completions && !polling.control_workers &&
-            !polling.storage_workers,
+            !polling.minimum_wait.completions &&
+            !polling.batch_issuer_threads && !polling.batch_sq_entries &&
+            !polling.batch_cq_entries && !polling.batch_bridge_entries &&
+            !polling.control_workers && !polling.storage_workers,
         "installed normal provider activated an optional polling profile");
   std::array<int, 2> pipe_fds{};
   check(::pipe(pipe_fds.data()) == 0,

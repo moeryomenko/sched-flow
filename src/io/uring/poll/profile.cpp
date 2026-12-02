@@ -14,6 +14,8 @@ bool valid(linux_uring::polling_options const &options,
   constexpr auto max_batch_delay = std::chrono::microseconds{1000};
   constexpr auto max_worker_limit = std::numeric_limits<int>::max();
   return idle >= 0 && idle <= max_unsigned && !(idle && options.iopoll) &&
+         (!options.separate_batch_issuer ||
+          (batch && batch <= 8 && !idle && !options.iopoll && !workers)) &&
          ((delay == 0 && batch == 0) ||
           (delay > 0 && options.minimum_wait.delay <= max_batch_delay &&
            batch >= 2 && batch <= cq_entries)) &&
@@ -30,7 +32,8 @@ bool enabled(linux_uring::polling_options const &options) noexcept {
 bool qualified(linux_uring::polling_options const &options) noexcept {
   const auto idle = options.sqpoll_idle;
   const auto workers = options.workers;
-  return !options.iopoll && !options.minimum_wait.completions &&
+  return !options.iopoll &&
+         (!options.minimum_wait.completions || options.separate_batch_issuer) &&
          (idle.count() == 0 || idle == std::chrono::milliseconds{1}) &&
          (!workers || (workers->bounded == 2 && workers->unbounded == 1));
 }

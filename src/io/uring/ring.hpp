@@ -13,11 +13,16 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <thread>
 
 namespace sched_flow::io::uring {
+
+namespace poll {
+class batch_issuer;
+}
 
 struct baseline_pin {
   std::string_view kernel_release;
@@ -32,6 +37,7 @@ struct ring_config {
   fixed_config fixed{};
   unsigned direct_files{};
   linux_uring::polling_options polling{};
+  bool allow_batch_issuer = false;
 };
 
 inline constexpr std::array mandatory_opcodes{
@@ -204,7 +210,8 @@ private:
   [[nodiscard]] int probe_sqpoll_wake() noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
-  void signal() noexcept;
+  void signal(bool control = true) noexcept;
+  static void batch_progress(void *owner) noexcept;
   void drain_notifier() noexcept;
   [[nodiscard]] bool prepare_poll() noexcept;
   void wake() noexcept override;
@@ -257,6 +264,7 @@ private:
   submission_progress submissions_;
   submission_progress storage_submissions_;
   unsigned storage_outstanding_ = 0;
+  std::unique_ptr<poll::batch_issuer> batch_;
   native_service *service_{};
   ring_client *client_{};
   bool client_first_{};

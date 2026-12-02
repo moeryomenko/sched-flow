@@ -28,7 +28,8 @@ private:
 
 struct file_context::state {
   state(fixed_registration_config fixed, polling_options options)
-      : ring({.fixed = fixed, .polling = options}) {}
+      : ring({.fixed = fixed, .polling = options, .allow_batch_issuer = true}) {
+  }
 
   uring::ring_owner ring;
   uring::device_group device{{8, std::uint64_t{64} * 1024}, {&ring}};

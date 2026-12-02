@@ -158,3 +158,7 @@
 - Add ordinary Linux socket senders and asynchronous handle setup in
   `<sched-flow/linux_uring/net.hpp>` via the optional `linux_uring` component.
   TCP lanes, datagrams, and one-shot accept use the checked io_uring provider.
+- Add explicit FILE minimum-wait batching with a separate native issuer.
+  The caller continues to adopt control and deliver receivers; native
+  cancellation can wait until the data issuer's next turn. `polling_options`
+  and `polling_capabilities` add trailing fields.

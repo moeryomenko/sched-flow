@@ -122,6 +122,25 @@ if(TARGET sched-flow-linux-uring)
   set_tests_properties(sched-flow.files-native sched-flow.uring-poll-config
     PROPERTIES LABELS integration TIMEOUT 20)
   if(SCHED_FLOW_TEST_NAMED_URING)
+    add_executable(sched-flow-uring-batch-test uring_batch.cpp)
+    target_include_directories(sched-flow-uring-batch-test PRIVATE
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+    target_link_libraries(sched-flow-uring-batch-test PRIVATE
+      sched-flow-linux-uring PkgConfig::SchedFlowLiburing
+      sched-flow-operation-control Threads::Threads)
+    target_link_options(sched-flow-uring-batch-test PRIVATE
+      "LINKER:--wrap=io_uring_submit"
+      "LINKER:--wrap=io_uring_queue_init_params"
+      "LINKER:--wrap=io_uring_queue_exit"
+      "LINKER:--wrap=io_uring_wait_cqe_timeout"
+      "LINKER:--wrap=io_uring_wait_cqes_min_timeout")
+    foreach(fixture IN ITEMS native retire setup-failure)
+      add_test(NAME "sched-flow.uring-separate-batch-${fixture}"
+        COMMAND sched-flow-uring-batch-test "${fixture}")
+      set_tests_properties("sched-flow.uring-separate-batch-${fixture}"
+        PROPERTIES LABELS "integration;named-uring" TIMEOUT 10)
+    endforeach()
+    list(APPEND io_test_targets sched-flow-uring-batch-test)
     foreach(mode IN ITEMS normal sqpoll normal-workers sqpoll-workers
                           normal-batch sqpoll-batch normal-batch-workers
                           sqpoll-batch-workers)

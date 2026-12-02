@@ -318,6 +318,7 @@ public:
 
   [[nodiscard]] bool service_one(phase current) noexcept;
   [[nodiscard]] bool pending() const noexcept;
+  [[nodiscard]] bool stop_pending() const noexcept;
   [[nodiscard]] std::optional<clock::time_point> deadline() const noexcept;
   [[nodiscard]] bool quiescent() const noexcept;
   void require_cleanup_requested() const noexcept;

@@ -3,6 +3,7 @@
 #include "accept/batch.hpp"
 #include "baseline.hpp"
 #include "bundle/batch.hpp"
+#include "poll/batch_issuer.hpp"
 
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -211,6 +212,10 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
       manifest.polling.sqpoll != (config_.polling.sqpoll_idle.count() != 0))
     return fail(startup_stage::polling_profile, EOPNOTSUPP);
   const auto native_burst = service_ ? service_->completion_burst() : 2;
+  if (config_.polling.separate_batch_issuer &&
+      (!config_.allow_batch_issuer || !service_ || device ||
+       native_burst > poll::batch_issuer::bridge_entries))
+    return fail(startup_stage::polling_profile, EOPNOTSUPP);
   const auto client_burst = client_ ? client_->completion_burst() : 0;
   const auto burst = native_burst + client_burst + config_.fixed.files +
                      config_.fixed.buffers + device.has_value();
@@ -323,10 +328,21 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
   }
   if (const auto batch = config_.polling.minimum_wait; batch.completions) {
-    __kernel_timespec timeout{0, 100'000};
-    const int waited = poll::wait(ring_, 2, 1, timeout);
-    if (waited != -ETIME)
-      return fail(startup_stage::minimum_wait, waited < 0 ? -waited : EIO);
+    if (config_.polling.separate_batch_issuer) {
+      try {
+        batch_ = std::make_unique<poll::batch_issuer>(
+            &ring_owner::batch_progress, this, batch);
+      } catch (std::bad_alloc const &) {
+        return fail(startup_stage::minimum_wait, ENOMEM);
+      }
+      if (const auto error = batch_->start(manifest.polling))
+        return fail(startup_stage::minimum_wait, error);
+    } else {
+      __kernel_timespec timeout{0, 100'000};
+      const int waited = poll::wait(ring_, 2, 1, timeout);
+      if (waited != -ETIME)
+        return fail(startup_stage::minimum_wait, waited < 0 ? -waited : EIO);
+    }
     manifest.polling.minimum_wait = batch;
   }
   if (const auto workers = config_.polling.workers) {
@@ -382,6 +398,7 @@ unsigned ring_owner::send_bundle_capacity() const noexcept {
 }
 
 void ring_owner::release_native() noexcept {
+  batch_.reset();
   device_.reset();
   discard_provider_.close();
   if (storage_live_) {
@@ -453,6 +470,8 @@ bool ring_owner::post(command &record) noexcept {
   }
   const bool accepted = commands_.reserve();
   if (accepted) {
+    if (batch_)
+      batch_->inhibit();
     commands_.publish(record);
     signal();
   }
@@ -509,6 +528,8 @@ std::optional<std::uint64_t> ring_owner::commit(io_uring_sqe const &sqe,
   check_owner();
   if (!in_turn_ || (!service_ && !client_))
     control_failure("native commitment outside owner turn");
+  if (batch_)
+    return batch_->commit(sqe);
   return commit_sqe(sqe, management);
 }
 
@@ -548,6 +569,8 @@ std::optional<std::uint64_t> ring_owner::commit_sqe(io_uring_sqe const &sqe,
 }
 
 bool ring_owner::published(std::uint64_t ticket) const noexcept {
+  if (batch_)
+    return batch_->published(ticket);
   if (ticket & storage_lane_bit)
     return storage_submissions_.published(ticket & ~storage_lane_bit);
   return submissions_.published(ticket);
@@ -559,7 +582,13 @@ void ring_owner::check_loss(io_uring const &ring) const noexcept {
     control_failure("native entries lost");
 }
 
-void ring_owner::signal() noexcept {
+void ring_owner::batch_progress(void *owner) noexcept {
+  static_cast<ring_owner *>(owner)->signal(false);
+}
+
+void ring_owner::signal(bool control) noexcept {
+  if (control && batch_)
+    batch_->inhibit();
   // This is a park predicate, not a notification coalescer.
   notified_.publish();
   constexpr std::uint64_t one = 1;
@@ -644,6 +673,15 @@ bool ring_owner::progress() noexcept {
 }
 
 bool ring_owner::consume_one() noexcept {
+  if (batch_) {
+    if (consume_one(ring_, false))
+      return true;
+    poll::batch_issuer::completion event{};
+    if (!batch_->consume(event))
+      return false;
+    service_->complete(event.id, event.flags, event.result);
+    return true;
+  }
   if (storage_live_ && prefer_storage_ && consume_one(storage_, true)) {
     prefer_storage_ = false;
     return true;
@@ -728,6 +766,8 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   if (storage_live_)
     check_loss(storage_);
   in_turn_ = true;
+  if (batch_)
+    batch_->begin_turn();
   client_first_ = !client_first_;
   bool progressed = false;
   bool serviced = false;
@@ -751,6 +791,8 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
         control_failure("no SQE for reserved wake poll");
       }
       submit(ring_, submissions_);
+      if (batch_)
+        batch_->flush();
       if (storage_live_)
         submit(storage_, storage_submissions_);
       return true;
@@ -787,9 +829,9 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   if (delivered || commands_sealed_ || !progressed || !poll_live_ ||
       storage_outstanding_ || io_uring_sq_ready(&ring_) ||
       io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_) ||
-      notified_.take() || commands_.pending() ||
-      (service_ && service_->pending()) || (client_ && client_->pending()) ||
-      work.pending()) {
+      (batch_ && batch_->completions_pending()) || notified_.take() ||
+      commands_.pending() || (service_ && service_->pending()) ||
+      (client_ && client_->pending()) || work.pending()) {
     in_turn_ = false;
     return turn_result::active;
   }
@@ -805,7 +847,9 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
     const auto remaining = *deadline - now;
     const auto batch = config_.polling.minimum_wait;
     auto timeout = kernel_timeout(remaining);
-    if (batch.completions && batch.delay < remaining) {
+    if (batch_ && !service_->stop_pending())
+      batch_->permit(*deadline);
+    if (!batch_ && batch.completions && batch.delay < remaining) {
       waited = poll::wait(ring_, batch.completions,
                           static_cast<unsigned>(batch.delay.count()), timeout);
     } else {
@@ -836,6 +880,8 @@ std::uint64_t ring_owner::wake_events() const noexcept {
 void ring_owner::seal_commands() noexcept {
   check_owner();
   if (!commands_sealed_) {
+    if (batch_)
+      batch_->inhibit();
     commands_.seal();
     commands_sealed_ = true;
   }

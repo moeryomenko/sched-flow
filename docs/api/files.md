@@ -51,13 +51,18 @@ destructor may block on native retirement.
 polling on the exact named A3 tuple. It accepts a normal ring or SQPOLL
 with a requested 1 ms idle window, with the default one-CQE wait in either
 case. Independently request bounded/unbounded io-wq ceilings `{2, 1}`.
+On the same named tuple, explicitly request `separate_batch_issuer` with
+`minimum_wait` to use the deferred-dispatch FILE batching mode (§28.6).
+This mode is functionally probed and has no release performance claim.
 The regular `start` and `start_development_probe()` entry points leave
 optional polling and explicit worker limits disabled.
 
 `start_polling_development_probe` allows experiments with other settings.
 Its three-argument form first checks the same exact A3 tuple; its
 one-argument form omits that kernel check. Minimum-wait and IOPOLL are
-available only through these probes. A4 verified IOPOLL functionality on
+available through these probes. Minimum wait without `separate_batch_issuer`
+is a shared-ring diagnostic accepted only through a development probe.
+A4 verified IOPOLL functionality on
 the documented QEMU NVMe guest; the kernel tuple alone cannot identify
 a working filesystem and device.
 These FILE contexts do not compose polling with fixed registration,
@@ -71,31 +76,56 @@ silent retry with fewer options. Startup may allocate and throw.
 |---|---|
 | `sqpoll_idle` | A positive millisecond count fitting Linux's unsigned field asks for a kernel submission thread. Zero leaves it off. This is the requested idle duration, subject to kernel tick rounding; it does not reserve a CPU. |
 | `iopoll` | Adds a dedicated storage polling ring, with a normal companion ring. Only regular `O_DIRECT` descriptors with `STATX_DIOALIGN` may be adopted. It cannot be combined with SQPOLL. |
-| `minimum_wait` | A zero count and delay leave one-completion waits in effect. Otherwise specify at least two CQEs (within the control CQ capacity) and a positive delay up to 1 ms. Requires liburing's minimum-timeout interface (2.8+) and kernel `IORING_FEAT_MIN_TIMEOUT`. |
+| `minimum_wait` | A zero count and delay leave one-completion waits in effect. For a separate issuer, specify two through eight CQEs and a positive delay up to 1 ms. Shared-ring diagnostics have their own CQ capacity limit. Requires liburing's minimum-timeout interface (2.8+) and kernel `IORING_FEAT_MIN_TIMEOUT`. |
 | `workers` | Optional `io_worker_limits{bounded, unbounded}`; both counts must be between 1 and `INT_MAX`. The kernel may clamp them. The provider queries the effective maxima separately after applying the request. |
+| `separate_batch_issuer` | Default `false`. Requires `minimum_wait`. Starts one library-owned FILE issuer thread, one additional normal ring and eventfd, and two fixed 64-entry bridges. Does not compose with SQPOLL, IOPOLL, explicit io-wq limits, fixed registration, or STATIC/caller-backed runtime modes. |
 
-Batching and worker limits may be chosen independently for each supported
-ring configuration. `polling()` returns a copy of the active ring modes,
+The shared-ring diagnostic can combine batching and worker limits as
+described in the fixture matrix. `polling()` returns the active ring modes,
 batch policy and the observed `control_workers` and `storage_workers`
-ceilings, if configured. A missing value means no ceiling was verified by
-this context; it does not mean zero workers. These are startup observations,
+ceilings, if configured. `batch_issuer_threads`, `batch_sq_entries`,
+`batch_cq_entries`, and `batch_bridge_entries` report the provisioned
+helper, its ring and each bridge; these counts are zero without the
+separate mode. The helper is independent of io-wq. A missing worker
+ceiling means none was verified by this context; it does not mean zero
+workers. These are startup observations,
 not per-ring worker reservations or a limit on total process threads. Use a
 dedicated issuer thread when configuring io-wq limits: non-SQPOLL rings on
 that thread can share the same kernel worker pool. A limit change may
 persist in the issuer's kernel pool after context destruction, so retire
-the dedicated issuer thread after the experiment. No caller thread is
-pinned or given elevated privileges. A moved-from context reports empty
-capabilities.
+the dedicated issuer thread after the experiment. The separate FILE
+helper inherits the starting thread's affinity and uses the platform's
+thread stack defaults. The provider does not pin the caller or grant
+elevated privileges. A moved-from context reports empty capabilities.
 
 `wait_until(steady_clock_deadline)` drives one bounded owner turn and may
 then park until a CQE, an interrupt, or the earlier of the supplied and
 nearest operation deadlines. Call it again or call `poll()` to process
-completions received during the wait. `poll()` never parks or uses batching.
-The batch window applies only to idle waits on the control ring and is
-bypassed when the remaining timeout is no longer than the configured delay.
-The batch window can delay a wake notification by that window; it is not an
-end-to-end latency guarantee. Both functions can enter the kernel and deliver
-receivers on the owner thread; the same lifetime and reentrancy rules apply.
+completions received during the wait. `poll()` does not park or grant a
+new batch.
+The shared-ring development diagnostic can delay a control notification
+by its batch window. In the separate mode the caller's control ring
+always waits for the first CQE. The caller adopts commands, stop intent
+and deadlines in its ordinary bounded turns, independently of the
+helper's wait. Only the helper touches the data ring. It may use a native
+minimum wait after a caller park check when enough transfers are active
+and the nearest relevant deadline is farther away than the configured
+delay. A pending stop or native management request blocks another batch
+wait; if a batch wait is already in progress, native cancellation can be
+deferred to the helper's next turn. A bridge notification racing that
+wait also occupies one kernel CQE. The configured delay is not a
+wall-clock bound on wake, dispatch or target retirement.
+
+The helper never calls application receivers. The caller must keep
+driving `poll()` or `wait_until()` and retain buffers and operation states
+through their existing completion barriers. Close still drains the
+target, outstanding cancellation and resource obligations, then closes
+the descriptor. Destroying the context after the usual owner-thread
+cleanup retires the helper's notifier and joins the helper; it may
+block. No helper is provisioned by defaults or a probe that did not
+request it. Both owner entry points can enter the kernel and deliver
+receivers on the owner thread; the same lifetime and reentrancy rules
+apply.
 
 With IOPOLL, positional transfers use the storage ring. Durability fences,
 close, wakeups and stop arbitration use the companion service. A committed

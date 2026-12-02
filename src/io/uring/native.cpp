@@ -1300,6 +1300,14 @@ bool native_service::pending() const noexcept {
          });
 }
 
+bool native_service::stop_pending() const noexcept {
+  return std::any_of(records_.begin(), records_.end(), [](auto const &r) {
+    return r.op && !r.outcome && !r.target_retired &&
+           (r.op->reason() != stop_reason::none ||
+            r.op->resource_.transfers_.is_sealed());
+  });
+}
+
 bool native_service::quiescent() const noexcept {
   return operations_.empty() && sync_reservations_.empty() && !ready_close_ &&
          !active_ && !turn_ && !sync_turn_ &&

@@ -247,7 +247,7 @@ sync offer-to-delivery sample includes producer scheduling, control-ring wake
 and filesystem synchronization. It is a functional diagnostic rather than an
 estimate of batching cost or a release benchmark capture.
 
-### Shared control wait constraint
+### Separate FILE minimum-wait issuer
 
 The development minimum-wait probe waits for a count on the entire
 control CQ. The eventfd poll contributes one ordinary CQE, in the same CQ
@@ -268,15 +268,29 @@ every CQE in its first window is acceptable. The shared control ring
 does not provide this isolation, and the IOPOLL storage ring does not
 use the control-ring minimum wait.
 
-A bounded alternative for review is to keep control readiness separate
-from CQ readiness in the park operation, then optionally coalesce
-ordinary FILE delivery in userspace. Start a window only after adopting
-the first eligible CQE. End it on control readiness, near deadlines,
-retirement, the requested CQE count, or the configured time limit,
-whichever comes first. Keep the existing per-turn CQ and delivery
-budgets. An implementation would need to verify ring-fd readiness and
-deferred task-work progress on each supported profile; it would report
-userspace delivery coalescing separately from kernel minimum wait.
-An actual interruptible native minimum wait with control priority needs
-a distinct wake mechanism. Adding another ring alone does not let a
-single owner service it while blocked in the first ring's native wait.
+The explicit FILE `separate_batch_issuer` profile uses a second
+SINGLE_ISSUER / DEFER_TASKRUN ring on one library-owned thread. The
+caller continues to drive the first-CQE control ring, all logical
+adoption and arbitration, and receiver delivery. Only the helper
+submits or reaps FILE SQEs, including close, sync and async cancel.
+Every native completion is forwarded once to the existing native
+service; stop and close retain the existing target, cancel and buffer
+barriers. Neither bridge allocates during progress. The helper publishes
+the consumed kernel SQ prefix separately from CQ events so cancellation
+can address a native target before its completion arrives.
+Committing to the bridge is irrevocable, like reserving a caller-owned
+SQE before submission: the caller keeps the request's native record and
+payload, and the helper still has to publish the SQE to the kernel.
+
+The caller can grant a single native batch from a completed park
+check. Command and stop notifications revoke that grant. Moving to a
+new caller turn invalidates the old grant; a caller turn begun during
+an active batch cannot bank a second one. The data issuer handles the
+bridged requests before checking for another grant and cannot batch
+with outstanding native management. The bridge eventfd remains armed
+for one-CQE progress; its CQE may join a batch when a new native
+request arrives during the wait. The minimum window is not a hard
+dispatch bound. When stopping, the caller seals publication and drains
+native obligations before the helper retires its own wake poll and
+joins. No application callback or registration moves to the helper.
+The legacy shared wait remains available as a development diagnostic.

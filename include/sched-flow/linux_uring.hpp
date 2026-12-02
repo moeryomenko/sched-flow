@@ -21,12 +21,16 @@ struct minimum_wait_batch {
   std::chrono::microseconds delay{};
 };
 
-// Explicit opt-ins for development probes. Default settings use a normal ring.
+// Default settings use a normal caller-driven ring.
 struct polling_options {
   std::chrono::milliseconds sqpoll_idle{};
   bool iopoll = false;
   minimum_wait_batch minimum_wait{};
   std::optional<io_worker_limits> workers{};
+  // Explicitly provision one additional FILE ring and issuer thread. Requires
+  // minimum_wait; this mode cannot compose with SQPOLL, IOPOLL or worker
+  // limits.
+  bool separate_batch_issuer = false;
 };
 
 struct polling_capabilities {
@@ -35,6 +39,11 @@ struct polling_capabilities {
   minimum_wait_batch minimum_wait{};
   std::optional<io_worker_limits> control_workers{};
   std::optional<io_worker_limits> storage_workers{};
+  // Effective separate FILE issuer resources. Zero means no helper.
+  unsigned batch_issuer_threads{};
+  unsigned batch_sq_entries{};
+  unsigned batch_cq_entries{};
+  unsigned batch_bridge_entries{}; // Capacity of each direction.
 };
 
 struct fixed_registration_config {
@@ -88,7 +97,8 @@ public:
       std::string_view kernel_release, std::string_view kernel_build,
       polling_options options) -> std::expected<file_context, std::error_code>;
 
-  // Explicit qualified FILE polling settings on the exact named tuple.
+  // Explicit FILE polling on the exact named tuple. Minimum wait here
+  // requires the separate issuer; release performance is not implied.
   [[nodiscard]] static auto start_polling(std::string_view kernel_release,
                                           std::string_view kernel_build,
                                           polling_options options)

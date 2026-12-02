@@ -243,6 +243,16 @@ void polling_configuration() {
   check(!unqualified_batch &&
             unqualified_batch.error() == std::errc::operation_not_supported,
         "unqualified minimum wait enabled for pinned startup");
+  const auto missing_wait = file_context::start_polling_development_probe(
+      {.separate_batch_issuer = true});
+  check(!missing_wait && missing_wait.error() == std::errc::invalid_argument,
+        "separate issuer accepted without minimum wait");
+  const auto mixed = file_context::start_polling_development_probe(
+      {.iopoll = true,
+       .minimum_wait = {4, 100us},
+       .separate_batch_issuer = true});
+  check(!mixed && mixed.error() == std::errc::invalid_argument,
+        "separate issuer composed with IOPOLL");
 }
 
 bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
@@ -282,7 +292,9 @@ bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
   const auto caps = context.polling();
   check(caps.sqpoll == sqpoll && caps.iopoll == storage &&
             caps.minimum_wait.delay == options.minimum_wait.delay &&
-            caps.minimum_wait.completions == options.minimum_wait.completions,
+            caps.minimum_wait.completions == options.minimum_wait.completions &&
+            !caps.batch_issuer_threads && !caps.batch_sq_entries &&
+            !caps.batch_cq_entries && !caps.batch_bridge_entries,
         "enabled polling settings differ from accepted configuration");
   if (options.workers)
     check(caps.control_workers && caps.control_workers->bounded == 2 &&
