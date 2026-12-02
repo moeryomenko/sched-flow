@@ -365,6 +365,24 @@ bool state::service_io_queue(unsigned mode) noexcept {
   return true;
 }
 
+void state::service_prefetch(metrics_time now,
+                             std::optional<bool> deadline_missed) noexcept {
+  if (!prefetch)
+    return;
+  if (prefetch->due(now)) {
+    const auto previous = prefetch->epoch();
+    prefetch->advance(now, observation.sample_offers());
+    if (prefetch->epoch() != previous)
+      observation.record(runtime_trace_lane::io,
+                         {.time = now,
+                          .transition = runtime_transition::prefetch_changed,
+                          .route = {flow::domain::cpu, 0, 0},
+                          .prefetch = prefetch->status()});
+  }
+  if (deadline_missed)
+    prefetch->record_deadline(now, *deadline_missed);
+}
+
 auto state::io_turn() noexcept -> runtime_progress {
   if (io_retired)
     return runtime_progress::retired;
@@ -384,20 +402,8 @@ auto state::io_turn() noexcept -> runtime_progress {
 
   if (!execution_sealed) {
     auto &provider = active_provider();
-    if (!mode && prefetch) {
-      const auto now = metrics_clock::now();
-      if (prefetch->due(now)) {
-        const auto previous = prefetch->epoch();
-        prefetch->advance(now, observation.sample_offers());
-        if (prefetch->epoch() != previous)
-          observation.record(
-              runtime_trace_lane::io,
-              {.time = now,
-               .transition = runtime_transition::prefetch_changed,
-               .route = {flow::domain::cpu, 0, 0},
-               .prefetch = prefetch->status()});
-      }
-    }
+    if (!mode && prefetch)
+      service_prefetch(metrics_clock::now());
     const bool managed_work = flow_turn(mode) || managed_turn(mode);
     const bool scheduled_work = service_io_queue(mode);
     if (config.agent_mode == runtime_agent_mode::runtime_owned &&

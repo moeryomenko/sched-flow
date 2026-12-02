@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Add opt-in adaptive prefetch for managed CPU probes, with separate
-  queue/service windows, bounded dwell and rollback, and reasoned status
+  queue/service windows that expire across owner gaps, an eligible
+  deadline miss rate, bounded dwell and rollback, and reasoned status
   and trace events. `runtime_config`, `runtime_metrics`, and
   `runtime_trace_event` add trailing fields; structured bindings must
   account for the added members.

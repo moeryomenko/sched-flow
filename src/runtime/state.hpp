@@ -170,6 +170,9 @@ struct managed_flow {
   bool finishing{};
   io::stop_reason cancel_reason{};
   bool dispatched{};
+  std::size_t dated_stages{};
+  std::size_t on_time_stages{};
+  bool deadline_missed{};
   std::array<node_observation, managed_limits.nodes> observed_nodes{};
   flow_observation observed{observed_nodes};
 
@@ -219,6 +222,8 @@ struct state {
   auto cpu_turn() noexcept -> runtime_progress;
   auto retirement_turn() noexcept -> runtime_progress;
   bool service_io_queue(unsigned mode) noexcept;
+  void service_prefetch(metrics_time now,
+                        std::optional<bool> deadline_missed = {}) noexcept;
 
   auto accept(file_transform_request &, inplace_stop_token, transform_done,
               void *, offer_stamp) noexcept -> std::optional<runtime_error>;

@@ -182,8 +182,17 @@ auto state::accept_managed(flow::description const &plan,
   }
   std::ranges::copy(stages, item.stages.begin());
   std::ranges::copy(files, item.descriptors.begin());
-  for (std::size_t index = 0; index != stages.size(); ++index)
+  item.dated_stages = 0;
+  item.on_time_stages = 0;
+  item.deadline_missed = false;
+  for (std::size_t index = 0; index != stages.size(); ++index) {
     item.kinds[index] = plan.nodes[index].kind;
+    if (prefetch && item.kinds[index] == flow::stage_kind::useful) {
+      const auto *file = std::get_if<runtime_file_stage>(&stages[index]);
+      if (file && file->deadline)
+        ++item.dated_stages;
+    }
+  }
   association.accept();
   item.association.emplace(std::move(association));
   item.accepted = *accepted;
@@ -299,7 +308,8 @@ void state::finish_managed_node(runtime_node_result result) noexcept {
       result.outcome == flow::outcome::success && !item.stop.stop_requested() &&
       !item.active_stage().stop_requested()) {
     auto const &timing = *observed.probe_timing;
-    prefetch->record(timing.epoch, timing.service, timing.queue);
+    prefetch->record({timing.epoch, timing.published, timing.ended,
+                      metrics_clock::now(), timing.service, timing.queue});
   }
   item.active_stage().finish(result.outcome);
   item.stage.reset();
@@ -310,8 +320,23 @@ void state::finish_managed_node(runtime_node_result result) noexcept {
   if (result.outcome == flow::outcome::stopped &&
       observed.terminal_stop == io::stop_reason::none)
     observed.terminal_stop = item.cancel_reason;
-  item.observed.terminal(item.active_id, result.outcome, false,
-                         std::get_if<io::io_error>(&result.detail));
+  const auto *error = std::get_if<io::io_error>(&result.detail);
+  item.observed.terminal(item.active_id, result.outcome, false, error);
+  if (item.dated_stages && item.useful()) {
+    const auto *file =
+        std::get_if<runtime_file_stage>(&item.stages[item.active_id]);
+    if (file && file->deadline) {
+      if (result.outcome == flow::outcome::success) {
+        if (item.observed.last_terminal < *file->deadline)
+          ++item.on_time_stages;
+        else
+          item.deadline_missed = true;
+      } else if ((error ? error->stop : observed.terminal_stop) ==
+                 io::stop_reason::deadline) {
+        item.deadline_missed = true;
+      }
+    }
+  }
 }
 
 bool state::dispatch_managed_node() noexcept {
@@ -413,7 +438,7 @@ bool state::dispatch_managed_vector(
           manifest->probe_hops, manifest->probe_rounds_per_segment};
       if (prefetch->match(candidate)) {
         shape = candidate;
-        observed.probe_timing.emplace(prefetch->epoch());
+        observed.probe_timing.emplace(prefetch->epoch(), metrics_clock::now());
         demand_only = prefetch->demand_only();
       }
     }
@@ -504,6 +529,10 @@ void state::finish_managed_flow() noexcept {
   if (!roots.try_retire(item.accepted, future))
     std::terminate();
   item.observed.memory_released();
+  if (prefetch && item.dated_stages &&
+      (item.deadline_missed || item.on_time_stages == item.dated_stages) &&
+      !(control.gate_.load(std::memory_order_relaxed) & close_mask))
+    service_prefetch(metrics_clock::now(), item.deadline_missed);
   item.observed.deliver();
   item.completion.complete(
       item.completion.context,

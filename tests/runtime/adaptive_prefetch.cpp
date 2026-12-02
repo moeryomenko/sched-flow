@@ -36,12 +36,19 @@ struct fixture {
     std::chrono::nanoseconds service;
     std::chrono::nanoseconds queue;
   };
-  void window(timings typical, std::chrono::milliseconds elapsed = 10ms) {
+  void samples(timings typical) {
     for (auto sample :
          {typical.service, typical.service, typical.service + 1ms})
-      control.record(control.epoch(), sample, typical.queue);
+      control.record(
+          {control.epoch(), now, now + 2ms, now + 2ms, sample, typical.queue});
+  }
+  void advance(std::chrono::nanoseconds elapsed) {
     now += elapsed;
     control.advance(now, offers);
+  }
+  void window(timings typical) {
+    samples(typical);
+    advance(10ms);
   }
 
   auto status() const -> sf::runtime_prefetch_status {
@@ -84,14 +91,15 @@ void changed_service() {
   result = test.status();
   check(!result.demand_only && result.changes == 2);
   check(result.last_change == reason::insufficient_improvement);
-  test.window({60us, 10us}, 30ms);
+  test.advance(30ms);
   test.window({60us, 10us});
   check(!test.control.demand_only()); // Rearm only after healthy service.
   test.window({30us, 10us});
   test.window({60us, 10us});
   test.window({60us, 10us});
   check(test.control.demand_only());
-  test.window({40us, 10us}, 30ms);
+  test.advance(20ms);
+  test.window({40us, 10us});
   result = test.status();
   check(result.demand_only && !result.trial);
   check(result.last_decision == reason::service_improved);
@@ -109,9 +117,12 @@ void inconclusive_trial() {
   check(test.control.demand_only());
   auto const old_epoch = test.control.epoch() - 1;
   for (int i = 0; i != 3; ++i)
-    test.control.record(old_epoch, 1us, 1us);
-  test.now += 50ms;
-  test.control.advance(test.now, test.offers);
+    test.control.record({old_epoch, test.now, test.now, test.now, 1us, 1us});
+  test.advance(10ms);
+  check(test.status().samples == 0 && test.control.demand_only());
+  test.advance(30ms);
+  check(test.control.demand_only());
+  test.advance(10ms);
   auto const result = test.status();
   check(!result.demand_only && !result.service_median);
   check(result.last_change == reason::insufficient_samples);
@@ -129,10 +140,83 @@ void guard_regression() {
       test.offers.unfinished = sf::runtime_unfinished_offer{7, 100us};
     else if (guard == reason::rejections_increased)
       ++test.offers.rejected;
-    test.window({20us, guard == reason::queue_regressed ? 100us : 10us}, 30ms);
+    test.advance(20ms);
+    test.window({20us, guard == reason::queue_regressed ? 100us : 10us});
     check(!test.control.demand_only());
     check(test.status().last_change == guard);
   }
+}
+
+void window_boundaries() {
+  fixture test;
+  test.samples({30us, 10us});
+  test.advance(10ms - 1ns);
+  check(test.status().windows == 0);
+  test.advance(1ns);
+  check(test.status().windows == 1 && test.status().samples == 3);
+  test.window({60us, 10us});
+  test.samples({60us, 10us});
+  test.control.record_deadline(test.now, true);
+  test.advance(30ms);
+  check(test.status().windows == 5 && test.status().samples == 0 &&
+        test.status().deadline_eligible == 0 && !test.control.demand_only());
+
+  // Finishing at the exact boundary or consuming later cannot refresh the
+  // old window's evidence, even when the policy generation did not change.
+  const auto epoch = test.control.epoch();
+  for (int i = 0; i != 3; ++i) {
+    test.control.record(
+        {epoch, test.now - 1ns, test.now, test.now, 60us, 10us});
+    test.control.record(
+        {epoch, test.now, test.now + 1ns, test.now + 10ms, 60us, 10us});
+  }
+  test.control.record_deadline(test.now + 10ms, true);
+  test.advance(10ms);
+  check(test.status().samples == 0 && test.status().deadline_eligible == 0);
+  test.window({60us, 10us});
+  check(test.status().last_decision == reason::awaiting_confirmation);
+  test.window({60us, 10us});
+  check(test.control.demand_only());
+  test.samples({10us, 10us});
+  test.advance(30ms);
+  check(test.control.demand_only() && test.status().trial &&
+        test.status().samples == 0);
+  test.window({10us, 10us});
+  check(test.status().last_decision == reason::service_improved);
+}
+
+void deadline_rates() {
+  fixture test;
+  test.window({30us, 10us});
+  test.window({60us, 10us});
+  test.control.record_deadline(test.now, false);
+  test.control.record_deadline(test.now, true);
+  test.window({60us, 10us});
+  check(test.status().deadline_misses == 1 &&
+        test.status().deadline_eligible == 2 && test.status().trial);
+  test.advance(20ms);
+  check(test.status().deadline_eligible == 0 && test.status().trial);
+  for (int i = 0; i != 4; ++i)
+    test.control.record_deadline(test.now, i == 0);
+  test.window({30us, 10us});
+  check(test.status().deadline_misses == 1 &&
+        test.status().deadline_eligible == 4 && test.status().demand_only &&
+        !test.status().trial);
+  test.control.record_deadline(test.now, true);
+  test.window({30us, 10us});
+  check(test.status().deadline_misses == 1 &&
+        test.status().deadline_eligible == 1 && !test.status().demand_only &&
+        test.status().last_change == reason::deadline_rate_increased);
+
+  fixture unknown;
+  unknown.window({30us, 10us});
+  unknown.window({60us, 10us});
+  unknown.window({60us, 10us});
+  unknown.advance(20ms);
+  unknown.control.record_deadline(unknown.now, true);
+  unknown.window({30us, 10us});
+  check(unknown.status().last_change ==
+        reason::deadline_miss_without_reference);
 }
 } // namespace
 
@@ -147,6 +231,10 @@ int main(int argc, char **argv) {
     inconclusive_trial();
   else if (scenario == "guard-regression")
     guard_regression();
+  else if (scenario == "boundaries")
+    window_boundaries();
+  else if (scenario == "deadline-rates")
+    deadline_rates();
   else
     check(false);
 }

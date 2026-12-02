@@ -268,8 +268,10 @@ auto node_observation::cpu_observer() noexcept -> cpu::workers::work_observer {
                 std::max(timing.queue, std::chrono::nanoseconds{delay});
           else if (event.transition == execution_started)
             timing.started = event.time;
-          else if (event.transition == execution_ended)
+          else if (event.transition == execution_ended) {
             timing.service += event.time - timing.started;
+            timing.ended = event.time;
+          }
         }
         if (event.transition == admission_eligible)
           self.metrics->observe(metrics_engine::delay::cpu_queue,

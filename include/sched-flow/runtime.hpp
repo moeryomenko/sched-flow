@@ -85,6 +85,8 @@ enum class runtime_prefetch_reason : std::uint8_t {
   rejections_increased,
   expirations_increased,
   awaiting_recovery,
+  deadline_rate_increased,
+  deadline_miss_without_reference,
 };
 
 struct runtime_prefetch_status {
@@ -97,6 +99,8 @@ struct runtime_prefetch_status {
   std::optional<std::chrono::nanoseconds> service_median{};
   std::optional<std::chrono::nanoseconds> queue_median{};
   std::uint64_t windows{};
+  std::uint64_t deadline_misses{};
+  std::uint64_t deadline_eligible{};
 };
 
 enum class runtime_trace_lane : std::uint8_t { submission, io, cpu };

@@ -320,12 +320,31 @@ The operation-local demand variant uses the same work units and reports
 zero speculative requests, retaining the original demand charges. A
 variant is fixed for the node once published, including across segments.
 
-The I/O owner evaluates windows in both agent modes. A window retains the
-first 32 successful samples in the current policy generation. Each sample
-separates the sum of segment execution intervals from the longest segment
-CPU queue wait in that node. The policy compares the upper median of each
-distribution. If there are too few samples, both medians are unavailable.
-Samples from a prior policy generation cannot end a candidate trial.
+The I/O owner evaluates fixed, half-open windows in both agent modes. A
+sample must be published to the CPU, finish execution, and be consumed by
+the I/O owner in the same window and policy generation. Each window
+retains the first 32 successful samples. A sample separates the sum of
+segment execution intervals from the longest segment CPU queue wait in
+that node. The policy compares the upper median of each distribution. If
+there are too few samples, both medians are unavailable. When two or more
+windows elapse without evaluation, the owner discards stale evidence,
+counts the elapsed windows and breaks the confirmation streak. A probe
+that completes while the I/O owner is paused does not become fresh
+evidence when the owner resumes.
+
+The deadline miss rate covers accepted `try_submit` flows with explicit
+deadlines on useful FILE stages. At flow handoff, an offer contributes
+once if all its dated stages succeeded before their deadlines or if any
+of those stages missed. A stage misses if its terminal outcome reports a
+deadline stop or if it succeeds at or after its deadline as observed at
+node terminal. If there is no known miss, an unrelated failure,
+cancellation or skip of a dated stage censors the offer. An unfinished
+offer does not enter the denominator; its age is guarded separately.
+Undated work, rejected offers, timer schedules and `transform_file`
+are outside this rate. They still keep their own existing accounting.
+Read `deadline_misses` and `deadline_eligible` on the closed-window status
+to compute the rate. A zero denominator means unavailable, including for
+windows crossed during an owner pause.
 
 1. Record the first sufficient service window as the observation reference.
    Consider a demand-only trial after two consecutive sufficient windows
@@ -336,11 +355,17 @@ Samples from a prior policy generation cannot end a candidate trial.
    the dwell boundary, continue using demand-only only if service improves
    by at least `service_improvement`, median CPU queue and unfinished-offer
    age have not grown by `queue_growth` or more, and neither runtime offer
-   rejections nor deadline expirations have increased. The offer guard
-   uses all managed offers the runtime observed; an external producer
-   must still track externally scheduled or unsubmitted offers.
-3. Roll back to the registered variant on a guard failure or if the trial
-   reaches `trial_limit` without enough samples. After rollback, a new
+   rejections nor deadline expirations have increased. A fresh deadline
+   miss rate above the trial-entry window's rate triggers rollback with
+   `deadline_rate_increased`. A fresh miss without a comparable
+   trial-entry denominator rolls back with
+   `deadline_miss_without_reference`. A window with no eligible
+   outcomes does not establish an improved rate. The existing expiry
+   and rejection guards also protect work outside this rate; an external
+   producer must still track externally scheduled or unsubmitted offers.
+3. Roll back to the registered variant on a guard failure or at the first
+   evaluated boundary at or after `trial_limit` without enough fresh
+   samples. After rollback, a new
    trial requires recovery to within half the service-regression threshold
    of the initial reference, two new high windows, and another dwell.
    After an accepted trial, later windows still apply the rollback guards.
@@ -349,7 +374,8 @@ Samples from a prior policy generation cannot end a candidate trial.
 
 `runtime_metrics::prefetch` contains a bounded, nonblocking snapshot of
 the current variant, trial state, change count, last change reason, window
-count and last decision, sample count and separate medians. It is empty when
+count and last decision, sample count, separate medians and deadline
+miss/eligible counts. It is empty when
 disabled or if publication overlaps the copy. Variant changes also emit
 an I/O-lane `prefetch_changed` event with the full status, subject to the
 ordinary trace loss accounting. An absent hardware counter stays unknown;

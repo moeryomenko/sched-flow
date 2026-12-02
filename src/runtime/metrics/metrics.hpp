@@ -63,7 +63,9 @@ auto cpu_charge(cpu::admission::traffic const &) noexcept -> runtime_cpu_charge;
 struct node_observation {
   struct cpu_timing {
     std::uint64_t epoch{};
+    metrics_time published{};
     metrics_time started{};
+    metrics_time ended{};
     std::chrono::nanoseconds service{};
     std::chrono::nanoseconds queue{};
   };

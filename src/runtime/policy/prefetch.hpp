@@ -27,7 +27,16 @@ public:
   void bind(probe_shape shape) noexcept { shape_ = shape; }
   [[nodiscard]] bool due(time now) const noexcept;
   void advance(time now, runtime_offer_metrics const &) noexcept;
-  void record(std::uint64_t epoch, duration service, duration queue) noexcept;
+  struct probe_sample {
+    std::uint64_t epoch;
+    time published;
+    time ended;
+    time consumed;
+    duration service;
+    duration queue;
+  };
+  void record(probe_sample const &) noexcept;
+  void record_deadline(time delivered, bool missed) noexcept;
   [[nodiscard]] auto snapshot() const noexcept
       -> std::optional<runtime_prefetch_status>;
   [[nodiscard]] auto status() const noexcept -> runtime_prefetch_status {
@@ -45,7 +54,12 @@ private:
     duration service;
     duration queue;
   };
+  struct deadlines {
+    std::uint64_t missed{};
+    std::uint64_t eligible{};
+  };
 
+  [[nodiscard]] bool contains(time sample) const noexcept;
   auto decide(time now, runtime_offer_metrics const &offers,
               std::optional<timings> window) noexcept -> reason;
   auto change(time now, bool demand_only, reason why) noexcept -> reason;
@@ -60,13 +74,15 @@ private:
   duration before_unfinished_{};
   std::uint64_t rejected_{};
   std::uint64_t expired_{};
+  deadlines deadline_outcomes_;
+  deadlines before_deadlines_;
   std::array<duration, capacity> services_{};
   std::array<duration, capacity> queues_{};
   std::size_t size_{};
   unsigned high_windows_{};
   bool awaiting_recovery_{};
   runtime_prefetch_status status_{};
-  detail::observation<9> published_;
+  detail::observation<11> published_;
 };
 
 } // namespace sched_flow::runtime_detail

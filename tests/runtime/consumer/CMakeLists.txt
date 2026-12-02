@@ -32,7 +32,9 @@ foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
                           failure-caller failure-owned expired-caller expired-owned
                           observation-caller observation-owned
                           prefetch-backlog-caller prefetch-backlog-owned
-                          prefetch-service-caller prefetch-service-owned)
+                          prefetch-service-caller prefetch-service-owned
+                          prefetch-stale-caller prefetch-rates-caller
+                          prefetch-rates-owned)
   add_test(NAME "sched-flow.runtime-${scenario}"
     COMMAND sched-flow-runtime-flight-test "${scenario}")
   set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES

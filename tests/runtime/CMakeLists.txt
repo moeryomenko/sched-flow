@@ -15,7 +15,8 @@ set_target_properties(sched-flow-prefetch-test PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
 target_compile_options(sched-flow-prefetch-test PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions)
-foreach(scenario IN ITEMS backlog service inconclusive guard-regression)
+foreach(scenario IN ITEMS backlog service inconclusive guard-regression
+                          boundaries deadline-rates)
   add_test(NAME "sched-flow.prefetch-${scenario}"
     COMMAND sched-flow-prefetch-test "${scenario}")
   set_tests_properties("sched-flow.prefetch-${scenario}" PROPERTIES

@@ -69,7 +69,7 @@ bool wrapped_probe(std::span<std::byte const> input, probe_state &state,
                    std::uint8_t rounds, bool prefetch) noexcept {
   ++(prefetch ? prefetch_calls : demand_calls);
   if (inject_probe_service.load())
-    std::this_thread::sleep_for(2ms);
+    prefetch_clock_shift.fetch_add(std::chrono::nanoseconds{2ms}.count());
   return actual_probe(input, state, rounds, prefetch);
 }
 
@@ -1160,7 +1160,8 @@ void exercise_submit_producers(sf::runtime &runtime) {
         (count - registered) * attempts * 4);
 }
 
-int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
+int prefetch_flight(sf::runtime_agent_mode mode, int cpu,
+                    std::string_view scenario) {
   constexpr auto window_time = 1s;
   constexpr auto regression = 500us;
   using reason = sf::runtime_prefetch_reason;
@@ -1170,6 +1171,7 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
   check(reclamation.start({0, 1}).has_value());
   sf::runtime_control control;
   const bool caller = mode == sf::runtime_agent_mode::caller_driven;
+  const bool rates = scenario.starts_with("prefetch-rates-");
   sf::runtime_config config{
       .agent_mode = mode,
       .cpu = cpu,
@@ -1251,6 +1253,7 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
   };
   std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
   unsigned deliveries = 0;
+  unsigned probes_delivered = 0;
   unsigned changes = 0;
   unsigned rollback_changes = 0;
   std::uint64_t windows = 0;
@@ -1274,7 +1277,9 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
             event.prefetch && event.prefetch->changes == ++changes);
       if (!event.prefetch->demand_only) {
         ++rollback_changes;
-        check(event.prefetch->last_change == reason::insufficient_improvement);
+        check(event.prefetch->last_change ==
+              (rates ? reason::deadline_rate_increased
+                     : reason::insufficient_improvement));
       }
     }
   };
@@ -1299,8 +1304,7 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
     }
     void set_stopped() && noexcept { std::abort(); }
   };
-  const auto run_job = [&](bool backlog, blocker *blocked) {
-    std::atomic<bool> completed{};
+  const auto submit_probe = [&](std::atomic<bool> &completed) {
     const auto submitted = runtime.try_submit(
         {nodes, {}, leases, {}}, stages, {},
         {&completed,
@@ -1310,6 +1314,23 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
            static_cast<std::atomic<bool> *>(context)->store(true);
          }});
     check(submitted.has_value());
+  };
+  const auto retire_probe = [&](std::atomic<bool> const &completed) {
+    wait_for(true, [&] {
+      const auto metrics = runtime.metrics();
+      return completed.load() && !metrics.managed_slot_occupied &&
+             metrics.cpu && metrics.cpu->active_permits == 0 &&
+             metrics.cpu->occupied_slots == 0 && metrics.cpu->delivering == 0;
+    });
+    for (std::size_t i = 0; i != 8; ++i)
+      check(result[i] == (i + 2) % next.size());
+    ++probes_delivered;
+    ++deliveries;
+    drain();
+  };
+  const auto run_job = [&](bool backlog, blocker *blocked) {
+    std::atomic<bool> completed{};
+    submit_probe(completed);
     if (backlog) {
       wait_for(false, [&] {
         const auto usage = runtime.metrics().cpu;
@@ -1317,26 +1338,17 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
                usage->delivering == (caller ? 0U : 1U) &&
                usage->active_permits == 0;
       });
-      std::this_thread::sleep_for(2ms);
+      prefetch_clock_shift.fetch_add(std::chrono::nanoseconds{2ms}.count());
       if (blocked) {
         blocked->release.store(true);
         blocked->release.notify_one();
       }
     }
-    wait_for(true, [&] {
-      const auto metrics = runtime.metrics();
-      return completed.load() && !metrics.managed_slot_occupied &&
-             metrics.cpu && metrics.cpu->active_permits == 0 &&
-             metrics.cpu->occupied_slots == 0 && metrics.cpu->delivering == 0;
-    });
+    retire_probe(completed);
     if (blocked)
       check(blocked->retired.load());
-    for (std::size_t i = 0; i != 8; ++i)
-      check(result[i] == (i + 2) % next.size());
-    ++deliveries;
-    drain();
   };
-  const auto run_window = [&](bool backlog, bool slow, reason decision) {
+  const auto run_probes = [&](bool backlog, bool slow) {
     inject_probe_service.store(slow);
     for (unsigned i = 0; i != 3; ++i) {
       if (!backlog || caller) {
@@ -1358,8 +1370,10 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
         std::this_thread::yield();
       }
     }
+  };
+  const auto close_window = [&](reason decision, std::size_t samples = 3) {
     prefetch_clock_shift.fetch_add(
-        std::chrono::nanoseconds{window_time + 1ms}.count());
+        std::chrono::nanoseconds{window_time}.count());
     ++windows;
     sf::runtime_prefetch_status sample;
     wait_for(false, [&] {
@@ -1367,26 +1381,197 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
       if (!snapshot || snapshot->windows != windows)
         return false;
       sample = *snapshot;
-      check(sample.last_decision == decision && sample.samples == 3);
+      check(sample.last_decision == decision && sample.samples == samples);
       return true;
     });
     drain();
-    if (!sample.service_median || !sample.queue_median)
-      std::abort();
-    std::printf("PREFETCH window=%llu decision=%u service=%lldns queue=%lldns "
-                "samples=%zu "
-                "demand_only=%d trial=%d changes=%llu\n",
-                static_cast<unsigned long long>(sample.windows),
-                static_cast<unsigned>(sample.last_decision),
-                static_cast<long long>(sample.service_median->count()),
-                static_cast<long long>(sample.queue_median->count()),
-                sample.samples, static_cast<int>(sample.demand_only),
-                static_cast<int>(sample.trial),
-                static_cast<unsigned long long>(sample.changes));
+    std::printf(
+        "PREFETCH window=%llu decision=%u service=%lldns queue=%lldns "
+        "samples=%zu misses=%llu eligible=%llu "
+        "demand_only=%d trial=%d changes=%llu\n",
+        static_cast<unsigned long long>(sample.windows),
+        static_cast<unsigned>(sample.last_decision),
+        static_cast<long long>(sample.service_median.value_or(0ns).count()),
+        static_cast<long long>(sample.queue_median.value_or(0ns).count()),
+        sample.samples, static_cast<unsigned long long>(sample.deadline_misses),
+        static_cast<unsigned long long>(sample.deadline_eligible),
+        static_cast<int>(sample.demand_only), static_cast<int>(sample.trial),
+        static_cast<unsigned long long>(sample.changes));
+    return sample;
+  };
+  const auto run_window = [&](bool backlog, bool slow, reason decision) {
+    run_probes(backlog, slow);
+    auto sample = close_window(decision);
+    check(sample.deadline_misses == 0 && sample.deadline_eligible == 0);
     return sample;
   };
   run_window(false, false, reason::reference_recorded);
-  if (slow_service) {
+  if (scenario.starts_with("prefetch-stale-")) {
+    run_window(false, true, reason::awaiting_confirmation);
+    for (unsigned i = 0; i != 3; ++i)
+      run_job(false, nullptr);
+    prefetch_clock_shift.fetch_add(std::chrono::nanoseconds{3s}.count());
+    static_cast<void>(runtime.drive(sf::runtime_lane::io, 1));
+    const auto resumed = runtime.metrics().prefetch;
+    if (!resumed)
+      std::abort();
+    check(resumed->samples == 0 && !resumed->demand_only &&
+          resumed->last_decision == reason::insufficient_samples &&
+          resumed->windows == windows + 3);
+    windows = resumed->windows;
+
+    // Complete a queued probe on the CPU lane; consume its completion only
+    // after the associated control window has closed.
+    std::atomic<bool> delayed{};
+    submit_probe(delayed);
+    wait_for(false, [&] {
+      const auto usage = runtime.metrics().cpu;
+      return usage && usage->occupied_slots == 1;
+    });
+    check(runtime.drive(sf::runtime_lane::cpu, 1) ==
+          sf::runtime_progress::progress);
+    check(!delayed.load() && runtime.metrics().offers.unfinished.has_value());
+    close_window(reason::insufficient_samples, 0);
+    retire_probe(delayed);
+    close_window(reason::insufficient_samples, 0);
+    run_window(false, true, reason::awaiting_confirmation);
+    check(changes == 0 && demand_calls == 0);
+  } else if (rates) {
+    enum class file_case : std::uint8_t {
+      timely,
+      expired,
+      undated,
+      canceled,
+      failed,
+      paired
+    };
+    const auto run_file = [&](file_case test, bool cross_window = false) {
+      const int fd = ::memfd_create("prefetch deadline fixture", MFD_CLOEXEC);
+      check(fd >= 0);
+      if (test != file_case::failed)
+        check(::pwrite(fd, next.data(), sizeof(next), 0) == sizeof(next));
+      const auto file = sf::runtime_file::inspect(fd);
+      if (!file)
+        std::abort();
+      const std::array files{*file};
+      const std::array ranges{fl::access{2, 0, 32, read_write}};
+      const fl::node file_node{io_route, ranges};
+      const std::array file_nodes{file_node, file_node};
+      const std::array dependency{fl::edge{0, 1}};
+      std::optional<std::chrono::steady_clock::time_point> deadline;
+      if (test != file_case::undated)
+        deadline = test == file_case::expired
+                       ? std::chrono::steady_clock::time_point::min()
+                       : std::chrono::steady_clock::now() + 500ms;
+      const sf::runtime_file_stage file_stage{
+          sf::runtime_file_action::read_exactly, 0, 0, 0, deadline};
+      const std::array<sf::runtime_stage, 2> file_stages{file_stage,
+                                                         file_stage};
+      struct file_completion {
+        std::atomic<bool> done{};
+        file_case expected_case;
+      } completed{.expected_case = test};
+      sf::inplace_stop_source stop;
+      if (test == file_case::canceled)
+        stop.request_stop();
+      const std::size_t node_count = test == file_case::paired ? 2 : 1;
+      check(runtime
+                .try_submit(
+                    {std::span{file_nodes}.first(node_count),
+                     std::span{dependency}.first(node_count - 1),
+                     leases,
+                     {}},
+                    std::span{file_stages}.first(node_count), files,
+                    {&completed,
+                     +[](void *context,
+                         sf::runtime_flow_result response) noexcept {
+                       auto &state = *static_cast<file_completion *>(context);
+                       check(response.nodes.size() ==
+                             (state.expected_case == file_case::paired ? 2U
+                                                                       : 1U));
+                       const auto &node = response.nodes[0];
+                       switch (state.expected_case) {
+                       case file_case::expired:
+                       case file_case::failed: {
+                         const auto *error =
+                             std::get_if<sf::io::io_error>(&node.detail);
+                         check(node.outcome == fl::outcome::failed && error &&
+                               error->stop ==
+                                   (state.expected_case == file_case::expired
+                                        ? sf::io::stop_reason::deadline
+                                        : sf::io::stop_reason::none));
+                         break;
+                       }
+                       case file_case::canceled:
+                         check(node.outcome == fl::outcome::stopped);
+                         break;
+                       case file_case::paired:
+                         check(response.nodes.back().outcome ==
+                               fl::outcome::success);
+                         [[fallthrough]];
+                       default:
+                         check(node.outcome == fl::outcome::success);
+                         break;
+                       }
+                       state.done.store(true);
+                     }},
+                    stop.get_token())
+                .has_value());
+      if (cross_window) {
+        check(runtime.metrics().offers.unfinished.has_value());
+        const auto open_offer = close_window(reason::insufficient_samples, 0);
+        check(open_offer.deadline_misses == 0 &&
+              open_offer.deadline_eligible == 0);
+      }
+      wait_for(false, [&] {
+        return completed.done.load() &&
+               !runtime.metrics().managed_slot_occupied;
+      });
+      ++deliveries;
+      drain();
+    };
+    auto assert_rate = [&](reason decision, std::uint64_t missed,
+                           std::uint64_t eligible) {
+      const auto sample = close_window(decision);
+      check(sample.deadline_misses == missed &&
+            sample.deadline_eligible == eligible);
+      return sample;
+    };
+    run_probes(false, true);
+    run_file(file_case::paired);
+    run_file(file_case::expired);
+    run_file(file_case::undated);
+    run_file(file_case::canceled);
+    run_file(file_case::failed);
+    check(!runtime.try_submit({nodes, {}, leases, {}}, {}, {}, {}));
+    assert_rate(reason::awaiting_confirmation, 1, 2);
+
+    run_probes(false, true);
+    run_file(file_case::timely);
+    check(assert_rate(reason::service_regressed, 0, 1).trial);
+    run_probes(false, false);
+    run_file(file_case::undated);
+    check(assert_rate(reason::dwell, 0, 0).trial);
+    run_probes(false, false);
+    run_file(file_case::timely);
+    check(assert_rate(reason::dwell, 0, 1).trial);
+    run_probes(false, false);
+    run_file(file_case::timely);
+    run_file(file_case::timely);
+    const auto retained_mode = assert_rate(reason::service_improved, 0, 2);
+    check(retained_mode.demand_only && !retained_mode.trial);
+    run_probes(false, false);
+    run_file(file_case::expired);
+    run_file(file_case::timely);
+    check(!assert_rate(reason::deadline_rate_increased, 1, 2).demand_only);
+    run_window(false, false, reason::service_stable);
+    check(changes == 2 && rollback_changes == 1);
+    if (caller) {
+      run_file(file_case::expired, true);
+      const auto finished = close_window(reason::insufficient_samples, 0);
+      check(finished.deadline_misses == 1 && finished.deadline_eligible == 1);
+    }
+  } else if (scenario.starts_with("prefetch-service-")) {
     const auto confirming =
         run_window(false, true, reason::awaiting_confirmation);
     check(confirming.service_median &&
@@ -1412,14 +1597,15 @@ int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
     check(prefetch_calls == 12 && demand_calls == 0 && changes == 0);
   }
   const auto metrics = runtime.metrics();
-  check(metrics.offers.offered == deliveries &&
+  check(metrics.offers.offered == deliveries + (rates ? 1U : 0U) &&
         metrics.offers.delivered == deliveries && !metrics.offers.unfinished &&
-        !metrics.offers.rejected && !metrics.offers.expired);
+        metrics.offers.rejected == (rates ? 1U : 0U) &&
+        metrics.offers.expired == (rates ? (caller ? 3U : 2U) : 0U));
   check(metrics.cpu &&
         metrics.cpu->modeled_traffic.prefetch_requests ==
             std::uint64_t{prefetch_calls.load()} * 16 &&
         metrics.cpu->modeled_traffic.irregular_accesses ==
-            std::uint64_t{deliveries} * 16);
+            std::uint64_t{probes_delivered} * 16);
   check(metrics.retention && metrics.retention->retained == 192 &&
         metrics.retention->reserved == 0);
   check(!metrics.hardware.memory_traffic && !metrics.hardware.reclaim_events &&
@@ -1609,8 +1795,7 @@ int main(int argc, char **argv) {
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
   if (scenario.starts_with("prefetch-"))
-    return prefetch_flight(mode, cpu,
-                           scenario.starts_with("prefetch-service-"));
+    return prefetch_flight(mode, cpu, scenario);
   if (scenario.starts_with("observation-"))
     return observation_flight(mode, cpu);
   const bool expired = scenario.starts_with("expired-");

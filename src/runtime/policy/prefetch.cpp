@@ -27,23 +27,42 @@ prefetch_controller::prefetch_controller(runtime_prefetch_config config,
 }
 
 bool prefetch_controller::due(time now) const noexcept {
-  return now - window_start_ >= config_.window ||
-         (status_.trial && now - last_change_at_ >= config_.trial_limit);
+  return now - window_start_ >= config_.window;
 }
 
-void prefetch_controller::record(std::uint64_t epoch, duration service,
-                                 duration queue) noexcept {
-  if (epoch != status_.changes || size_ == capacity)
+bool prefetch_controller::contains(time sample) const noexcept {
+  return sample >= window_start_ && sample - window_start_ < config_.window;
+}
+
+void prefetch_controller::record(probe_sample const &sample) noexcept {
+  if (sample.epoch != status_.changes || size_ == capacity ||
+      !contains(sample.published) || !contains(sample.ended) ||
+      !contains(sample.consumed))
     return;
-  services_[size_] = service;
-  queues_[size_] = queue;
+  services_[size_] = sample.service;
+  queues_[size_] = sample.queue;
   ++size_;
+}
+
+void prefetch_controller::record_deadline(time delivered,
+                                          bool missed) noexcept {
+  if (contains(delivered)) {
+    ++deadline_outcomes_.eligible;
+    deadline_outcomes_.missed += missed;
+  }
 }
 
 void prefetch_controller::advance(
     time now, runtime_offer_metrics const &offers) noexcept {
   if (!due(now))
     return;
+  const auto elapsed = (now - window_start_) / config_.window;
+  if (elapsed > 1) {
+    // The latest closed window had no observations; do not replay old
+    // evidence or let it bridge the gap.
+    size_ = 0;
+    deadline_outcomes_ = {};
+  }
   std::optional<timings> window;
   if (size_ >= config_.minimum_samples) {
     const auto middle = size_ / 2;
@@ -57,10 +76,13 @@ void prefetch_controller::advance(
   status_.service_median =
       window ? std::optional{window->service} : std::nullopt;
   status_.queue_median = window ? std::optional{window->queue} : std::nullopt;
+  status_.deadline_misses = deadline_outcomes_.missed;
+  status_.deadline_eligible = deadline_outcomes_.eligible;
   status_.last_decision = decide(now, offers, window);
-  ++status_.windows;
+  status_.windows += static_cast<std::uint64_t>(elapsed);
   size_ = 0;
-  window_start_ = now;
+  deadline_outcomes_ = {};
+  window_start_ += config_.window * elapsed;
   publish();
 }
 
@@ -74,6 +96,15 @@ auto prefetch_controller::decide(time now, runtime_offer_metrics const &offers,
       return dwell;
     if (offers.rejected != rejected_)
       return change(now, false, rejections_increased);
+    if (deadline_outcomes_.missed) {
+      if (!before_deadlines_.eligible)
+        return change(now, false, deadline_miss_without_reference);
+      if (static_cast<long double>(deadline_outcomes_.missed) /
+              deadline_outcomes_.eligible >
+          static_cast<long double>(before_deadlines_.missed) /
+              before_deadlines_.eligible)
+        return change(now, false, deadline_rate_increased);
+    }
     if (offers.expired != expired_)
       return change(now, false, expirations_increased);
     if (offers.unfinished && grew_by(offers.unfinished->age, before_unfinished_,
@@ -121,6 +152,7 @@ auto prefetch_controller::decide(time now, runtime_offer_metrics const &offers,
   before_unfinished_ = offers.unfinished ? offers.unfinished->age : duration{};
   rejected_ = offers.rejected;
   expired_ = offers.expired;
+  before_deadlines_ = deadline_outcomes_;
   return change(now, true, service_regressed);
 }
 
@@ -149,6 +181,8 @@ void prefetch_controller::publish() noexcept {
       static_cast<std::uint64_t>(
           status_.queue_median.value_or(duration{}).count()),
       status_.windows,
+      status_.deadline_misses,
+      status_.deadline_eligible,
   });
 }
 
@@ -158,7 +192,7 @@ auto prefetch_controller::snapshot() const noexcept
   if (!sample)
     return {};
   const auto &[demand, trial, changes, change_reason, decision, n, service,
-               queue, windows] = *sample;
+               queue, windows, misses, eligible] = *sample;
   return runtime_prefetch_status{
       .demand_only = demand != 0,
       .trial = trial != 0,
@@ -172,7 +206,9 @@ auto prefetch_controller::snapshot() const noexcept
       .queue_median = n >= config_.minimum_samples
                           ? std::optional{duration{queue}}
                           : std::nullopt,
-      .windows = windows};
+      .windows = windows,
+      .deadline_misses = misses,
+      .deadline_eligible = eligible};
 }
 
 } // namespace sched_flow::runtime_detail
