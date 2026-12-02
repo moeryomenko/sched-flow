@@ -1,0 +1,2 @@
+# The leading spaces and tabs in unified-diff context are significant.
+guest-driver.patch -whitespace

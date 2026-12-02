@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+PATH=/bin
+export PATH
+
+mount -t devtmpfs devtmpfs /dev
+exec >/dev/console 2>&1
+trap 'echo "ZCRX_QUEUE_EXIT=$?"; busybox poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+
+busybox uname -a
+[ "$(busybox uname -r)" = '7.3.6-arch1-2' ]
+[ "$(busybox uname -v)" = '#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000' ]
+[ "$(busybox cat /sys/class/dmi/id/sys_vendor)" = 'SchedFlow' ]
+[ "$(busybox cat /sys/class/dmi/id/product_name)" = 'ZCRX queue fixture' ]
+busybox sha256sum -c /module.sha256
+busybox sha256sum /modules/schedflow_igb.ko
+queue=$(busybox cat /queue)
+[ "$queue" = 1 ]
+
+while IFS= read -r module; do
+    insmod "/modules/$module"
+done </modules/order
+insmod /modules/schedflow_igb.ko "queue=$queue"
+
+for dev in /sys/class/net/*; do
+    [ "$(busybox cat "$dev/address")" = '52:54:00:5a:50:01' ] || continue
+    ip link set "${dev##*/}" name receiver
+    break
+done
+dev=/sys/class/net/receiver
+[ "$(busybox cat "$dev/device/vendor")" = 0x8086 ]
+[ "$(busybox cat "$dev/device/device")" = 0x10c9 ]
+[ "$(busybox basename "$(busybox readlink "$dev/device/driver")")" = schedflow_igb ]
+[ "$(busybox cat /sys/module/schedflow_igb/parameters/queue)" = "$queue" ]
+ip link set receiver up
+[ -d "$dev/queues/rx-0" ] && [ -d "$dev/queues/rx-$queue" ]
+busybox timeout 10 /bin/register receiver "$queue"
+
+# Ring close schedules kernel teardown. Leave the interface up until the
+# driver reports its transition back to the ordinary queue.
+for _ in 1 2 3 4 5; do
+    busybox dmesg > /queue-dmesg
+    if busybox grep -Fq 'fixture RX queue 1 start rc=0 posted=0' /queue-dmesg; then
+        break
+    fi
+    busybox sleep 1
+done
+busybox grep -F 'fixture RX queue 1 start rc=0 posted=16' /queue-dmesg
+busybox grep -F 'fixture RX queue 1 start rc=0 posted=0' /queue-dmesg
+ip link set receiver down
+rmmod schedflow_igb

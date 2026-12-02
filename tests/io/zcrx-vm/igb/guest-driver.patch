@@ -1,0 +1,437 @@
+--- a/Makefile
++++ b/Makefile
+@@ -4,8 +4,8 @@
+ # Makefile for the Intel(R) 82575 PCI-Express ethernet driver
+ #
+ 
+-obj-$(CONFIG_IGB) += igb.o
++obj-m += schedflow_igb.o
+ 
+-igb-y := igb_main.o igb_ethtool.o e1000_82575.o \
++schedflow_igb-y := igb_main.o igb_ethtool.o e1000_82575.o \
+ 	 e1000_mac.o e1000_nvm.o e1000_phy.o e1000_mbx.o \
+ 	 e1000_i210.o igb_ptp.o igb_hwmon.o igb_xsk.o
+--- a/igb.h
++++ b/igb.h
+@@ -363,6 +363,7 @@
+ 	};
+ 	struct xdp_rxq_info xdp_rxq;
+ 	struct xsk_buff_pool *xsk_pool;
++	struct schedflow_rx *fixture_rx;
+ } ____cacheline_internodealigned_in_smp;
+ 
+ struct igb_q_vector {
+--- a/igb_main.c
++++ b/igb_main.c
+@@ -37,6 +37,10 @@
+ #include <linux/dca.h>
+ #endif
+ #include <linux/i2c.h>
++#include <linux/dmi.h>
++#include <net/netdev_lock.h>
++#include <net/netdev_queues.h>
++#include <net/page_pool/helpers.h>
+ #include "igb.h"
+ 
+ enum queue_mode {
+@@ -49,9 +53,9 @@
+ 	TX_QUEUE_PRIO_LOW,
+ };
+ 
+-char igb_driver_name[] = "igb";
++char igb_driver_name[] = "schedflow_igb";
+ static const char igb_driver_string[] =
+-				"Intel(R) Gigabit Ethernet Network Driver";
++				"Sched-Flow QEMU 82576 RX registration fixture";
+ static const char igb_copyright[] =
+ 				"Copyright (c) 2007-2014 Intel Corporation.";
+ 
+@@ -59,47 +63,26 @@
+ 	[board_82575] = &e1000_82575_info,
+ };
+ 
++/* No module alias: the fixture is loaded explicitly with its queue index. */
+ static const struct pci_device_id igb_pci_tbl[] = {
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I354_BACKPLANE_1GBPS) },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I354_SGMII) },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I354_BACKPLANE_2_5GBPS) },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I211_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_FIBER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_SGMII), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_COPPER_FLASHLESS), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I210_SERDES_FLASHLESS), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I350_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I350_FIBER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I350_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_I350_SGMII), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_FIBER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_QUAD_FIBER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_SGMII), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82580_COPPER_DUAL), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_DH89XXCC_SGMII), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_DH89XXCC_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_DH89XXCC_BACKPLANE), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_DH89XXCC_SFP), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_NS), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_NS_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_FIBER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_SERDES_QUAD), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_QUAD_COPPER_ET2), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82576_QUAD_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82575EB_COPPER), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82575EB_FIBER_SERDES), .driver_data = board_82575 },
+-	{ PCI_VDEVICE(INTEL, E1000_DEV_ID_82575GB_QUAD_COPPER), .driver_data = board_82575 },
+-	/* required last entry */
+-	{ }
++    {PCI_VDEVICE(INTEL, E1000_DEV_ID_82576), .driver_data = board_82575}, {}};
++
++static int fixture_queue = -1;
++module_param_named(queue, fixture_queue, int, 0444);
++MODULE_PARM_DESC(queue, "Explicit fixture RX queue (1)");
++
++#define SCHEDFLOW_POSTED 16
++#define SCHEDFLOW_HDR_SIZE IGB_RX_HDR_LEN
++#define SCHEDFLOW_PAYLOAD_SIZE IGB_RXBUFFER_2048
++#define SCHEDFLOW_HDR_BYTES (SCHEDFLOW_POSTED * SCHEDFLOW_HDR_SIZE)
++#define SCHEDFLOW_DESCTYPE_HDR_SPLIT 0x04000000
++
++struct schedflow_rx {
++	struct page_pool *pool;
++	void *headers;
++	dma_addr_t header_dma;
++	netmem_ref buffers[SCHEDFLOW_POSTED];
+ };
+-
+-MODULE_DEVICE_TABLE(pci, igb_pci_tbl);
+ 
+ static int igb_setup_all_tx_resources(struct igb_adapter *);
+ static int igb_setup_all_rx_resources(struct igb_adapter *);
+@@ -1995,7 +1978,27 @@
+ 	 */
+ 	for (i = 0; i < adapter->num_rx_queues; i++) {
+ 		struct igb_ring *ring = adapter->rx_ring[i];
+-		if (ring->xsk_pool)
++		struct schedflow_rx *rx = ring->fixture_rx;
++		int slot;
++
++		if (rx) {
++			/* The registration slice only posts a finite batch.
++			 * Never deliver, inspect, or repost these provider
++			 * buffers.
++			 */
++			for (slot = 0; slot < ARRAY_SIZE(rx->buffers); slot++) {
++				union e1000_adv_rx_desc *desc =
++				    IGB_RX_DESC(ring, slot);
++
++				desc->read.pkt_addr =
++				    cpu_to_le64(page_pool_get_dma_addr_netmem(
++					rx->buffers[slot]));
++				desc->read.hdr_addr = cpu_to_le64(
++				    rx->header_dma + slot * SCHEDFLOW_HDR_SIZE);
++			}
++			dma_wmb();
++			writel(SCHEDFLOW_POSTED, ring->tail);
++		} else if (ring->xsk_pool)
+ 			igb_alloc_rx_buffers_zc(ring, ring->xsk_pool,
+ 						igb_desc_unused(ring));
+ 		else
+@@ -2942,6 +2945,9 @@
+ {
+ 	struct igb_adapter *adapter = netdev_priv(dev);
+ 
++	if (dev->queue_mgmt_ops)
++		return -EOPNOTSUPP;
++
+ 	switch (xdp->command) {
+ 	case XDP_SETUP_PROG:
+ 		return igb_xdp_setup(dev, xdp);
+@@ -3032,6 +3038,152 @@
+ 
+ 	return nxmit;
+ }
++
++static struct device *schedflow_rx_dma_dev(struct net_device *dev, int idx)
++{
++	struct igb_adapter *adapter = netdev_priv(dev);
++
++	if (idx != fixture_queue || idx >= adapter->num_rx_queues)
++		return NULL;
++	return &adapter->pdev->dev;
++}
++
++static void schedflow_rx_free(struct device *dma_dev, struct schedflow_rx *rx)
++{
++	int slot;
++
++	if (!rx)
++		return;
++
++	for (slot = 0; slot < ARRAY_SIZE(rx->buffers); slot++)
++		if (rx->buffers[slot])
++			page_pool_put_full_netmem(rx->pool, rx->buffers[slot],
++						  false);
++	page_pool_destroy(rx->pool);
++	if (rx->headers)
++		dma_free_coherent(dma_dev, SCHEDFLOW_HDR_BYTES, rx->headers,
++				  rx->header_dma);
++	kfree(rx);
++}
++
++static int schedflow_rx_mem_alloc(struct net_device *dev,
++				  struct netdev_queue_config *qcfg, void *mem,
++				  int idx)
++{
++	struct igb_adapter *adapter = netdev_priv(dev);
++	struct schedflow_rx **queue = mem;
++	struct device *dma_dev = schedflow_rx_dma_dev(dev, idx);
++	struct page_pool_params params = {
++	    .fast =
++		{
++		    .pool_size = SCHEDFLOW_POSTED,
++		    .nid = NUMA_NO_NODE,
++		    .dev = dma_dev,
++		    .dma_dir = DMA_FROM_DEVICE,
++		    .max_len = SCHEDFLOW_PAYLOAD_SIZE,
++		},
++	    .slow =
++		{
++		    .flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV |
++			     PP_FLAG_ALLOW_UNREADABLE_NETMEM,
++		    .netdev = dev,
++		    .queue_idx = idx,
++		},
++	};
++	struct schedflow_rx *rx;
++	int slot, err;
++
++	if (!dma_dev)
++		return -EOPNOTSUPP;
++	if (!netif_running(dev) || !netif_device_present(dev))
++		return -ENETDOWN;
++	/* On unregister the core has already detached the provider. */
++	if (!netif_rxq_has_unreadable_mp(dev, idx))
++		return 0;
++	if (dev->mtu != ETH_DATA_LEN ||
++	    adapter->rx_ring[idx]->count <= SCHEDFLOW_POSTED ||
++	    (qcfg->rx_page_size && qcfg->rx_page_size != PAGE_SIZE) ||
++	    PAGE_SIZE < SCHEDFLOW_PAYLOAD_SIZE)
++		return -EINVAL;
++
++	rx = kzalloc(sizeof(*rx), GFP_KERNEL);
++	if (!rx)
++		return -ENOMEM;
++
++	err = -ENOMEM;
++	rx->headers = dma_alloc_coherent(dma_dev, SCHEDFLOW_HDR_BYTES,
++					 &rx->header_dma, GFP_KERNEL);
++	if (!rx->headers)
++		goto free_rx;
++
++	rx->pool = page_pool_create(&params);
++	if (IS_ERR(rx->pool)) {
++		err = PTR_ERR(rx->pool);
++		rx->pool = NULL;
++		goto free_rx;
++	}
++
++	for (slot = 0; slot < ARRAY_SIZE(rx->buffers); slot++) {
++		rx->buffers[slot] =
++		    page_pool_alloc_netmems(rx->pool, GFP_KERNEL);
++		if (!rx->buffers[slot])
++			goto free_rx;
++	}
++	*queue = rx;
++	return 0;
++
++free_rx:
++	schedflow_rx_free(dma_dev, rx);
++	return err;
++}
++
++static void schedflow_rx_mem_free(struct net_device *dev, void *mem)
++{
++	struct igb_adapter *adapter = netdev_priv(dev);
++	struct schedflow_rx **queue = mem;
++
++	schedflow_rx_free(&adapter->pdev->dev, *queue);
++}
++
++static int schedflow_rx_stop(struct net_device *dev, void *mem, int idx)
++{
++	struct igb_adapter *adapter = netdev_priv(dev);
++	struct schedflow_rx **old = mem;
++	struct igb_ring *ring = adapter->rx_ring[idx];
++
++	/* Use the stock full-device RX/TX disable, IRQ/NAPI drain and
++	 * controller reset before handing old DMA backing to the core.
++	 * The ordinary queues restart with the selected queue.
++	 */
++	igb_down(adapter);
++	*old = ring->fixture_rx;
++	ring->fixture_rx = NULL;
++	return 0;
++}
++
++static int schedflow_rx_start(struct net_device *dev,
++			      struct netdev_queue_config *qcfg, void *mem,
++			      int idx)
++{
++	struct igb_adapter *adapter = netdev_priv(dev);
++	struct schedflow_rx **queue = mem;
++	int rc;
++
++	adapter->rx_ring[idx]->fixture_rx = *queue;
++	rc = igb_up(adapter);
++	netdev_info(dev, "fixture RX queue %d start rc=%d posted=%d\n", idx, rc,
++		    *queue ? SCHEDFLOW_POSTED : 0);
++	return rc;
++}
++
++static const struct netdev_queue_mgmt_ops schedflow_queue_ops = {
++    .ndo_queue_mem_size = sizeof(struct schedflow_rx *),
++    .ndo_queue_mem_alloc = schedflow_rx_mem_alloc,
++    .ndo_queue_mem_free = schedflow_rx_mem_free,
++    .ndo_queue_stop = schedflow_rx_stop,
++    .ndo_queue_start = schedflow_rx_start,
++    .ndo_queue_get_dma_dev = schedflow_rx_dma_dev,
++};
+ 
+ static const struct net_device_ops igb_netdev_ops = {
+ 	.ndo_open		= igb_open,
+@@ -3213,6 +3365,12 @@
+ 	u8 part_str[E1000_PBANUM_LENGTH];
+ 	int err;
+ 
++	if (pdev->vendor != PCI_VENDOR_ID_INTEL ||
++	    pdev->device != E1000_DEV_ID_82576 || fixture_queue != 1 ||
++	    !dmi_match(DMI_SYS_VENDOR, "SchedFlow") ||
++	    !dmi_match(DMI_PRODUCT_NAME, "ZCRX queue fixture"))
++		return -ENODEV;
++
+ 	/* Catch broken hardware that put the wrong VF device ID in
+ 	 * the PCIe SR-IOV capability.
+ 	 */
+@@ -3264,6 +3422,7 @@
+ 	hw->hw_addr = adapter->io_addr;
+ 
+ 	netdev->netdev_ops = &igb_netdev_ops;
++	netdev->queue_mgmt_ops = &schedflow_queue_ops;
+ 	igb_set_ethtool_ops(netdev);
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 
+@@ -3363,7 +3522,7 @@
+ 
+ 	/* MTU range: 68 - 9216 */
+ 	netdev->min_mtu = ETH_MIN_MTU;
+-	netdev->max_mtu = MAX_STD_JUMBO_FRAME_SIZE;
++	netdev->max_mtu = ETH_DATA_LEN;
+ 
+ 	adapter->en_mng_pt = igb_enable_mng_pass_thru(hw);
+ 
+@@ -4151,6 +4310,9 @@
+ 		return -EBUSY;
+ 	}
+ 
++	if (netif_rxq_has_unreadable_mp(netdev, fixture_queue))
++		return -EBUSY;
++
+ 	if (!resuming)
+ 		pm_runtime_get_sync(&pdev->dev);
+ 
+@@ -4757,6 +4919,10 @@
+ 	srrctl = IGB_RX_HDR_LEN << E1000_SRRCTL_BSIZEHDRSIZE_SHIFT;
+ 	srrctl |= buf_size >> E1000_SRRCTL_BSIZEPKT_SHIFT;
+ 	srrctl |= E1000_SRRCTL_DESCTYPE_ADV_ONEBUF;
++	if (ring->fixture_rx)
++		srrctl = (SCHEDFLOW_HDR_SIZE << E1000_SRRCTL_BSIZEHDRSIZE_SHIFT) |
++			 (SCHEDFLOW_PAYLOAD_SIZE >> E1000_SRRCTL_BSIZEPKT_SHIFT) |
++			 SCHEDFLOW_DESCTYPE_HDR_SPLIT | E1000_SRRCTL_DROP_EN;
+ 	if (hw->mac.type >= e1000_82580)
+ 		srrctl |= E1000_SRRCTL_TIMESTAMP;
+ 	/* Only set Drop Enable if VFs allocated, or we are supporting multiple
+@@ -5023,6 +5189,8 @@
+ void igb_free_rx_resources(struct igb_ring *rx_ring)
+ {
+ 	igb_clean_rx_ring(rx_ring);
++	schedflow_rx_free(rx_ring->dev, rx_ring->fixture_rx);
++	rx_ring->fixture_rx = NULL;
+ 
+ 	rx_ring->xdp_prog = NULL;
+ 	xdp_rxq_info_unreg(&rx_ring->xdp_rxq);
+@@ -5074,6 +5242,9 @@
+ 		igb_clean_rx_ring_zc(rx_ring);
+ 		goto skip_for_xsk;
+ 	}
++
++	if (rx_ring->fixture_rx)
++		goto skip_for_xsk;
+ 
+ 	/* Free all the Rx ring sk_buffs */
+ 	while (i != rx_ring->next_to_alloc) {
+@@ -6675,7 +6846,9 @@
+ 
+ 	igb_dump(adapter);
+ 	netdev_err(adapter->netdev, "Reset adapter\n");
++	netdev_lock(adapter->netdev);
+ 	igb_reinit_locked(adapter);
++	netdev_unlock(adapter->netdev);
+ 	rtnl_unlock();
+ }
+ 
+@@ -8291,7 +8464,7 @@
+ 	if (q_vector->tx.ring)
+ 		clean_complete = igb_clean_tx_irq(q_vector, budget);
+ 
+-	if (q_vector->rx.ring) {
++	if (q_vector->rx.ring && !q_vector->rx.ring->fixture_rx) {
+ 		int cleaned;
+ 
+ 		xsk_pool = READ_ONCE(q_vector->rx.ring->xsk_pool);
+--- a/igb_ethtool.c
++++ b/igb_ethtool.c
+@@ -906,6 +906,9 @@
+ 		return 0;
+ 	}
+ 
++	if (netdev->queue_mgmt_ops)
++		return -EOPNOTSUPP;
++
+ 	while (test_and_set_bit(__IGB_RESETTING, &adapter->state))
+ 		usleep_range(1000, 2000);
+ 
+@@ -2018,6 +2021,11 @@
+ 	u8 forced_speed_duplex, autoneg;
+ 	bool if_running = netif_running(netdev);
+ 
++	if (netdev->queue_mgmt_ops) {
++		eth_test->flags |= ETH_TEST_FL_FAILED;
++		return;
++	}
++
+ 	set_bit(__IGB_TESTING, &adapter->state);
+ 
+ 	/* can't do offline tests on media switching devices */
+@@ -3424,6 +3432,9 @@
+ 	unsigned int max_combined = 0;
+ 
+ 	/* Verify they are not requesting separate vectors */
++	if (netdev->queue_mgmt_ops)
++		return -EOPNOTSUPP;
++
+ 	if (!count || ch->rx_count || ch->tx_count)
+ 		return -EINVAL;
+ 
+@@ -3481,6 +3492,7 @@
+ }
+ 
+ static const struct ethtool_ops igb_ethtool_ops = {
++	.supported_ring_params = ETHTOOL_RING_USE_TCP_DATA_SPLIT,
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
+ 	.get_drvinfo		= igb_get_drvinfo,
+ 	.get_regs_len		= igb_get_regs_len,
