@@ -246,3 +246,37 @@ Failed requirements produce a nonzero exit. The single remote
 sync offer-to-delivery sample includes producer scheduling, control-ring wake
 and filesystem synchronization. It is a functional diagnostic rather than an
 estimate of batching cost or a release benchmark capture.
+
+### Shared control wait constraint
+
+The development minimum-wait probe waits for a count on the entire
+control CQ. The eventfd poll contributes one ordinary CQE, in the same CQ
+as FILE results. Linux's minimum-timeout wait cannot distinguish that
+CQE from a FILE result: a notification arriving during the minimum
+window can leave the owner waiting for more CQEs or for the window to
+expire. This applies to both mailbox publication and stop notifications.
+Checking the eventfd or publication marker before parking closes the
+lost-wake race; it cannot change the exit condition of a wait already in
+progress. The timeout check for a near deadline does not cover a control
+publication that happens after entering the kernel.
+
+A first-CQE wait can adopt that single notification. It can still drain
+multiple ready CQEs up to the owner turn's existing CQ budget. That is
+opportunistic draining, not native minimum-wait coalescing. A native
+minimum wait can intentionally collect a batch only where postponing
+every CQE in its first window is acceptable. The shared control ring
+does not provide this isolation, and the IOPOLL storage ring does not
+use the control-ring minimum wait.
+
+A bounded alternative for review is to keep control readiness separate
+from CQ readiness in the park operation, then optionally coalesce
+ordinary FILE delivery in userspace. Start a window only after adopting
+the first eligible CQE. End it on control readiness, near deadlines,
+retirement, the requested CQE count, or the configured time limit,
+whichever comes first. Keep the existing per-turn CQ and delivery
+budgets. An implementation would need to verify ring-fd readiness and
+deferred task-work progress on each supported profile; it would report
+userspace delivery coalescing separately from kernel minimum wait.
+An actual interruptible native minimum wait with control priority needs
+a distinct wake mechanism. Adding another ring alone does not let a
+single owner service it while blocked in the first ring's native wait.
