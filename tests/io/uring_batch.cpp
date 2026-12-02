@@ -1,4 +1,5 @@
 #include "baseline.hpp"
+#include "poll/batch_issuer.hpp"
 #include "ring.hpp"
 
 #include <sched-flow/linux_uring.hpp>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <latch>
 #include <optional>
+#include <semaphore>
 #include <source_location>
 #include <span>
 #include <string_view>
@@ -59,6 +61,33 @@ struct fixture {
 // Set before the helper exists and cleared after joining it.
 fixture *active{};
 
+struct park_fixture {
+  const bool before_arm;
+  const bool idle_close;
+  const std::thread::id owner = std::this_thread::get_id();
+  std::latch at_boundary{1};
+  std::latch resume{1};
+  std::counting_semaphore<> progress{0};
+  unsigned events{}, writes{};
+  bool wait_checked{};
+
+  void pause() noexcept {
+    at_boundary.count_down();
+    resume.wait();
+  }
+};
+park_fixture *park{};
+
+struct grant_fixture {
+  std::array<int, requests> gates{};
+  std::array<std::latch, 2> at_wait{std::latch{1}, std::latch{1}};
+  std::array<std::latch, 2> resume{std::latch{1}, std::latch{1}};
+  std::counting_semaphore<> progress{0};
+  unsigned parks{}, native_waits{};
+  bool staged{};
+};
+grant_fixture *selection{};
+
 struct result {
   using value =
       std::variant<std::monostate, transfer_result, io_error, stopped, bool>;
@@ -93,6 +122,43 @@ void release_gate(int fd) {
   check(::write(fd, &one, sizeof(one)) == sizeof(one));
 }
 } // namespace
+
+extern "C" int __real_io_uring_get_events(io_uring *) noexcept;
+extern "C" int __wrap_io_uring_get_events(io_uring *ring) noexcept {
+  // The first GETEVENTS is the startup poll validation.
+  if (park && park->before_arm && ++park->events == 2)
+    park->pause();
+  return __real_io_uring_get_events(ring);
+}
+
+extern "C" int __real___io_uring_get_cqe(io_uring *, io_uring_cqe **, unsigned,
+                                         unsigned, sigset_t *) noexcept;
+extern "C" int __wrap___io_uring_get_cqe(io_uring *ring, io_uring_cqe **cqe,
+                                         unsigned submit, unsigned wait,
+                                         sigset_t *mask) noexcept {
+  if (park && !park->before_arm && wait == 1 && !park->wait_checked) {
+    park->wait_checked = true;
+    park->pause();
+  }
+  if (selection && selection->staged && wait == 1 && selection->parks < 2) {
+    const auto i = selection->parks++;
+    selection->at_wait[i].count_down();
+    selection->resume[i].wait();
+  }
+  return __real___io_uring_get_cqe(ring, cqe, submit, wait, mask);
+}
+
+extern "C" ssize_t __real_write(int, const void *, size_t);
+extern "C" ssize_t __wrap_write(int fd, const void *value, size_t size) {
+  const auto written = __real_write(fd, value, size);
+  if (park && written == sizeof(std::uint64_t)) {
+    check(std::this_thread::get_id() == park->owner);
+    ++park->writes;
+    if (park->idle_close)
+      park->resume.count_down();
+  }
+  return written;
+}
 
 extern "C" int __real_io_uring_queue_init_params(unsigned, io_uring *,
                                                  io_uring_params *) noexcept;
@@ -132,6 +198,19 @@ __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
 // success CQEs are skipped; all reported data CQEs come from the real READs.
 extern "C" int __real_io_uring_submit(io_uring *) noexcept;
 extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
+  if (selection) {
+    for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
+      auto &read = ring->sq.sqes[i & ring->sq.ring_mask];
+      if (read.opcode == IORING_OP_READ) {
+        const auto gate = read.off;
+        const auto id = read.user_data;
+        check(gate < requests);
+        io_uring_prep_poll_add(&read, selection->gates[gate], POLLIN);
+        read.user_data = id;
+        selection->staged = true;
+      }
+    }
+  }
   if (!active || std::this_thread::get_id() == active->owner)
     return __real_io_uring_submit(ring);
   const auto head = ring->sq.sqe_head;
@@ -196,6 +275,11 @@ extern "C" int __real_io_uring_wait_cqes_min_timeout(io_uring *,
 extern "C" int __wrap_io_uring_wait_cqes_min_timeout(
     io_uring *ring, io_uring_cqe **entry, unsigned count,
     __kernel_timespec *timeout, unsigned delay, sigset_t *mask) noexcept {
+  if (selection && count == requests) {
+    check(selection->parks == 2 && selection->native_waits++ == 0);
+    for (const int gate : selection->gates)
+      release_gate(gate);
+  }
   if (!active || count == 2)
     return __real_io_uring_wait_cqes_min_timeout(ring, entry, count, timeout,
                                                  delay, mask);
@@ -222,6 +306,128 @@ extern "C" int __wrap_io_uring_wait_cqes_min_timeout(
 }
 
 namespace {
+void run_grant_selection() {
+  using namespace sched_flow::io::uring;
+  using sched_flow::io::uring::poll::batch_issuer;
+
+  grant_fixture state;
+  selection = &state;
+  for (auto &gate : state.gates) {
+    gate = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    check(gate >= 0);
+  }
+  {
+    batch_issuer issuer{[](void *out) noexcept {
+                          static_cast<grant_fixture *>(out)->progress.release();
+                        },
+                        &state,
+                        {requests, 1ms}};
+    polling_capabilities caps;
+    check(issuer.start(caps) == 0);
+    for (unsigned i = 0; i != requests; ++i) {
+      io_uring_sqe read{};
+      // The submit wrapper turns these reads into pending native polls so
+      // only a deliberately granted batch can release their completions.
+      io_uring_prep_read(&read, -1, nullptr, 1, i);
+      read.user_data = native_id_bit | (19u + i);
+      check(issuer.commit(read).has_value());
+    }
+    issuer.flush();
+
+    state.at_wait[0].wait();
+    issuer.begin_turn();
+    issuer.permit(time::now() + 1s);
+    issuer.inhibit();
+    issuer.begin_turn(); // Advance the epoch while the old wake is pending.
+    state.resume[0].count_down();
+
+    // The old permission's CQE must neither spend a grant in this epoch
+    // nor prevent the next grant from waking the helper.
+    state.at_wait[1].wait();
+    issuer.permit(time::now() + 1s);
+    issuer.permit(time::now() - 1s); // Must not overwrite the valid cutoff.
+    state.resume[1].count_down();
+    for (unsigned count = 0; count != requests;) {
+      batch_issuer::completion event{};
+      if (issuer.consume(event)) {
+        check(!event.flags && event.result == POLLIN);
+        ++count;
+      } else {
+        state.progress.acquire();
+      }
+    }
+  }
+  check(state.native_waits == 1);
+  selection = nullptr;
+  for (const int gate : state.gates)
+    check(::close(gate) == 0);
+}
+
+void run_park(std::string_view mode) {
+  using namespace sched_flow::io::uring;
+  using sched_flow::io::uring::poll::batch_issuer;
+
+  park_fixture state{.before_arm = mode == "publish-before-park",
+                     .idle_close = mode == "idle-close"};
+  park = &state;
+  {
+    batch_issuer issuer{[](void *out) noexcept {
+                          static_cast<park_fixture *>(out)->progress.release();
+                        },
+                        &state,
+                        {requests, 1ms}};
+    polling_capabilities caps;
+    check(issuer.start(caps) == 0);
+    state.at_boundary.wait();
+    issuer.begin_turn();
+    issuer.permit(time::now() + 1s);
+    issuer.permit(time::now() + 1s);
+    check(state.writes == 0); // No data wait can use a permission yet.
+    issuer.inhibit();
+    issuer.permit(time::now() + 1s);
+    check(state.writes == 0);
+
+    if (!state.idle_close) {
+      char name[] = "./sched-flow-park-XXXXXX";
+      const auto fd = ::mkostemp(name, O_CLOEXEC);
+      constexpr char value = 'a';
+      check(fd >= 0 && ::unlink(name) == 0 && __real_write(fd, &value, 1) == 1);
+      char received{};
+      io_uring_sqe read{};
+      io_uring_prep_read(&read, fd, &received, 1, 0);
+      read.user_data = native_id_bit | 19;
+      const auto first = issuer.commit(read);
+      issuer.flush();
+      char second_received{};
+      io_uring_prep_read(&read, fd, &second_received, 1, 0);
+      read.user_data = native_id_bit | 20;
+      const auto second = issuer.commit(read);
+      issuer.flush();
+      // These two publications either precede the arm or share one wake.
+      check(state.writes == (state.before_arm ? 0u : 1u));
+      state.resume.count_down();
+      for (unsigned count = 0; count != 2;) {
+        batch_issuer::completion event{};
+        if (issuer.consume(event)) {
+          check((event.id == (native_id_bit | 19) ||
+                 event.id == (native_id_bit | 20)) &&
+                !event.flags && event.result == 1);
+          ++count;
+        } else {
+          state.progress.acquire();
+        }
+      }
+      check(first && second && issuer.published(*first) &&
+            issuer.published(*second));
+      check(received == value && second_received == value);
+      check(::close(fd) == 0);
+    }
+  }
+  if (state.idle_close)
+    check(state.writes == 1); // No external traffic can rescue retirement.
+  park = nullptr;
+}
+
 void run(bool retire) {
   fixture state{.retire = retire};
   active = &state;
@@ -377,6 +583,15 @@ void run(bool retire) {
 int main(int argc, char **argv) {
   check(argc == 2);
   const std::string_view mode{argv[1]};
+  if (mode == "grant-selection") {
+    run_grant_selection();
+    return 0;
+  }
+  if (mode == "publish-before-park" || mode == "publish-after-park" ||
+      mode == "idle-close") {
+    run_park(mode);
+    return 0;
+  }
   if (mode == "setup-failure") {
     fixture state{.retire = false, .fail_setup = true};
     active = &state;

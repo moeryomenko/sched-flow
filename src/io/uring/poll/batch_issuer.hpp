@@ -75,8 +75,9 @@ private:
     std::uint64_t ticket;
   };
 
+  enum wake_flag : unsigned { work = 1, grant = 2, signalled = 4 };
   void run() noexcept;
-  void signal() const noexcept;
+  void signal(wake_flag cause) noexcept;
   std::optional<clock::time_point> take_permit() noexcept;
 
   void (*const notify_owner_)(void *) noexcept;
@@ -95,6 +96,7 @@ private:
   std::uint64_t issued_{};
   bool flush_pending_{};
   std::atomic<bool> closing_{};
+  std::atomic<unsigned> wake_{};
 
   static constexpr std::uint64_t selecting = 1, permitted = 2, waiting = 4;
   static constexpr std::uint64_t grant_mask = selecting | permitted;

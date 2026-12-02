@@ -132,9 +132,14 @@ if(TARGET sched-flow-linux-uring)
       "LINKER:--wrap=io_uring_submit"
       "LINKER:--wrap=io_uring_queue_init_params"
       "LINKER:--wrap=io_uring_queue_exit"
+      "LINKER:--wrap=io_uring_get_events"
+      "LINKER:--wrap=__io_uring_get_cqe"
+      "LINKER:--wrap=write"
       "LINKER:--wrap=io_uring_wait_cqe_timeout"
       "LINKER:--wrap=io_uring_wait_cqes_min_timeout")
-    foreach(fixture IN ITEMS native retire setup-failure)
+    foreach(fixture IN ITEMS native retire setup-failure
+                             publish-before-park publish-after-park idle-close
+                             grant-selection)
       add_test(NAME "sched-flow.uring-separate-batch-${fixture}"
         COMMAND sched-flow-uring-batch-test "${fixture}")
       set_tests_properties("sched-flow.uring-separate-batch-${fixture}"

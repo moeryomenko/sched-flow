@@ -23,12 +23,14 @@ bool retry(int result) noexcept {
   return result == -EINTR || result == -EAGAIN || result == -EBUSY;
 }
 
-void drain_eventfd(int fd) noexcept {
+bool drain_eventfd(int fd) noexcept {
   std::uint64_t value{};
   for (;;) {
     const auto result = ::read(fd, &value, sizeof(value));
-    if (result == sizeof(value) || (result < 0 && errno == EAGAIN))
-      return;
+    if (result == sizeof(value))
+      return true;
+    if (result < 0 && errno == EAGAIN)
+      return false;
     if (result >= 0 || errno != EINTR)
       control_failure("batch issuer eventfd read", result < 0 ? errno : EIO);
   }
@@ -43,7 +45,7 @@ batch_issuer::~batch_issuer() {
   if (thread_.joinable()) {
     if (!startup_error_) {
       closing_.store(true, std::memory_order_release);
-      signal();
+      signal(work);
     }
     thread_.join();
   }
@@ -91,7 +93,7 @@ bool batch_issuer::published(std::uint64_t ticket) const noexcept {
 void batch_issuer::flush() noexcept {
   if (std::exchange(flush_pending_, false)) {
     ready_ticket_.store(issued_, std::memory_order_release);
-    signal();
+    signal(work);
   }
 }
 
@@ -108,11 +110,13 @@ void batch_issuer::begin_turn() noexcept {
 }
 
 void batch_issuer::permit(clock::time_point deadline) noexcept {
-  cutoff_.store(deadline, std::memory_order_release);
   auto selecting_epoch = owner_epoch_ | selecting;
+  if (permission_.load(std::memory_order_acquire) != selecting_epoch)
+    return;
+  cutoff_.store(deadline, std::memory_order_release);
   if (permission_.compare_exchange_strong(
           selecting_epoch, owner_epoch_ | permitted, std::memory_order_acq_rel))
-    signal();
+    signal(grant);
 }
 
 void batch_issuer::inhibit() noexcept {
@@ -132,7 +136,20 @@ std::optional<clock::time_point> batch_issuer::take_permit() noexcept {
   return cutoff;
 }
 
-void batch_issuer::signal() const noexcept {
+void batch_issuer::signal(wake_flag cause) noexcept {
+  auto state = wake_.load(std::memory_order_relaxed);
+  bool notify;
+  do {
+    notify = (state & cause) && !(state & signalled);
+    // Even an unarmed publication is a release RMW. The helper's acquire
+    // arm then sees its published state, or this RMW sees the arm and
+    // commits the write. Only the producer that claims the arm writes.
+  } while (!wake_.compare_exchange_weak(state, notify ? signalled : state,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_relaxed));
+  if (!notify)
+    return;
+
   constexpr std::uint64_t one = 1;
   for (;;) {
     const auto result = ::write(notifier_, &one, sizeof(one));
@@ -200,9 +217,13 @@ void batch_issuer::run() noexcept {
       io_uring_cqe_seen(&ring, entry);
       if (event.id == notifier_id && poll_live && !event.flags) {
         poll_live = false;
-        if (event.result == POLLIN)
-          drain_eventfd(notifier_);
-        else if (!retiring || event.result != -ECANCELED)
+        if (event.result == POLLIN) {
+          // A claim survives disarming and rearming until its write has
+          // actually been read. An older CQE is only a wake hint: it
+          // cannot clear a new claim, and the next arm rechecks state.
+          if (drain_eventfd(notifier_))
+            wake_.fetch_and(~signalled, std::memory_order_relaxed);
+        } else if (!retiring || event.result != -ECANCELED)
           control_failure("batch issuer poll result", event.result);
       } else if (event.id == notifier_cancel_id && cancel_live &&
                  !event.flags) {
@@ -298,32 +319,48 @@ void batch_issuer::run() noexcept {
     if (IO_URING_READ_ONCE(*ring.sq.kdropped) ||
         IO_URING_READ_ONCE(*ring.cq.koverflow))
       control_failure("batch issuer lost native entries");
-    if (events < 0 || io_uring_cq_ready(&ring) ||
-        staged != ready_ticket_.load(std::memory_order_acquire))
+    if (events < 0 || io_uring_cq_ready(&ring))
       continue;
+
+    const bool eligible =
+        !retiring && !active_management && active_data >= batch_.completions;
+    const auto arm = retiring ? 0u : work | (eligible ? grant : 0u);
+    const auto prior = wake_.fetch_or(arm, std::memory_order_acq_rel);
+    if ((!retiring && closing_.load(std::memory_order_acquire)) ||
+        staged != ready_ticket_.load(std::memory_order_acquire) ||
+        io_uring_cq_ready(&ring)) {
+      wake_.fetch_and(signalled, std::memory_order_relaxed);
+      continue;
+    }
 
     io_uring_cqe *entry{};
     int waited;
-    if (!retiring && !active_management && active_data >= batch_.completions) {
-      if (const auto cutoff = take_permit()) {
-        const auto remaining = *cutoff - clock::now();
-        if (remaining <= batch_.delay) {
-          permission_.fetch_and(~waiting, std::memory_order_acq_rel);
-          continue;
-        }
-        const auto ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(remaining)
-                .count();
-        __kernel_timespec timeout{ns / 1'000'000'000, ns % 1'000'000'000};
-        waited = wait(ring, batch_.completions,
-                      static_cast<unsigned>(batch_.delay.count()), timeout);
+    // First adopt an outstanding poll notification rather than counting it
+    // toward a new minimum. Leave the grant available for the next turn.
+    const auto cutoff =
+        eligible && !(prior & signalled) ? take_permit() : std::nullopt;
+    if (cutoff) {
+      wake_.fetch_and(~grant, std::memory_order_acq_rel);
+      const auto remaining = *cutoff - clock::now();
+      if (remaining <= batch_.delay ||
+          staged != ready_ticket_.load(std::memory_order_acquire) ||
+          closing_.load(std::memory_order_acquire)) {
+        wake_.fetch_and(signalled, std::memory_order_relaxed);
         permission_.fetch_and(~waiting, std::memory_order_acq_rel);
-      } else {
-        waited = io_uring_wait_cqe(&ring, &entry);
+        continue;
       }
+      const auto ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining)
+              .count();
+      __kernel_timespec timeout{ns / 1'000'000'000, ns % 1'000'000'000};
+      waited = wait(ring, batch_.completions,
+                    static_cast<unsigned>(batch_.delay.count()), timeout);
     } else {
       waited = io_uring_wait_cqe(&ring, &entry);
     }
+    wake_.fetch_and(signalled, std::memory_order_relaxed);
+    if (cutoff)
+      permission_.fetch_and(~waiting, std::memory_order_acq_rel);
     if (waited < 0 && waited != -ETIME && !retry(waited))
       control_failure("batch issuer GETEVENTS wait", -waited);
   }
