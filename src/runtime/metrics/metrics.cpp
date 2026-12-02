@@ -32,12 +32,23 @@ auto offer_observer::offer() noexcept -> offer_stamp {
   const auto now = metrics_clock::now();
   validating.fetch_add(1, std::memory_order_relaxed);
   const auto id = offered.fetch_add(1, std::memory_order_relaxed) + 1;
-  trace.record({.time = now,
-                .owner_generation = generation,
-                .offer = id,
-                .transition = runtime_transition::offered,
-                .route = flow_route});
-  return {id, now};
+  static std::atomic<std::uint64_t> next_producer{1};
+  thread_local const auto producer =
+      next_producer.fetch_add(1, std::memory_order_relaxed);
+  offer_stamp stamp{id, now, producer};
+  for (auto &slot : producers_) {
+    auto owner = slot.owner.load(std::memory_order_relaxed);
+    if (owner == producer ||
+        (!owner && slot.owner.compare_exchange_strong(
+                       owner, producer, std::memory_order_relaxed))) {
+      stamp.trace = &slot.trace;
+      break;
+    }
+  }
+  record(stamp, {.time = now,
+                 .transition = runtime_transition::offered,
+                 .route = flow_route});
+  return stamp;
 }
 
 void offer_observer::reject(offer_stamp offer,
@@ -52,15 +63,45 @@ void offer_observer::reject(offer_stamp offer, runtime_error error) noexcept {
 void offer_observer::reject(offer_stamp offer,
                             runtime_trace_event event) noexcept {
   event.time = metrics_clock::now();
-  event.owner_generation = generation;
-  event.offer = offer.id;
   event.transition = runtime_transition::rejected;
   event.route = flow_route;
   rejection_latency[latency_bucket(event.time - offer.time)].fetch_add(
       1, std::memory_order_relaxed);
   rejected.fetch_add(1, std::memory_order_relaxed);
   validating.fetch_sub(1, std::memory_order_relaxed);
-  trace.record(event);
+  record(offer, event);
+}
+
+void offer_observer::record(offer_stamp stamp,
+                            runtime_trace_event event) noexcept {
+  if (!stamp.trace) {
+    producer_losses.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  event.owner_generation = generation;
+  event.offer = stamp.id;
+  event.producer = stamp.producer;
+  stamp.trace->record(event);
+}
+
+auto offer_observer::drain(std::span<runtime_trace_event> output) noexcept
+    -> std::size_t {
+  const auto start = next_reader_.fetch_add(1, std::memory_order_relaxed);
+  std::size_t total = 0;
+  for (std::size_t n = 0; n != producers_.size() && !output.empty(); ++n) {
+    const auto count =
+        producers_[(start + n) % producers_.size()].trace.drain(output);
+    total += count;
+    output = output.subspan(count);
+  }
+  return total;
+}
+
+auto offer_observer::losses() const noexcept -> std::uint64_t {
+  auto total = producer_losses.load(std::memory_order_relaxed);
+  for (auto const &slot : producers_)
+    total += slot.trace.losses();
+  return total;
 }
 
 auto metrics_engine::accept(offer_stamp offer,
@@ -71,11 +112,10 @@ auto metrics_engine::accept(offer_stamp offer,
   observe(delay::acceptance, now - offer.time);
   accepted_.fetch_add(1, std::memory_order_relaxed);
   offers_.validating.fetch_sub(1, std::memory_order_relaxed);
-  record(runtime_trace_lane::submission, {.time = now,
-                                          .offer = offer.id,
-                                          .flow = handle,
-                                          .transition = accepted,
-                                          .route = flow_route});
+  record_submission(offer, {.time = now,
+                            .flow = handle,
+                            .transition = accepted,
+                            .route = flow_route});
   return now;
 }
 
@@ -100,30 +140,26 @@ void metrics_engine::deliver(offer_stamp offer, flow::flow_handle handle,
 void metrics_engine::complete() noexcept { unfinished_.store(0); }
 
 void trace_buffer::record(runtime_trace_event const &event) noexcept {
-  if (access_.test_and_set(std::memory_order_acquire)) {
+  const auto written = written_.load(std::memory_order_relaxed);
+  if (written - read_.load(std::memory_order_acquire) == records_.size()) {
     lost_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  if (size_ == records_.size()) {
-    lost_.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    records_[(read_ + size_) % records_.size()] = event;
-    ++size_;
-  }
-  access_.clear(std::memory_order_release);
+  records_[written % records_.size()] = event;
+  written_.store(written + 1, std::memory_order_release);
 }
 
 auto trace_buffer::drain(std::span<runtime_trace_event> output) noexcept
     -> std::size_t {
-  if (output.empty() || access_.test_and_set(std::memory_order_acquire))
+  if (output.empty() || reading_.test_and_set(std::memory_order_acquire))
     return 0;
-  const auto count = std::min(size_, output.size());
-  for (std::size_t n = 0; n != count; ++n) {
-    output[n] = records_[read_];
-    read_ = (read_ + 1) % records_.size();
-  }
-  size_ -= count;
-  access_.clear(std::memory_order_release);
+  const auto read = read_.load(std::memory_order_relaxed);
+  const auto available = written_.load(std::memory_order_acquire) - read;
+  const auto count = std::min<std::uint64_t>(available, output.size());
+  for (std::size_t n = 0; n != count; ++n)
+    output[n] = records_[(read + n) % records_.size()];
+  read_.store(read + count, std::memory_order_release);
+  reading_.clear(std::memory_order_release);
   return count;
 }
 
@@ -134,12 +170,15 @@ auto trace_buffer::losses() const noexcept -> std::uint64_t {
 void metrics_engine::record(runtime_trace_lane lane,
                             runtime_trace_event event) noexcept {
   event.owner_generation = offers_.generation;
-  if (lane == runtime_trace_lane::submission)
-    offers_.trace.record(event);
-  else if (lane == runtime_trace_lane::io)
+  if (lane == runtime_trace_lane::io)
     io_trace_.record(event);
   else
     cpu_trace_.record(event);
+}
+
+void metrics_engine::record_submission(offer_stamp offer,
+                                       runtime_trace_event event) noexcept {
+  offers_.record(offer, event);
 }
 
 auto metrics_engine::drain(runtime_trace_lane lane,
@@ -147,7 +186,7 @@ auto metrics_engine::drain(runtime_trace_lane lane,
     -> std::size_t {
   switch (lane) {
   case runtime_trace_lane::submission:
-    return offers_.trace.drain(output);
+    return offers_.drain(output);
   case runtime_trace_lane::io:
     return io_trace_.drain(output);
   case runtime_trace_lane::cpu:
@@ -193,7 +232,7 @@ auto metrics_engine::sample_offers() const noexcept -> runtime_offer_metrics {
 }
 
 auto metrics_engine::losses() const noexcept -> std::array<std::uint64_t, 3> {
-  return {offers_.trace.losses(), io_trace_.losses(), cpu_trace_.losses()};
+  return {offers_.losses(), io_trace_.losses(), cpu_trace_.losses()};
 }
 
 void node_observation::emit(runtime_transition transition) const noexcept {
@@ -263,6 +302,8 @@ auto node_observation::file_observer() noexcept
               break;
             case retired:
               self.terminal_stop = sample.stop;
+              if (sample.request.valid())
+                self.terminal_request = sample.request;
               if (self.retirement == metrics_time{})
                 return;
               self.metrics->observe(metrics_engine::delay::retirement,
@@ -301,19 +342,27 @@ void flow_observation::begin(
       event.time = last_terminal;
       event.transition = dependency_ready;
       metrics->observe(metrics_engine::delay::dependency, {});
-      metrics->record(runtime_trace_lane::submission, event);
+      metrics->record_submission(offer, event);
     }
   }
 }
 
 void flow_observation::terminal(flow::node_id index, flow::outcome outcome,
-                                bool was_skipped) noexcept {
+                                bool was_skipped,
+                                io::io_error const *error) noexcept {
   const auto now = metrics_clock::now();
   auto event = nodes[index].identity;
   event.time = now;
   event.transition = was_skipped ? skipped : node_terminal;
   event.outcome = outcome;
   event.stop = nodes[index].terminal_stop;
+  event.request = nodes[index].terminal_request;
+  if (error) {
+    event.stop = error->stop;
+    event.file_error = error->code;
+    if (error->identity.valid())
+      event.request = error->identity;
+  }
   metrics->record(runtime_trace_lane::io, event);
   if (!expired && event.stop == io::stop_reason::deadline &&
       outcome != flow::outcome::success) {
@@ -362,7 +411,11 @@ auto runtime::metrics() const noexcept -> runtime_metrics {
           owner.managed_occupied.load(std::memory_order_acquire),
       .device = {device.operations, device.bytes},
       .offers = owner.observation.sample_offers(),
+      .hardware = owner.config.hardware_sampler
+                      ? owner.config.hardware_sampler->latest()
+                      : runtime_hardware_metrics{},
       .trace_losses = owner.observation.losses(),
+      .submission_producer_losses = owner.observation.producer_losses(),
   };
   if (const auto retention = owner.config.storage.account->try_usage())
     sample.retention = *retention;

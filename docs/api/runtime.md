@@ -184,7 +184,9 @@ flow backing.
 
 - `runtime_metrics` samples the live root retention account, active FLOW
   count, reserved managed slot, CPU fabric and admission ledger, and device
-  permit/byte ledger. `retention` or `cpu` can be empty on contention.
+  permit/byte ledger. A CPU publication or retention cap change overlapping
+  the bounded copy can leave that sample empty. Readers acquire no
+  scheduling or admission lock, and owners never wait for them.
   Each ledger sample is exact when present; the results do not form one
   transaction across owners. `active_flows` excludes receiver callbacks
   after FLOW retirement; `managed_slot_occupied` includes the callback tail.
@@ -223,24 +225,25 @@ flow backing.
   enqueue of callback teardown to the I/O owner's observation of retirement.
   Downstream delivery measures the interval from the final node's terminal
   state to receiver invocation, including managed FILE cleanup if any.
-- `runtime_hardware_metrics` reports page faults, reclaim and compaction
-  events, cache events, memory traffic, mapped bytes, resident bytes and
-  `runtime_pmu_scaling` as distinct optional measurements. This provider
-  does not sample them; they are empty, even when the software retention
-  or traffic accounts have values. PMU scaling, when provided, describes
-  the time enabled and the time actually running.
+- `runtime_hardware_metrics` reads only the most recent coherent sample
+  published by the optional `runtime_config::hardware_sampler`. The
+  runtime does not collect it on an execution or submission path.
 
-Each `runtime_trace_lane` stores up to `runtime_trace_capacity` records in
-caller backing. The submission lane is in the caller's `runtime_control`
-and is shared by external publishers. The CPU and I/O lanes record their
-respective execution paths in runtime backing.
+Each producer stores up to `runtime_trace_capacity` records. The CPU and
+I/O agents have one buffer each in execution backing. The submission lane
+has `runtime_submission_producers` buffers in `runtime_control`. The first
+offer from a thread claims its buffer for the generation and records that
+thread's nonzero `runtime_trace_event::producer` identity. Slots are never
+reassigned during a generation, including after a thread exits. Later
+publishers with no slot still update all offer metrics; each omitted event
+increments `submission_producer_losses` and the submission lane total.
 `drain_trace` copies and removes at most the length of the caller's span.
-It returns zero for empty, invalid, or contended reads. Events are in
-publication order within each lane; concurrent submitters can record
-timestamps in a different order. Every event dropped on full storage or
-contention increments that lane's `trace_losses` counter. An idle or slow
-reader does not block publication or execution. No protected path waits for
-the trace, calls consumers, formats a log, or writes it externally.
+It visits submission buffers in rotating order and preserves publication
+order within each producer. No global submission order is promised.
+Contending readers skip a buffer being drained. A full buffer increments
+its lane's `trace_losses`; a suspended reader cannot hold a lock that
+writers take. No protected path waits for the trace, calls consumers,
+formats a log, or writes it externally.
 
 Each `runtime_trace_event` contains a monotonic timestamp, runtime owner
 generation and offer ID. It carries a flow handle, node index, native
@@ -251,9 +254,41 @@ dispatch, CPU or control execution start/end, native commitment and result,
 callback retirement, node terminal or skip, release of the flow's references
 and receiver invocation. Native execution start is not observable from the
 user-space provider; native events report actual request boundaries, and a
-multi-request FILE transfer can emit several native pairs. Flow reference
+multi-request FILE transfer can emit several native pairs. Eligibility
+uses the logical request identity with `native_id == 0`, including for
+suffixes. Each committed request gets its own native ID. A FILE node's
+terminal event carries the authoritative `file_error`, stop reason and
+request identity when supplied by the provider. Flow reference
 release is independent of physical reclamation or a result lease transferred
 to the receiver; use the retention ledger to measure outstanding capacity.
+
+### Optional Linux measurements
+
+Construct a caller-owned `runtime_hardware_sampler`. Call `prepare(config)`
+once and `collect()` as needed from a management thread. These functions
+may make blocking OS calls; the runtime starts no collector thread. Keep
+the sampler alive through all runtime observations. Serialize preparation,
+collection and destruction. Keep the mapping and scratch valid through
+collection. `latest()` and runtime snapshots can run
+concurrently with collection; an overlapping publication can return an
+empty sample. `prepare` returns false for invalid residency backing or a
+second successful preparation. Optional event open failures do not fail
+preparation or runtime startup. Destruction closes the opened counters.
+
+| Measurements | Scope and source |
+|---|---|
+| `page_faults`, `minor_page_faults`, `major_page_faults` | Cumulative process counts from `getrusage(RUSAGE_SELF)`. Include unrelated process activity. |
+| `mapped_bytes`, `resident_bytes` | Only the page-aligned caller-owned anonymous mapping in `runtime_hardware_config::mapping`. Supply one writable `residency_scratch` byte per page and keep it disjoint from the mapping. A successful `mincore` verifies the mapped extent and reports resident pages. An empty region or syscall failure leaves both unavailable. |
+| `reclaim_events`, `compaction_events` | Host-wide allocation stalls (`allocstall_*`) and direct compaction stalls (`compact_stall`) from `/proc/vmstat`, only if `sample_host_vmstat` is set and the relevant keys are readable. They do not measure work done by a particular runtime, thread or task. |
+| `cpu_cycles`, `cache_events`, `cache_misses`, `last_level_read_misses` | Cumulative Linux perf events on the thread that calls `prepare`, when `sample_thread_pmu` is enabled. Exclude kernel and hypervisor time. `cache_events` gives the raw generic miss count also present in `cache_misses`. Use each `runtime_pmu_count`'s own timing; `pmu_scaling` gives the timings for `cpu_cycles`. These values do not measure the runtime's other agents. |
+| `memory_traffic` | A setup-thread cache-fill traffic estimate from scaled last-level-cache read misses times the reported LLC line size. Empty if the event, timing or line size is unavailable. It is not a DRAM byte count or bandwidth bound. |
+
+`runtime_pmu_scaling::scale(raw)` returns the multiplex estimate
+`raw × time_enabled / time_running`. It returns empty when no running
+interval is available. Multiplexing cannot recover unsampled short bursts.
+Disabled or unavailable measurements stay empty, and a measured zero
+stays zero. Software retention and admission charges never fill those
+fields.
 
 ## Owned file → VES → file convenience sender
 

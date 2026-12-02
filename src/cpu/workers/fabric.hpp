@@ -2,6 +2,8 @@
 
 #include "ledger.hpp"
 
+#include <sched-flow/detail/observation.hpp>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -125,7 +127,7 @@ public:
          admission::configuration_policy const &policy,
          admission::traffic maximum, std::uint32_t permits,
          service_policy service, admission::tick now, grants::profile grants,
-         std::size_t reserved_slots) noexcept;
+         std::size_t reserved_slots, bool track_usage = false) noexcept;
   [[nodiscard]] bool valid() const noexcept { return valid_; }
   ~fabric();
   fabric(fabric const &) = delete;
@@ -179,7 +181,7 @@ public:
     std::size_t delivering;
     admission::ledger::account_usage permits_and_tokens;
   };
-  [[nodiscard]] auto try_usage() noexcept -> std::optional<usage>;
+  [[nodiscard]] auto try_usage() const noexcept -> std::optional<usage>;
 
 private:
   friend struct slot::record;
@@ -228,6 +230,7 @@ private:
   void dispatch(selection selected, lane where,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
   void signal_change(std::optional<pending_dispatch> committing = {}) noexcept;
+  void publish_usage() noexcept;
   void spend_permit(readiness &current, std::size_t core) const noexcept;
   void release_wake(std::size_t worker) noexcept;
   void update_timer(std::optional<admission::tick> due) noexcept;
@@ -270,6 +273,8 @@ private:
   bool prefer_control_{true};
   bool valid_{};
   bool application_cancelled_{};
+  bool const track_usage_;
+  sched_flow::detail::observation<11> usage_;
 };
 
 } // namespace sched_flow::cpu::workers

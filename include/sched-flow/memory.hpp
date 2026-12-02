@@ -219,12 +219,13 @@ private:
   friend class reservation;
   friend class arena;
 
-  mutable std::atomic_flag admission_{};
+  std::atomic_flag admission_{};
   // High 32 bits: promised quanta. Low 32 bits: retained quanta.
   std::atomic<std::uint64_t> charges_{0};
   std::size_t quantum_{0};
   std::size_t max_batch_{0};
-  std::uint32_t cap_{0};
+  std::atomic<std::uint32_t> cap_{0};
+  std::atomic<std::uint64_t> cap_sequence_{0};
 };
 
 enum class arena_state : std::uint8_t {

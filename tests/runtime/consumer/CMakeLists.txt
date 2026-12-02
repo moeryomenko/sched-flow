@@ -24,9 +24,12 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
   "LINKER:--wrap=_Znwm" "LINKER:--wrap=_Znam"
   "LINKER:--wrap=_ZnwmSt11align_val_t" "LINKER:--wrap=_ZnamSt11align_val_t"
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join"
+  "LINKER:--wrap=pthread_mutex_trylock"
+  "LINKER:--wrap=_ZNSt6chrono3_V212steady_clock3nowEv"
 )
 foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
-                          failure-caller failure-owned expired-caller expired-owned)
+                          failure-caller failure-owned expired-caller expired-owned
+                          observation-caller observation-owned)
   add_test(NAME "sched-flow.runtime-${scenario}"
     COMMAND sched-flow-runtime-flight-test "${scenario}")
   set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES

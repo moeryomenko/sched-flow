@@ -87,10 +87,10 @@ fabric::fabric(checked, std::span<slot> slots,
                admission::configuration_policy const &policy,
                admission::traffic maximum, std::uint32_t permits,
                service_policy service, tick now, grants::profile grants,
-               std::size_t reserved_slots) noexcept
+               std::size_t reserved_slots, bool track_usage) noexcept
     : slots_(slots), reserved_slots_(reserved_slots), cores_(cores),
       lanes_(lanes), service_(service), remaining_(service.weight),
-      logical_now_(now) {
+      logical_now_(now), track_usage_(track_usage) {
   if (slots.empty() || slots.size() > max_slots ||
       reserved_slots > slots.size() || lanes.empty() ||
       lanes.size() > max_lanes || service.age == tick{} ||
@@ -104,6 +104,7 @@ fabric::fabric(checked, std::span<slot> slots,
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
     return;
   valid_ = true;
+  publish_usage();
 }
 
 fabric::~fabric() {
@@ -174,14 +175,31 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   return publication::accepted;
 }
 
-auto fabric::try_usage() noexcept -> std::optional<usage> {
-  const std::unique_lock lock(mutex_, std::try_to_lock);
-  if (!lock.owns_lock())
+auto fabric::try_usage() const noexcept -> std::optional<usage> {
+  const auto sample = usage_.read();
+  if (!sample)
     return {};
+  const auto &[occupied, delivering, active, read, write, irregular, prefetch,
+               observed_read, observed_write, observed_irregular,
+               observed_prefetch] = *sample;
+  return usage{
+      occupied,
+      delivering,
+      {{read, write, irregular, prefetch},
+       {observed_read, observed_write, observed_irregular, observed_prefetch},
+       static_cast<std::uint32_t>(active)}};
+}
+
+void fabric::publish_usage() noexcept {
+  if (!track_usage_)
+    return;
   const auto accounts = ledger_.try_inspect();
   if (!accounts)
-    return {};
-  return usage{occupied_, delivering_, *accounts};
+    std::terminate();
+  const auto &[balance, observed, active] = *accounts;
+  usage_.publish({occupied_, delivering_, active, balance[0], balance[1],
+                  balance[2], balance[3], observed[0], observed[1], observed[2],
+                  observed[3]});
 }
 
 bool fabric::ready(void const *identity) noexcept {
@@ -612,6 +630,7 @@ void fabric::dispatch(selection selected, lane where,
   }
   if (selected.execute) {
     observe(work_transition::dispatched);
+    publish_usage();
     lock.unlock();
     bool more{};
     observe(work_transition::started);
@@ -681,6 +700,8 @@ void fabric::dispatch(selection selected, lane where,
   --delivering_;
   if (retired())
     signal_change();
+  else
+    publish_usage();
 }
 
 void fabric::spend_permit(readiness &current, std::size_t core) const noexcept {
@@ -699,6 +720,7 @@ void fabric::release_wake(std::size_t worker) noexcept {
 
 void fabric::signal_change(
     std::optional<pending_dispatch> committing) noexcept {
+  publish_usage();
   if (parked_ == 0)
     return;
   if (retired()) {

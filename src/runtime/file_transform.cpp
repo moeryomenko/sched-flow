@@ -194,7 +194,8 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
       item.failure.emplace(stage_name(item.next), reason);
     }
     item.active_stage().finish(outcome);
-    item.observed.terminal(item.next, outcome);
+    item.observed.terminal(item.next, outcome, false,
+                           std::get_if<io::io_error>(&result));
     item.stage.reset();
     ++item.next;
     return true;

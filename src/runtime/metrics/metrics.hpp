@@ -30,10 +30,14 @@ struct metrics_engine {
   void deliver(offer_stamp, flow::flow_handle, metrics_time) noexcept;
   void complete() noexcept;
   void record(runtime_trace_lane, runtime_trace_event) noexcept;
+  void record_submission(offer_stamp, runtime_trace_event) noexcept;
   void observe(delay, metrics_clock::duration) noexcept;
 
   auto sample_offers() const noexcept -> runtime_offer_metrics;
   auto losses() const noexcept -> std::array<std::uint64_t, 3>;
+  auto producer_losses() const noexcept -> std::uint64_t {
+    return offers_.producer_losses.load(std::memory_order_relaxed);
+  }
   auto drain(runtime_trace_lane, std::span<runtime_trace_event>) noexcept
       -> std::size_t;
 
@@ -64,6 +68,7 @@ struct node_observation {
   metrics_time committed{};
   metrics_time retirement{};
   io::stop_reason terminal_stop{};
+  std::optional<io::request_identity> terminal_request{};
 
   void emit(runtime_transition) const noexcept;
   void local_start() const noexcept;
@@ -77,7 +82,8 @@ struct flow_observation {
 
   void begin(metrics_engine &, offer_stamp, flow::flow_handle,
              std::span<flow::node const>, std::span<flow::edge const>) noexcept;
-  void terminal(flow::node_id, flow::outcome, bool skipped = false) noexcept;
+  void terminal(flow::node_id, flow::outcome, bool skipped = false,
+                io::io_error const * = nullptr) noexcept;
   void memory_released() const noexcept;
   void deliver() const noexcept;
 

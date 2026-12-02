@@ -4,6 +4,10 @@
 
 - Expose managed-runtime offer and latency metrics, live ledger samples
   and bounded per-lane traces with explicit loss counts.
+  Ledger readers do not hold scheduling locks. Add bounded per-producer
+  submission traces and optional off-path Linux memory and perf samples.
+  `runtime_config` adds a trailing sampler field; structured bindings
+  must account for the added member.
 - Add opt-in TCP `SEND_ZC` to the Linux networking development probe.
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings

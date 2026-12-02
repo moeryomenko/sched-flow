@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sched-flow/cpu.hpp>
+#include <sched-flow/detail/observation.hpp>
 #include <sched-flow/flow.hpp>
 #include <sched-flow/io.hpp>
 
@@ -15,6 +16,7 @@
 #include <ratio>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -56,7 +58,8 @@ enum class runtime_field : std::uint8_t {
 };
 
 enum class runtime_trace_lane : std::uint8_t { submission, io, cpu };
-inline constexpr std::size_t runtime_trace_capacity = 32; // Per lane.
+inline constexpr std::size_t runtime_trace_capacity = 32; // Per producer.
+inline constexpr std::size_t runtime_submission_producers = 8;
 
 enum class runtime_transition : std::uint8_t {
   offered,
@@ -89,6 +92,7 @@ struct runtime_trace_event {
   std::chrono::steady_clock::time_point time{};
   std::uint64_t owner_generation{};
   std::uint64_t offer{};
+  std::uint64_t producer{}; // Nonzero for external submission producers.
   flow::flow_handle flow{};
   std::optional<flow::node_id> node{};
   std::optional<io::request_identity> request{};
@@ -99,6 +103,7 @@ struct runtime_trace_event {
   std::optional<flow::outcome> outcome{};
   io::stop_reason stop{};
   std::optional<int> native_result{};
+  std::optional<std::error_code> file_error{};
   runtime_cpu_charge cpu_charge{};
   std::size_t bytes{};
   std::optional<std::size_t> queue_depth{};
@@ -154,6 +159,14 @@ struct runtime_device_usage {
 struct runtime_pmu_scaling {
   std::chrono::nanoseconds time_enabled{};
   std::chrono::nanoseconds time_running{};
+
+  [[nodiscard]] auto scale(std::uint64_t raw) const noexcept
+      -> std::optional<long double>;
+};
+
+struct runtime_pmu_count {
+  std::uint64_t raw{};
+  runtime_pmu_scaling timing;
 };
 
 struct runtime_hardware_metrics {
@@ -165,6 +178,40 @@ struct runtime_hardware_metrics {
   std::optional<std::size_t> mapped_bytes;
   std::optional<std::size_t> resident_bytes;
   std::optional<runtime_pmu_scaling> pmu_scaling;
+  std::optional<std::uint64_t> minor_page_faults;
+  std::optional<std::uint64_t> major_page_faults;
+  std::optional<std::uint64_t> cpu_cycles;
+  std::optional<runtime_pmu_count> cache_misses;
+  std::optional<runtime_pmu_count> last_level_read_misses;
+};
+
+struct runtime_hardware_config {
+  std::span<std::byte const> mapping{};
+  std::span<unsigned char> residency_scratch{};
+  bool sample_host_vmstat{};
+  bool sample_thread_pmu{true};
+};
+
+// Off-path Linux collection. The runtime only reads the published sample.
+class runtime_hardware_sampler {
+public:
+  runtime_hardware_sampler() noexcept = default;
+  ~runtime_hardware_sampler();
+  runtime_hardware_sampler(runtime_hardware_sampler const &) = delete;
+  auto operator=(runtime_hardware_sampler const &)
+      -> runtime_hardware_sampler & = delete;
+
+  [[nodiscard]] bool prepare(runtime_hardware_config config = {}) noexcept;
+  void collect() noexcept;
+  [[nodiscard]] auto latest() const noexcept -> runtime_hardware_metrics;
+
+private:
+  runtime_hardware_config config_{};
+  std::size_t page_bytes_{};
+  std::uint64_t cache_line_bytes_{};
+  bool prepared_{};
+  std::array<int, 3> counters_{-1, -1, -1};
+  detail::observation<18> published_;
 };
 
 struct runtime_metrics {
@@ -177,6 +224,7 @@ struct runtime_metrics {
   runtime_offer_metrics offers{};
   runtime_hardware_metrics hardware{};
   std::array<std::uint64_t, 3> trace_losses{}; // Indexed by runtime_trace_lane.
+  std::uint64_t submission_producer_losses{};
 };
 
 enum class initialization_failure : std::uint8_t {
@@ -227,16 +275,18 @@ struct trace_buffer {
   auto losses() const noexcept -> std::uint64_t;
 
 private:
-  std::atomic_flag access_{};
+  std::atomic_flag reading_{};
   std::atomic<std::uint64_t> lost_{};
   std::array<runtime_trace_event, runtime_trace_capacity> records_{};
-  std::size_t read_{};
-  std::size_t size_{};
+  std::atomic<std::uint64_t> read_{};
+  std::atomic<std::uint64_t> written_{};
 };
 
 struct offer_stamp {
   std::uint64_t id;
   std::chrono::steady_clock::time_point time;
+  std::uint64_t producer{};
+  trace_buffer *trace{};
 };
 
 // Starts through retained sender handles can arrive after execution detaches.
@@ -246,15 +296,24 @@ struct offer_observer {
   void reject(offer_stamp, flow::flow_error) noexcept;
   void reject(offer_stamp, runtime_error) noexcept;
 
-  trace_buffer trace;
+  void record(offer_stamp, runtime_trace_event) noexcept;
+  auto drain(std::span<runtime_trace_event>) noexcept -> std::size_t;
+  auto losses() const noexcept -> std::uint64_t;
   std::uint64_t generation{};
   std::atomic<std::uint64_t> offered{};
   std::atomic<std::uint64_t> rejected{};
   std::atomic<std::uint64_t> validating{};
   std::array<std::atomic<std::uint64_t>, runtime_latency_histogram{}.size()>
       rejection_latency{};
+  std::atomic<std::uint64_t> producer_losses{};
 
 private:
+  struct producer_buffer {
+    std::atomic<std::uint64_t> owner{};
+    trace_buffer trace;
+  };
+  std::array<producer_buffer, runtime_submission_producers> producers_;
+  std::atomic<std::size_t> next_reader_{};
   void reject(offer_stamp, runtime_trace_event) noexcept;
 };
 
@@ -497,6 +556,7 @@ struct runtime_config {
   // Optional external setup checkpoint. Return a positive status to fail.
   void *checkpoint_context{};
   int (*checkpoint)(void *, runtime_startup_step) noexcept {};
+  runtime_hardware_sampler const *hardware_sampler{};
 };
 
 // A validated, still caller-owned buffered descriptor. Keep it open and its

@@ -70,13 +70,14 @@ a reservation leaves the source empty; move assignment first abandons any
 promise already held by the destination.
 
 `try_usage()` returns one coherent `retention_usage` snapshot in bytes:
-`retained`, `reserved` and `cap`. `try_set_cap()` cannot shrink the bound below
-`retained + reserved`; a failed update leaves it unchanged. These account
-operations, admission and import may return `contention` from an immediate
-attempt to enter the root's short transaction. They neither spin inside the
-library nor queue deferred work. A caller that retries owns the policy and
-any retry storage. Settlement, copying and final release operate
-independently of the admission transaction.
+`retained`, `reserved` and `cap`. The snapshot takes no admission lock and
+returns `contention` if a cap change overlaps its bounded copy.
+`try_set_cap()` cannot shrink the bound below `retained + reserved`; a failed
+update leaves it unchanged. A cap change, admission or import may return
+`contention` from an immediate attempt to enter the root's short transaction.
+These operations neither spin nor queue deferred work. A caller that
+retries owns the policy and any retry storage. Settlement, copying and
+final release operate independently of the admission transaction.
 
 Errors are `memory_error` values in `std::expected`:
 
@@ -88,7 +89,7 @@ Errors are `memory_error` values in `std::expected`:
 | `short_backing`, `misaligned_backing`, `overlapping_backing` | The supplied backing does not satisfy the layout; a repeated unit in a batch also reports overlap. |
 | `capacity_exhausted` | The complete batch/import does not fit, or a proposed cap is below outstanding charges. |
 | `busy_unit` | The selected slot still holds a promise or retained unit. |
-| `contention` | A concurrent account transaction held the admission gate. |
+| `contention` | A concurrent transaction held the admission gate, or a cap change overlapped `try_usage()`. |
 | `invalid_range`, `access_denied` | An invalid slice or an access mode that the current lease does not authorize. |
 | `unsupported_import` | The input lease is empty, belongs to the destination root, or was itself imported. |
 

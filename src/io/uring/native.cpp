@@ -968,11 +968,14 @@ bool native_service::try_admit(record &r) noexcept {
 void native_service::observe(record const &r, transfer_transition transition,
                              std::uint64_t charge, int result) noexcept {
   auto const &op = *r.op;
+  const auto native_id = transition == transfer_transition::eligible
+                             ? 0
+                             : (r.target ? r.target : r.last_target);
   if (const auto &observer = op.options_.observer; observer.notify)
     observer.notify(observer.context,
                     {transition,
                      {limits_.context_generation, limits_.owner_index,
-                      r.logical, r.target ? r.target : r.last_target},
+                      r.logical, native_id},
                      charge,
                      active_,
                      op.reason(),

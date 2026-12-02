@@ -68,7 +68,7 @@ state::state(runtime_config const &cfg, runtime_control &identity) noexcept
       generation(native::next_context_generation()),
       fabric(workers::fabric::checked{}, cpu_slots, cores, lanes,
              {admission::mode::observe, {}, {}}, kernels::maximum_charge, 1, {},
-             {}, {}, 1) {
+             {}, {}, 1, true) {
   control.offers_.generation = generation;
 }
 

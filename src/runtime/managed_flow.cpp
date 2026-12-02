@@ -304,7 +304,8 @@ void state::finish_managed_node(runtime_node_result result) noexcept {
   if (result.outcome == flow::outcome::stopped &&
       observed.terminal_stop == io::stop_reason::none)
     observed.terminal_stop = item.cancel_reason;
-  item.observed.terminal(item.active_id, result.outcome);
+  item.observed.terminal(item.active_id, result.outcome, false,
+                         std::get_if<io::io_error>(&result.detail));
 }
 
 bool state::dispatch_managed_node() noexcept {

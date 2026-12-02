@@ -2,9 +2,11 @@
 #include <sched-flow/static-connect.hpp>
 
 #include <fcntl.h>
+#include <linux/perf_event.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,7 +27,35 @@ namespace {
 std::atomic<unsigned> allocations{};
 std::atomic<unsigned> starts{};
 std::atomic<unsigned> joins{};
+struct observation_pause {
+  std::atomic<bool> entered{};
+  std::atomic<bool> resume{};
+  unsigned mutex_attempts{};
+};
+thread_local observation_pause *pause_snapshot{};
 } // namespace
+
+auto actual_steady_now() noexcept -> std::chrono::steady_clock::time_point
+    asm("__real__ZNSt6chrono3_V212steady_clock3nowEv");
+auto wrapped_steady_now() noexcept -> std::chrono::steady_clock::time_point
+    asm("__wrap__ZNSt6chrono3_V212steady_clock3nowEv");
+auto wrapped_steady_now() noexcept -> std::chrono::steady_clock::time_point {
+  if (pause_snapshot) {
+    pause_snapshot->entered.store(true, std::memory_order_release);
+    pause_snapshot->entered.notify_one();
+    pause_snapshot->resume.wait(false, std::memory_order_acquire);
+  }
+  return actual_steady_now();
+}
+
+int actual_mutex_trylock(pthread_mutex_t *) asm("__real_pthread_mutex_trylock");
+int wrapped_mutex_trylock(pthread_mutex_t *) asm(
+    "__wrap_pthread_mutex_trylock");
+int wrapped_mutex_trylock(pthread_mutex_t *mutex) {
+  if (pause_snapshot)
+    ++pause_snapshot->mutex_attempts;
+  return actual_mutex_trylock(mutex);
+}
 
 extern "C" {
 void *__real_malloc(std::size_t);
@@ -360,7 +390,8 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
         layout->control_bytes == sizeof(sf::runtime_control) &&
         layout->control_alignment == alignof(sf::runtime_control));
   void *allocation{};
-  check(::posix_memalign(&allocation, layout->alignment, layout->bytes + 1) ==
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
         0);
   config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
   const auto heap_before = allocations.load();
@@ -542,6 +573,27 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
     check(requests == 6 && io_records == trace.size() &&
           io_records + metrics.trace_losses[1] ==
               4 * requests + fixed_io_events);
+    std::uint64_t logical = 0;
+    std::uint64_t previous_native = 0;
+    unsigned suffix_commits = 0;
+    for (auto const &event : trace) {
+      if (event.node != 0 || !event.request)
+        continue;
+      check(event.request->valid());
+      if (event.transition == sf::runtime_transition::admission_eligible) {
+        check(event.request->native_id == 0);
+        if (!logical)
+          logical = event.request->logical_id;
+        check(event.request->logical_id == logical);
+      }
+      if (event.transition == sf::runtime_transition::native_committed) {
+        check(event.request->logical_id == logical &&
+              event.request->native_id > previous_native);
+        previous_native = event.request->native_id;
+        ++suffix_commits;
+      }
+    }
+    check(suffix_commits == 3);
   }
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
@@ -720,7 +772,8 @@ auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
 void verify_managed_metrics(sf::runtime &runtime,
                             sf::memory::root_account &root,
                             fl::flow_handle handle, bool caller, bool failure,
-                            bool expired) {
+                            bool expired,
+                            sf::runtime_node_result const &read_result) {
   const auto metrics = runtime.metrics();
   const auto total = [](sf::runtime_latency_histogram const &histogram) {
     return std::accumulate(histogram.begin(), histogram.end(), std::uint64_t{});
@@ -828,6 +881,18 @@ void verify_managed_metrics(sf::runtime &runtime,
                               }));
   }
   check(commits == (expired ? 0U : failure ? 1U : 2U));
+  if (failure) {
+    const auto *error = std::get_if<sf::io::io_error>(&read_result.detail);
+    const auto terminal = std::ranges::find_if(events, [](auto const &event) {
+      return event.node == 3 && event.transition == node_terminal;
+    });
+    check(error && terminal != events.end() && terminal->request &&
+          terminal->request->valid() && terminal->request == error->identity &&
+          terminal->file_error ==
+              (expired ? std::make_error_code(std::errc::timed_out)
+                       : sf::io::make_error_code(
+                             sf::io::file_errc::unexpected_eof)));
+  }
   check(metrics.trace_losses[1] == 0 && metrics.trace_losses[2] == 0);
 
   const auto sealed = runtime.try_submit({}, {}, {}, {});
@@ -857,7 +922,8 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   const auto layout = sf::runtime_requirements(config);
   check(layout && layout->managed_frontier.nodes >= 5);
   void *allocation{};
-  check(::posix_memalign(&allocation, layout->alignment, layout->bytes + 1) ==
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
         0);
   config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
   const auto heap_before = allocations.load();
@@ -945,7 +1011,8 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
         (mode == sf::runtime_agent_mode::runtime_owned));
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
-  verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired);
+  verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired,
+                         observed.nodes[3]);
   runtime = std::unexpected(sf::initialization_error{});
   std::free(allocation);
   check(control.idle());
@@ -983,6 +1050,246 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   check(allocations.load() == heap_before);
   return 0;
 }
+
+bool perf_available(perf_hw_id event) {
+  perf_event_attr attr{};
+  attr.type = PERF_TYPE_HARDWARE;
+  attr.size = sizeof(attr);
+  attr.config = event;
+  attr.exclude_kernel = 1;
+  attr.exclude_hv = 1;
+  const auto fd = static_cast<int>(
+      ::syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC));
+  if (fd < 0)
+    return false;
+  check(::close(fd) == 0);
+  return true;
+}
+
+void exercise_submit_producers(sf::runtime &runtime) {
+  constexpr auto count = sf::runtime_submission_producers + 2;
+  constexpr unsigned attempts = 64;
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity * count>
+      trace{};
+  // The coordinator already owns one producer slot from the CPU plan.
+  check(runtime.drain_trace(sf::runtime_trace_lane::submission, trace) == 3);
+  const auto before = runtime.metrics();
+  std::atomic<unsigned> ready{};
+  std::atomic<unsigned> stopped{};
+  std::atomic<bool> resume{};
+  std::array<std::thread, count> producers;
+  const auto reject = [&] {
+    const auto rejected = runtime.try_submit({}, {}, {}, {});
+    check(!rejected && rejected.error() == fl::flow_error::invalid_description);
+  };
+  for (auto &producer : producers) {
+    producer = std::thread([&] {
+      for (unsigned n = 0; n != attempts; ++n)
+        reject();
+      ++ready;
+      resume.wait(false);
+      for (unsigned n = 0; n != attempts; ++n)
+        reject();
+      ++stopped;
+    });
+  }
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (ready.load() != count) {
+    check(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+  const auto initial =
+      runtime.drain_trace(sf::runtime_trace_lane::submission, trace);
+  constexpr auto registered = sf::runtime_submission_producers - 1;
+  check(initial == registered * sf::runtime_trace_capacity);
+  std::array<std::uint64_t, registered> ids{};
+  for (std::size_t n = 0; n != registered; ++n) {
+    const auto events = std::span{trace}.subspan(n * sf::runtime_trace_capacity,
+                                                 sf::runtime_trace_capacity);
+    ids[n] = events.front().producer;
+    check(ids[n] && std::ranges::count(ids, ids[n]) == 1);
+    for (std::size_t p = 0; p != events.size(); p += 2) {
+      check(events[p].producer == ids[n] && events[p + 1].producer == ids[n] &&
+            events[p].offer == events[p + 1].offer &&
+            events[p].transition == sf::runtime_transition::offered &&
+            events[p + 1].transition == sf::runtime_transition::rejected);
+    }
+  }
+  resume.store(true);
+  resume.notify_all();
+  std::size_t drained = initial;
+  while (stopped.load() != count) {
+    drained += runtime.drain_trace(sf::runtime_trace_lane::submission, trace);
+    check(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+  for (auto &producer : producers)
+    producer.join();
+  drained += runtime.drain_trace(sf::runtime_trace_lane::submission, trace);
+  const auto after = runtime.metrics();
+  check(after.offers.offered - before.offers.offered == count * attempts * 2);
+  check(after.offers.rejected - before.offers.rejected == count * attempts * 2);
+  check(after.trace_losses[0] - before.trace_losses[0] + drained ==
+        count * attempts * 4);
+  check(after.submission_producer_losses - before.submission_producer_losses ==
+        (count - registered) * attempts * 4);
+}
+
+int observation_flight(sf::runtime_agent_mode mode, int cpu) {
+  const auto page = ::sysconf(_SC_PAGESIZE);
+  check(page > 0);
+  const auto extent = static_cast<std::size_t>(page);
+  auto *mapping = ::mmap(nullptr, extent, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check(mapping != MAP_FAILED);
+  const bool cycles = perf_available(PERF_COUNT_HW_CPU_CYCLES);
+  const bool cache = perf_available(PERF_COUNT_HW_CACHE_MISSES);
+  unsigned char page_status{};
+  sf::runtime_hardware_sampler hardware;
+  check(!hardware.prepare(
+      {.mapping = {static_cast<std::byte *>(mapping), extent}}));
+  check(
+      hardware.prepare({.mapping = {static_cast<std::byte *>(mapping), extent},
+                        .residency_scratch = {&page_status, 1},
+                        .sample_host_vmstat = true}));
+  hardware.collect();
+  const auto before_touch = hardware.latest();
+  check(before_touch.page_faults && before_touch.mapped_bytes == extent &&
+        before_touch.resident_bytes == 0);
+  *static_cast<volatile char *>(mapping) = 'a';
+
+  arenas memory;
+  sf::runtime_control control;
+  const bool caller = mode == sf::runtime_agent_mode::caller_driven;
+  sf::runtime_config config{.agent_mode = mode,
+                            .cpu = cpu,
+                            .authorized_threads = caller ? 0U : 3U,
+                            .development_probe = true,
+                            .storage = memory.binding(),
+                            .control = &control,
+                            .hardware_sampler = &hardware};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
+        0);
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  auto owner = verify_startup(config);
+  if (!owner) {
+    std::free(allocation);
+    check(::munmap(mapping, extent) == 0);
+    return 77;
+  }
+  auto &runtime = **owner;
+  observation_pause pause;
+  std::thread sampler([&] {
+    pause_snapshot = &pause;
+    static_cast<void>(runtime.metrics());
+    pause_snapshot = nullptr;
+  });
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!pause.entered.load(std::memory_order_acquire)) {
+    check(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+
+  // Both resource owners must progress to completion while the observer is
+  // suspended inside metrics(), including caller-driven lane progress.
+  auto reservation = memory.read.try_reserve(memory.read_generation);
+  check(reservation.has_value());
+  auto lease = reservation->materialize();
+  std::atomic<bool> ran{};
+  const std::array nodes{fl::node{cpu_route, {}}};
+  const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+      &ran, +[](void *context, fl::node_id, fl::stage const &) noexcept {
+        static_cast<std::atomic<bool> *>(context)->store(true);
+        return fl::outcome::success;
+      }}};
+  std::atomic<bool> delivered{};
+  check(runtime
+            .try_submit(
+                {nodes, {}, {}, {}}, stages, {},
+                {&delivered,
+                 +[](void *context, sf::runtime_flow_result result) noexcept {
+                   check(result.nodes.size() == 1 &&
+                         result.nodes.front().outcome == fl::outcome::success);
+                   static_cast<std::atomic<bool> *>(context)->store(true);
+                 }})
+            .has_value());
+  while (!delivered.load()) {
+    if (caller) {
+      static_cast<void>(runtime.drive(sf::runtime_lane::io, 1));
+      static_cast<void>(runtime.drive(sf::runtime_lane::cpu, 1));
+    }
+    check(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+  check(ran.load() && !pause.resume.load());
+  lease.reset();
+  pause.resume.store(true, std::memory_order_release);
+  pause.resume.notify_one();
+  sampler.join();
+  check(pause.mutex_attempts == 0);
+
+  exercise_submit_producers(runtime);
+  hardware.collect();
+  const auto sample = runtime.metrics().hardware;
+  check(sample.page_faults > before_touch.page_faults &&
+        sample.minor_page_faults > before_touch.minor_page_faults &&
+        sample.major_page_faults && sample.resident_bytes == extent &&
+        sample.mapped_bytes == extent);
+  check(
+      (!cycles || (sample.cpu_cycles.value_or(0) > 0 && sample.pmu_scaling &&
+                   sample.pmu_scaling->scale(sample.cpu_cycles.value_or(0)))) &&
+      (!cache || (sample.cache_events && sample.cache_misses)));
+  if (sample.last_level_read_misses) {
+    const auto scaled = sample.last_level_read_misses->timing.scale(
+        sample.last_level_read_misses->raw);
+    if (scaled && ::sysconf(_SC_LEVEL3_CACHE_LINESIZE) > 0)
+      check(sample.memory_traffic.has_value());
+  } else {
+    check(!sample.memory_traffic);
+  }
+  check(!sf::runtime_pmu_scaling{}.scale(13));
+  check((sf::runtime_pmu_scaling{20ns, 10ns}.scale(13) == 26));
+  sf::runtime_hardware_sampler without_pmu;
+  check(without_pmu.prepare({.sample_thread_pmu = false}));
+  without_pmu.collect();
+  const auto process_only = without_pmu.latest();
+  check(process_only.page_faults && !process_only.pmu_scaling &&
+        !process_only.cache_misses && !process_only.memory_traffic &&
+        !process_only.resident_bytes && !process_only.mapped_bytes &&
+        !process_only.reclaim_events && !process_only.compaction_events);
+  std::printf(
+      "OBS process faults %llu -> %llu, resident %zu -> %zu, "
+      "host reclaim=%d compact=%d PMU cycles=%llu enabled=%lldns "
+      "running=%lldns cache=%d traffic=%d\n",
+      static_cast<unsigned long long>(before_touch.page_faults.value_or(0)),
+      static_cast<unsigned long long>(sample.page_faults.value_or(0)),
+      before_touch.resident_bytes.value_or(0),
+      sample.resident_bytes.value_or(0),
+      static_cast<int>(sample.reclaim_events.has_value()),
+      static_cast<int>(sample.compaction_events.has_value()),
+      static_cast<unsigned long long>(sample.cpu_cycles.value_or(0)),
+      static_cast<long long>(
+          sample.pmu_scaling.value_or(sf::runtime_pmu_scaling{})
+              .time_enabled.count()),
+      static_cast<long long>(
+          sample.pmu_scaling.value_or(sf::runtime_pmu_scaling{})
+              .time_running.count()),
+      static_cast<int>(sample.cache_misses.has_value()),
+      static_cast<int>(sample.memory_traffic.has_value()));
+
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  if (caller)
+    drive_to_retirement(runtime);
+  check(runtime.join() == sf::runtime_join::joined);
+  owner = std::unexpected(sf::initialization_error{});
+  std::free(allocation);
+  check(::munmap(mapping, extent) == 0);
+  return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -998,6 +1305,8 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
+  if (scenario.starts_with("observation-"))
+    return observation_flight(mode, cpu);
   const bool expired = scenario.starts_with("expired-");
   if (scenario.starts_with("plan-") || scenario.starts_with("failure-") ||
       expired)

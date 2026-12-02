@@ -88,7 +88,10 @@ auto root_account::try_set_cap(std::size_t cap) noexcept
   if (used(charges_.load(std::memory_order_relaxed)) > units) {
     return std::unexpected(memory_error::capacity_exhausted);
   }
-  cap_ = static_cast<std::uint32_t>(units);
+  const auto sequence = cap_sequence_.load();
+  cap_sequence_.store(sequence + 1);
+  cap_.store(static_cast<std::uint32_t>(units));
+  cap_sequence_.store(sequence + 2);
   return {};
 }
 
@@ -97,14 +100,17 @@ auto root_account::try_usage() const noexcept
   if (quantum_ == 0) {
     return std::unexpected(memory_error::invalid_configuration);
   }
-  admission_guard const guard{admission_};
-  if (!guard.acquired) {
+  const auto sequence = cap_sequence_.load();
+  if (sequence & 1U) {
     return std::unexpected(memory_error::contention);
   }
-  auto const charges = charges_.load(std::memory_order_relaxed);
+  const auto cap = cap_.load();
+  const auto charges = charges_.load();
+  if (sequence != cap_sequence_.load())
+    return std::unexpected(memory_error::contention);
   return retention_usage{
       static_cast<std::size_t>(charges % promised) * quantum_,
-      static_cast<std::size_t>(charges / promised) * quantum_, cap_ * quantum_};
+      static_cast<std::size_t>(charges / promised) * quantum_, cap * quantum_};
 }
 
 auto root_account::try_reserve(std::span<reserve_request const> requests,
@@ -183,7 +189,7 @@ auto root_account::try_reserve(std::span<reserve_request const> requests,
     return std::unexpected(memory_error::capacity_exhausted);
   }
   // Only another admission can grow the total, and it cannot enter yet.
-  charges_.fetch_add(promised * requested, std::memory_order_relaxed);
+  charges_.fetch_add(promised * requested);
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto const &request = requests[index];
     auto &unit = *request.unit;
@@ -230,7 +236,7 @@ auto root_account::try_import(unit_slot &destination,
   if (units + used(charges_.load(std::memory_order_relaxed)) > cap_) {
     return std::unexpected(memory_error::capacity_exhausted);
   }
-  charges_.fetch_add(units, std::memory_order_relaxed);
+  charges_.fetch_add(units);
   destination.busy_.store(true, std::memory_order_relaxed);
   ++destination.generation_;
   destination.capacity_ = source.capacity();
@@ -333,7 +339,7 @@ void lease::reset() noexcept {
   if (unit != nullptr &&
       unit->references_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
     unit->source_.reset();
-    unit->root_.charges_.fetch_sub(unit->charge_, std::memory_order_relaxed);
+    unit->root_.charges_.fetch_sub(unit->charge_);
     unit->retire();
   }
 }
@@ -356,8 +362,7 @@ auto reservation::materialize() noexcept -> lease {
   if (auto *unit = std::exchange(unit_, nullptr); unit != nullptr) {
     // Subtract from the high half (R) and add the same charge to the low
     // half (U). Their sum fits in 32 bits, so U cannot carry into R.
-    unit->root_.charges_.fetch_sub((promised - 1) * unit->charge_,
-                                   std::memory_order_relaxed);
+    unit->root_.charges_.fetch_sub((promised - 1) * unit->charge_);
     unit->references_.store(1, std::memory_order_relaxed);
     result.unit_ = unit;
     result.range_ = unit->range_;
@@ -368,8 +373,7 @@ auto reservation::materialize() noexcept -> lease {
 
 void reservation::reset() noexcept {
   if (auto *unit = std::exchange(unit_, nullptr); unit != nullptr) {
-    unit->root_.charges_.fetch_sub(promised * unit->charge_,
-                                   std::memory_order_relaxed);
+    unit->root_.charges_.fetch_sub(promised * unit->charge_);
     unit->retire();
   }
 }
