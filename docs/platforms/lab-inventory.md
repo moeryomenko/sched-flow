@@ -74,7 +74,7 @@ documented no-effects failure and complete retirement.
 | SQPOLL | Separate ring ownership, CPU-use and shutdown validation; no inherited normal-ring approval. |
 | IOPOLL | Dedicated authorized storage fixture unavailable; enumerate supported combinations and validate the companion normal service for control/durability. |
 | Hardware zero-copy receive | Compatible NIC, kernel, driver/firmware and configured queues with an authorized traffic fixture unavailable as a validated combination. The RTL8125 identity alone does not establish support. |
-| Discard/device commands | Explicit capability/range authorization and a sacrificial device fixture unavailable. No generic ioctl bypass. |
+| Discard/device commands | The [A4 DEVICE guest test](../../tests/io/iopoll-vm/README.md#device-a4) uses a private disposable 128 MiB regular-file-backed QEMU NVMe namespace. The private provider allows only the typed `BLOCK_URING_CMD_DISCARD` command for the authorized target generation, at byte offset 4,194,304 for 4,096 bytes. The initial VM run read back zeros in that block and unchanged adjacent sentinels. This is VM functional evidence only; the independent guest rerun is pending. No physical-device qualification or public API is claimed. |
 
 ## Portable consumer configurations (§34)
 
