@@ -452,7 +452,8 @@ void native_service::adopt_sync(record &r) noexcept {
 }
 
 std::uint64_t native_service::next_logical() noexcept {
-  if (logical_ == std::numeric_limits<std::uint64_t>::max())
+  // The socket service uses the upper half of the same identity domain.
+  if (logical_ == native_id_bit - 1)
     control_failure("logical identity exhausted");
   return ++logical_;
 }

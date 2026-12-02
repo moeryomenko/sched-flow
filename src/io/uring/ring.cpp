@@ -52,8 +52,8 @@ ring_owner::~ring_owner() {
   if (started_ && !closed_) {
     control_failure("owner destroyed before close");
   }
-  if (service_)
-    control_failure("owner destroyed with attached native service");
+  if (service_ || client_)
+    control_failure("owner destroyed with attached service");
 }
 
 void ring_owner::check_owner() const noexcept {
@@ -120,7 +120,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
   ring_live_ = true;
   manifest.setup_flags = params.flags;
   manifest.features = params.features;
-  if (service_ && params.cq_entries < service_->completion_burst()) {
+  const auto native_burst = service_ ? service_->completion_burst() : 2;
+  const auto client_burst = client_ ? client_->completion_burst() : 0;
+  if (params.cq_entries < native_burst + client_burst) {
     return fail(startup_stage::configuration, ENOSPC);
   }
   if ((params.features & required_features) != required_features) {
@@ -211,10 +213,41 @@ void ring_owner::bind(native_service *service) noexcept {
   service_ = service;
 }
 
+void ring_owner::bind_client(ring_client *client) noexcept {
+  check_owner();
+  if (in_turn_ || (client && (client_ || started_ || closed_)) ||
+      (!client && client_ && !client_->quiescent()))
+    control_failure("invalid ring client binding");
+  client_ = client;
+}
+
+bool ring_owner::client_accepting() const noexcept {
+  check_owner();
+  return client_ && started_ && !commands_sealed_;
+}
+
+bool ring_owner::client_setup_allowed() const noexcept {
+  check_owner();
+  return client_ && !in_turn_ && !commands_sealed_ && !closed_;
+}
+
+std::optional<std::uint64_t>
+ring_owner::commit_client(io_uring_sqe const &sqe, bool management) noexcept {
+  if (!client_ ||
+      (sqe.user_data & (native_id_bit | client_id_bit)) != client_id_bit)
+    control_failure("invalid ring client commitment");
+  return commit(sqe, management);
+}
+
+bool ring_owner::client_published(std::uint64_t ticket) const noexcept {
+  check_owner();
+  return published(ticket);
+}
+
 std::optional<std::uint64_t> ring_owner::commit(io_uring_sqe const &sqe,
                                                 bool management) noexcept {
   check_owner();
-  if (!in_turn_ || !service_)
+  if (!in_turn_ || (!service_ && !client_))
     control_failure("native commitment outside owner turn");
   // One SQ slot remains available for a wake poll. Management can take
   // the last other slot even under CQ pressure. Ordinary active-request
@@ -281,7 +314,7 @@ void ring_owner::drain_notifier() noexcept {
 }
 
 bool ring_owner::prepare_poll() noexcept {
-  if (poll_id_ == native_id_bit - 1) {
+  if (poll_id_ == client_id_bit - 1) {
     control_failure("wake poll identity exhausted");
   }
   auto *sqe = io_uring_get_sqe(&ring_);
@@ -338,6 +371,11 @@ bool ring_owner::consume_one() noexcept {
     service_->complete(identity, flags, result);
     return true;
   }
+  if ((identity & (native_id_bit | client_id_bit)) == client_id_bit &&
+      client_) {
+    client_->complete(identity, flags, result);
+    return true;
+  }
   if (identity == poll_id_ && poll_live_ && flags == 0) {
     poll_live_ = false;
     if (result == -ECANCELED && retiring_) {
@@ -367,6 +405,7 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
   }
   check_loss();
   in_turn_ = true;
+  client_first_ = !client_first_;
   bool progressed = false;
   run_cycle(config_.budgets, [&](phase current) noexcept {
     switch (current) {
@@ -384,7 +423,11 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
       progressed = progress();
       return true;
     default:
+      if (client_first_ && client_ && client_->service_one(current))
+        return true;
       if (service_ && service_->service_one(current))
+        return true;
+      if (!client_first_ && client_ && client_->service_one(current))
         return true;
       return work.service_one(current);
     }
@@ -396,11 +439,16 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
     if (native_deadline && (!deadline || *native_deadline < *deadline))
       deadline = native_deadline;
   }
+  if (client_) {
+    const auto client_deadline = client_->deadline();
+    if (client_deadline && (!deadline || *client_deadline < *deadline))
+      deadline = client_deadline;
+  }
   if (commands_sealed_ || !progressed || !poll_live_ ||
       io_uring_sq_ready(&ring_) || io_uring_cq_ready(&ring_) ||
       io_uring_cq_has_overflow(&ring_) || notified_.take() ||
       commands_.pending() || (service_ && service_->pending()) ||
-      work.pending()) {
+      (client_ && client_->pending()) || work.pending()) {
     in_turn_ = false;
     return turn_result::active;
   }
@@ -467,7 +515,8 @@ close_result ring_owner::try_close() noexcept {
   if (!commands_.drained()) {
     return close_result::commands_pending;
   }
-  if (service_ && !service_->quiescent()) {
+  if ((service_ && !service_->quiescent()) ||
+      (client_ && !client_->quiescent())) {
     return close_result::service_pending;
   }
   publishers_.seal();

@@ -28,10 +28,11 @@ struct ring_config {
 };
 
 inline constexpr std::array mandatory_opcodes{
-    IORING_OP_READ,        IORING_OP_WRITE,  IORING_OP_CLOSE,
-    IORING_OP_FSYNC,       IORING_OP_SEND,   IORING_OP_RECV,
-    IORING_OP_CONNECT,     IORING_OP_ACCEPT, IORING_OP_POLL_ADD,
-    IORING_OP_ASYNC_CANCEL};
+    IORING_OP_READ,         IORING_OP_WRITE,   IORING_OP_CLOSE,
+    IORING_OP_FSYNC,        IORING_OP_SEND,    IORING_OP_RECV,
+    IORING_OP_CONNECT,      IORING_OP_ACCEPT,  IORING_OP_POLL_ADD,
+    IORING_OP_ASYNC_CANCEL, IORING_OP_SENDMSG, IORING_OP_RECVMSG,
+    IORING_OP_SHUTDOWN};
 
 struct ring_manifest {
   utsname kernel;
@@ -73,6 +74,17 @@ public:
   virtual std::optional<clock::time_point> deadline() noexcept = 0;
 };
 
+// A second service family on the same ring. Its IDs occupy the namespace
+// between wake IDs and native_service IDs.
+inline constexpr std::uint64_t client_id_bit = native_id_bit >> 1U;
+class ring_client : public owner_work {
+public:
+  virtual void complete(std::uint64_t identity, unsigned flags,
+                        int result) noexcept = 0;
+  virtual bool quiescent() const noexcept = 0;
+  virtual std::uint64_t completion_burst() const noexcept = 0;
+};
+
 enum class turn_result : std::uint8_t { active, wake, deadline, interrupted };
 enum class close_result : std::uint8_t {
   commands_pending,
@@ -108,6 +120,14 @@ public:
 
   [[nodiscard]] turn_result run_one(owner_work &work) noexcept;
   [[nodiscard]] std::uint64_t wake_events() const noexcept;
+
+  // Owner-only binding before startup and unbinding after quiescence.
+  void bind_client(ring_client *) noexcept;
+  [[nodiscard]] bool client_accepting() const noexcept;
+  [[nodiscard]] bool client_setup_allowed() const noexcept;
+  [[nodiscard]] std::optional<std::uint64_t>
+  commit_client(io_uring_sqe const &, bool management) noexcept;
+  [[nodiscard]] bool client_published(std::uint64_t ticket) const noexcept;
 
   void seal_commands() noexcept;
   // After external lanes quiesce, call until closed. Drive run_one() only
@@ -153,6 +173,8 @@ private:
   std::uint64_t wake_events_ = 0;
   submission_progress submissions_;
   native_service *service_{};
+  ring_client *client_{};
+  bool client_first_{};
 };
 
 } // namespace sched_flow::io::uring
