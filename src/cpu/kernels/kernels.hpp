@@ -30,7 +30,8 @@ struct kernel_access {
                                 kernel_manifest manifest) noexcept
       -> std::expected<kernel_handle, kernel_error>;
   static auto start(vector_scheduler const &scheduler, kernel_work &work,
-                    workers::fabric *reserved_fabric = nullptr) noexcept
+                    workers::fabric *reserved_fabric = nullptr,
+                    workers::work_observer observer = {}) noexcept
       -> kernel_publication;
   static bool step(void *context) noexcept;
 };

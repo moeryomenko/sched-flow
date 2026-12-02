@@ -1,4 +1,5 @@
-add_library(sched-flow-runtime STATIC runtime.cpp file_transform.cpp managed_flow.cpp)
+add_library(sched-flow-runtime STATIC
+  runtime.cpp file_transform.cpp managed_flow.cpp metrics/metrics.cpp)
 add_library(sched_flow::runtime ALIAS sched-flow-runtime)
 set_target_properties(sched-flow-runtime PROPERTIES
   EXPORT_NAME runtime
@@ -10,7 +11,7 @@ set_target_properties(sched-flow-runtime PROPERTIES
 target_compile_options(sched-flow-runtime PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions)
 target_include_directories(sched-flow-runtime PRIVATE
-  ../cpu/admission ../cpu/workers ../cpu/kernels ../io/uring ../io/files
+  . ../cpu/admission ../cpu/workers ../cpu/kernels ../io/uring ../io/files
 )
 target_link_libraries(sched-flow-runtime
   PUBLIC sched_flow::hosted sched_flow::linux_uring sched_flow::flow
@@ -19,7 +20,7 @@ target_link_libraries(sched-flow-runtime
           "$<BUILD_LOCAL_INTERFACE:sched-flow-operation-control>"
 )
 target_sources(sched-flow-runtime
-  PRIVATE state.hpp
+  PRIVATE state.hpp metrics/metrics.hpp
   PUBLIC
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"

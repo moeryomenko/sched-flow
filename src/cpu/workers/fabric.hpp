@@ -17,6 +17,19 @@ namespace sched_flow::cpu::workers {
 enum class placement : std::uint8_t { task, vector };
 enum class publication : std::uint8_t { accepted, closed, full, busy, invalid };
 enum class outcome : std::uint8_t { value, stopped, expired, rejected };
+enum class work_transition : std::uint8_t {
+  eligible,
+  dispatched,
+  started,
+  ended,
+};
+
+struct work_observer {
+  // Internal, bounded sink. It may run under the fabric mutex.
+  void *context{};
+  void (*notify)(void *, work_transition, admission::traffic const &,
+                 std::size_t, admission::tick) noexcept {};
+};
 
 struct lane {
   std::size_t core;
@@ -43,6 +56,7 @@ struct work {
   bool (*step)(void *) noexcept {};
   std::optional<grants::token> grant{};
   bool reserved{};
+  work_observer observer{};
 };
 
 struct delivery {
@@ -160,6 +174,12 @@ public:
     std::optional<admission::tick> timer;
   };
   [[nodiscard]] parking inspect_parking(std::size_t worker) noexcept;
+  struct usage {
+    std::size_t occupied;
+    std::size_t delivering;
+    admission::ledger::account_usage permits_and_tokens;
+  };
+  [[nodiscard]] auto try_usage() noexcept -> std::optional<usage>;
 
 private:
   friend struct slot::record;

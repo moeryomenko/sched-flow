@@ -519,6 +519,15 @@ auto ledger::try_snapshot(accounting_time time, std::size_t core) noexcept
       policy_, pending_ ? std::optional{pending_->target} : std::nullopt};
 }
 
+auto ledger::try_inspect() noexcept -> std::expected<account_usage, error> {
+  gate_attempt const attempt{gate_};
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+  if (limit_ == 0)
+    return std::unexpected(error::unconfigured);
+  return account_usage{root_.balance, root_.observed, active_};
+}
+
 auto ledger::try_available(std::size_t core) noexcept
     -> std::expected<availability, error> {
   gate_attempt const attempt{gate_};

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expose managed-runtime offer and latency metrics, live ledger samples
+  and bounded per-lane traces with explicit loss counts.
 - Add opt-in TCP `SEND_ZC` to the Linux networking development probe.
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings

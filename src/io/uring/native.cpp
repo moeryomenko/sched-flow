@@ -89,13 +89,26 @@ bool submission_progress::published(std::uint64_t ticket) const noexcept {
 device_group::device_group(device_limit limit,
                            std::initializer_list<native_port *> participants)
     : limit_(limit), owned_participants_(participants),
-      participants_(owned_participants_) {
+      participants_(owned_participants_), state_(local_account_.state_) {
   validate();
 }
 
 device_group::device_group(device_limit limit, native_port &port) noexcept
-    : limit_(limit), single_(&port), participants_(&single_, 1) {
+    : limit_(limit), single_(&port), participants_(&single_, 1),
+      state_(local_account_.state_) {
   validate();
+}
+
+device_group::device_group(device_limit limit, native_port &port,
+                           account &storage) noexcept
+    : limit_(limit), single_(&port), participants_(&single_, 1),
+      state_(storage.state_) {
+  validate();
+}
+
+auto device_group::account::usage() const noexcept -> device_limit {
+  const auto state = state_.load(std::memory_order_acquire);
+  return {used_operations(state), state & byte_mask};
 }
 
 void device_group::validate() const noexcept {
@@ -935,6 +948,7 @@ bool native_service::try_admit(record &r) noexcept {
     more_control_ = true;
     return false;
   }
+  observe(r, transfer_transition::eligible, size);
   sqe.user_data = identity();
   const auto ticket = port_.commit(sqe, false);
   if (!ticket) {
@@ -947,7 +961,22 @@ bool native_service::try_admit(record &r) noexcept {
   ++active_;
   device_.admissions_.fetch_add(1, std::memory_order_relaxed);
   drop_turn(r);
+  observe(r, transfer_transition::committed, size);
   return true;
+}
+
+void native_service::observe(record const &r, transfer_transition transition,
+                             std::uint64_t charge, int result) noexcept {
+  auto const &op = *r.op;
+  if (const auto &observer = op.options_.observer; observer.notify)
+    observer.notify(observer.context,
+                    {transition,
+                     {limits_.context_generation, limits_.owner_index,
+                      r.logical, r.target ? r.target : r.last_target},
+                     charge,
+                     active_,
+                     op.reason(),
+                     result});
 }
 
 void native_service::drop_turn(record &r) noexcept {
@@ -963,6 +992,7 @@ void native_service::retire_target(record &r, int result) noexcept {
     control_failure("target result exceeds transfer length", result);
   r.target_retired = true;
   device_.release(size);
+  observe(r, transfer_transition::result, size, result);
   const bool read = r.op->kind_ == operation_kind::read;
   if (result > 0) {
     r.confirmed += static_cast<unsigned>(result);
@@ -1117,6 +1147,7 @@ bool native_service::deliver() noexcept {
     }
     if (auto drain = op.lifetime_.try_take_drain()) {
       if (op.callback_) {
+        observe(r, transfer_transition::callback_retiring);
         std::move(*op.callback_).retire(std::move(*drain));
         op.callback_.reset();
       } else {
@@ -1148,6 +1179,7 @@ bool native_service::deliver() noexcept {
     more_control_ = true;
     deliveries_.release();
     operations_.release();
+    observe(r, transfer_transition::retired);
     r = {};
     std::move(*finalizer).deliver();
     return true;

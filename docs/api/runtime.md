@@ -173,6 +173,88 @@ The [installed consumer tests](../../tests/runtime/consumer/flight.cpp)
 show a mixed native/vector plan and a separate graph with an EOF failure,
 a skipped write, and a cleanup edge.
 
+## Managed-runtime observability
+
+`runtime::metrics()` and `runtime::drain_trace(lane, output)` are
+nonthrowing, allocation-free operations. Use a live `runtime` reference;
+serialize its destruction against observation. Concurrent calls and
+observations during shutdown or after `join()` are supported. Output records
+are values; trace flow handles are identities for correlation, and own no
+flow backing.
+
+- `runtime_metrics` samples the live root retention account, active FLOW
+  count, reserved managed slot, CPU fabric and admission ledger, and device
+  permit/byte ledger. `retention` or `cpu` can be empty on contention.
+  Each ledger sample is exact when present; the results do not form one
+  transaction across owners. `active_flows` excludes receiver callbacks
+  after FLOW retirement; `managed_slot_occupied` includes the callback tail.
+  `runtime_cpu_usage` reports occupied slots, active permits, deliveries,
+  root token balances and declared traffic charged by CPU admission.
+  `runtime_cpu_charge` separates modeled read lines, write work, irregular
+  accesses and prefetch requests. A root token credit is one billionth
+  of the corresponding modeled unit, in the same order. No value estimates
+  physical cache or DRAM traffic. `runtime_device_usage` reports held
+  request permits and bytes, including admission before SQ commitment.
+- `runtime_offer_metrics` covers each `try_submit` attempt and every start
+  of `transform_file`, including offers rejected after root seal. Late
+  starts on sealed or stale sender handles complete with `closed` and
+  record the rejection in the independently retained runtime control.
+  Ordinary CPU scheduling, standalone I/O timers and quiescence waits do
+  not count as managed FLOW offers. The offer totals and histograms do not
+  depend on the trace. `validating` counts offers in synchronous admission.
+  `runtime_unfinished_offer` gives the accepted slot's offer ID and age
+  since arrival, including the receiver callback tail. Its sample can be
+  empty if the slot changes during observation. The offer counters and
+  individual histogram buckets are sampled independently; compare totals
+  at a quiet boundary. An expired flow is counted once when a FILE node's
+  deadline leads to a failed or stopped outcome.
+- Latencies use `runtime_latency_histogram` and the inclusive limits in
+  `runtime_latency_bounds`. The last bucket has no upper limit. Events
+  measured include offered-to-acceptance, offered-to-rejection,
+  offered-to-expiration and offered-to-receiver invocation. Dependency
+  delay runs from acceptance to the point when all prerequisites permit
+  the node. Initially ready nodes record zero; nodes skipped due to failed
+  dependencies do not create a readiness sample. CPU queue delay is
+  measured per admitted segment from fabric enqueue to eligibility.
+  `token_delay` is unavailable because this runtime's CPU policy observes
+  charges without throttling by tokens. Device service measures SQ
+  commitment to target CQE processing per native request, including kernel
+  queueing and observable completion delay. Callback retirement measures
+  enqueue of callback teardown to the I/O owner's observation of retirement.
+  Downstream delivery measures the interval from the final node's terminal
+  state to receiver invocation, including managed FILE cleanup if any.
+- `runtime_hardware_metrics` reports page faults, reclaim and compaction
+  events, cache events, memory traffic, mapped bytes, resident bytes and
+  `runtime_pmu_scaling` as distinct optional measurements. This provider
+  does not sample them; they are empty, even when the software retention
+  or traffic accounts have values. PMU scaling, when provided, describes
+  the time enabled and the time actually running.
+
+Each `runtime_trace_lane` stores up to `runtime_trace_capacity` records in
+caller backing. The submission lane is in the caller's `runtime_control`
+and is shared by external publishers. The CPU and I/O lanes record their
+respective execution paths in runtime backing.
+`drain_trace` copies and removes at most the length of the caller's span.
+It returns zero for empty, invalid, or contended reads. Events are in
+publication order within each lane; concurrent submitters can record
+timestamps in a different order. Every event dropped on full storage or
+contention increments that lane's `trace_losses` counter. An idle or slow
+reader does not block publication or execution. No protected path waits for
+the trace, calls consumers, formats a log, or writes it externally.
+
+Each `runtime_trace_event` contains a monotonic timestamp, runtime owner
+generation and offer ID. It carries a flow handle, node index, native
+request identity, route/class, policy charge, depth and reason where the
+transition has those values. `runtime_transition` distinguishes arrival,
+acceptance or rejection, dependency readiness, admission eligibility,
+dispatch, CPU or control execution start/end, native commitment and result,
+callback retirement, node terminal or skip, release of the flow's references
+and receiver invocation. Native execution start is not observable from the
+user-space provider; native events report actual request boundaries, and a
+multi-request FILE transfer can emit several native pairs. Flow reference
+release is independent of physical reclamation or a result lease transferred
+to the receiver; use the retention ledger to measure outstanding capacity.
+
 ## Owned file → VES → file convenience sender
 
 On an external management caller, use `runtime_file::inspect(fd)` to

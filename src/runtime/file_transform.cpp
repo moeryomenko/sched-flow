@@ -28,6 +28,9 @@ constexpr std::size_t read_node = 0;
 constexpr std::size_t vector_node = 1;
 constexpr std::size_t write_node = 2;
 constexpr std::size_t cleanup_node = 3;
+constexpr std::array edges{
+    flow::edge{read_node, vector_node}, flow::edge{vector_node, write_node},
+    flow::edge{write_node, cleanup_node, flow::dependency::after_terminal}};
 
 auto stage_name(std::size_t node) noexcept -> file_transform_stage {
   return static_cast<file_transform_stage>(node);
@@ -61,8 +64,8 @@ pipeline::vector_work::vector_work(pipeline &pipeline,
       owner(pipeline) {}
 
 auto state::accept(file_transform_request &request, inplace_stop_token token,
-                   transform_done done, void *context) noexcept
-    -> std::optional<runtime_error> {
+                   transform_done done, void *context,
+                   offer_stamp offer) noexcept -> std::optional<runtime_error> {
   if (request.input.fd_ < 0 || request.output.fd_ < 0 ||
       request.input.fd_ == request.output.fd_ ||
       request.input.access_ == O_WRONLY || request.output.access_ == O_RDONLY ||
@@ -93,9 +96,6 @@ auto state::accept(file_transform_request &request, inplace_stop_token token,
                          flow::node{routes[1], vector_access},
                          flow::node{routes[0], write_access},
                          flow::node{routes[2], {}, flow::stage_kind::cleanup}};
-  constexpr std::array edges{
-      flow::edge{read_node, vector_node}, flow::edge{vector_node, write_node},
-      flow::edge{write_node, cleanup_node, flow::dependency::after_terminal}};
   const std::array bindings{
       flow::binding{&request.read_buffer, request.read_buffer.identity()},
       flow::binding{&request.output_buffer, request.output_buffer.identity()}};
@@ -118,6 +118,7 @@ auto state::accept(file_transform_request &request, inplace_stop_token token,
   work.external_stop = token;
   work.done = done;
   work.context = context;
+  work.observed.begin(observation, offer, *accepted, nodes, edges);
   work.ready.store(true, std::memory_order_release);
   return {};
 }
@@ -127,13 +128,18 @@ void transform_sender::submit(runtime_reference const &ref,
                               inplace_stop_token token, transform_done done,
                               void *context) noexcept {
   auto &identity = *ref.control_;
+  const auto offer = identity.offers_.offer();
   if (!identity.enter()) {
+    identity.offers_.reject(offer, runtime_error::closed);
     done(context, runtime_error::closed);
     return;
   }
-  const auto error = identity.state_->accept(request, token, done, context);
+  auto &state = *identity.state_;
+  const auto error = state.accept(request, token, done, context, offer);
   if (!error)
-    identity.state_->wake_io();
+    state.wake_io();
+  else
+    identity.offers_.reject(offer, *error);
   identity.leave();
   if (error)
     done(context, *error);
@@ -177,16 +183,18 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
     item.native_result.reset();
     item.transfer.reset();
     item.transfer_stop.reset();
+    auto outcome = flow::outcome::stopped;
     if (auto *value = std::get_if<io::transfer_result>(&result)) {
       (item.next == read_node ? item.read : item.written) = *value;
-      item.active_stage().finish(flow::outcome::success);
+      outcome = flow::outcome::success;
     } else if (auto *error = std::get_if<io::io_error>(&result)) {
       item.failure.emplace(stage_name(item.next), *error);
-      item.active_stage().finish(flow::outcome::failed);
+      outcome = flow::outcome::failed;
     } else {
       item.failure.emplace(stage_name(item.next), reason);
-      item.active_stage().finish(flow::outcome::stopped);
     }
+    item.active_stage().finish(outcome);
+    item.observed.terminal(item.next, outcome);
     item.stage.reset();
     ++item.next;
     return true;
@@ -198,8 +206,12 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
       return new_cancel;
     item.kernel.reset();
     item.vector_result.store(0, std::memory_order_relaxed);
-    item.active_stage().finish(result == 1 ? flow::outcome::success
-                                           : flow::outcome::stopped);
+    const auto outcome =
+        result == 1 ? flow::outcome::success : flow::outcome::stopped;
+    item.active_stage().finish(outcome);
+    if (outcome == flow::outcome::stopped)
+      item.observed.nodes[item.next].terminal_stop = reason;
+    item.observed.terminal(item.next, outcome);
     if (result != 1)
       item.failure.emplace(file_transform_stage::vector, reason);
     item.stage.reset();
@@ -221,6 +233,8 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
         std::terminate();
       if (!item.failure)
         item.failure.emplace(stage_name(item.next), reason);
+      item.observed.nodes[item.next].terminal_stop = reason;
+      item.observed.terminal(item.next, flow::outcome::stopped, true);
       ++item.next;
       return true;
     }
@@ -230,6 +244,8 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
     if (!item.failure)
       item.failure.emplace(stage_name(item.next), reason);
     item.stage->finish(flow::outcome::stopped);
+    item.observed.nodes[item.next].terminal_stop = reason;
+    item.observed.terminal(item.next, flow::outcome::stopped);
     item.stage.reset();
     ++item.next;
     return true;
@@ -244,6 +260,7 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
     start_io(true);
     break;
   case cleanup_node:
+    item.observed.nodes[item.next].local_start();
     start_cleanup();
     break;
   default:
@@ -258,10 +275,11 @@ void state::start_io(bool write) noexcept {
     static_cast<pipeline *>(context)->native_result.emplace(outcome);
   };
   item.transfer_stop.emplace();
-  const native::transfer_options options{.deadline = item.request.deadline,
-                                         .stop_token =
-                                             item.transfer_stop->get_token(),
-                                         .exact = true};
+  const native::transfer_options options{
+      .deadline = item.request.deadline,
+      .stop_token = item.transfer_stop->get_token(),
+      .exact = true,
+      .observer = item.observed.nodes[item.next].file_observer()};
   if (write) {
     auto bytes = item.active_stage().bytes(0);
     if (!bytes)
@@ -290,7 +308,8 @@ bool state::start_vector() noexcept {
                       cpu::kernel_bindings{*input, item.request.output_buffer},
                       item.request.affine);
   auto const result = cpu::detail::kernel_access::start(
-      facade.vector_scheduler(), *item.kernel, &fabric);
+      facade.vector_scheduler(), *item.kernel, &fabric,
+      item.observed.nodes[item.next].cpu_observer());
   if (result == cpu::detail::kernel_publication::accepted)
     return true;
   item.kernel.reset();
@@ -319,6 +338,8 @@ void state::finish_pipeline() noexcept {
     item.files[index].reset();
   }
   item.active_stage().finish(flow::outcome::success);
+  item.observed.nodes[cleanup_node].emit(runtime_transition::execution_ended);
+  item.observed.terminal(cleanup_node, flow::outcome::success);
   item.stage.reset();
   if (!roots.try_retire(item.accepted))
     std::terminate();
@@ -341,9 +362,12 @@ void state::finish_pipeline() noexcept {
   item.read = {};
   item.written = {};
   item.next = 0;
+  item.observed.memory_released();
+  item.observed.deliver();
   item.done(item.context, std::move(outcome));
   item.association.reset(); // Delivery and receiver tails precede scope join.
   item.ready.store(false, std::memory_order_relaxed);
+  observation.complete();
   managed_occupied.store(false, std::memory_order_release);
 }
 } // namespace runtime_detail

@@ -2,6 +2,7 @@
 
 #include "file_provider.hpp"
 #include "kernels.hpp"
+#include "metrics/metrics.hpp"
 #include "ring.hpp"
 
 #include <sched-flow/ext/scope.hpp>
@@ -39,12 +40,12 @@ struct turn final : native::owner_work {
 };
 
 struct provider {
-  provider(native::native_callback_retirement &,
-           std::uint64_t generation) noexcept;
+  provider(native::native_callback_retirement &, std::uint64_t generation,
+           native::device_group::account &) noexcept;
 
   native::ring_owner ring{
       {.entries = ring_entries, .commands = 8, .budgets = {}}};
-  native::device_group device{{1, std::uint64_t{64} * 1024}, ring};
+  native::device_group device;
   native::native_service::static_backing records;
   native::native_service service;
   turn work;
@@ -110,6 +111,8 @@ struct pipeline {
   io::transfer_result written;
   bool attached{};
   bool cancelled{};
+  std::array<node_observation, 4> observed_nodes{};
+  flow_observation observed{observed_nodes};
 };
 
 struct agent {
@@ -164,8 +167,10 @@ struct managed_flow {
   flow::outcome cpu_outcome{};
   bool attached{};
   bool finishing{};
-  bool cancelled{};
+  io::stop_reason cancel_reason{};
   bool dispatched{};
+  std::array<node_observation, managed_limits.nodes> observed_nodes{};
+  flow_observation observed{observed_nodes};
 
   auto active_stage() noexcept -> flow::stage & {
     if (!stage)
@@ -215,7 +220,7 @@ struct state {
   bool service_io_queue(unsigned mode) noexcept;
 
   auto accept(file_transform_request &, inplace_stop_token, transform_done,
-              void *) noexcept -> std::optional<runtime_error>;
+              void *, offer_stamp) noexcept -> std::optional<runtime_error>;
   bool flow_turn(unsigned mode) noexcept;
   bool advance_pipeline(io::stop_reason reason) noexcept;
   void start_io(bool write) noexcept;
@@ -224,7 +229,7 @@ struct state {
   void finish_pipeline() noexcept;
   auto accept_managed(flow::description const &, std::span<runtime_stage const>,
                       std::span<runtime_file const>, runtime_flow_completion,
-                      inplace_stop_token) noexcept
+                      inplace_stop_token, offer_stamp) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
   bool managed_turn(unsigned mode) noexcept;
   void finish_managed_node(runtime_node_result result) noexcept;
@@ -235,12 +240,16 @@ struct state {
   void attach_file(runtime_file const &, managed_file_record &) noexcept;
   auto retire_file(managed_file_record &) noexcept
       -> std::optional<io::io_error>;
+  auto active_flows() const noexcept -> std::size_t {
+    return roots.active_.load(std::memory_order_relaxed);
+  }
 
   runtime_control &control;
   runtime facade;
   runtime_config config;
   std::thread::id coordinator{std::this_thread::get_id()};
   std::uint64_t generation;
+  metrics_engine observation{control.offers_};
   std::array<workers::slot, queue_capacity + 1> cpu_slots;
   std::array<admission::core_state, 1> cores{admission::core_state{1}};
   std::array<workers::lane, 1> lanes{{{0, true}}};
@@ -259,6 +268,7 @@ struct state {
 
   native::native_callback_retirement::static_backing callback_backing;
   native::native_callback_retirement callback_lane{callback_backing};
+  native::device_group::account device_account;
   std::optional<provider> io;
   native::publication_gate notifier_users{
       native::publication_gate::max_capacity};

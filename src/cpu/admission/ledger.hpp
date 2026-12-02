@@ -221,6 +221,13 @@ public:
   [[nodiscard]] auto try_snapshot(accounting_time time,
                                   std::size_t core) noexcept
       -> std::expected<snapshot, error>;
+  struct account_usage {
+    traffic root_balance;
+    traffic observed;
+    std::uint32_t active;
+  };
+  [[nodiscard]] auto try_inspect() noexcept
+      -> std::expected<account_usage, error>;
   [[nodiscard]] auto try_available(std::size_t core) noexcept
       -> std::expected<availability, error>;
   [[nodiscard]] auto try_project_traffic(accounting_time time) noexcept

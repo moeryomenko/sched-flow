@@ -48,8 +48,10 @@ namespace runtime_detail {
 thread_local runtime_control *active_runtime{};
 
 provider::provider(native::native_callback_retirement &callbacks,
-                   std::uint64_t generation) noexcept
-    : service(ring, device,
+                   std::uint64_t generation,
+                   native::device_group::account &account) noexcept
+    : device({1, std::uint64_t{64} * 1024}, ring, account),
+      service(ring, device,
               {.operations = 1,
                .native_requests = 1,
                .resources = 2,
@@ -66,7 +68,9 @@ state::state(runtime_config const &cfg, runtime_control &identity) noexcept
       generation(native::next_context_generation()),
       fabric(workers::fabric::checked{}, cpu_slots, cores, lanes,
              {admission::mode::observe, {}, {}}, kernels::maximum_charge, 1, {},
-             {}, {}, 1) {}
+             {}, {}, 1) {
+  control.offers_.generation = generation;
+}
 
 auto state::publish_pool(void *context, workers::work const &command) noexcept
     -> workers::publication {
@@ -140,7 +144,7 @@ auto state::check_storage(runtime_config const &config,
 }
 
 auto state::init_provider() noexcept -> std::optional<initialization_error> {
-  io.emplace(callback_lane, generation);
+  io.emplace(callback_lane, generation, device_account);
   auto const result =
       config.development_probe
           ? io->ring.start_development_probe()
@@ -695,6 +699,8 @@ auto make_runtime(runtime_config const &config) noexcept
   control.gate_.store(0, std::memory_order_relaxed);
   control.quiescent_.store(false, std::memory_order_relaxed);
   control.detached_.store(false, std::memory_order_relaxed);
+  std::destroy_at(&control.offers_);
+  std::construct_at(&control.offers_);
   control.cpu_ = {
       &control,
       +[](void *p) noexcept { static_cast<runtime_control *>(p)->retain(); },

@@ -174,6 +174,16 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   return publication::accepted;
 }
 
+auto fabric::try_usage() noexcept -> std::optional<usage> {
+  const std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock())
+    return {};
+  const auto accounts = ledger_.try_inspect();
+  if (!accounts)
+    return {};
+  return usage{occupied_, delivering_, *accounts};
+}
+
 bool fabric::ready(void const *identity) noexcept {
   std::lock_guard lock(mutex_);
   for (auto &candidate : slots_) {
@@ -564,6 +574,14 @@ void fabric::dispatch(selection selected, lane where,
   if (turn == &entry)
     turn = nullptr;
 
+  const auto queued = occupied_;
+  const auto &observer = entry.item.observer;
+  const auto observe = [&](work_transition transition,
+                           admission::tick delay = {}) {
+    if (observer.notify)
+      observer.notify(observer.context, transition, entry.item.plan.charge,
+                      queued, delay);
+  };
   if (selected.execute) {
     for (auto &candidate : slots_) {
       if (candidate.entry && !candidate.entry->active &&
@@ -573,6 +591,7 @@ void fabric::dispatch(selection selected, lane where,
     }
     if (realtime)
       logical_now_ = steady_now();
+    observe(work_transition::eligible, logical_now_ - entry.entered);
     // Hide the chosen item and account for its whole budget in wake routing
     // before commit. No scheduler scan runs after the ledger commits.
     entry.active = true;
@@ -592,12 +611,15 @@ void fabric::dispatch(selection selected, lane where,
     }
   }
   if (selected.execute) {
+    observe(work_transition::dispatched);
     lock.unlock();
     bool more{};
+    observe(work_transition::started);
     if (entry.item.execute != nullptr)
       entry.item.execute(entry.item.context);
     else if (entry.item.step != nullptr)
       more = entry.item.step(entry.item.context);
+    observe(work_transition::ended);
     lock.lock();
     if (realtime)
       logical_now_ = steady_now();

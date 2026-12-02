@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <source_location>
 #include <thread>
 
@@ -216,8 +217,10 @@ struct owned_drain {
 };
 
 struct arenas {
-  alignas(64) std::array<float, 4096> input{};
-  alignas(64) std::array<float, 4096> output{};
+  // Ten affine segments and several native requests exercise trace pressure.
+  static constexpr auto elements = 40'960U;
+  alignas(64) std::array<float, elements> input{};
+  alignas(64) std::array<float, elements> output{};
   sf::memory::root_account root;
   sf::memory::arena read{root};
   sf::memory::arena write{root};
@@ -424,7 +427,7 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   const int output = ::memfd_create("sched-flow runtime output", MFD_CLOEXEC);
   const int result_fd = ::dup(output);
   check(input >= 0 && output >= 0 && result_fd >= 0);
-  std::array<float, 4096> values;
+  std::array<float, arenas::elements> values;
   for (std::size_t index = 0; index != values.size(); ++index)
     values[index] = static_cast<float>(index);
   check(::pwrite(input, values.data(), sizeof(values), 0) == sizeof(values));
@@ -433,6 +436,13 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   auto buffer = memory.read.try_reserve(memory.read_generation);
   auto result = memory.write.try_reserve(memory.write_generation);
   check(input_file && output_file && buffer && result);
+
+  observations invalid{};
+  auto invalid_root =
+      ex::connect((*runtime)->transform_file({}), file_receiver{&invalid});
+  ex::start(invalid_root);
+  check(invalid.deliveries == 1 &&
+        invalid.rejection == sf::runtime_error::invalid_request);
 
   observations work{.runtime = &**runtime};
   auto operation = ex::connect(
@@ -482,6 +492,9 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   observations rejected{};
   auto rejected_root =
       ex::connect((*runtime)->transform_file({}), file_receiver{&rejected});
+  observations stale{};
+  auto stale_root =
+      ex::connect((*runtime)->transform_file({}), file_receiver{&stale});
   ex::start(rejected_root);
   check(rejected.deliveries == 1 &&
         rejected.rejection == sf::runtime_error::closed);
@@ -499,11 +512,44 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   }
   check(work.deliveries == 1 &&
         work.self_join == sf::runtime_join::would_deadlock);
+  const auto metrics = (*runtime)->metrics();
+  check(metrics.offers.offered == 3 && metrics.offers.accepted == 1 &&
+        metrics.offers.rejected == 2 && metrics.offers.delivered == 1 &&
+        !metrics.offers.unfinished);
+  check(metrics.retention &&
+        metrics.retention->retained == memory.root.try_usage()->retained &&
+        metrics.retention->reserved == memory.root.try_usage()->reserved);
+  if (!cancel) {
+    // Both execution-lane trace readers stayed paused throughout the transfer.
+    // Compare dropped-plus-readable CPU events to all admitted segments.
+    const auto &queue_delay = metrics.offers.cpu_queue_delay;
+    const auto segments = std::accumulate(queue_delay.begin(),
+                                          queue_delay.end(), std::uint64_t{});
+    check(segments == 10 && metrics.trace_losses[1] > 0);
+    std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+    const auto cpu_records =
+        (*runtime)->drain_trace(sf::runtime_trace_lane::cpu, trace);
+    check(cpu_records == trace.size() &&
+          cpu_records + metrics.trace_losses[2] == 4 * segments);
+    const auto io_records =
+        (*runtime)->drain_trace(sf::runtime_trace_lane::io, trace);
+    const auto &device_service = metrics.offers.device_service;
+    const auto requests = std::accumulate(
+        device_service.begin(), device_service.end(), std::uint64_t{});
+    // Four phases per native request, two phases per callback retirement,
+    // four terminal nodes, three successors, four cleanup phases, and delivery.
+    constexpr auto fixed_io_events = 2 * 2 + 4 + 3 + 4 + 2;
+    check(requests == 6 && io_records == trace.size() &&
+          io_records + metrics.trace_losses[1] ==
+              4 * requests + fixed_io_events);
+  }
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
   runtime = std::unexpected(sf::initialization_error{});
   std::free(allocation);
   check(!identity.idle());
+  ex::start(stale_root);
+  check(stale.deliveries == 1 && stale.rejection == sf::runtime_error::closed);
   int late_result = 0;
   auto late_observer = ex::connect(late, wait_receiver{&late_result});
   ex::start(late_observer);
@@ -560,11 +606,15 @@ struct managed_observations {
   unsigned controls{};
   int cpu{};
   std::thread::id worker;
+  bool caller_driven{};
 
   auto completion() noexcept -> sf::runtime_flow_completion {
     return {this, +[](void *context, sf::runtime_flow_result result) noexcept {
               auto &self = *static_cast<managed_observations *>(context);
               check(self.runtime->join() == sf::runtime_join::would_deadlock);
+              const auto metrics = self.runtime->metrics();
+              check(metrics.offers.unfinished && metrics.offers.delivered == 1);
+              check(metrics.active_flows == 0 && metrics.managed_slot_occupied);
               self.identity = result.identity;
               std::ranges::copy(result.nodes, self.nodes.begin());
               std::ranges::move(result.future, self.output.begin());
@@ -580,6 +630,12 @@ struct managed_observations {
               auto &self = *static_cast<managed_observations *>(context);
               check((id == 2 || id == 4) && stage.target() == cpu_route);
               check(::sched_getcpu() == self.cpu);
+              if (self.caller_driven) {
+                const auto metrics = self.runtime->metrics();
+                check(metrics.cpu && metrics.cpu->active_permits == 1 &&
+                      metrics.cpu->occupied_slots == 1);
+                check(metrics.active_flows == 1 && metrics.offers.unfinished);
+              }
               self.worker = std::this_thread::get_id();
               ++self.tasks;
               return fl::outcome::success;
@@ -602,7 +658,7 @@ struct managed_observations {
   }
 };
 
-auto submit_shape(sf::runtime &runtime, bool failure,
+auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
                   std::span<sf::runtime_file const> files,
                   std::span<sf::memory::reserve_request const> future,
                   managed_observations &observed)
@@ -611,8 +667,10 @@ auto submit_shape(sf::runtime &runtime, bool failure,
   const std::array write_output{fl::access{1, 0, 64, read_only}};
   const std::array write_input{fl::access{0, 0, 64, read_only}};
   const std::array cleanup_output{fl::access{1, 0, 64, read_write}};
-  const sf::runtime_file_stage read{sf::runtime_file_action::read_exactly, 0,
-                                    0};
+  const sf::runtime_file_stage read{
+      sf::runtime_file_action::read_exactly, 0, 0, 0,
+      expired ? std::optional{std::chrono::steady_clock::time_point::min()}
+              : std::nullopt};
   const sf::runtime_file_stage write{sf::runtime_file_action::write_all, 1, 0};
   const std::array unordered{fl::node{io_route, write_input},
                              fl::node{io_route, write_input}};
@@ -659,7 +717,130 @@ auto submit_shape(sf::runtime &runtime, bool failure,
                             observed.completion());
 }
 
-int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure) {
+void verify_managed_metrics(sf::runtime &runtime,
+                            sf::memory::root_account &root,
+                            fl::flow_handle handle, bool caller, bool failure,
+                            bool expired) {
+  const auto metrics = runtime.metrics();
+  const auto total = [](sf::runtime_latency_histogram const &histogram) {
+    return std::accumulate(histogram.begin(), histogram.end(), std::uint64_t{});
+  };
+  const auto rejections =
+      (failure ? 2U : 3U) + (caller ? 1 + sf::runtime_trace_capacity * 2 : 0U);
+  check(metrics.offers.offered == rejections + 1 &&
+        metrics.offers.accepted == 1 && metrics.offers.rejected == rejections &&
+        metrics.offers.delivered == 1 && !metrics.offers.unfinished &&
+        metrics.offers.validating == 0 &&
+        metrics.offers.expired == static_cast<unsigned>(expired));
+  check(total(metrics.offers.acceptance_latency) == 1 &&
+        total(metrics.offers.rejection_latency) == rejections &&
+        total(metrics.offers.offered_to_delivery) == 1 &&
+        total(metrics.offers.expiration_latency) ==
+            static_cast<unsigned>(expired) &&
+        total(metrics.offers.dependency_delay) == (failure ? 3U : 5U) &&
+        total(metrics.offers.cpu_queue_delay) == (failure ? 1U : 2U) &&
+        !metrics.offers.token_delay &&
+        total(metrics.offers.device_service) == (expired   ? 0U
+                                                 : failure ? 1U
+                                                           : 2U) &&
+        total(metrics.offers.callback_retirement) == (failure ? 1U : 2U) &&
+        total(metrics.offers.downstream_delivery) == 1);
+  check(metrics.active_flows == 0 && !metrics.managed_slot_occupied &&
+        metrics.device.operations == 0 && metrics.device.bytes == 0);
+  check(metrics.retention && metrics.retention->retained == 128 &&
+        metrics.retention->retained == root.try_usage()->retained &&
+        metrics.retention->reserved == root.try_usage()->reserved);
+  const auto cpu_usage = metrics.cpu.value_or(sf::runtime_cpu_usage{});
+  check(metrics.cpu && cpu_usage.active_permits == 0 &&
+        cpu_usage.occupied_slots == 0 && cpu_usage.delivering == 0 &&
+        std::ranges::all_of(cpu_usage.root_token_credits,
+                            [](auto amount) { return amount == 0; }));
+  check((cpu_usage.modeled_traffic.read_lines > 0) == !failure);
+  const auto &hardware = metrics.hardware;
+  check(!hardware.page_faults && !hardware.reclaim_events &&
+        !hardware.compaction_events && !hardware.cache_events &&
+        !hardware.memory_traffic && !hardware.mapped_bytes &&
+        !hardware.resident_bytes && !hardware.pmu_scaling);
+
+  using enum sf::runtime_trace_lane;
+  using enum sf::runtime_transition;
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+  check(runtime.drain_trace(static_cast<sf::runtime_trace_lane>(255), trace) ==
+        0);
+  check(runtime.drain_trace(submission, {}) == 0);
+  const auto count = runtime.drain_trace(submission, std::span{trace}.first(1));
+  check(count == 1 && trace.front().transition == offered &&
+        trace.front().owner_generation == metrics.owner_generation);
+  const auto rest = runtime.drain_trace(submission, trace);
+  const auto emitted = 2 * metrics.offers.offered + 2;
+  check(rest + 1 == std::min(emitted, sf::runtime_trace_capacity));
+  check(metrics.trace_losses[0] == emitted - (rest + 1));
+  check(runtime.drain_trace(submission, trace) == 0);
+  const auto submissions = std::span{trace}.first(rest);
+  const auto admission =
+      std::ranges::find(submissions, handle, &sf::runtime_trace_event::flow);
+  check(admission != submissions.end() &&
+        admission->transition == sf::runtime_transition::accepted);
+  const auto offer = admission->offer;
+
+  const auto check_lane = [&](auto lane) {
+    auto events = std::span{trace}.first(runtime.drain_trace(lane, trace));
+    check(std::ranges::is_sorted(events, {}, &sf::runtime_trace_event::time));
+    check(std::ranges::all_of(events, [&](auto const &event) {
+      return event.owner_generation == metrics.owner_generation &&
+             event.flow == handle && event.offer == offer;
+    }));
+    return events;
+  };
+  auto events = check_lane(cpu);
+  check(!events.empty() && events.size() == (failure ? 4U : 8U) &&
+        events.front().transition == admission_eligible &&
+        events.back().transition == execution_ended &&
+        events.front().queue_depth == 1);
+  sf::runtime_cpu_charge recorded{};
+  for (auto const &event : events) {
+    check(event.node && event.route == cpu_route);
+    if (event.transition != admission_eligible)
+      continue;
+    recorded.read_lines += event.cpu_charge.read_lines;
+    recorded.write_work += event.cpu_charge.write_work;
+    recorded.irregular_accesses += event.cpu_charge.irregular_accesses;
+    recorded.prefetch_requests += event.cpu_charge.prefetch_requests;
+  }
+  check(recorded == cpu_usage.modeled_traffic);
+  events = check_lane(io);
+  check(events.size() >= 2 && events.back().transition == receiver_delivered &&
+        events[events.size() - 2].transition == memory_released);
+  unsigned commits = 0;
+  for (auto event = events.begin(); event != events.end(); ++event) {
+    if (event->transition != native_committed)
+      continue;
+    ++commits;
+    check(event->request && event->request->valid() &&
+          event->request->native_id != 0 && event->bytes == 64 && event->node &&
+          event->queue_depth == 1);
+    check(std::ranges::any_of(std::ranges::subrange(event + 1, events.end()),
+                              [&](auto const &result) {
+                                return result.transition == native_result &&
+                                       result.request == event->request &&
+                                       result.native_result ==
+                                           (failure ? 0 : 64);
+                              }));
+  }
+  check(commits == (expired ? 0U : failure ? 1U : 2U));
+  check(metrics.trace_losses[1] == 0 && metrics.trace_losses[2] == 0);
+
+  const auto sealed = runtime.try_submit({}, {}, {}, {});
+  check(!sealed && sealed.error() == fl::flow_error::roots_sealed);
+  check(runtime.drain_trace(submission, trace) == 2 &&
+        trace[0].transition == offered && trace[1].transition == rejected &&
+        trace[0].offer == trace[1].offer &&
+        trace[1].rejection == fl::flow_error::roots_sealed);
+  check(runtime.metrics().trace_losses == metrics.trace_losses);
+}
+
+int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
+                   bool expired) {
   sf::memory::root_account root;
   sf::memory::reclamation_domain reclamation;
   check(root.configure(128, 64, 2).has_value());
@@ -712,14 +893,45 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure) {
   managed_observations observed{};
   observed.runtime = &**runtime;
   observed.cpu = cpu;
-  auto accepted = submit_shape(**runtime, failure, files, promises, observed);
+  const bool caller = mode == sf::runtime_agent_mode::caller_driven;
+  observed.caller_driven = caller;
+  auto accepted =
+      submit_shape(**runtime, failure, expired, files, promises, observed);
   check(accepted.has_value());
   if (mode == sf::runtime_agent_mode::caller_driven) {
+    const auto pending = (*runtime)->metrics();
+    const auto unfinished =
+        pending.offers.unfinished.value_or(sf::runtime_unfinished_offer{});
+    check(pending.offers.accepted == 1 && pending.offers.unfinished);
+    check(unfinished.offer != 0);
+    check(pending.active_flows == 1 && pending.managed_slot_occupied);
+    check(pending.retention &&
+          pending.retention->reserved == root.try_usage()->reserved);
+    check(!pending.hardware.page_faults && !pending.hardware.memory_traffic);
     const std::array nodes{fl::node{control_route, {}}};
     const std::array<sf::runtime_stage, 1> stages{observed.cleanup()};
     const auto full = (*runtime)->try_submit({nodes, {}, {}, {}}, stages, {},
                                              observed.completion());
     check(!full && full.error() == fl::flow_error::frontier_exhausted);
+    // Leave the consumer paused while offers exceed its fixed storage.
+    for (std::size_t n = 0; n != sf::runtime_trace_capacity * 2; ++n) {
+      const auto rejected = (*runtime)->try_submit({}, {}, {}, {});
+      check(!rejected &&
+            rejected.error() == fl::flow_error::invalid_description);
+    }
+    const auto saturated = (*runtime)->metrics();
+    check(saturated.trace_losses[0] > 0 && saturated.offers.unfinished &&
+          saturated.offers.unfinished->offer == unfinished.offer &&
+          saturated.offers.unfinished->age >= unfinished.age &&
+          saturated.active_flows == 1);
+    if (!failure) {
+      // Check the held device charge between committing the first SQE and
+      // retiring its CQE. The trace remains paused during real progress.
+      check((*runtime)->drive(sf::runtime_lane::io, 1) ==
+            sf::runtime_progress::progress);
+      const auto committed = (*runtime)->metrics();
+      check(committed.device.operations == 1 && committed.device.bytes == 64);
+    }
   }
   (*runtime)->request_shutdown(sf::shutdown_mode::drain);
   auto rejected = (*runtime)->try_submit({}, {}, {}, {});
@@ -733,6 +945,7 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure) {
         (mode == sf::runtime_agent_mode::runtime_owned));
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
+  verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired);
   runtime = std::unexpected(sf::initialization_error{});
   std::free(allocation);
   check(control.idle());
@@ -743,8 +956,10 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure) {
     check(observed.nodes[3].outcome == fl::outcome::failed);
     const auto *error =
         std::get_if<sf::io::io_error>(&observed.nodes[3].detail);
-    check(error && error->code == sf::io::make_error_code(
-                                      sf::io::file_errc::unexpected_eof));
+    check(error &&
+          (expired ? error->stop == sf::io::stop_reason::deadline
+                   : error->code == sf::io::make_error_code(
+                                        sf::io::file_errc::unexpected_eof)));
     check(::pread(result_fd, values.data(), sizeof(values), 0) == 0);
     check(std::ranges::all_of(observed.output[1].bytes(), [](std::byte byte) {
       return byte == std::byte{0x2a};
@@ -783,7 +998,10 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
-  if (scenario.starts_with("plan-") || scenario.starts_with("failure-"))
-    return managed_flight(mode, cpu, scenario.starts_with("failure-"));
+  const bool expired = scenario.starts_with("expired-");
+  if (scenario.starts_with("plan-") || scenario.starts_with("failure-") ||
+      expired)
+    return managed_flight(mode, cpu,
+                          scenario.starts_with("failure-") || expired, expired);
   return flight(mode, cpu, scenario == "cancel");
 }

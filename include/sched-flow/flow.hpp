@@ -264,7 +264,7 @@ private:
   std::atomic_flag transaction_{};
   std::atomic<bool> sealed_{false};
   std::uint64_t generation_{};
-  std::size_t active_{};
+  std::atomic<std::size_t> active_{};
   flow_slot *head_{};
 };
 

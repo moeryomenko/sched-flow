@@ -48,7 +48,8 @@ auto register_kernel(vector_scheduler scheduler,
 
 auto detail::kernel_access::start(vector_scheduler const &scheduler,
                                   kernel_work &work,
-                                  workers::fabric *reserved_fabric) noexcept
+                                  workers::fabric *reserved_fabric,
+                                  workers::work_observer observer) noexcept
     -> kernel_publication {
   if (work.handle.scheduler_ != scheduler)
     return kernel_publication::wrong_pool;
@@ -90,7 +91,8 @@ auto detail::kernel_access::start(vector_scheduler const &scheduler,
             item.complete(item, outcome == workers::outcome::stopped);
           },
       .step = &step,
-      .reserved = reserved_fabric != nullptr};
+      .reserved = reserved_fabric != nullptr,
+      .observer = observer};
   auto const &binding = scheduler.pool_;
   auto result = workers::publication::closed;
   if (reserved_fabric)

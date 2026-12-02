@@ -54,6 +54,131 @@ enum class runtime_field : std::uint8_t {
   retirement,
   native_io,
 };
+
+enum class runtime_trace_lane : std::uint8_t { submission, io, cpu };
+inline constexpr std::size_t runtime_trace_capacity = 32; // Per lane.
+
+enum class runtime_transition : std::uint8_t {
+  offered,
+  accepted,
+  rejected,
+  dependency_ready,
+  admission_eligible,
+  dispatched,
+  execution_started,
+  execution_ended,
+  native_committed,
+  native_result,
+  callback_retirement_started,
+  callback_retired,
+  node_terminal,
+  memory_released,
+  receiver_delivered,
+  skipped,
+};
+
+struct runtime_cpu_charge {
+  std::uint64_t read_lines{};
+  std::uint64_t write_work{};
+  std::uint64_t irregular_accesses{};
+  std::uint64_t prefetch_requests{};
+  bool operator==(runtime_cpu_charge const &) const noexcept = default;
+};
+
+struct runtime_trace_event {
+  std::chrono::steady_clock::time_point time{};
+  std::uint64_t owner_generation{};
+  std::uint64_t offer{};
+  flow::flow_handle flow{};
+  std::optional<flow::node_id> node{};
+  std::optional<io::request_identity> request{};
+  runtime_transition transition{};
+  flow::route route{};
+  std::optional<flow::flow_error> rejection{};
+  std::optional<runtime_error> runtime_rejection{};
+  std::optional<flow::outcome> outcome{};
+  io::stop_reason stop{};
+  std::optional<int> native_result{};
+  runtime_cpu_charge cpu_charge{};
+  std::size_t bytes{};
+  std::optional<std::size_t> queue_depth{};
+};
+
+// Each count is for (previous upper bound, current upper bound], with a
+// final overflow bucket. Durations start at zero.
+inline constexpr std::array runtime_latency_bounds{
+    std::chrono::microseconds{10},      std::chrono::microseconds{100},
+    std::chrono::microseconds{1'000},   std::chrono::microseconds{10'000},
+    std::chrono::microseconds{100'000}, std::chrono::microseconds{1'000'000}};
+using runtime_latency_histogram =
+    std::array<std::uint64_t, runtime_latency_bounds.size() + 1>;
+
+struct runtime_unfinished_offer {
+  std::uint64_t offer{};
+  std::chrono::steady_clock::duration age{};
+};
+
+struct runtime_offer_metrics {
+  std::uint64_t offered{};
+  std::uint64_t accepted{};
+  std::uint64_t rejected{};
+  std::uint64_t delivered{};
+  std::uint64_t expired{};
+  std::uint64_t validating{};
+  std::optional<runtime_unfinished_offer> unfinished{};
+  runtime_latency_histogram acceptance_latency{};
+  runtime_latency_histogram rejection_latency{};
+  runtime_latency_histogram offered_to_delivery{};
+  runtime_latency_histogram expiration_latency{};
+  runtime_latency_histogram dependency_delay{};
+  runtime_latency_histogram cpu_queue_delay{};
+  std::optional<runtime_latency_histogram> token_delay{};
+  runtime_latency_histogram device_service{};
+  runtime_latency_histogram callback_retirement{};
+  runtime_latency_histogram downstream_delivery{};
+};
+
+struct runtime_cpu_usage {
+  std::size_t occupied_slots{};
+  std::size_t delivering{};
+  std::uint32_t active_permits{};
+  std::array<std::uint64_t, 4> root_token_credits{};
+  runtime_cpu_charge modeled_traffic;
+};
+
+struct runtime_device_usage {
+  unsigned operations{};
+  std::uint64_t bytes{};
+};
+
+struct runtime_pmu_scaling {
+  std::chrono::nanoseconds time_enabled{};
+  std::chrono::nanoseconds time_running{};
+};
+
+struct runtime_hardware_metrics {
+  std::optional<std::uint64_t> page_faults;
+  std::optional<std::uint64_t> reclaim_events;
+  std::optional<std::uint64_t> compaction_events;
+  std::optional<std::uint64_t> cache_events;
+  std::optional<std::uint64_t> memory_traffic;
+  std::optional<std::size_t> mapped_bytes;
+  std::optional<std::size_t> resident_bytes;
+  std::optional<runtime_pmu_scaling> pmu_scaling;
+};
+
+struct runtime_metrics {
+  std::uint64_t owner_generation{};
+  std::optional<memory::retention_usage> retention{};
+  std::size_t active_flows{};
+  bool managed_slot_occupied{};
+  std::optional<runtime_cpu_usage> cpu{};
+  runtime_device_usage device{};
+  runtime_offer_metrics offers{};
+  runtime_hardware_metrics hardware{};
+  std::array<std::uint64_t, 3> trace_losses{}; // Indexed by runtime_trace_lane.
+};
+
 enum class initialization_failure : std::uint8_t {
   invalid_configuration,
   overflow,
@@ -95,6 +220,44 @@ struct runtime_config;
 namespace runtime_detail {
 struct state;
 class transform_sender;
+
+struct trace_buffer {
+  void record(runtime_trace_event const &) noexcept;
+  auto drain(std::span<runtime_trace_event>) noexcept -> std::size_t;
+  auto losses() const noexcept -> std::uint64_t;
+
+private:
+  std::atomic_flag access_{};
+  std::atomic<std::uint64_t> lost_{};
+  std::array<runtime_trace_event, runtime_trace_capacity> records_{};
+  std::size_t read_{};
+  std::size_t size_{};
+};
+
+struct offer_stamp {
+  std::uint64_t id;
+  std::chrono::steady_clock::time_point time;
+};
+
+// Starts through retained sender handles can arrive after execution detaches.
+// The control identity keeps their submission telemetry live.
+struct offer_observer {
+  auto offer() noexcept -> offer_stamp;
+  void reject(offer_stamp, flow::flow_error) noexcept;
+  void reject(offer_stamp, runtime_error) noexcept;
+
+  trace_buffer trace;
+  std::uint64_t generation{};
+  std::atomic<std::uint64_t> offered{};
+  std::atomic<std::uint64_t> rejected{};
+  std::atomic<std::uint64_t> validating{};
+  std::array<std::atomic<std::uint64_t>, runtime_latency_histogram{}.size()>
+      rejection_latency{};
+
+private:
+  void reject(offer_stamp, runtime_trace_event) noexcept;
+};
+
 struct observer {
   void *context;
   void (*complete)(void *, std::optional<runtime_error>) noexcept;
@@ -140,6 +303,7 @@ private:
   std::atomic<bool> detached_{};
   execution::detail::hosted_mutex observers_mutex_;
   std::array<runtime_detail::observer, 8> observers_{};
+  runtime_detail::offer_observer offers_;
   runtime_detail::state *state_{};
   execution::detail::pool_backend cpu_{};
 };
@@ -564,6 +728,12 @@ public:
                                 runtime_flow_completion completion,
                                 inplace_stop_token stop = {}) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
+  // Nonblocking samples of individual ledgers; not a cross-lane transaction.
+  [[nodiscard]] auto metrics() const noexcept -> runtime_metrics;
+  // Copy and remove up to output.size() events; zero on contention or empty.
+  [[nodiscard]] auto drain_trace(runtime_trace_lane lane,
+                                 std::span<runtime_trace_event> output) noexcept
+      -> std::size_t;
   void request_shutdown(shutdown_mode mode) noexcept;
   [[nodiscard]] auto when_quiescent() const noexcept {
     return runtime_detail::quiescence_sender{ref_};

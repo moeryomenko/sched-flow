@@ -61,9 +61,20 @@ struct device_limit {
 // registrations. Ports remain alive through all release notification tails.
 class device_group {
 public:
+  class account {
+  public:
+    [[nodiscard]] auto usage() const noexcept -> device_limit;
+
+  private:
+    friend class device_group;
+    std::atomic<std::uint64_t> state_{};
+  };
+
   device_group(device_limit limit,
                std::initializer_list<native_port *> participants);
   device_group(device_limit limit, native_port &port) noexcept;
+  // Bind exclusive, zero-initialized backing that can outlive the group.
+  device_group(device_limit limit, native_port &port, account &) noexcept;
 
 private:
   void validate() const noexcept;
@@ -80,7 +91,8 @@ private:
   const std::vector<native_port *> owned_participants_;
   native_port *single_{};
   const std::span<native_port *const> participants_;
-  std::atomic<std::uint64_t> state_{};
+  account local_account_;
+  std::atomic<std::uint64_t> &state_;
   std::atomic<std::uint64_t> admissions_{};
 };
 
@@ -133,6 +145,28 @@ private:
 
 enum class start_result : std::uint8_t { accepted, capacity, closing };
 enum class traffic_class : std::uint8_t { foreground, background };
+enum class transfer_transition : std::uint8_t {
+  eligible,
+  committed,
+  result,
+  callback_retiring,
+  retired,
+};
+
+struct transfer_event {
+  transfer_transition transition;
+  request_identity request;
+  std::uint64_t bytes;
+  std::size_t active;
+  stop_reason stop;
+  int result;
+};
+
+struct transfer_observer {
+  // Internal, bounded observation on the native owner thread.
+  void *context{};
+  void (*notify)(void *, transfer_event const &) noexcept {};
+};
 struct stop_binding {
   void *context{};
   void *(*construct)(void *, void (*)(void *) noexcept, void *) noexcept {};
@@ -147,6 +181,7 @@ struct transfer_options {
   inplace_stop_token stop_token{};
   bool exact = false;
   stop_binding stop{};
+  transfer_observer observer{};
 };
 
 struct stopped {};
@@ -314,6 +349,8 @@ private:
   [[nodiscard]] bool valid_range(native_transfer const &) const noexcept;
   [[nodiscard]] std::uint64_t request_size(record const &) const noexcept;
   [[nodiscard]] bool try_admit(record &) noexcept;
+  void observe(record const &, transfer_transition, std::uint64_t charge = 0,
+               int result = 0) noexcept;
   void retire_target(record &, int result) noexcept;
   void advance_suffix(record &) noexcept;
   void drop_turn(record &) noexcept;
