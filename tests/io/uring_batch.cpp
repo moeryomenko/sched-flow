@@ -80,10 +80,12 @@ park_fixture *park{};
 
 struct grant_fixture {
   std::array<int, requests> gates{};
-  std::array<std::latch, 2> at_wait{std::latch{1}, std::latch{1}};
-  std::array<std::latch, 2> resume{std::latch{1}, std::latch{1}};
+  std::latch at_first_wait{1}, resume_first_wait{1};
+  std::latch at_selection{1}, resume_selection{1};
   std::counting_semaphore<> progress{0};
-  unsigned parks{}, native_waits{};
+  unsigned wake_reads{}, reads_at_first_wait{}, reads_at_selection{};
+  unsigned owner_writes{}, native_waits{};
+  bool first_wait{}, selection_paused{};
   bool staged{};
 };
 grant_fixture *selection{};
@@ -123,6 +125,18 @@ void release_gate(int fd) {
 }
 } // namespace
 
+namespace sched_flow::io::uring::poll {
+void test_before_batch_selection() noexcept {
+  if (selection && selection->first_wait && !selection->selection_paused &&
+      selection->wake_reads > selection->reads_at_first_wait) {
+    selection->selection_paused = true;
+    selection->reads_at_selection = selection->wake_reads;
+    selection->at_selection.count_down();
+    selection->resume_selection.wait();
+  }
+}
+} // namespace sched_flow::io::uring::poll
+
 extern "C" int __real_io_uring_get_events(io_uring *) noexcept;
 extern "C" int __wrap_io_uring_get_events(io_uring *ring) noexcept {
   // The first GETEVENTS is the startup poll validation.
@@ -140,12 +154,21 @@ extern "C" int __wrap___io_uring_get_cqe(io_uring *ring, io_uring_cqe **cqe,
     park->wait_checked = true;
     park->pause();
   }
-  if (selection && selection->staged && wait == 1 && selection->parks < 2) {
-    const auto i = selection->parks++;
-    selection->at_wait[i].count_down();
-    selection->resume[i].wait();
+  if (selection && selection->staged && wait == 1 && !selection->first_wait) {
+    selection->first_wait = true;
+    selection->reads_at_first_wait = selection->wake_reads;
+    selection->at_first_wait.count_down();
+    selection->resume_first_wait.wait();
   }
   return __real___io_uring_get_cqe(ring, cqe, submit, wait, mask);
+}
+
+extern "C" ssize_t __real_read(int, void *, size_t);
+extern "C" ssize_t __wrap_read(int fd, void *value, size_t size) {
+  const auto received = __real_read(fd, value, size);
+  if (selection && received == sizeof(std::uint64_t))
+    ++selection->wake_reads; // Only the helper reads an eventfd in this case.
+  return received;
 }
 
 extern "C" ssize_t __real_write(int, const void *, size_t);
@@ -157,6 +180,9 @@ extern "C" ssize_t __wrap_write(int fd, const void *value, size_t size) {
     if (park->idle_close)
       park->resume.count_down();
   }
+  if (selection && written == sizeof(std::uint64_t) &&
+      std::ranges::find(selection->gates, fd) == selection->gates.end())
+    ++selection->owner_writes;
   return written;
 }
 
@@ -276,7 +302,10 @@ extern "C" int __wrap_io_uring_wait_cqes_min_timeout(
     io_uring *ring, io_uring_cqe **entry, unsigned count,
     __kernel_timespec *timeout, unsigned delay, sigset_t *mask) noexcept {
   if (selection && count == requests) {
-    check(selection->parks == 2 && selection->native_waits++ == 0);
+    check(selection->selection_paused && selection->native_waits++ == 0);
+    // Keep all four data polls pending until the fresh grant's wake was
+    // drained. The sole grant must still get here without another permit.
+    check(selection->wake_reads == selection->reads_at_selection + 1);
     for (const int gate : selection->gates)
       release_gate(gate);
   }
@@ -334,19 +363,21 @@ void run_grant_selection() {
     }
     issuer.flush();
 
-    state.at_wait[0].wait();
+    state.at_first_wait.wait();
     issuer.begin_turn();
     issuer.permit(time::now() + 1s);
     issuer.inhibit();
     issuer.begin_turn(); // Advance the epoch while the old wake is pending.
-    state.resume[0].count_down();
+    state.resume_first_wait.count_down();
 
-    // The old permission's CQE must neither spend a grant in this epoch
-    // nor prevent the next grant from waking the helper.
-    state.at_wait[1].wait();
+    // Hold the helper after arming and its final CQ check, before it
+    // selects a wait. The old wake has already been drained.
+    state.at_selection.wait();
+    const auto prior_writes = state.owner_writes;
     issuer.permit(time::now() + 1s);
     issuer.permit(time::now() - 1s); // Must not overwrite the valid cutoff.
-    state.resume[1].count_down();
+    check(state.owner_writes == prior_writes + 1);
+    state.resume_selection.count_down();
     for (unsigned count = 0; count != requests;) {
       batch_issuer::completion event{};
       if (issuer.consume(event)) {

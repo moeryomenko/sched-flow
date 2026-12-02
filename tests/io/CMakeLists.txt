@@ -123,6 +123,12 @@ if(TARGET sched-flow-linux-uring)
     PROPERTIES LABELS integration TIMEOUT 20)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_executable(sched-flow-uring-batch-test uring_batch.cpp)
+    # Override the archive's bridge object in this fixture only. The
+    # post-arm latch is compiled out of the shipped library.
+    target_sources(sched-flow-uring-batch-test PRIVATE
+      "${PROJECT_SOURCE_DIR}/src/io/uring/poll/batch_issuer.cpp")
+    target_compile_definitions(sched-flow-uring-batch-test PRIVATE
+      SCHED_FLOW_TEST_BATCH_SELECTION)
     target_include_directories(sched-flow-uring-batch-test PRIVATE
       "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
     target_link_libraries(sched-flow-uring-batch-test PRIVATE
@@ -134,6 +140,7 @@ if(TARGET sched-flow-linux-uring)
       "LINKER:--wrap=io_uring_queue_exit"
       "LINKER:--wrap=io_uring_get_events"
       "LINKER:--wrap=__io_uring_get_cqe"
+      "LINKER:--wrap=read"
       "LINKER:--wrap=write"
       "LINKER:--wrap=io_uring_wait_cqe_timeout"
       "LINKER:--wrap=io_uring_wait_cqes_min_timeout")

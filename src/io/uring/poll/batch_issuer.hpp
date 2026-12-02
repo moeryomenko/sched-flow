@@ -78,7 +78,6 @@ private:
   enum wake_flag : unsigned { work = 1, grant = 2, signalled = 4 };
   void run() noexcept;
   void signal(wake_flag cause) noexcept;
-  std::optional<clock::time_point> take_permit() noexcept;
 
   void (*const notify_owner_)(void *) noexcept;
   void *const owner_;

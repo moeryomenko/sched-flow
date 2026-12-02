@@ -15,6 +15,10 @@
 #include <utility>
 
 namespace sched_flow::io::uring::poll {
+#ifdef SCHED_FLOW_TEST_BATCH_SELECTION
+void test_before_batch_selection() noexcept;
+#endif
+
 namespace {
 constexpr unsigned notifier_id = 1, notifier_cancel_id = 2;
 constexpr unsigned sq_depth = 32, cq_depth = 64, budget = 32;
@@ -121,19 +125,6 @@ void batch_issuer::permit(clock::time_point deadline) noexcept {
 
 void batch_issuer::inhibit() noexcept {
   permission_.fetch_and(~grant_mask, std::memory_order_acq_rel);
-}
-
-std::optional<clock::time_point> batch_issuer::take_permit() noexcept {
-  auto permission = permission_.load(std::memory_order_acquire);
-  if ((permission & grant_mask) != permitted)
-    return {};
-  const auto cutoff = cutoff_.load(std::memory_order_acquire);
-  if (clock::now() + batch_.delay >= cutoff ||
-      !permission_.compare_exchange_strong(permission,
-                                           (permission & ~grant_mask) | waiting,
-                                           std::memory_order_acq_rel))
-    return {};
-  return cutoff;
 }
 
 void batch_issuer::signal(wake_flag cause) noexcept {
@@ -335,12 +326,32 @@ void batch_issuer::run() noexcept {
 
     io_uring_cqe *entry{};
     int waited;
-    // First adopt an outstanding poll notification rather than counting it
-    // toward a new minimum. Leave the grant available for the next turn.
+#ifdef SCHED_FLOW_TEST_BATCH_SELECTION
+    if (eligible)
+      test_before_batch_selection();
+#endif
+    auto permission = eligible && !(prior & signalled)
+                          ? permission_.load(std::memory_order_acquire)
+                          : 0;
     const auto cutoff =
-        eligible && !(prior & signalled) ? take_permit() : std::nullopt;
-    if (cutoff) {
-      wake_.fetch_and(~grant, std::memory_order_acq_rel);
+        (permission & grant_mask) == permitted
+            ? std::optional{cutoff_.load(std::memory_order_acquire)}
+            : std::nullopt;
+    // Close grant interest in the same modification order as the producer's
+    // claim. If a notification won, drain it with the one-CQE path before
+    // spending the permit. Work/stop can still claim the arm independently.
+    const bool batch_selected =
+        cutoff && clock::now() + batch_.delay < *cutoff &&
+        !(wake_.fetch_and(~grant, std::memory_order_acq_rel) & signalled);
+    if (batch_selected) {
+      if (!permission_.compare_exchange_strong(
+              permission, (permission & ~grant_mask) | waiting,
+              std::memory_order_acq_rel)) {
+        // The selected epoch changed. Re-arm and recheck so a newer grant
+        // published with grant interest closed cannot strand us asleep.
+        wake_.fetch_and(signalled, std::memory_order_relaxed);
+        continue;
+      }
       const auto remaining = *cutoff - clock::now();
       if (remaining <= batch_.delay ||
           staged != ready_ticket_.load(std::memory_order_acquire) ||
@@ -359,7 +370,7 @@ void batch_issuer::run() noexcept {
       waited = io_uring_wait_cqe(&ring, &entry);
     }
     wake_.fetch_and(signalled, std::memory_order_relaxed);
-    if (cutoff)
+    if (batch_selected)
       permission_.fetch_and(~waiting, std::memory_order_acq_rel);
     if (waited < 0 && waited != -ETIME && !retry(waited))
       control_failure("batch issuer GETEVENTS wait", -waited);
