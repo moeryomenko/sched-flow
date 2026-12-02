@@ -26,6 +26,18 @@ ledger reservation; offsets are relative to the request's exposed bytes,
 and the ledger charges the full reusable capacity. The first stage to
 access a future resource materializes it and obtains its real identity.
 
+`access::ownership` defaults to `lease_ownership::borrow`. An access marked
+`lease_ownership::transfer` must name a live binding whose `transfer_source`
+points to the same mutable lease object as `lease`. A transfer source may
+appear in only one binding, and that binding must have at least one transfer
+access. Several stages can refer to the same binding. On successful
+admission the gate moves that lease into its backing, emptying the source.
+It releases the moved lease on retirement. The transfer moves one ownership
+hold for the bound lease, even for an access to only a subrange, and does not
+revoke other lease objects or authorize a stage pointer to escape. On
+failure the source lease remains unchanged. Keep exclusive access to each
+transfer source object through the entire `try_accept` call.
+
 An `edge` is a semantic prerequisite. `require_success` skips a successor
 if a predecessor fails or stops. `after_terminal` orders access without
 requiring success; use it for mandatory cleanup and explicit failure
@@ -61,9 +73,9 @@ payload backing. Each concurrent admission needs its own scratch.
 
 The caller supplies stable storage for the account, allowlist, gate, flow
 slot, typed records and reuse units. Keep the descriptions and input lease
-objects unmodified through `try_accept`. On success the gate owns the
-copied lease and reservation obligations, and borrows the typed records
-until `try_retire` succeeds. Do not modify or recycle those records during
+objects unmodified by the caller through `try_accept`. On success the gate
+owns the copied or moved lease and reservation obligations and borrows the
+typed records until `try_retire` succeeds. Do not modify or recycle those records during
 that time. Keep units, payload backing and their account alive until final
 lease retirement, including exported leases. The gate and slot also stay
 alive through any calls using their observed identities. Destruction of an
@@ -76,8 +88,9 @@ neither destructor waits or implicitly cancels.
    authorization, graph and ranges. It takes the complete batch of future
    promises from the ledger, then installs the copied metadata and live
    leases with no remaining fallible work. Failure adds no accepted flow,
-   grants no rights, and leaves charges and lease/reservation storage
-   unchanged. Scratch and private access records can be overwritten.
+   grants no rights, and leaves charges, transfer sources and
+   lease/reservation storage unchanged. Scratch and private access records
+   can be overwritten.
 2. The returned `flow_handle` is a copyable, non-owning identity. Its
    generation detects reuse of accepted state in the same live storage;
    it does not extend the lifetime of the gate or slot. A default, retired
@@ -117,7 +130,8 @@ Methods are `noexcept` and do not allocate, invoke callbacks or wait for
 capacity. Gate mutation methods make one nonblocking transaction attempt
 and can return `contended`; `seal_roots`, `stage::finish` and stage release
 do not need that gate. Admission has at most cubic work in the node
-count plus pairwise range checks within and across active frontiers.
+count plus pairwise range checks within and across active frontiers. Each
+transfer binding also scans the requested live bindings and access records.
 Starting scans the accepted edge span and the node's accesses. Retirement
 scans the bounded active-flow list and the retired flow's records.
 These are configured work bounds, not wall-clock or signal-safety
@@ -130,7 +144,7 @@ object against moves, `finish` or destruction.
 |---|---|
 | `roots_sealed`, `contended` | External admission is closed, or an immediate gate/ledger transaction could not enter. |
 | `invalid_flow`, `invalid_description` | An invalid accepted identity, empty graph, or invalid/duplicate graph declaration. |
-| `unauthorized_route`, `invalid_binding` | A route outside the allowlist, an unknown resource, or a lease from the wrong root or generation. |
+| `unauthorized_route`, `invalid_binding` | A route outside the allowlist, an unknown resource, a lease from the wrong root or generation, or an invalid transfer source. |
 | `invalid_range`, `access_denied` | An out-of-bounds or empty range, an invalid access index or mode, or insufficient write rights. |
 | `cyclic_dependency`, `conflicting_access` | A cycle or an unordered overlapping read/write or write/write access. |
 | `frontier_exhausted`, `capacity_exhausted` | A configured graph/active-flow bound or descendant ID was exceeded, or the ledger cannot reserve the complete batch. |

@@ -214,7 +214,11 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
   }
   for (auto const &bound : plan.bindings) {
     if (bound.lease == nullptr || bound.lease->root() != &account_ ||
-        bound.lease->identity() != bound.identity) {
+        bound.lease->identity() != bound.identity ||
+        (bound.transfer_source &&
+         (bound.transfer_source != bound.lease ||
+          std::ranges::count(plan.bindings, bound.lease, &binding::lease) !=
+              1))) {
       return std::unexpected(flow_error::invalid_binding);
     }
   }
@@ -225,6 +229,14 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
   std::size_t index = 0;
   for (std::size_t id = 0; id < count; ++id) {
     for (auto const &requested : plan.nodes[id].accesses) {
+      auto const transfers = requested.ownership == lease_ownership::transfer;
+      if (transfers && (requested.resource >= plan.bindings.size() ||
+                        !plan.bindings[requested.resource].transfer_source)) {
+        return std::unexpected(flow_error::invalid_binding);
+      }
+      if (!transfers && requested.ownership != lease_ownership::borrow) {
+        return std::unexpected(flow_error::invalid_description);
+      }
       auto const bound = bind_range(plan, requested);
       if (!bound) {
         return std::unexpected(bound.error());
@@ -250,6 +262,16 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
       saved.resource_ = requested.resource;
       saved.bytes_ = bound->bytes;
       saved.writable_ = bound->writable;
+      saved.transfers_ = transfers;
+    }
+  }
+  for (std::size_t i = 0; i < plan.bindings.size(); ++i) {
+    if (plan.bindings[i].transfer_source &&
+        std::ranges::none_of(backing.accesses.first(index),
+                             [i](access_slot const &saved) {
+                               return saved.resource_ == i && saved.transfers_;
+                             })) {
+      return std::unexpected(flow_error::invalid_binding);
     }
   }
 
@@ -263,7 +285,12 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
     }
   }
   for (std::size_t i = 0; i < plan.bindings.size(); ++i) {
-    backing.leases[i] = *plan.bindings[i].lease;
+    auto const &bound = plan.bindings[i];
+    if (bound.transfer_source) {
+      backing.leases[i] = std::move(*bound.transfer_source);
+    } else {
+      backing.leases[i] = *bound.lease;
+    }
   }
   std::size_t first_access = 0;
   for (std::size_t id = 0; id < count; ++id) {

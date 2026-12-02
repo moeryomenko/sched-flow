@@ -1,6 +1,9 @@
 [[clang::annotate("sched-flow:flow;example")]] void example_descriptor();
 
 [[clang::annotate("sched-flow:blocking")]] void wait_for_io() noexcept;
+[[clang::annotate("sched-flow:blocking")]]
+unsigned char const *blocking_buffer() noexcept;
+unsigned char const *unknown_buffer() noexcept;
 void unknown() noexcept;
 
 [[clang::annotate("sched-flow:task;produce;cpu;1;1;useful;1")]]

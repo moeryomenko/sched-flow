@@ -29,10 +29,16 @@ constexpr StringRef abi = "x86-64 SysV / Itanium C++";
 constexpr StringRef design_revision = "1.1";
 constexpr StringRef optimization = "-O2";
 constexpr StringRef contraction = "-ffp-contract=off";
-constexpr int manifest_schema = 1;
-constexpr int flow_schema = 1;
+constexpr int manifest_schema = 2;
+constexpr int flow_schema = 2;
 constexpr int kernel_schema = 1;
 constexpr int cost_model = 1;
+
+json::Value manifest_range(sched_flow::compiler::range_value bound) {
+  if (bound.parameter.empty())
+    return bound.literal;
+  return bound.parameter;
+}
 
 std::string manifest(plan const &graph, llvm::MemoryBuffer const &source,
                      StringRef library_version,
@@ -41,12 +47,13 @@ std::string manifest(plan const &graph, llvm::MemoryBuffer const &source,
   for (auto const &node : graph.tasks) {
     json::Array accesses;
     for (auto const &region : node.accesses)
-      accesses.push_back(
-          json::Object{{"resource", region.resource},
-                       {"offset", region.offset},
-                       {"length", region.length},
-                       {"mode", region.writes ? "write" : "read"},
-                       {"ownership", "borrow"}});
+      accesses.push_back(json::Object{
+          {"resource", region.resource},
+          {"offset", manifest_range(region.offset)},
+          {"length", manifest_range(region.length)},
+          {"minimum_length", region.minimum_length},
+          {"mode", region.writes ? "write" : "read"},
+          {"ownership", region.transfers ? "transfer" : "borrow"}});
     tasks.push_back(json::Object{{"name", node.name},
                                  {"domain", node.domain},
                                  {"class_id", node.class_id},
@@ -80,7 +87,7 @@ std::string manifest(plan const &graph, llvm::MemoryBuffer const &source,
       {"cost_model_version", cost_model},
       {"runtime_library_version", library_version},
       {"runtime_design_revision", design_revision},
-      {"analyzer", "sched-flow-compiler/1"},
+      {"analyzer", "sched-flow-compiler/2"},
       {"compiler", clang::getClangFullVersion()},
       {"source_sha256", llvm::toHex(hash.final(), /*LowerCase=*/true)},
       {"target", frontend_target.getTriple().str()},
@@ -92,10 +99,75 @@ std::string manifest(plan const &graph, llvm::MemoryBuffer const &source,
       {"evidence_level", "compiler_local"},
       {"empirical_cost", nullptr},
       {"flow", graph.name},
+      {"range_parameters", json::Array(graph.range_parameters)},
       {"tasks", std::move(tasks)},
       {"edges", std::move(edges)},
       {"kernels", std::move(kernels)}};
   return llvm::formatv("{0:2}\n", value).str();
+}
+
+std::string cpp_range(sched_flow::compiler::range_value bound) {
+  return bound.parameter.empty() ? std::to_string(bound.literal) + "u"
+                                 : "values.value_" + bound.parameter.str();
+}
+
+void emit_accesses(llvm::raw_ostream &out,
+                   sched_flow::compiler::task const &node) {
+  out << "{{\n";
+  for (auto const &region : node.accesses)
+    out << "  {" << region.resource << ", " << cpp_range(region.offset) << ", "
+        << cpp_range(region.length) << ", memory::access_mode::"
+        << (region.writes ? "read_write" : "read_only")
+        << ", flow::lease_ownership::"
+        << (region.transfers ? "transfer" : "borrow") << "},\n";
+  out << "}};\n";
+}
+
+void emit_nodes(llvm::raw_ostream &out, plan const &graph, StringRef storage) {
+  out << "{{\n";
+  for (auto const &node : graph.tasks)
+    out << "  {{flow::domain::" << node.domain << ", " << node.class_id << ", "
+        << node.target << "}, " << storage << "access_" << node.name
+        << ", flow::stage_kind::" << node.kind << "},\n";
+  out << "}};\n";
+}
+
+void emit_parameterized_description(llvm::raw_ostream &out, plan const &graph) {
+  out << "struct range_parameters {\n";
+  for (auto const name : graph.range_parameters)
+    out << "  std::uint32_t value_" << name << "{};\n";
+  out << "};\nstruct plan_storage {\n";
+  for (auto const &node : graph.tasks)
+    out << "  std::array<flow::access, " << node.accesses.size() << "> access_"
+        << node.name << "{};\n";
+  out << "  std::array<flow::node, " << graph.tasks.size()
+      << "> nodes{};\n"
+         "};\ninline auto describe(plan_storage &out, range_parameters const "
+         "&values,\n"
+         "    std::span<flow::binding const> bindings,\n"
+         "    std::span<memory::reserve_request const> future) noexcept\n"
+         "    -> std::expected<flow::description, flow::flow_error> {\n"
+         "  constexpr auto max = std::numeric_limits<std::uint32_t>::max();\n";
+  for (auto const &node : graph.tasks) {
+    for (auto const &region : node.accesses) {
+      if (region.offset.parameter.empty() && region.length.parameter.empty())
+        continue;
+      auto const length = cpp_range(region.length);
+      out << "  if (";
+      if (!region.length.parameter.empty())
+        out << length << " < " << region.minimum_length << "u || ";
+      out << cpp_range(region.offset) << " > max - " << length
+          << ")\n    return "
+             "std::unexpected(flow::flow_error::invalid_range);\n";
+    }
+  }
+  for (auto const &node : graph.tasks) {
+    out << "  out.access_" << node.name << " = ";
+    emit_accesses(out, node);
+  }
+  out << "  out.nodes = ";
+  emit_nodes(out, graph, "out.");
+  out << "  return flow::description{out.nodes, edges, bindings, future};\n}\n";
 }
 
 std::string header(plan const &graph, StringRef metadata) {
@@ -107,6 +179,9 @@ std::string header(plan const &graph, StringRef metadata) {
       << llvm::toHex(hash.final(), /*LowerCase=*/true)
       << "\n#pragma once\n\n#include <array>\n#include <span>\n"
          "#include <sched-flow/flow.hpp>\n";
+  auto const parameterized = !graph.range_parameters.empty();
+  if (parameterized)
+    out << "#include <cstdint>\n#include <expected>\n#include <limits>\n";
   if (!graph.kernels.empty())
     out << "#include <sched-flow/cpu.hpp>\n";
   out << "\nnamespace sched_flow_generated::recipe_" << graph.name << " {\n"
@@ -115,29 +190,31 @@ std::string header(plan const &graph, StringRef metadata) {
   for (std::size_t id = 0; id < graph.tasks.size(); ++id) {
     auto const &node = graph.tasks[id];
     out << "inline constexpr flow::node_id node_" << node.name << " = " << id
-        << ";\ninline constexpr std::array<flow::access, "
-        << node.accesses.size() << "> access_" << node.name << "{{\n";
-    for (auto const &region : node.accesses)
-      out << "  {" << region.resource << ", " << region.offset << ", "
-          << region.length << ", memory::access_mode::"
-          << (region.writes ? "read_write" : "read_only") << "},\n";
-    out << "}};\n";
+        << ";\n";
+    if (!parameterized) {
+      out << "inline constexpr std::array<flow::access, "
+          << node.accesses.size() << "> access_" << node.name;
+      emit_accesses(out, node);
+    }
   }
-  out << "inline constexpr std::array<flow::node, " << graph.tasks.size()
-      << "> nodes{{\n";
-  for (auto const &node : graph.tasks)
-    out << "  {{flow::domain::" << node.domain << ", " << node.class_id << ", "
-        << node.target << "}, access_" << node.name
-        << ", flow::stage_kind::" << node.kind << "},\n";
-  out << "}};\ninline constexpr std::array<flow::edge, " << graph.edges.size()
+  if (!parameterized) {
+    out << "inline constexpr std::array<flow::node, " << graph.tasks.size()
+        << "> nodes";
+    emit_nodes(out, graph, "");
+  }
+  out << "inline constexpr std::array<flow::edge, " << graph.edges.size()
       << "> edges{{\n";
   for (auto const &edge : graph.edges)
     out << "  {" << edge.from << ", " << edge.to
         << ", flow::dependency::" << edge.policy << "},\n";
-  out << "}};\ninline constexpr flow::description describe(\n"
-         "    std::span<flow::binding const> bindings,\n"
-         "    std::span<memory::reserve_request const> future) noexcept {\n"
-         "  return {nodes, edges, bindings, future};\n}\n";
+  out << "}};\n";
+  if (parameterized)
+    emit_parameterized_description(out, graph);
+  else
+    out << "inline constexpr flow::description describe(\n"
+           "    std::span<flow::binding const> bindings,\n"
+           "    std::span<memory::reserve_request const> future) noexcept {\n"
+           "  return {nodes, edges, bindings, future};\n}\n";
   if (!graph.kernels.empty())
     out << "namespace cpu = ::sched_flow::cpu;\n";
   for (auto const &item : graph.kernels)

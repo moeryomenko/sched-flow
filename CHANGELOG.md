@@ -34,6 +34,11 @@
 - Add the optional [Clang recipe analyzer](docs/compiler.md) for checked
   FLOW descriptions and built-in kernel manifests. Ordinary C++ registration
   and flow descriptions remain available without compiler tooling.
+- Extend FLOW description schema 2 with opt-in live lease transfers, and
+  Clang annotation schema 2 with checked named byte ranges. Existing
+  four-field `flow::access` and two-field `flow::binding` aggregate
+  initializers still borrow; code that destructures these aggregates by
+  arity must account for the added fields.
 - Add `inline_scheduler`, `manual_execution_context` and the caller-driven
   `run_loop` in `<sched-flow/hosted.hpp>`, with manual timers, work-limited
   driving and exceptions-disabled forms. The run loop reads stop from the

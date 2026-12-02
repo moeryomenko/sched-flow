@@ -34,6 +34,7 @@ enum class domain : std::uint8_t { cpu, io, control };
 enum class stage_kind : std::uint8_t { useful, cleanup };
 enum class dependency : std::uint8_t { require_success, after_terminal };
 enum class outcome : std::uint8_t { success, failed, stopped };
+enum class lease_ownership : std::uint8_t { borrow, transfer };
 using node_id = std::size_t;
 
 struct route {
@@ -51,11 +52,14 @@ struct access {
   std::size_t offset{};
   std::size_t length{};
   memory::access_mode mode{memory::access_mode::read_only};
+  lease_ownership ownership{lease_ownership::borrow};
 };
 
 struct binding {
   memory::lease const *lease{};
   memory::unit_identity identity{};
+  // Required for a transfer access. Must identify the same lease object.
+  memory::lease *transfer_source{};
 };
 
 struct node {
@@ -124,6 +128,7 @@ private:
   std::size_t resource_{};
   std::span<std::byte const> bytes_;
   std::span<std::byte> writable_;
+  bool transfers_{};
 };
 
 // Caller-owned, disjoint typed backing. Leases and promises start empty.

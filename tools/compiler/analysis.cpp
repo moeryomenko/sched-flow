@@ -53,9 +53,21 @@ bool array_contains(llvm::json::Array const *array, StringRef value) {
 
 bool ambiguous(access left, access right) {
   return (left.writes || right.writes) &&
-         (left.resource != right.resource ||
-          (left.offset < right.offset + right.length &&
-           right.offset < left.offset + left.length));
+         (left.resource != right.resource || !left.offset.parameter.empty() ||
+          !right.offset.parameter.empty() || !left.length.parameter.empty() ||
+          !right.length.parameter.empty() ||
+          (left.offset.literal < right.offset.literal + right.length.literal &&
+           right.offset.literal < left.offset.literal + left.length.literal));
+}
+
+using pointer_accesses = std::map<clang::ParmVarDecl const *, access *>;
+
+auto referenced_parameter(clang::Expr const &expression)
+    -> clang::ParmVarDecl const * {
+  auto const *reference =
+      llvm::dyn_cast<clang::DeclRefExpr>(expression.IgnoreParenImpCasts());
+  return reference ? llvm::dyn_cast<clang::ParmVarDecl>(reference->getDecl())
+                   : nullptr;
 }
 
 class analyzer {
@@ -84,18 +96,19 @@ private:
   bool parse_kernel(clang::FunctionDecl const &function,
                     llvm::ArrayRef<StringRef> fields,
                     llvm::json::Object const *variants);
-  bool
-  check_statement(clang::Stmt const &statement,
-                  std::map<clang::ParmVarDecl const *, access> const &uses);
+  bool check_statement(clang::Stmt const &statement,
+                       pointer_accesses const &uses);
   bool check_index(clang::Expr const &expression, bool writes,
-                   std::map<clang::ParmVarDecl const *, access> const &uses);
-  bool diagnose_effect(clang::Stmt const &statement);
+                   pointer_accesses const &uses);
+  bool diagnose_calls(clang::Stmt const &statement);
+  bool diagnose_effect(clang::Stmt const &statement,
+                       pointer_accesses const &uses);
 
   clang::SourceManager const &sources_;
   std::vector<prerequisite> prerequisites_;
 };
 
-bool analyzer::diagnose_effect(clang::Stmt const &statement) {
+bool analyzer::diagnose_calls(clang::Stmt const &statement) {
   if (auto const *call = llvm::dyn_cast<clang::CallExpr>(&statement)) {
     if (auto const *callee = call->getDirectCallee()) {
       for (auto const *attr : callee->specific_attrs<clang::AnnotateAttr>()) {
@@ -105,47 +118,63 @@ bool analyzer::diagnose_effect(clang::Stmt const &statement) {
     }
     return error(call->getExprLoc(), "unknown callee in protected task");
   }
-  if (auto const *expr = llvm::dyn_cast<clang::Expr>(&statement)) {
-    if (auto const *index = llvm::dyn_cast<clang::ArraySubscriptExpr>(
-            expr->IgnoreParenImpCasts()))
-      return diagnose_effect(*index->getIdx());
-    if (expr->getType()->isPointerType())
-      return error(expr->getExprLoc(),
-                   "escaping borrow or unsupported pointer use");
-  }
   for (auto const *child : statement.children()) {
-    if (child && !diagnose_effect(*child))
+    if (child && !diagnose_calls(*child))
       return false;
   }
   return true;
 }
 
-bool analyzer::check_index(
-    clang::Expr const &expression, bool writes,
-    std::map<clang::ParmVarDecl const *, access> const &uses) {
+bool analyzer::diagnose_effect(clang::Stmt const &statement,
+                               pointer_accesses const &uses) {
+  if (auto const *expr = llvm::dyn_cast<clang::Expr>(&statement)) {
+    if (auto const *index = llvm::dyn_cast<clang::ArraySubscriptExpr>(
+            expr->IgnoreParenImpCasts())) {
+      auto const *parameter = referenced_parameter(*index->getBase());
+      return (uses.contains(parameter) ||
+              diagnose_effect(*index->getBase(), uses)) &&
+             diagnose_effect(*index->getIdx(), uses);
+    }
+    if (expr->getType()->isPointerType())
+      return error(expr->getExprLoc(),
+                   "escaping borrow or unsupported pointer use");
+  }
+  for (auto const *child : statement.children()) {
+    if (child && !diagnose_effect(*child, uses))
+      return false;
+  }
+  return true;
+}
+
+bool analyzer::check_index(clang::Expr const &expression, bool writes,
+                           pointer_accesses const &uses) {
   auto const *expr = expression.IgnoreParenImpCasts();
   if (!writes && llvm::isa<clang::IntegerLiteral>(expr))
     return true;
   if (auto const *index = llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
-    auto const *base = llvm::dyn_cast<clang::DeclRefExpr>(
-        index->getBase()->IgnoreParenImpCasts());
-    auto const *parameter =
-        base ? llvm::dyn_cast<clang::ParmVarDecl>(base->getDecl()) : nullptr;
+    auto const *parameter = referenced_parameter(*index->getBase());
     auto const *offset = llvm::dyn_cast<clang::IntegerLiteral>(
         index->getIdx()->IgnoreParenImpCasts());
     auto const found = uses.find(parameter);
-    if (offset && found != uses.end() && (!writes || found->second.writes) &&
-        offset->getValue().getLimitedValue() < found->second.length)
-      return true;
+    if (offset && found != uses.end() && (!writes || found->second->writes)) {
+      auto const element = offset->getValue().getLimitedValue();
+      auto &region = *found->second;
+      if (element < std::numeric_limits<std::uint32_t>::max() &&
+          (!region.length.parameter.empty() ||
+           element < region.length.literal)) {
+        region.minimum_length = std::max(
+            region.minimum_length, static_cast<std::uint32_t>(element + 1));
+        return true;
+      }
+    }
   }
   return error(expression.getExprLoc(),
                "undeclared side effect or out-of-range byte access");
 }
 
-bool analyzer::check_statement(
-    clang::Stmt const &statement,
-    std::map<clang::ParmVarDecl const *, access> const &uses) {
-  if (!diagnose_effect(statement))
+bool analyzer::check_statement(clang::Stmt const &statement,
+                               pointer_accesses const &uses) {
+  if (!diagnose_calls(statement) || !diagnose_effect(statement, uses))
     return false;
   if (auto const *ret = llvm::dyn_cast<clang::ReturnStmt>(&statement))
     return !ret->getRetValue() || check_index(*ret->getRetValue(), false, uses);
@@ -181,12 +210,17 @@ bool analyzer::parse_task(clang::FunctionDecl const &function,
   auto const *body = llvm::dyn_cast_or_null<clang::CompoundStmt>(
       function.doesThisDeclarationHaveABody() ? function.getBody() : nullptr);
   auto const *type = function.getType()->getAs<clang::FunctionProtoType>();
-  auto const returns = function.getReturnType();
+  auto const returns = function.getReturnType().getCanonicalType();
   if (returns->isPointerType() || returns->isReferenceType())
     return error(loc, "escaping borrow in task result");
+  if (function.isConsteval() || function.isInlined() ||
+      !function.isExternallyVisible() ||
+      (type && type->getCallConv() != clang::CC_C))
+    return error(loc,
+                 "expected an ordinary runtime task with external linkage");
   if (!body || !type || !type->isNothrow() || function.isVariadic() ||
-      (!returns->isVoidType() &&
-       !returns->isSpecificBuiltinType(clang::BuiltinType::UChar)))
+      (returns != function.getASTContext().VoidTy &&
+       returns != function.getASTContext().UnsignedCharTy))
     return error(
         loc,
         "expected a noexcept leaf definition returning void or unsigned char");
@@ -194,13 +228,42 @@ bool analyzer::parse_task(clang::FunctionDecl const &function,
   node.name = fields[1];
   node.domain = fields[2];
   node.kind = fields[5];
-  std::map<clang::ParmVarDecl const *, access> uses;
+  std::map<StringRef, bool> scalar_parameters;
   for (auto const *param : function.parameters()) {
-    auto const pointee = param->getType()->getPointeeType();
-    if (param->getType().hasLocalQualifiers() || pointee.isNull() ||
-        pointee.isVolatileQualified() ||
-        !pointee->isSpecificBuiltinType(clang::BuiltinType::UChar))
-      return error(param->getLocation(), "expected a pointer to unsigned char");
+    auto const original = param->getOriginalType().getCanonicalType();
+    if (!param->hasAttrs() && !original.hasLocalQualifiers() &&
+        original->isSpecificBuiltinType(clang::BuiltinType::UInt) &&
+        valid_name(param->getName()))
+      scalar_parameters.emplace(param->getName(), false);
+  }
+  auto resolve = [&](StringRef spelling, range_value &value) {
+    if (decimal(spelling, value.literal))
+      return true;
+    auto const parameter = scalar_parameters.find(spelling);
+    if (parameter == scalar_parameters.end())
+      return false;
+    parameter->second = true;
+    value.parameter = spelling;
+    if (std::ranges::find(result.range_parameters, spelling) ==
+        result.range_parameters.end())
+      result.range_parameters.push_back(spelling);
+    return true;
+  };
+  pointer_accesses uses;
+  node.accesses.reserve(function.getNumParams());
+  for (auto const *param : function.parameters()) {
+    if (scalar_parameters.contains(param->getName()))
+      continue;
+    auto const original = param->getOriginalType().getCanonicalType();
+    auto const pointee = original->getPointeeType();
+    if (original.hasLocalQualifiers() || !original->isPointerType() ||
+        pointee.getLocalUnqualifiedType() !=
+            function.getASTContext().UnsignedCharTy)
+      return error(param->getLocation(), "expected an ordinary byte pointer");
+    auto qualifiers = pointee.getQualifiers();
+    qualifiers.removeConst();
+    if (!qualifiers.empty())
+      return error(param->getLocation(), "expected an ordinary byte pointer");
     auto const *attr = param->getAttr<clang::AnnotateAttr>();
     llvm::SmallVector<StringRef, 5> spec;
     if (attr && param->getAttrs().size() == 1 && attr->args_size() == 0)
@@ -209,14 +272,16 @@ bool analyzer::parse_task(clang::FunctionDecl const &function,
     if (spec.size() != 5 ||
         (spec[0] != "sched-flow:read" && spec[0] != "sched-flow:write") ||
         !decimal(spec[1], region.resource) ||
-        !decimal(spec[2], region.offset) || !decimal(spec[3], region.length) ||
-        !region.length ||
-        region.length >
-            std::numeric_limits<std::uint32_t>::max() - region.offset ||
-        spec[4] != "borrow")
-      return error(param->getLocation(),
-                   "invalid bounded borrowed range declaration");
+        !resolve(spec[2], region.offset) || !resolve(spec[3], region.length) ||
+        (spec[4] != "borrow" && spec[4] != "transfer"))
+      return error(param->getLocation(), "invalid bounded range declaration");
+    if (region.length.parameter.empty() &&
+        (!region.length.literal ||
+         region.length.literal >
+             std::numeric_limits<std::uint32_t>::max() - region.offset.literal))
+      return error(param->getLocation(), "invalid bounded range extent");
     region.writes = spec[0] == "sched-flow:write";
+    region.transfers = spec[4] == "transfer";
     if (pointee.isConstQualified() == region.writes)
       return error(param->getLocation(),
                    "pointer constness disagrees with access mode");
@@ -225,7 +290,12 @@ bool analyzer::parse_task(clang::FunctionDecl const &function,
         }))
       return error(param->getLocation(), "alias ambiguity within task");
     node.accesses.push_back(region);
-    uses.emplace(param, region);
+    uses.emplace(param, &node.accesses.back());
+  }
+  if (std::ranges::any_of(scalar_parameters,
+                          [](auto const &entry) { return !entry.second; })) {
+    return error(loc,
+                 "unsigned task parameter is unused by range declarations");
   }
   for (auto const *statement : body->body()) {
     if (!check_statement(*statement, uses))

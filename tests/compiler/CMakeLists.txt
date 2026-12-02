@@ -2,6 +2,7 @@ add_test(NAME sched-flow.compiler-validation
   COMMAND "${CMAKE_COMMAND}"
     "-Dtool=$<TARGET_FILE:sched-flow-compiler>"
     "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/consumer/recipe.cpp"
+    "-Drange_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer/ranges.cpp"
     "-Dmanifest=${feature_manifest}"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/validation/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/validate.cmake")

@@ -14,11 +14,18 @@ class ASTContext;
 
 namespace sched_flow::compiler {
 
+struct range_value {
+  std::uint32_t literal{};
+  llvm::StringRef parameter;
+};
+
 struct access {
   std::uint32_t resource{};
-  std::uint32_t offset{};
-  std::uint32_t length{};
+  range_value offset;
+  range_value length;
+  std::uint32_t minimum_length{1};
   bool writes{};
+  bool transfers{};
 };
 
 struct task {
@@ -49,6 +56,7 @@ struct kernel {
 
 struct plan {
   llvm::StringRef name;
+  std::vector<llvm::StringRef> range_parameters;
   std::vector<task> tasks;
   std::vector<edge> edges;
   std::vector<kernel> kernels;

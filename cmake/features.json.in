@@ -83,7 +83,8 @@
       "exceptions": false
     },
     "FLOW": {
-      "facilities": ["lease_bound_dag", "fixed_frontier", "sealed_root_gate"],
+      "facilities": ["lease_bound_dag", "fixed_frontier", "sealed_root_gate",
+                     "lease_transfer"],
       "caller_backed": true,
       "exceptions": false
     },
@@ -111,7 +112,7 @@
   },
   "compatibility_adapter_schema": null,
   "decomposition_schema": null,
-  "flow_description_schema": 1,
+  "flow_description_schema": 2,
   "kernel_manifest_schema": 1,
   "cost_model_version": 1,
   "compiler_assistance": @compiler_assistance@,
