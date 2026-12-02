@@ -2,6 +2,7 @@
 
 #include "callback_retirement.hpp"
 #include "owner_cycle.hpp"
+#include "registration.hpp"
 
 #include <sched-flow/io.hpp>
 
@@ -50,6 +51,7 @@ public:
                                               bool management) noexcept = 0;
   virtual bool published(std::uint64_t ticket) const noexcept = 0;
   virtual void bind(native_service *) noexcept {}
+  virtual registration_table *registrations() noexcept { return nullptr; }
 };
 
 struct device_limit {
@@ -124,8 +126,12 @@ public:
 private:
   friend class native_service;
   friend class native_transfer;
+  friend class registration_table;
   native_service *service_{};
   native_descriptor descriptor_{-1, descriptor_kind::ordinary};
+  fixed_file fixed_{};
+  bool fixed_retiring_{};
+  int fixed_close_error_{};
   std::optional<positional_file> file_;
   native_sync_epoch *sync_head_{};
   native_sync_epoch *sync_tail_{};
@@ -207,6 +213,10 @@ public:
   native_transfer(native_resource &resource, operation_kind sync,
                   completion done, void *context,
                   transfer_options options) noexcept;
+  native_transfer(native_resource &resource, fixed_buffer buffer,
+                  memory::buffer_lease access, operation_kind kind,
+                  std::uint64_t offset, completion done, void *context,
+                  transfer_options options = {}) noexcept;
 
 private:
   friend class native_service;
@@ -220,6 +230,8 @@ private:
   [[nodiscard]] stop_reason reason() const noexcept;
 
   native_resource &resource_;
+  std::optional<fixed_buffer> fixed_buffer_;
+  memory::buffer_lease access_;
   const_buffer buffer_;
   std::byte *read_address_;
   operation_kind kind_;
@@ -310,6 +322,7 @@ public:
 
 private:
   friend class native_transfer;
+  friend class registration_table;
   struct record {
     native_transfer *op{};
     native_sync_epoch *sync{};

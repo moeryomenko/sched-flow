@@ -29,6 +29,14 @@ if(TARGET sched-flow-linux-uring)
   list(APPEND io_test_targets sched-flow-uring-send-test)
   add_executable(sched-flow-uring-retirement-test uring_retirement.cpp)
   target_link_libraries(sched-flow-uring-retirement-test PRIVATE sched-flow-linux-uring)
+  target_link_options(sched-flow-uring-retirement-test PRIVATE
+    "LINKER:--wrap=io_uring_register_files_sparse"
+    "LINKER:--wrap=io_uring_register_buffers_sparse"
+    "LINKER:--wrap=io_uring_register_files_update_tag"
+    "LINKER:--wrap=io_uring_register_buffers_update_tag"
+    "LINKER:--wrap=io_uring_unregister_files"
+    "LINKER:--wrap=io_uring_unregister_buffers"
+  )
   add_test(NAME sched-flow.uring-retirement COMMAND sched-flow-uring-retirement-test)
   set_tests_properties(sched-flow.uring-retirement PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-retirement-test)
@@ -43,12 +51,16 @@ if(TARGET sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-provisioning
     COMMAND sched-flow-uring-native-test provisioning "${uring_baseline_release}" "${uring_baseline_build}")
   add_test(NAME sched-flow.uring-native COMMAND sched-flow-uring-native-test local)
-  set_tests_properties(sched-flow.uring-provisioning sched-flow.uring-native
+  add_test(NAME sched-flow.uring-fixed COMMAND sched-flow-uring-native-test fixed-local)
+  set_tests_properties(sched-flow.uring-provisioning sched-flow.uring-native sched-flow.uring-fixed
     PROPERTIES LABELS integration TIMEOUT 20)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_test(NAME sched-flow.uring-named
       COMMAND sched-flow-uring-native-test pinned "${uring_baseline_release}" "${uring_baseline_build}")
     set_tests_properties(sched-flow.uring-named PROPERTIES LABELS named-uring TIMEOUT 20)
+    add_test(NAME sched-flow.uring-fixed-named
+      COMMAND sched-flow-uring-native-test fixed-pinned "${uring_baseline_release}" "${uring_baseline_build}")
+    set_tests_properties(sched-flow.uring-fixed-named PROPERTIES LABELS named-uring TIMEOUT 20)
   endif()
   list(APPEND io_test_targets sched-flow-uring-native-test)
   add_executable(sched-flow-files-test files.cpp)
@@ -88,6 +100,7 @@ add_test(NAME sched-flow.io-installed-consumer
     "-Dexpect_linux_uring=${SCHED_FLOW_BUILD_URING}"
     "-Dconsumer_named_uring=${SCHED_FLOW_TEST_NAMED_URING}"
     -Dconsumer_verbose=ON
+    -Dconsumer_parallel=2
     "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
     "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
     "-Dgenerator=${CMAKE_GENERATOR}"

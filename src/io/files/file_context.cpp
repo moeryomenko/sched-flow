@@ -20,15 +20,19 @@ public:
 } // namespace
 
 struct file_context::state {
-  uring::ring_owner ring{{}};
+  explicit state(fixed_registration_config fixed)
+      : ring({.budgets = {}, .fixed = fixed}) {}
+
+  uring::ring_owner ring;
   uring::device_group device{{8, std::uint64_t{64} * 1024}, {&ring}};
   uring::native_service service{
       ring, device, {.context_generation = uring::next_context_generation()}};
   polling_work work;
 
-  static auto start(std::optional<uring::baseline_pin> pin)
+  static auto start(std::optional<uring::baseline_pin> pin,
+                    fixed_registration_config fixed = {})
       -> std::expected<file_context, std::error_code> {
-    auto storage = std::make_unique<state>();
+    auto storage = std::make_unique<state>(fixed);
     auto result = pin ? storage->ring.start(*pin)
                       : storage->ring.start_development_probe();
     if (result)
@@ -69,7 +73,14 @@ file_context::~file_context() {
 auto file_context::start(std::string_view kernel_release,
                          std::string_view kernel_build)
     -> std::expected<file_context, std::error_code> {
-  return state::start(uring::baseline_pin{kernel_release, kernel_build});
+  return start(kernel_release, kernel_build, {});
+}
+
+auto file_context::start(std::string_view kernel_release,
+                         std::string_view kernel_build,
+                         fixed_registration_config fixed)
+    -> std::expected<file_context, std::error_code> {
+  return state::start(uring::baseline_pin{kernel_release, kernel_build}, fixed);
 }
 
 auto file_context::start_development_probe()
@@ -87,6 +98,60 @@ auto file_context::adopt_file(int descriptor)
                  0,
                  effect_state::none});
   return files::attach(state_->service, descriptor);
+}
+
+auto file_context::register_file(unsigned index,
+                                 file_handle const &file) noexcept
+    -> std::expected<fixed_file_registration, std::error_code> {
+  auto *resource = files::resource(file);
+  if (!state_ || !resource)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().register_file(index, *resource);
+}
+
+auto file_context::update_file(fixed_file_registration old,
+                               file_handle const &replacement) noexcept
+    -> std::expected<fixed_file_registration, std::error_code> {
+  auto *resource = files::resource(replacement);
+  if (!state_ || !resource)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().update_file(old, *resource);
+}
+
+auto file_context::remove_file(fixed_file_registration file) noexcept
+    -> std::expected<void, std::error_code> {
+  if (!state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().remove_file(file);
+}
+
+auto file_context::register_buffer(unsigned index,
+                                   memory::buffer_lease const &region) noexcept
+    -> std::expected<fixed_buffer_registration, std::error_code> {
+  if (!state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().register_buffer(index, region);
+}
+
+auto file_context::update_buffer(fixed_buffer_registration old,
+                                 memory::buffer_lease const &region) noexcept
+    -> std::expected<fixed_buffer_registration, std::error_code> {
+  if (!state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().update_buffer(old, region);
+}
+
+auto file_context::remove_buffer(fixed_buffer_registration buffer) noexcept
+    -> std::expected<void, std::error_code> {
+  if (!state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().remove_buffer(buffer);
 }
 
 void file_context::poll() noexcept {

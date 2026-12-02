@@ -170,3 +170,46 @@ other processes require application coordination.
 `make_error_code(file_errc)` maps the three FILE-specific conditions to
 the `sched_flow.file` category without allocating. The category's
 `message()` follows the standard library's string allocation behavior.
+
+## Fixed registrations
+
+The installed `sched-flow/linux_uring.hpp` exposes two optional regular-file
+profiles. Start a caller-driven `file_context` with the exact A3 kernel
+release and build and a `fixed_registration_config`. A nonzero `files` or
+`buffers` count requests that table; the two-argument `start` and the
+development startup keep both off. Startup checks the exact linked liburing
+version, the effective CQ capacity, resource-tag support, sparse table
+registration, and (for buffers) both fixed transfer opcodes. Any failure
+rejects startup before publication. Select a baseline context explicitly to
+operate without the profiles. The installed manifest lists tested optional
+profiles separately from the baseline's default-enabled set, which is empty.
+
+On the owner thread between `poll()` calls, use `register_file(index, file)`
+with a file adopted by that context. `update_file(token, replacement)` assigns
+the slot to another adopted file; the old handle still owns its ordinary
+descriptor. File positional transfers use the assigned slot until removal or
+replacement. Durability fences use the original descriptor. `remove_file`
+leaves the handle open. If installing a replacement fails after the old
+registration was removed, the old token stays stale and the slot becomes
+available after its release event. Close drains accepted operations, retires
+the registration and closes the original descriptor. A release failure is
+reported as a close error; the context retains the fixed claim for teardown.
+
+Use `register_buffer(index, region)` with a nonempty writable memory lease.
+`update_buffer(token, region)` replaces the registered region;
+`remove_buffer(token)` removes it. `read_fixed_some_at` and
+`write_fixed_some_at` accept an independent access lease and return the normal
+`transfer_result`, `io_error` or stopped completion. The lease must come
+from the registered unit generation and fit fully within the registered
+region. A read into the buffer requires a writable access lease. The
+application coordinates conflicting byte accesses through completion as for
+ordinary borrowed transfers. Registration pins lifetime independently of
+access and does not waive direct-I/O alignment. Fixed-buffer transfers use
+the ordinary descriptor, independently of the fixed-file form.
+
+File and buffer tokens are ring-local and generation-checked. Management
+returns a `std::error_code` for unsupported, invalid, busy, stale, or native
+errors. Poll until the previous release event before repeating an update
+that returns busy. Buffer backing remains leased after update or removal
+until the kernel's release event and remains valid through context teardown.
+No transfer switches provider after native commitment.

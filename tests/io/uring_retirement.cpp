@@ -1,11 +1,15 @@
 #include "native.hpp"
 
+#include <unistd.h>
+
 #include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <latch>
+#include <memory>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace sched_flow::io;
@@ -32,6 +36,8 @@ Result const &outcome(std::optional<transfer_outcome> const &value) {
 // is independent of submission, including the order of target and cancel.
 class scripted_port : public native_port {
 public:
+  registration_table *registrations() noexcept override { return fixed; }
+
   bool post(command &record) noexcept override {
     if (!commands.reserve())
       return false;
@@ -73,6 +79,7 @@ public:
   }
 
   std::array<io_uring_sqe, 32> entries{};
+  registration_table *fixed{};
   mailbox commands{2};
   submission_progress progress;
   unsigned prepared = 0;
@@ -573,7 +580,257 @@ void sticky_write_failure() {
   port.finish(service, 3, 0);
   check(service.quiescent(), "sticky failure test left native obligations");
 }
+struct registration_script {
+  __u64 live_file{};
+  __u64 retired_file{};
+  __u64 live_buffer{};
+  __u64 retired_buffer{};
+  int insertion_error{};
+  int removal_error{};
+  int buffer_error{};
+};
+std::array<registration_script, 2> registrations;
+
+void fixed_generations_and_retirement() {
+  using namespace sched_flow::memory;
+  auto owned_file = [] {
+    auto close = [](std::FILE *file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close)> file{std::tmpfile(), close};
+    check(file != nullptr, "could not create process-owned fixture");
+    return file;
+  };
+  const auto ordinary = owned_file();
+  const auto replacement = owned_file();
+  const int ordinary_fd = ::fileno(ordinary.get());
+  const int replacement_fd = ::fileno(replacement.get());
+  root_account root;
+  unit_slot first{root}, second{root};
+  std::array<std::byte, 8> bytes{}, other{};
+  const std::array requests{reserve_request{&first, bytes, 8},
+                            reserve_request{&second, other, 8}};
+  std::array<reservation, 2> reserved;
+  check(root.configure(16, 1, 2).has_value() &&
+            root.try_reserve(requests, reserved).has_value(),
+        "could not allocate fixed registration fixtures");
+  auto access = reserved[0].materialize();
+  auto other_access = reserved[1].materialize();
+  auto region = access.slice(2, 4, access_mode::read_write);
+  auto slice = access.slice(3, 2, access_mode::read_only);
+  check(region && slice, "fixture slices unavailable");
+
+  io_uring ring_a{}, ring_b{};
+  ring_b.ring_fd = 1;
+  const fixed_config config{.files = 1, .buffers = 1};
+  registration_table primary{ring_a, config}, foreign{ring_b, config};
+  check(primary.initialize() == 0 && foreign.initialize() == 0,
+        "script table initialization failed");
+  scripted_port port;
+  port.fixed = &primary;
+  device_group device{{2, 16}, {&port}};
+  native_service service{port, device};
+  native_resource file, next;
+  check(service.attach(file, {ordinary_fd, descriptor_kind::ordinary}) &&
+            service.attach(next, {replacement_fd, descriptor_kind::ordinary}),
+        "attach fixed registration fixtures");
+  const auto file_key = primary.register_file(0, file);
+  const auto buffer_key = primary.register_buffer(0, *region);
+  const auto other_key = foreign.register_buffer(0, *region);
+  check(file_key && buffer_key && other_key && *buffer_key != *other_key &&
+            !foreign.remove_file(*file_key) &&
+            !foreign.update_buffer(*buffer_key, *region) &&
+            !foreign.register_file(0, next),
+        "a registration crossed its ring");
+  auto &script = registrations[0];
+  script.buffer_error = -ENOMEM;
+  const auto failed_buffer = primary.update_buffer(*buffer_key, other_access);
+  check(!failed_buffer && failed_buffer.error() == std::errc::not_enough_memory,
+        "failed buffer update changed the reported result");
+  observations first_result, read_only_result;
+  native_transfer read_only{
+      file, *buffer_key,   *slice,           operation_kind::read,
+      0,    transfer_done, &read_only_result};
+  native_transfer write{
+      file, *buffer_key,   std::move(*slice), operation_kind::write,
+      0,    transfer_done, &first_result};
+  check(service.post(read_only) == start_result::accepted &&
+            service.post(write) == start_result::accepted,
+        "fixed operations not accepted");
+  adopt(port);
+  drain(service, phase::admission);
+  drain(service, phase::delivery);
+  check(outcome<io_error>(read_only_result.transfer).code ==
+                std::errc::permission_denied &&
+            port.prepared == 1 &&
+            port.entries[0].opcode == IORING_OP_WRITE_FIXED &&
+            port.entries[0].buf_index == 0 &&
+            port.entries[0].fd == ordinary_fd && port.entries[0].len == 2 &&
+            port.entries[0].addr ==
+                reinterpret_cast<std::uintptr_t>(bytes.data() + 3) &&
+            !(port.entries[0].flags & IOSQE_FIXED_FILE),
+        "fixed transfer used the wrong bounds, access mode or SQE");
+  port.submit(1);
+  service.stop(write);
+  drain(service, phase::control);
+  port.submit(1);
+  port.finish(service, 0, 2);
+  drain(service, phase::delivery);
+  check(!first_result.transfer && !primary.remove_buffer(*buffer_key) &&
+            !primary.update_file(*file_key, next),
+        "target alone allowed registration or transfer retirement");
+  port.finish(service, 1, -ENOENT);
+  drain(service, phase::delivery);
+  check(outcome<transfer_result>(first_result.transfer).bytes == 2,
+        "valid fixed write lost to postcommit stop");
+
+  const auto updated = primary.update_buffer(*buffer_key, other_access);
+  check(updated && !primary.remove_buffer(*buffer_key) &&
+            !primary.remove_buffer(*updated),
+        "stale or overlapping buffer update accepted");
+  region->reset();
+  access.reset();
+  check(foreign.remove_buffer(*other_key).has_value(),
+        "foreign table lost independent registration");
+  foreign.complete(std::exchange(registrations[1].retired_buffer, 0), 0, 0);
+  check(!first.idle(), "old backing released before its own tag");
+  primary.complete(std::exchange(script.retired_buffer, 0), 0, 0);
+  check(first.idle(), "tag did not release old registration backing");
+
+  script.insertion_error = -EBADF;
+  const auto failed_file = primary.update_file(*file_key, next);
+  check(!failed_file && failed_file.error() == std::errc::bad_file_descriptor &&
+            !primary.remove_file(*file_key) && !primary.register_file(0, next),
+        "failed replacement reused a retiring fixed-file slot");
+  service.request_cleanup(file);
+  drain(service, phase::control);
+  check(port.prepared == 2, "numeric close passed an outstanding fixed tag");
+  primary.complete(std::exchange(script.retired_file, 0), 0, 0);
+  const auto next_key = primary.register_file(0, next);
+  check(next_key && *next_key != *file_key, "slot did not advance generation");
+  observations ordinary_read;
+  native_transfer using_slot{next, mutable_buffer{other}.first(2), 0,
+                             transfer_done, &ordinary_read};
+  check(service.post(using_slot) == start_result::accepted,
+        "fixed file request rejected");
+  adopt(port);
+  drain(service, phase::admission);
+  check(port.prepared == 3 && port.entries[2].opcode == IORING_OP_READ &&
+            port.entries[2].fd == 0 &&
+            (port.entries[2].flags & IOSQE_FIXED_FILE),
+        "fixed-file SQE did not use ring-local index");
+  port.submit(1);
+  port.finish(service, 2, 2);
+  drain(service, phase::delivery);
+
+  std::optional<io_error> failed_close;
+  const auto capture_error =
+      +[](void *context, std::optional<io_error> error) noexcept {
+        *static_cast<std::optional<io_error> *>(context) = error;
+      };
+  native_close release{next, capture_error, &failed_close};
+  check(service.reserve(release), "could not reserve fixed close");
+  script.removal_error = -ENOMEM;
+  service.start(release);
+  drain(service, phase::control);
+  check(port.prepared == 5 && port.entries[3].fd == ordinary_fd &&
+            port.entries[4].fd == replacement_fd &&
+            port.entries[4].opcode == IORING_OP_CLOSE &&
+            !(port.entries[4].flags & IOSQE_FIXED_FILE),
+        "fixed cleanup closed an index as a descriptor");
+  port.submit(2);
+  port.finish(service, 3, 0);
+  port.finish(service, 4, 0);
+  drain(service, phase::delivery);
+  check(service.quiescent() && failed_close &&
+            failed_close->code == std::errc::not_enough_memory &&
+            !primary.remove_file(*next_key),
+        "failed fixed close reported reclamation or permitted stale reuse");
+
+  other_access.reset();
+  primary.seal();
+  foreign.seal();
+  script.buffer_error = -EINTR;
+  check(primary.shutdown() == registration_shutdown::draining &&
+            !script.retired_buffer && !second.idle(),
+        "interrupted shutdown lost or altered the buffer registration");
+  check(primary.shutdown() == registration_shutdown::draining && !second.idle(),
+        "shutdown released backing without a release tag");
+  primary.complete(std::exchange(script.retired_buffer, 0), 0, 0);
+  check(second.idle() && primary.shutdown() == registration_shutdown::draining,
+        "shutdown did not retain the quarantined file");
+  primary.complete(std::exchange(script.retired_file, 0), 0, 0);
+  check(primary.shutdown() == registration_shutdown::complete &&
+            foreign.shutdown() == registration_shutdown::complete,
+        "fixed tables failed to close after all registration tags");
+  std::puts("scripted FIXED retirement: ring isolation, delayed tags and "
+            "cancel, failed updates, and teardown retry passed");
+}
 } // namespace
+
+// Link wraps model registration syscalls and delay the old-resource CQEs.
+// The native transfer and cancellation path is exercised by scripted_port.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_register_files_sparse(io_uring *, unsigned count) noexcept {
+  return count == 1 ? 0 : -EINVAL;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_register_buffers_sparse(io_uring *, unsigned count) noexcept {
+  return count == 1 ? 0 : -EINVAL;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_register_files_update_tag(io_uring *ring, unsigned index,
+                                          const int *fds, const __u64 *tags,
+                                          unsigned count) noexcept {
+  check(index == 0 && count == 1, "invalid file update range");
+  auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
+  if (*fds == -1) {
+    if (state.removal_error)
+      return std::exchange(state.removal_error, 0);
+    check(state.live_file && !state.retired_file && !tags,
+          "invalid file removal");
+    state.retired_file = std::exchange(state.live_file, 0);
+  } else {
+    if (state.insertion_error)
+      return std::exchange(state.insertion_error, 0);
+    check(*fds >= 0 && tags && *tags && !state.live_file,
+          "file insertion wrote an occupied slot");
+    state.live_file = *tags;
+  }
+  return 1;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_register_buffers_update_tag(io_uring *ring, unsigned index,
+                                            const iovec *iov, const __u64 *tags,
+                                            unsigned count) noexcept {
+  check(index == 0 && count == 1 && tags && bool(iov->iov_base) == bool(*tags),
+        "invalid buffer update range");
+  auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
+  if (state.buffer_error)
+    return std::exchange(state.buffer_error, 0);
+  check(!state.retired_buffer, "buffer replaced before old release CQE");
+  state.retired_buffer = std::exchange(state.live_buffer, *tags);
+  return 1;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_unregister_files(io_uring *ring) noexcept {
+  const auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
+  return state.live_file || state.retired_file ? -EBUSY : 0;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_unregister_buffers(io_uring *ring) noexcept {
+  const auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
+  return state.live_buffer || state.retired_buffer ? -EBUSY : 0;
+}
 
 int main() {
   callback_acknowledgement_uses_only_the_port();
@@ -582,4 +839,5 @@ int main() {
   precommit_deadline_and_close_recovery();
   durability_fences();
   sticky_write_failure();
+  fixed_generations_and_retirement();
 }

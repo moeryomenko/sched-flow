@@ -72,7 +72,11 @@ if(TARGET sched-flow-linux-uring)
       "\"supported_opcodes\": [\"READ\", \"WRITE\", \"CLOSE\", \"FSYNC\", "
       "\"SEND\", \"RECV\", \"CONNECT\", \"ACCEPT\", \"POLL_ADD\", "
       "\"ASYNC_CANCEL\", \"SENDMSG\", \"RECVMSG\", \"SHUTDOWN\"], "
-      "\"enabled_optional_profiles\": []}]")
+      "\"enabled_optional_profiles\": [], "
+      "\"tested_optional_profiles\": {"
+      "\"fixed_files\": {\"activation\": \"explicit\", \"resource_tags\": true}, "
+      "\"fixed_buffers\": {\"activation\": \"explicit\", \"resource_tags\": true, "
+      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}}}]")
   endif()
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"${uring_baseline_name}\", "

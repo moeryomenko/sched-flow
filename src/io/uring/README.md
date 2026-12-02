@@ -111,9 +111,7 @@ any cancellation retire; the logical record, payload and range stay live.
 Service-family callers validate descriptor capabilities and flags before
 attachment and retain stable resource controls through remote calls and
 attached operation/waiter lifetimes. Ordinary sockets use the
-[NET service](../../../docs/api/net.md) on the same ring. Native resource
-registration, persistent receive, and zero-copy event grammars are separate
-service-family work.
+[NET service](../../../docs/api/net.md) on the same ring.
 
 - Posting uses separate accounts for commands, logical operations, retained
   payloads, timers, stop callback records and terminal delivery. A rejected
@@ -167,3 +165,20 @@ joined close without certifying a host for the pinned profile.
 `sched-flow.files-native` exercises positional and direct transfers with
 process-owned temporary files. Its `pinned RELEASE BUILD` invocation
 requires the test filesystem to report `STATX_DIOALIGN` for a regular file.
+
+## Fixed registrations
+
+The [installed FILE API](../../../docs/api/files.md#fixed-registrations)
+selects fixed files and buffers explicitly on the A3 tuple. In addition
+to the native, client, and wake burst, startup reserves CQ capacity for
+one pending release per table slot. Resource tags use their own identity
+family, disjoint from wake, file and socket requests. Old backing and
+descriptor controls remain retained through the corresponding release CQE.
+The owner verifies the tag's slot, generation, result and flags before
+releasing it.
+
+`sched-flow.uring-fixed-named` exercises real registrations, fixed SQEs,
+replacement and teardown on the exact tuple. The installed consumer runs
+`consumer.linux-fixed-named` from a relocated prefix. Deterministic
+retirement tests inject delayed tags, failed replacements and cancellation
+ordering; those cases complement native observations.

@@ -109,6 +109,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   const auto fail = [this](startup_stage stage, int error = 0,
                            int opcode = -1) {
     release_native();
+    registrations_.abandon_startup();
     return std::unexpected(startup_error{stage, error, opcode});
   };
   io_uring_params params{};
@@ -127,8 +128,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   manifest.features = params.features;
   const auto native_burst = service_ ? service_->completion_burst() : 2;
   const auto client_burst = client_ ? client_->completion_burst() : 0;
-  if (params.cq_entries < native_burst + client_burst ||
-      params.cq_entries < config_.cq_entries) {
+  const auto burst =
+      native_burst + client_burst + config_.fixed.files + config_.fixed.buffers;
+  if (params.cq_entries < burst || params.cq_entries < config_.cq_entries) {
     return fail(startup_stage::configuration, ENOSPC);
   }
   if ((params.features & required_features) != required_features) {
@@ -151,12 +153,24 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     }
     manifest.supported[i] = true;
   }
+  if (config_.fixed.buffers) {
+    for (const auto opcode : {IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED}) {
+      if (!io_uring_opcode_supported(probe, opcode))
+        return fail(startup_stage::missing_opcode, 0, opcode);
+    }
+  }
+  if ((config_.fixed.files || config_.fixed.buffers) &&
+      !(params.features & IORING_FEAT_RSRC_TAGS))
+    return fail(startup_stage::features, EOPNOTSUPP);
+  if (const auto error = registrations_.initialize())
+    return fail(startup_stage::fixed_registration, error);
+  manifest.fixed = config_.fixed;
   const auto notifications =
       client_ ? client_->send_notification_capacity() : 0;
-  manifest.zero_copy_send =
-      enable_zero_copy_send && manifest.development && notifications &&
-      params.cq_entries >= native_burst + client_burst + notifications &&
-      io_uring_opcode_supported(probe, IORING_OP_SEND_ZC);
+  manifest.zero_copy_send = enable_zero_copy_send && manifest.development &&
+                            notifications &&
+                            params.cq_entries >= burst + notifications &&
+                            io_uring_opcode_supported(probe, IORING_OP_SEND_ZC);
   const int enabled = io_uring_enable_rings(&ring_);
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
@@ -359,7 +373,7 @@ void ring_owner::drain_notifier() noexcept {
 }
 
 bool ring_owner::prepare_poll() noexcept {
-  if (poll_id_ == client_id_bit - 1) {
+  if (poll_id_ == registration_id_bit - 1) {
     control_failure("wake poll identity exhausted");
   }
   auto *sqe = io_uring_get_sqe(&ring_);
@@ -419,6 +433,12 @@ bool ring_owner::consume_one() noexcept {
   if ((identity & (native_id_bit | client_id_bit)) == client_id_bit &&
       client_) {
     client_->complete({identity, flags, result});
+    return true;
+  }
+  if ((identity & (native_id_bit | client_id_bit | registration_id_bit)) ==
+      registration_id_bit) {
+    registrations_.complete(identity, flags, result);
+    notified_.publish(); // Revisit control work unblocked by the tag.
     return true;
   }
   if (identity == poll_id_ && poll_live_ && flags == 0) {
@@ -569,6 +589,7 @@ close_result ring_owner::try_close() noexcept {
     return close_result::closed;
   }
   seal_commands();
+  registrations_.seal();
   if (!commands_.drained()) {
     return close_result::commands_pending;
   }
@@ -596,9 +617,12 @@ close_result ring_owner::try_close() noexcept {
   }
   submit();
   if (!progress() || poll_live_ || cancel_live_ || io_uring_sq_ready(&ring_) ||
-      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_)) {
+      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_) ||
+      registrations_.draining()) {
     return close_result::native_pending;
   }
+  if (registrations_.shutdown() == registration_shutdown::draining)
+    return close_result::native_pending;
   online_.store(false, std::memory_order_release);
   release_native();
   closed_ = true;

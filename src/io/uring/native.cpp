@@ -204,6 +204,24 @@ native_transfer::native_transfer(native_resource &resource, operation_kind sync,
     control_failure("invalid file synchronization request");
 }
 
+native_transfer::native_transfer(native_resource &resource, fixed_buffer buffer,
+                                 memory::buffer_lease access,
+                                 operation_kind kind, std::uint64_t offset,
+                                 completion done, void *context,
+                                 transfer_options options) noexcept
+    : resource_(resource), fixed_buffer_(buffer), access_(std::move(access)),
+      buffer_(access_.bytes()), read_address_(nullptr), kind_(kind),
+      offset_(offset), done_(done), context_(context), options_(options),
+      lifetime_(notification(resource), {this, finish}) {
+  if ((kind_ != operation_kind::read && kind_ != operation_kind::write) ||
+      options_.exact)
+    control_failure("invalid fixed transfer kind");
+  if (kind_ == operation_kind::read) {
+    if (const auto writable = access_.writable_bytes())
+      read_address_ = writable->data();
+  }
+}
+
 control::operation_control::notification
 native_transfer::notification(native_resource &resource) noexcept {
   if (!resource.service_)
@@ -318,6 +336,10 @@ bool native_service::attach(native_resource &resource,
   check_owner();
   if (resource.service_ || descriptor.number < 0)
     control_failure("invalid resource attachment");
+  const auto *registrations = port_.registrations();
+  if (descriptor.kind == descriptor_kind::direct && registrations &&
+      registrations->config_.files)
+    return false;
   if (file && (!file->max_request ||
                file->max_request > std::numeric_limits<int>::max() ||
                !file->memory_alignment || !file->offset_alignment))
@@ -538,6 +560,13 @@ bool native_service::control() noexcept {
         !resource->cleanup_.load(std::memory_order_acquire) ||
         !resource->transfers_.drained())
       continue;
+    if (auto *registrations = port_.registrations()) {
+      const auto step = registrations->close_file(*resource);
+      if (step == registration_table::file_close::progressed)
+        return true;
+      if (step == registration_table::file_close::waiting)
+        continue;
+    }
     io_uring_sqe sqe{};
     const auto descriptor = resource->descriptor_;
     if (descriptor.kind == descriptor_kind::direct)
@@ -844,8 +873,21 @@ bool native_service::admit() noexcept {
     }
     if (blocked_by_order(r))
       continue;
+    auto invalid_fixed = std::errc{};
+    if (op.fixed_buffer_) {
+      auto *registrations = port_.registrations();
+      invalid_fixed =
+          registrations &&
+                  op.resource_.descriptor_.kind == descriptor_kind::ordinary
+              ? registrations->validate(*op.fixed_buffer_, op.access_,
+                                        op.kind_ == operation_kind::read)
+              : std::errc::not_supported;
+    }
     const bool valid = valid_range(op);
-    r.request_size = valid && !op.buffer_.empty() ? request_size(r) : 0;
+    r.request_size =
+        valid && invalid_fixed == std::errc{} && !op.buffer_.empty()
+            ? request_size(r)
+            : 0;
     if (!r.request_size) {
       if (!op.resource_.transfers_.authorize()) {
         op.record_stop(stop_reason::shutdown);
@@ -855,7 +897,10 @@ bool native_service::admit() noexcept {
       unsigned expected = 0;
       if (op.control_.compare_exchange_strong(expected, committed,
                                               std::memory_order_acq_rel)) {
-        if (!valid)
+        drop_turn(r);
+        if (invalid_fixed != std::errc{})
+          r.outcome = error(r, invalid_fixed, effect_state::none);
+        else if (!valid)
           r.outcome =
               error(r, std::errc::value_too_large, prefix_effects(r.confirmed));
         else if (op.buffer_.empty())
@@ -928,14 +973,29 @@ bool native_service::try_admit(record &r) noexcept {
     return false;
   io_uring_sqe sqe{};
   const auto descriptor = op.resource_.descriptor_;
-  if (op.kind_ == operation_kind::read)
-    io_uring_prep_read(&sqe, descriptor.number, op.read_address_ + r.confirmed,
-                       static_cast<unsigned>(size), op.offset_ + r.confirmed);
-  else
-    io_uring_prep_write(&sqe, descriptor.number,
-                        op.buffer_.data() + r.confirmed,
-                        static_cast<unsigned>(size), op.offset_ + r.confirmed);
-  if (descriptor.kind == descriptor_kind::direct)
+  const auto file = op.resource_.fixed_;
+  const auto offset = op.offset_ + r.confirmed;
+  const auto length = static_cast<unsigned>(size);
+  if (op.fixed_buffer_) {
+    const auto index = static_cast<int>(op.fixed_buffer_->index);
+    if (op.kind_ == operation_kind::read)
+      io_uring_prep_read_fixed(&sqe, descriptor.number, op.read_address_,
+                               length, offset, index);
+    else
+      io_uring_prep_write_fixed(&sqe, descriptor.number, op.buffer_.data(),
+                                length, offset, index);
+  } else {
+    const auto fd =
+        file.generation ? static_cast<int>(file.index) : descriptor.number;
+    if (op.kind_ == operation_kind::read)
+      io_uring_prep_read(&sqe, fd, op.read_address_ + r.confirmed, length,
+                         offset);
+    else
+      io_uring_prep_write(&sqe, fd, op.buffer_.data() + r.confirmed, length,
+                          offset);
+  }
+  if (!op.fixed_buffer_ &&
+      (file.generation || descriptor.kind == descriptor_kind::direct))
     sqe.flags |= IOSQE_FIXED_FILE;
   if (!op.resource_.transfers_.authorize())
     op.record_stop(stop_reason::shutdown);
@@ -958,6 +1018,8 @@ bool native_service::try_admit(record &r) noexcept {
   }
   r.target = sqe.user_data;
   r.target_ticket = *ticket;
+  if (op.fixed_buffer_)
+    port_.registrations()->acquire(*op.fixed_buffer_);
   ++active_;
   device_.admissions_.fetch_add(1, std::memory_order_relaxed);
   drop_turn(r);
@@ -1096,9 +1158,10 @@ void native_service::complete(std::uint64_t id, unsigned flags,
 void native_service::finish_close(native_resource &resource,
                                   int result) noexcept {
   auto attachment = std::move(resource.attachment_);
-  if (result) {
+  const int failure = result < 0 ? -result : resource.fixed_close_error_;
+  if (failure) {
     resource.close_error_ =
-        io_error{std::error_code{-result, std::generic_category()},
+        io_error{std::error_code{failure, std::generic_category()},
                  operation_kind::close,
                  {limits_.context_generation, limits_.owner_index,
                   resource.close_logical_, resource.close_id_},
@@ -1172,12 +1235,16 @@ bool native_service::deliver() noexcept {
         file.write_failure_ = error(r, std::errc::operation_canceled,
                                     effect_state::none, op.reason());
     }
-    if (r.target)
+    if (r.target) {
       --active_;
+      if (op.fixed_buffer_)
+        port_.registrations()->release(*op.fixed_buffer_);
+    }
     if (!op.buffer_.empty())
       payloads_.release();
     if (op.options_.deadline)
       timers_.release();
+    op.access_.reset();
     file.transfers_.release();
     more_control_ = true;
     deliveries_.release();

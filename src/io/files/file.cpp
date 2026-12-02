@@ -27,6 +27,11 @@ struct file_access {
     return file_handle{std::move(control)};
   }
 
+  static auto resource(file_handle const &file) noexcept
+      -> uring::native_resource * {
+    return file.control_ ? &file.control_->resource : nullptr;
+  }
+
   template <typename Result = transfer_result>
   static auto sender(file_handle const &handle, file_request request) noexcept {
     request.control = handle.control_;
@@ -47,8 +52,9 @@ struct file_storage::state {
         void *target) noexcept
       : request(std::move(input)), done(receiver), context(target) {
     const auto action = request.action;
-    const bool write =
-        action == file_action::write || action == file_action::write_all;
+    const bool write = action == file_action::write ||
+                       action == file_action::write_all ||
+                       action == file_action::write_fixed;
     const bool sync =
         action == file_action::sync_data || action == file_action::sync_all;
     if (sync)
@@ -89,6 +95,9 @@ struct file_storage::state {
         .stop = {stop.context, stop.construct, stop.destroy}};
     if (sync)
       transfer.emplace(file.resource, kind, transfer_done, this, options);
+    else if (request.fixed)
+      transfer.emplace(file.resource, *request.fixed, std::move(request.lease),
+                       kind, request.offset, transfer_done, this, options);
     else if (write)
       transfer.emplace(file.resource, request.write, request.offset,
                        transfer_done, this, options);
@@ -119,9 +128,11 @@ struct file_storage::state {
     case uring::start_result::accepted:
       return;
     case uring::start_result::capacity:
+      transfer.reset();
       finish(early_error(std::errc::no_buffer_space));
       break;
     case uring::start_result::closing:
+      transfer.reset();
       finish(early_error(std::errc::operation_canceled, stop_reason::shutdown));
       break;
     }
@@ -250,7 +261,39 @@ auto close(file_handle const &file) noexcept -> detail::file_sender<void> {
       file, {.action = detail::file_action::close});
 }
 
+namespace linux_uring {
+auto read_fixed_some_at(file_handle const &file,
+                        fixed_buffer_registration buffer,
+                        memory::buffer_lease access, std::uint64_t offset,
+                        file_options options) noexcept
+    -> detail::file_sender<transfer_result> {
+  return detail::file_access::sender(file,
+                                     {.action = detail::file_action::read_fixed,
+                                      .lease = std::move(access),
+                                      .offset = offset,
+                                      .options = options,
+                                      .fixed = buffer});
+}
+
+auto write_fixed_some_at(file_handle const &file,
+                         fixed_buffer_registration buffer,
+                         memory::buffer_lease access, std::uint64_t offset,
+                         file_options options) noexcept
+    -> detail::file_sender<transfer_result> {
+  return detail::file_access::sender(
+      file, {.action = detail::file_action::write_fixed,
+             .lease = std::move(access),
+             .offset = offset,
+             .options = options,
+             .fixed = buffer});
+}
+} // namespace linux_uring
+
 namespace files {
+auto resource(file_handle const &file) noexcept -> uring::native_resource * {
+  return detail::file_access::resource(file);
+}
+
 auto inspect_file(int fd) noexcept -> std::expected<file_profile, io_error> {
   const auto error = [](std::error_code code) {
     return std::unexpected(

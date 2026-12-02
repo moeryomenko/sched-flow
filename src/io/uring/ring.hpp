@@ -26,6 +26,7 @@ struct ring_config {
   std::uint32_t commands = 128;
   phase_budgets budgets;
   unsigned cq_entries{};
+  fixed_config fixed{};
 };
 
 inline constexpr std::array mandatory_opcodes{
@@ -44,6 +45,7 @@ struct ring_manifest {
   std::array<bool, mandatory_opcodes.size()> supported;
   bool development;
   bool zero_copy_send;
+  fixed_config fixed;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -56,6 +58,7 @@ enum class startup_stage : std::uint8_t {
   features,
   opcode_probe,
   missing_opcode,
+  fixed_registration,
   enable,
   wake_poll
 };
@@ -118,6 +121,7 @@ public:
   // Explicit local probe; never qualifies a host for the pinned baseline.
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_development_probe(bool enable_zero_copy_send = false) noexcept;
+  [[nodiscard]] registration_table &fixed() noexcept { return registrations_; }
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
 
   // False leaves the command with its producer. True transfers the record
@@ -165,6 +169,9 @@ private:
                                       bool management) noexcept override;
   bool published(std::uint64_t ticket) const noexcept override;
   void bind(native_service *) noexcept override;
+  registration_table *registrations() noexcept override {
+    return &registrations_;
+  }
   void check_loss() const noexcept;
   void submit() noexcept;
   [[nodiscard]] bool progress() noexcept;
@@ -177,6 +184,7 @@ private:
   park_notification notified_;
   std::atomic<bool> online_{false};
   io_uring ring_{};
+  registration_table registrations_{ring_, config_.fixed};
   std::array<io_uring_buf_ring *, provided_groups> buffer_groups_{};
   int notifier_ = -1;
   bool ring_live_ = false;

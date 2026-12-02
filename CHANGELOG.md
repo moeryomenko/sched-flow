@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add explicit fixed-file and fixed-buffer registration for the installed
+  Linux FILE provider on the qualified A3 tuple. Registrations use
+  ring-local generations, bounded leases, and tagged retirement. Both
+  profiles remain disabled by default.
+
 - Replace the `LINUX-URING-6.12` qualification target with
   `LINUX-URING-7.3`: x86-64 Linux `7.3.6-arch1-2` at the A3 build identity,
   with liburing `2.15`. Named FILE, NET and managed runtime startup now

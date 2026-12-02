@@ -13,6 +13,15 @@
 #include <variant>
 
 namespace sched_flow::io {
+namespace linux_uring {
+struct fixed_buffer_registration {
+  unsigned index{};
+  std::uint64_t generation{};
+  friend bool operator==(fixed_buffer_registration,
+                         fixed_buffer_registration) = default;
+};
+} // namespace linux_uring
+
 namespace detail {
 struct file_control;
 struct file_access;
@@ -54,7 +63,9 @@ enum class file_action : std::uint8_t {
   read_owned,
   close,
   sync_data,
-  sync_all
+  sync_all,
+  read_fixed,
+  write_fixed
 };
 struct file_request {
   std::shared_ptr<file_control> control{};
@@ -64,6 +75,7 @@ struct file_request {
   memory::buffer_lease lease{};
   std::uint64_t offset{};
   file_options options{};
+  std::optional<linux_uring::fixed_buffer_registration> fixed{};
 };
 
 struct file_stop_notification {

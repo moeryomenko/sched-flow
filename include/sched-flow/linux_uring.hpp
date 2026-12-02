@@ -9,6 +9,18 @@
 
 namespace sched_flow::io::linux_uring {
 
+struct fixed_registration_config {
+  unsigned files{};
+  unsigned buffers{};
+};
+
+struct fixed_file_registration {
+  unsigned index{};
+  std::uint64_t generation{};
+  friend bool operator==(fixed_file_registration,
+                         fixed_file_registration) = default;
+};
+
 // A caller-driven Linux owner for regular files. Start, poll, adopt and
 // destroy it on the same thread. See docs/api/files.md for lifetime rules.
 class file_context {
@@ -21,6 +33,12 @@ public:
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<file_context, std::error_code>;
+  // Explicit optional profiles. Requires the qualified tuple and runtime
+  // capabilities. Zero counts preserve baseline startup.
+  [[nodiscard]] static auto start(std::string_view kernel_release,
+                                  std::string_view kernel_build,
+                                  fixed_registration_config fixed)
+      -> std::expected<file_context, std::error_code>;
 
   // Omits only the exact kernel identity check. Never certifies a host.
   [[nodiscard]] static auto start_development_probe()
@@ -31,6 +49,24 @@ public:
   [[nodiscard]] auto adopt_file(int descriptor)
       -> std::expected<file_handle, io_error>;
 
+  // Owner-only management between polls. Tokens are local to this context.
+  [[nodiscard]] auto register_file(unsigned index,
+                                   file_handle const &file) noexcept
+      -> std::expected<fixed_file_registration, std::error_code>;
+  [[nodiscard]] auto update_file(fixed_file_registration old,
+                                 file_handle const &replacement) noexcept
+      -> std::expected<fixed_file_registration, std::error_code>;
+  [[nodiscard]] auto remove_file(fixed_file_registration file) noexcept
+      -> std::expected<void, std::error_code>;
+  [[nodiscard]] auto
+  register_buffer(unsigned index, memory::buffer_lease const &region) noexcept
+      -> std::expected<fixed_buffer_registration, std::error_code>;
+  [[nodiscard]] auto update_buffer(fixed_buffer_registration old,
+                                   memory::buffer_lease const &region) noexcept
+      -> std::expected<fixed_buffer_registration, std::error_code>;
+  [[nodiscard]] auto remove_buffer(fixed_buffer_registration buffer) noexcept
+      -> std::expected<void, std::error_code>;
+
   // Process one bounded owner turn without waiting for events.
   void poll() noexcept;
 
@@ -39,5 +75,18 @@ private:
   explicit file_context(std::unique_ptr<state>) noexcept;
   std::unique_ptr<state> state_;
 };
+
+// The access lease is independent of the registration and covers exactly the
+// requested slice. Coordinate conflicting application access until completion.
+[[nodiscard]] auto
+read_fixed_some_at(file_handle const &file, fixed_buffer_registration buffer,
+                   memory::buffer_lease access, std::uint64_t offset,
+                   file_options options = {}) noexcept
+    -> detail::file_sender<transfer_result>;
+[[nodiscard]] auto
+write_fixed_some_at(file_handle const &file, fixed_buffer_registration buffer,
+                    memory::buffer_lease access, std::uint64_t offset,
+                    file_options options = {}) noexcept
+    -> detail::file_sender<transfer_result>;
 
 } // namespace sched_flow::io::linux_uring

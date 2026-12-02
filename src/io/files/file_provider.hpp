@@ -18,4 +18,6 @@ struct file_profile {
 // ownership of fd; on failure the caller retains it.
 [[nodiscard]] auto attach(uring::native_service &service, int fd)
     -> std::expected<file_handle, io_error>;
+[[nodiscard]] auto resource(file_handle const &file) noexcept
+    -> uring::native_resource *;
 } // namespace sched_flow::io::files

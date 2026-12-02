@@ -76,11 +76,17 @@ if(expect_linux_uring)
     string(JSON features GET "${tuple}" features)
     string(JSON opcode_count LENGTH "${tuple}" supported_opcodes)
     string(JSON optional_count LENGTH "${tuple}" enabled_optional_profiles)
+    string(JSON fixed_file GET "${tuple}" tested_optional_profiles fixed_files activation)
+    string(JSON fixed_tags GET "${tuple}" tested_optional_profiles fixed_buffers resource_tags)
+    string(JSON fixed_read GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 0)
+    string(JSON fixed_write GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 1)
     if(NOT release STREQUAL "7.3.6-arch1-2" OR
        NOT build STREQUAL "#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000" OR
        NOT machine STREQUAL "x86_64" OR NOT liburing STREQUAL build_pin OR
        NOT setup_flags STREQUAL "0x13040" OR NOT features STREQUAL "0x3ffff" OR
-       NOT opcode_count EQUAL 13 OR optional_count)
+       NOT opcode_count EQUAL 13 OR optional_count OR
+       NOT fixed_file STREQUAL "explicit" OR NOT fixed_tags OR
+       NOT fixed_read STREQUAL "READ_FIXED" OR NOT fixed_write STREQUAL "WRITE_FIXED")
       message(FATAL_ERROR "Incorrect installed A3 tuple or observed qualification metadata")
     endif()
   elseif(tested_tuples OR named_uring)
@@ -91,6 +97,7 @@ if(expect_linux_uring)
   set_target_properties(io-linux-files PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
   if(named_uring)
     add_test(NAME consumer.linux-files-named COMMAND io-linux-files pinned "${release}" "${build}")
+    add_test(NAME consumer.linux-fixed-named COMMAND io-linux-files fixed-pinned "${release}" "${build}")
   else()
     add_test(NAME consumer.linux-files COMMAND io-linux-files development)
   endif()

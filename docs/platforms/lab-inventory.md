@@ -53,16 +53,16 @@ ownership and retirement.
 
 ### Optional io_uring profiles (§28)
 
-Each row is unverified and stays disabled without its own enablement evidence:
+Optional profiles stay disabled by default and require their own evidence:
 build/interface prerequisites, runtime probe, exact tested versions and
 supported combinations, accounting, event decoding, safe fallback and
 conformance cases. Select fallback before native commitment or after a
 documented no-effects failure and complete retirement.
 
-| Feature | Evidence needed |
+| Feature | Evidence or remaining gate |
 |---|---|
-| Fixed files | Ring-local indices, stable resource controls and generation-safe registration/update/close. |
-| Fixed buffers | Region bounds, registration lifetime and separate application ownership. |
+| Fixed files | Named A3 `sched-flow.uring-fixed-named` exercises real ring-local indices, replacement and tagged close. `consumer.linux-fixed-named` checks explicit startup and the relocated interface; deterministic retirement tests cover cancellation and failed updates. |
+| Fixed buffers | Named A3 `sched-flow.uring-fixed-named` exercises `READ_FIXED` and `WRITE_FIXED` on bounded application leases, update and tagged release. The relocated consumer checks bounded reads and teardown; deterministic tests delay retirement CQEs and inject update failures. |
 | Multishot receive | Persistent ownership, bounded delivery and final-event decode. |
 | Incremental receive | Publication cursor, independent fragment budget and selected flag exclusions. |
 | Receive bundles | Publication order rather than numeric IDs, wrap and partial last buffer. |
