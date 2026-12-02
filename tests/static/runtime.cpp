@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -21,8 +22,12 @@
 #include <latch>
 #include <memory>
 #include <optional>
+#include <source_location>
+#include <span>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
 
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 #error "The STATIC runtime consumer must compile without exceptions"
@@ -39,12 +44,12 @@ using static_test::unchanged;
 
 namespace {
 
-bool native_unavailable(const sf::initialization_error &error) {
-  return error.field == sf::runtime_field::native_io &&
-         (error.cause == sf::initialization_failure::unsupported ||
-          error.native_status == EPERM || error.native_status == EACCES ||
-          error.native_status == ENOSYS || error.native_status == EOPNOTSUPP);
-}
+using samples = std::array<float, 16>;
+static_assert(sizeof(samples) == 64);
+constexpr auto block_bytes = sizeof(samples);
+constexpr fl::route io_route{fl::domain::io, 0, 0};
+constexpr fl::route cpu_route{fl::domain::cpu, 0, 0};
+constexpr fl::route control_route{fl::domain::control, 0, 0};
 
 void report_unavailable(const sf::initialization_error &error) {
   std::fprintf(stderr,
@@ -58,6 +63,12 @@ void report_unavailable(const sf::initialization_error &error) {
 struct fixture {
   sf::memory::root_account root;
   sf::memory::reclamation_domain reclamation;
+  alignas(64) samples input{};
+  alignas(64) samples output{};
+  sf::memory::arena input_arena{root};
+  sf::memory::arena output_arena{root};
+  std::uint64_t input_generation{};
+  std::uint64_t output_generation{};
   sf::runtime_control control;
   sf::runtime_config config;
   sf::runtime_layout layout;
@@ -83,8 +94,8 @@ struct fixture {
 
     const auto before = snapshot();
     const auto native_before = native_snapshot();
-    check(root.configure(64, 64, 1).has_value());
-    check(reclamation.start({0, 1}).has_value());
+    check(root.configure(2 * block_bytes, 64, 2).has_value());
+    check(reclamation.start({2 * block_bytes, 2}).has_value());
     auto plan = sf::runtime_requirements(config);
     check(plan.has_value());
     layout = *plan;
@@ -107,6 +118,23 @@ struct fixture {
     check(control.idle());
     check(reclamation.finish().has_value());
     unchanged(before);
+  }
+
+  void prepare_arenas() {
+    const auto before = snapshot();
+    const auto native_before = native_snapshot();
+    const sf::memory::arena_descriptor options{block_bytes, 64};
+    auto in = reclamation.prepare(input_arena, options,
+                                  std::as_writable_bytes(std::span{input}));
+    auto out = reclamation.prepare(output_arena, options,
+                                   std::as_writable_bytes(std::span{output}));
+    check(in && out);
+    input_generation = in->generation;
+    output_generation = out->generation;
+    config.storage.input = &input_arena;
+    config.storage.output = &output_arena;
+    unchanged(before);
+    check(native_snapshot() == native_before);
   }
 };
 
@@ -218,10 +246,10 @@ bool unwind(fixture &test) {
     const auto started = std::min<std::size_t>(index, test.layout.threads);
     unchanged(before, started, started);
     check_released(native_before, false);
-    if (current == step::ready_io && native_unavailable(failed.error())) {
+    if (current == step::ready_io && failed.error().provider_stage >= 0) {
       report_unavailable(failed.error());
-      std::puts(
-          "Pre-publication startup fault checks passed; ready_io unavailable");
+      std::puts("Pre-publication startup fault checks passed; required "
+                "ready_io failed");
       return false;
     }
     check(failed.error().native_status == ECANCELED &&
@@ -342,71 +370,97 @@ struct coordinator {
   }
 };
 
-struct flow_result {
-  unsigned deliveries{};
-  unsigned cleanup{};
-  sf::memory::lease retained;
-  fl::outcome read{};
-  std::size_t transferred{};
+using owner_slot = std::optional<sf::runtime_owner>;
 
-  auto receiver() noexcept -> sf::runtime_flow_completion {
-    return {this, +[](void *context, sf::runtime_flow_result result) noexcept {
-              auto &self = *static_cast<flow_result *>(context);
-              check(++self.deliveries == 1 && result.future.size() == 1 &&
-                    result.nodes.size() == 2 &&
-                    result.file_close_errors.size() == 1 &&
-                    !result.file_close_errors[0]);
-              self.read = result.nodes[0].outcome;
-              if (const auto *transfer = std::get_if<sf::io::transfer_result>(
-                      &result.nodes[0].detail))
-                self.transferred = transfer->bytes;
-              self.retained = std::move(result.future[0]);
-            }};
+struct file_pair {
+  int input = ::memfd_create("STATIC input", MFD_CLOEXEC);
+  int output = ::memfd_create("STATIC output", MFD_CLOEXEC);
+  int readback = ::dup(output);
+
+  file_pair() {
+    check(input >= 0 && output >= 0 && readback >= 0);
+    samples values{};
+    for (std::size_t i = 0; i != values.size(); ++i)
+      values[i] = static_cast<float>(i);
+    check(::pwrite(input, values.data(), block_bytes, 0) == block_bytes);
+  }
+
+  ~file_pair() { check(::close(readback) == 0); }
+
+  auto inspect() const {
+    const auto in = sf::runtime_file::inspect(input);
+    const auto out = sf::runtime_file::inspect(output);
+    check(in && out);
+    return std::array{*in, *out};
+  }
+
+  void check_output_pending() const {
+    float value{};
+    check(::pread(readback, &value, sizeof(value), 0) == 0);
+  }
+
+  void check_result(sf::memory::lease const &output_lease) const {
+    check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
+    check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
+    samples values{};
+    check(::pread(readback, values.data(), block_bytes, 0) == block_bytes);
+    for (std::size_t i = 0; i != values.size(); ++i)
+      check(values[i] == 2.0F * static_cast<float>(i) + 1.0F);
+    check(std::ranges::equal(output_lease.bytes(),
+                             std::as_bytes(std::span{values})));
   }
 };
 
-struct file_flow {
-  alignas(64) std::array<std::byte, 64> bytes{};
-  sf::memory::unit_slot unit;
-  flow_result result;
-  int fd{};
+struct cpu_barrier {
+  std::latch entered{1};
+  std::latch resume{1};
+  slot<decltype(ex::schedule(std::declval<sf::cpu::task_scheduler>()))> active;
 
-  explicit file_flow(sf::memory::root_account &root) : unit(root) {
-    fd = ::memfd_create("sched-flow STATIC test", MFD_CLOEXEC);
-    std::array<std::byte, 64> data;
-    data.fill(std::byte{0x2a});
-    check(fd >= 0 && ::pwrite(fd, data.data(), data.size(), 0) ==
-                         static_cast<ssize_t>(data.size()));
-  }
-
-  auto submit(sf::runtime &runtime) {
-    constexpr fl::route io_route{fl::domain::io, 0, 0};
-    constexpr fl::route control_route{fl::domain::control, 0, 0};
-    const std::array accesses{
-        fl::access{0, 0, 64, sf::memory::access_mode::read_write}};
-    const std::array nodes{
-        fl::node{io_route, accesses},
-        fl::node{control_route, {}, fl::stage_kind::cleanup}};
-    const std::array edges{fl::edge{0, 1, fl::dependency::after_terminal}};
-    const std::array<sf::runtime_stage, 2> stages{
-        sf::runtime_file_stage{sf::runtime_file_action::read_exactly, 0, 0},
-        sf::runtime_task_stage{
-            &result, +[](void *state, fl::node_id, const fl::stage &) noexcept {
-              check(++static_cast<flow_result *>(state)->cleanup == 1);
-              return fl::outcome::success;
-            }}};
-    const std::array promises{
-        sf::memory::reserve_request{&unit, bytes, 64, 64}};
-    auto file = sf::runtime_file::inspect(fd);
-    check(file.has_value());
-    const std::array files{*file};
-    return runtime.try_submit({nodes, edges, {}, promises}, stages, files,
-                              result.receiver());
+  explicit cpu_barrier(sf::runtime &runtime, bool owned) {
+    // Keep the sole worker inside an ordinary schedule receiver. No managed
+    // callback blocks a runtime lane. A caller driver can simply withhold CPU.
+    if (owned) {
+      active.submit(ex::schedule(runtime.task_scheduler()), &entered, &resume);
+      entered.wait();
+    }
   }
 };
 
-void saturate_and_close(fixture &test, sf::runtime_owner &owner,
+void check_frontier_full(sf::runtime &owner) {
+  const std::array nodes{fl::node{control_route, {}}};
+  const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+      nullptr, +[](void *, fl::node_id, const fl::stage &) noexcept {
+        check(false);
+        return fl::outcome::failed;
+      }}};
+  const auto full =
+      owner.try_submit({nodes, {}, {}, {}}, stages, {},
+                       {nullptr, +[](void *, sf::runtime_flow_result) noexcept {
+                          check(false);
+                        }});
+  check(!full && full.error() == fl::flow_error::frontier_exhausted);
+}
+
+void seal_and_drain(sf::runtime &owner, coordinator *external,
+                    cpu_barrier &barrier) {
+  owner.request_shutdown(sf::shutdown_mode::drain);
+  const auto sealed = owner.try_submit({}, {}, {}, {});
+  check(!sealed && sealed.error() == fl::flow_error::roots_sealed);
+  barrier.resume.count_down();
+  if (external) {
+    external->begin(owner);
+    drive_to_retirement(owner);
+    external->finish();
+  } else {
+    check(owner.join() == sf::runtime_join::joined);
+  }
+}
+
+void saturate_and_close(fixture &test, owner_slot &lifetime,
                         coordinator *external) {
+  if (!lifetime)
+    static_test::fail(std::source_location::current());
+  auto &owner = *lifetime;
   auto late = owner->when_quiescent();
   const auto before = snapshot();
   const auto native_before = native_snapshot();
@@ -475,69 +529,211 @@ void saturate_and_close(fixture &test, sf::runtime_owner &owner,
       "CPU, I/O and observer pools saturated; cancellation and join completed");
 }
 
-void drain_file(fixture &test, sf::runtime_owner &owner,
-                coordinator *external) {
-  file_flow file{test.root};
-  const auto before = snapshot();
-  const auto native_before = native_snapshot();
-  alignas(64) std::array<std::byte, 64> other{};
+void drain_plan(fixture &test, owner_slot &lifetime, coordinator *external) {
+  if (!lifetime)
+    static_test::fail(std::source_location::current());
+  auto &owner = *lifetime;
+  file_pair file;
+  cpu_barrier barrier{*owner, external == nullptr};
+  alignas(64) samples input{};
+  alignas(64) samples output{};
+  sf::memory::unit_slot input_unit{test.root};
+  sf::memory::unit_slot output_unit{test.root};
+  const std::array promises{
+      sf::memory::reserve_request{&input_unit,
+                                  std::as_writable_bytes(std::span{input}),
+                                  block_bytes, 64},
+      sf::memory::reserve_request{&output_unit,
+                                  std::as_writable_bytes(std::span{output}),
+                                  block_bytes, 64}};
+  using enum sf::memory::access_mode;
+  const std::array read_access{fl::access{0, 0, block_bytes, read_write}};
+  const std::array vector_access{fl::access{0, 0, block_bytes, read_only},
+                                 fl::access{1, 0, block_bytes, read_write}};
+  const std::array write_access{fl::access{1, 0, block_bytes, read_only}};
+  const std::array nodes{
+      fl::node{io_route, read_access}, fl::node{control_route, {}},
+      fl::node{cpu_route, vector_access}, fl::node{io_route, write_access},
+      fl::node{control_route, {}, fl::stage_kind::cleanup}};
+  const std::array edges{fl::edge{0, 1}, fl::edge{1, 2}, fl::edge{2, 3},
+                         fl::edge{3, 4, fl::dependency::after_terminal}};
+  const auto kernel = sf::cpu::register_kernel(owner->vector_scheduler(), {});
+  check(kernel.has_value());
+  struct observation {
+    std::atomic<bool> read_done{};
+    std::atomic<unsigned> cleanup{};
+    std::atomic<unsigned> deliveries{};
+    fl::flow_handle handle;
+    std::array<sf::memory::lease, 2> leases;
+  } observed;
+  const std::array<sf::runtime_stage, 5> stages{
+      sf::runtime_file_stage{sf::runtime_file_action::read_exactly, 0, 0},
+      sf::runtime_task_stage{
+          &observed,
+          +[](void *state, fl::node_id, const fl::stage &) noexcept {
+            auto &flag = static_cast<observation *>(state)->read_done;
+            check(!flag.exchange(true));
+            flag.notify_one();
+            return fl::outcome::success;
+          }},
+      sf::runtime_vector_stage{*kernel, 0, 1, {}, {2.0F, 1.0F}},
+      sf::runtime_file_stage{sf::runtime_file_action::write_all, 1, 0},
+      sf::runtime_task_stage{
+          &observed, +[](void *state, fl::node_id, const fl::stage &) noexcept {
+            check(++static_cast<observation *>(state)->cleanup == 1);
+            return fl::outcome::success;
+          }}};
+  const sf::runtime_flow_completion completion{
+      &observed, +[](void *state, sf::runtime_flow_result result) noexcept {
+        auto &seen = *static_cast<observation *>(state);
+        check(++seen.deliveries == 1 && seen.cleanup == 1);
+        check(result.nodes.size() == 5 && result.future.size() == 2 &&
+              result.file_close_errors.size() == 2 &&
+              !result.file_close_errors[0] && !result.file_close_errors[1]);
+        check(std::ranges::all_of(result.nodes, [](const auto &node) {
+          return node.outcome == fl::outcome::success;
+        }));
+        for (auto index : {0, 3}) {
+          const auto *transfer =
+              std::get_if<sf::io::transfer_result>(&result.nodes[index].detail);
+          check(transfer && transfer->bytes == block_bytes);
+        }
+        seen.handle = result.identity;
+        std::ranges::move(result.future, seen.leases.begin());
+      }};
+  const auto files = file.inspect();
+  const auto submit = [&] {
+    return owner->try_submit({nodes, edges, {}, promises}, stages, files,
+                             completion);
+  };
+  alignas(64) std::array<std::byte, block_bytes> other{};
   sf::memory::unit_slot held{test.root};
-  const std::array requests{sf::memory::reserve_request{&held, other, 64, 64}};
+  const std::array requests{
+      sf::memory::reserve_request{&held, other, block_bytes, 64}};
   std::array<sf::memory::reservation, 1> reservations;
   check(test.root.try_reserve(requests, reservations).has_value());
   auto lease = reservations.front().materialize();
-  const auto exhausted = file.submit(*owner);
+  const auto exhausted = submit();
   check(!exhausted && exhausted.error() == fl::flow_error::capacity_exhausted &&
-        ::fcntl(file.fd, F_GETFD) >= 0 && file.result.deliveries == 0);
-  check(test.root.try_usage()->retained == 64);
+        ::fcntl(file.input, F_GETFD) >= 0 &&
+        ::fcntl(file.output, F_GETFD) >= 0 && observed.deliveries == 0 &&
+        input_unit.idle() && output_unit.idle());
+  check(test.root.try_usage()->retained == block_bytes &&
+        test.root.try_usage()->reserved == 0);
   lease.reset();
   check(test.root.try_usage()->retained == 0);
-  const auto accepted = file.submit(*owner);
+  const auto accepted = submit();
   check(accepted.has_value());
-  owner->request_shutdown(sf::shutdown_mode::drain);
-  const auto sealed = owner->try_submit({}, {}, {}, {});
-  check(!sealed && sealed.error() == fl::flow_error::roots_sealed);
+  check_frontier_full(*owner);
+
+  // READ has finished, but its VES successor cannot execute while the sole
+  // worker is held (owned mode) or CPU drives are withheld (caller mode).
   if (external) {
-    external->begin(*owner);
-    drive_to_retirement(*owner);
-    external->finish();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    constexpr std::array lanes{sf::runtime_lane::io,
+                               sf::runtime_lane::retirement};
+    while (!observed.read_done) {
+      for (auto lane : lanes) {
+        const auto progress = owner->drive(lane, 4);
+        check(progress == sf::runtime_progress::progress ||
+              progress == sf::runtime_progress::idle);
+      }
+      check(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
   } else {
-    check(owner->join() == sf::runtime_join::joined);
+    observed.read_done.wait(false);
   }
-  check(file.result.deliveries == 1 && file.result.cleanup == 1 &&
-        file.result.read == fl::outcome::success &&
-        file.result.transferred == 64);
-  check(::fcntl(file.fd, F_GETFD) < 0 && errno == EBADF);
-  const auto retained = file.result.retained.bytes();
-  check(retained.size() == 64 &&
-        std::ranges::all_of(
-            retained, [](std::byte byte) { return byte == std::byte{0x2a}; }));
-  check(test.root.try_usage()->retained == 64);
-  file.result.retained.reset();
+  check(observed.cleanup == 0 && observed.deliveries == 0);
+  file.check_output_pending();
+  seal_and_drain(*owner, external, barrier);
+  lifetime.reset();
+  check(observed.deliveries == 1 && observed.cleanup == 1 &&
+        observed.handle == *accepted);
+  file.check_result(observed.leases[1]);
+  check(test.root.try_usage()->retained == 2 * block_bytes);
+  for (auto &retained : observed.leases)
+    retained.reset();
   check(test.root.try_usage()->retained == 0);
-  unchanged(before, 0, external ? 1 : test.layout.threads);
-  auto want = native_before;
-  ++want.notifier_close;
-  ++want.ring_close;
-  check(native_snapshot() == want);
-  std::puts("Retention exhaustion rejected without effects; FILE drained and "
-            "lease reclaimed");
+  std::puts("Declared FILE -> VES -> WRITE and cleanup drained after seal");
 }
 
-using work = void (*)(fixture &, sf::runtime_owner &, coordinator *);
+struct transform_receiver {
+  using receiver_concept = ex::receiver_t;
+  std::optional<sf::file_transform_result> *result;
+
+  void set_value(sf::file_transform_result value) && noexcept {
+    check(!*result);
+    result->emplace(std::move(value));
+  }
+  void set_error(const sf::file_transform_error &) && noexcept { check(false); }
+  void set_error(sf::runtime_error) && noexcept { check(false); }
+};
+
+void drain_transform(fixture &test, owner_slot &lifetime,
+                     coordinator *external) {
+  if (!lifetime)
+    static_test::fail(std::source_location::current());
+  auto &owner = *lifetime;
+  file_pair file;
+  cpu_barrier barrier{*owner, external == nullptr};
+  const auto files = file.inspect();
+  auto read = test.input_arena.try_reserve(test.input_generation);
+  auto write = test.output_arena.try_reserve(test.output_generation);
+  check(read && write);
+  std::optional<sf::file_transform_result> result;
+  auto sender = owner->transform_file({files[0],
+                                       files[1],
+                                       read->materialize(),
+                                       write->materialize(),
+                                       0,
+                                       0,
+                                       {2.0F, 1.0F},
+                                       {}});
+  constexpr auto need =
+      *ex::static_connection_requirements<decltype(sender),
+                                          transform_receiver>();
+  alignas(need.alignment) std::array<std::byte, need.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  auto op = ex::try_prepare_static_connection(storage, std::move(sender),
+                                              transform_receiver{&result});
+  check(op.has_value());
+  ex::start(*op);
+  check_frontier_full(*owner);
+  file.check_output_pending();
+  seal_and_drain(*owner, external, barrier);
+  lifetime.reset();
+  if (!result)
+    static_test::fail(std::source_location::current());
+  auto &completed = *result;
+  check(completed.read.bytes == block_bytes &&
+        completed.written.bytes == block_bytes);
+  file.check_result(completed.output);
+  op->reset();
+  check(storage.idle());
+  check(test.reclamation.reclaim() == 1 &&
+        test.root.try_usage()->retained == block_bytes);
+  completed.output.reset();
+  check(test.reclamation.reclaim() == 1 &&
+        test.root.try_usage()->retained == 0);
+  std::puts("Checked transform_file affine sender drained and read back");
+}
+
+using work = void (*)(fixture &, owner_slot &, coordinator *);
 
 bool run(fixture &test, work exercise = nullptr) {
   coordinator external;
   const auto setup_before = snapshot();
   const auto native_before = native_snapshot();
-  auto owner = sf::make_runtime(test.config);
-  if (!owner) {
-    check(native_unavailable(owner.error()) && test.control.idle());
+  auto initialized = sf::make_runtime(test.config);
+  if (!initialized) {
+    report_unavailable(initialized.error());
+    check(test.control.idle());
     unchanged(setup_before, test.layout.threads, test.layout.threads);
     check_released(native_before, false);
-    report_unavailable(owner.error());
     return false;
   }
+  owner_slot owner{std::move(*initialized)};
   unchanged(setup_before, test.layout.threads);
   auto want = native_before;
   ++want.notifier_attempt;
@@ -546,26 +742,44 @@ bool run(fixture &test, work exercise = nullptr) {
   ++want.ring_open;
   check(native_snapshot() == want);
 
-  if (exercise) {
-    const bool needs_external = test.layout.threads == 0;
-    if (needs_external) {
-      const auto before = snapshot();
-      external.start();
-      unchanged(before, 1);
-    }
-    exercise(test, *owner, needs_external ? &external : nullptr);
-  } else {
+  const bool needs_external = exercise && test.layout.threads == 0;
+  if (needs_external) {
     const auto before = snapshot();
-    (*owner)->request_shutdown(sf::shutdown_mode::drain);
-    if (!test.layout.threads)
-      drive_to_retirement(**owner);
-    check((*owner)->join() == sf::runtime_join::joined);
-    unchanged(before, 0, test.layout.threads);
+    external.start();
+    unchanged(before, 1);
   }
-  const auto destruction = snapshot();
-  owner = std::unexpected(sf::initialization_error{});
+  const auto protected_before = snapshot();
+  {
+    auto task = ex::schedule((*owner)->task_scheduler());
+    auto vector = ex::schedule((*owner)->vector_scheduler());
+    auto io = ex::schedule((*owner)->io_scheduler());
+    auto quiescence = (*owner)->when_quiescent();
+    if (exercise) {
+      exercise(test, owner, needs_external ? &external : nullptr);
+    } else {
+      (*owner)->request_shutdown(sf::shutdown_mode::drain);
+      if (!test.layout.threads)
+        drive_to_retirement(**owner);
+      check((*owner)->join() == sf::runtime_join::joined);
+    }
+
+    owner.reset();
+    check(!test.control.idle());
+    slot<decltype(task)> task_late;
+    slot<decltype(vector)> vector_late;
+    slot<decltype(io)> io_late;
+    slot<decltype(quiescence)> observed_late;
+    task_late.submit(task);
+    vector_late.submit(vector);
+    io_late.submit(io);
+    observed_late.submit(quiescence);
+    check(task_late.result == outcome::stopped &&
+          vector_late.result == outcome::stopped &&
+          io_late.result == outcome::stopped &&
+          observed_late.result == outcome::value);
+  }
   check(test.control.idle());
-  unchanged(destruction);
+  unchanged(protected_before, 0, needs_external ? 1 : test.layout.threads);
   check_released(native_before, true);
   return true;
 }
@@ -587,10 +801,21 @@ int main(int argc, char **argv) {
       std::puts("Named Linux 6.12 tuple not provisioned");
       return 77;
     }
-    check(release_var && build_var && *build_var);
+    if (!release_var || !*release_var || !build_var || !*build_var) {
+      std::fputs("Named run requires nonempty kernel release and build\n",
+                 stderr);
+      return 1;
+    }
     release = release_var;
     build = build_var;
-    check(release == "6.12" || release.starts_with("6.12."));
+    utsname actual{};
+    if (!(release == "6.12" || release.starts_with("6.12.")) ||
+        ::uname(&actual) != 0 || release != actual.release ||
+        build != actual.version) {
+      std::fputs("Configured named Linux 6.12 tuple does not match the host\n",
+                 stderr);
+      return 1;
+    }
   }
   static_test::verify_instrumentation();
   static_test::verify_native_instrumentation();
@@ -599,11 +824,12 @@ int main(int argc, char **argv) {
                release, build);
   if (phase == "unwind") {
     const auto all_checkpoints = unwind(test);
-    return all_checkpoints && run(test) ? 0 : 77;
+    return all_checkpoints && run(test) ? 0 : 1;
   }
-  if (phase == "named")
-    check(unwind(test));
-  const bool ran = run(test, saturate_and_close) && run(test, drain_file);
-  check(phase != "named" || ran);
-  return ran ? 0 : 77;
+  if (phase == "named" && !unwind(test))
+    return 1;
+  if (!run(test, saturate_and_close) || !run(test, drain_plan))
+    return 1;
+  test.prepare_arenas();
+  return run(test, drain_transform) ? 0 : 1;
 }

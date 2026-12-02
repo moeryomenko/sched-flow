@@ -384,11 +384,16 @@ after building the package, or use the `clang` preset. The probe relocates
 an install, checks the advertised forms, and compiles the consumer with
 exceptions disabled. On Linux/glibc LP64 it audits the portable core,
 manual scheduling, checked scope/cleanup/time and caller-backed memory.
-When the installed package includes `sched_flow::runtime`, it also runs
-both agent modes. Those tests inject startup failures, verify that backing
-can be rebound, fill CPU, I/O and observer queues, and cancel with the
-queues full. A separate drain case exhausts the retention account, retries
-a buffered FILE flow, and holds the returned lease past runtime join.
+When the installed package includes `sched_flow::runtime`, both agent
+modes must pass startup unwind and development work. Those tests verify
+that backing can be rebound and cancel with CPU, I/O and observer queues
+full. Drain tests cover the checked `transform_file` affine sender and an
+application-declared FILE → VES → WRITE plan. The declared plan exhausts
+retention, retries, and seals roots after its read while the vector
+descendant is pending. The tests verify cleanup, file readback, retained
+outputs and scheduler handles used after the owner has been destroyed.
+The portable tests check exactly one expected terminal delivery, including
+completions with no value arguments.
 
 The audit counts calls from the consumer and the linked Sched-Flow
 archives to the C heap APIs and ordinary, array, aligned, sized-delete and
@@ -412,5 +417,6 @@ liburing version. It supplies development evidence only. For the named
 liburing, and export `SCHED_FLOW_STATIC_KERNEL_RELEASE` and
 `SCHED_FLOW_STATIC_KERNEL_BUILD` with the exact `uname -r` and `uname -v`
 strings before running CTest. The named cases are explicitly skipped when
-that tuple is not supplied. Supplying the tuple requires the named cases
-to complete without the development override.
+neither input is supplied. Incomplete or mismatched values fail the
+named cases. Supplying the tuple requires both named modes to complete
+the same audited workloads without the development override.

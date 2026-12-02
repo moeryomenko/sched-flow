@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -31,6 +32,19 @@ using static_test::check;
 
 namespace {
 
+enum class channel : unsigned char { value, error, stopped };
+
+struct terminals {
+  std::array<unsigned, 3> counts{};
+
+  void record(channel seen) noexcept { ++counts[static_cast<unsigned>(seen)]; }
+  void expect(channel expected) const noexcept {
+    std::array<unsigned, 3> wanted{};
+    wanted[static_cast<unsigned>(expected)] = 1;
+    check(counts == wanted);
+  }
+};
+
 struct read_number {
   static constexpr bool query(const sched_flow::forwarding_query_t &) noexcept {
     return true;
@@ -43,6 +57,7 @@ template <class F, class Scheduler = ex::inline_scheduler> struct receiver {
   F receive;
   Scheduler scheduler{};
   sched_flow::inplace_stop_token stop{};
+  terminals *delivery{};
 
   struct environment {
     Scheduler scheduler;
@@ -56,10 +71,11 @@ template <class F, class Scheduler = ex::inline_scheduler> struct receiver {
   template <class... Args>
     requires std::is_nothrow_invocable_v<F &, Args...>
   void set_value(Args &&...args) && noexcept {
+    delivery->record(channel::value);
     receive(std::forward<Args>(args)...);
   }
-  void set_error(const auto &) && noexcept { check(false); }
-  void set_stopped() && noexcept { check(false); }
+  void set_error(const auto &) && noexcept { delivery->record(channel::error); }
+  void set_stopped() && noexcept { delivery->record(channel::stopped); }
 };
 
 template <class S, class R>
@@ -92,18 +108,44 @@ static_assert(!captures_then<throwing_capture>);
 static_assert(!captures_then<throwing_destruction>);
 
 template <class S, class R, class Drive = void (*)()>
-void execute(S sender, R sink, Drive drive = +[] {}) {
+void execute(
+    S sender, R sink, Drive drive = +[] {}, channel expected = channel::value) {
   constexpr auto layout = *ex::static_connection_requirements<S, R>();
   alignas(layout.alignment) std::array<std::byte, layout.bytes> backing{};
   ex::static_operation_storage storage{backing};
+  terminals completed;
+  sink.delivery = &completed;
   auto op = ex::try_prepare_static_connection(storage, std::move(sender),
                                               std::move(sink));
   check(op.has_value());
   ex::start(*op);
   drive();
+  completed.expect(expected);
   op->reset();
   check(storage.idle());
+  completed.expect(expected);
 }
+
+// Exercise the real check with broken senders without changing the positive
+// CTest case. Both command-line controls must fail.
+struct terminal_control {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::completion_signatures<ex::set_value_t()>;
+  unsigned deliveries;
+
+  template <class R> struct operation {
+    using operation_state_concept = ex::operation_state_t;
+    R sink;
+    unsigned deliveries;
+    void start() & noexcept {
+      for (unsigned i = 0; i != deliveries; ++i)
+        ex::set_value(std::move(sink));
+    }
+  };
+  template <class R> auto connect(R sink) const noexcept {
+    return operation<R>{std::move(sink), deliveries};
+  }
+};
 
 void checked_backing() {
   struct alignas(128) payload {
@@ -119,6 +161,8 @@ void checked_backing() {
     op.reset(); // The checked owner may disappear during terminal delivery.
     check(!active_storage->idle() && value.moves == &moves);
   }};
+  terminals completed;
+  sink.delivery = &completed;
   constexpr auto need =
       *ex::static_connection_requirements<decltype(work), decltype(sink)>();
   static_assert(need.alignment >= alignof(payload));
@@ -138,13 +182,15 @@ void checked_backing() {
   check(!misaligned_result && misaligned_result.error() ==
                                   ex::static_storage_error::misaligned_backing);
   check(moves == original_moves && short_region.idle() &&
-        misaligned_region.idle());
+        misaligned_region.idle() &&
+        completed.counts == std::array<unsigned, 3>{});
   auto prepared = bind(exact_region);
   check(prepared.has_value());
   active_storage = &exact_region;
   op.emplace(std::move(*prepared));
   ex::start(*op);
   check(!op && exact_region.idle());
+  completed.expect(channel::value);
 }
 
 void core() {
@@ -184,6 +230,9 @@ void core() {
               ex::upon_error([](int error) noexcept { return error; }),
           receiver{put});
   check(result == 14);
+  execute(
+      ex::then(ex::just_error(0), [](int) noexcept {}),
+      receiver{[]() noexcept {}}, [] {}, channel::error);
 
   unsigned starts = 0;
   auto seed = ex::just() | ex::then([&]() noexcept {
@@ -230,29 +279,15 @@ void manual() {
   ex::run_loop loop;
   auto scheduler = loop.get_static_scheduler();
   sched_flow::inplace_stop_source source;
-  struct loop_receiver {
-    using receiver_concept = ex::receiver_t;
-    unsigned &completions;
-    sched_flow::inplace_stop_token token;
-    auto get_env() const noexcept {
-      struct environment {
-        sched_flow::inplace_stop_token token;
-        auto query(sched_flow::get_stop_token_t) const noexcept {
-          return token;
-        }
-      };
-      return environment{token};
-    }
-    void set_value() && noexcept { check(false); }
-    void set_stopped() && noexcept { ++completions; }
-  };
-  auto pending = ex::connect(ex::schedule(scheduler),
-                             loop_receiver{completions, source.get_token()});
-  ex::start(pending);
-  check(completions == 2 && source.request_stop());
-  loop.finish();
-  loop.run();
-  check(completions == 3);
+  execute(
+      ex::schedule(scheduler),
+      receiver{[]() noexcept {}, ex::inline_scheduler{}, source.get_token()},
+      [&] {
+        check(source.request_stop());
+        loop.finish();
+        loop.run();
+      },
+      channel::stopped);
 }
 
 void structured() {
@@ -312,8 +347,8 @@ void structured() {
   check(scope_storage.idle());
 
   ext::simple_counting_scope simple;
-  bool spawned = false;
-  auto inline_child = ex::then(ex::just(), [&]() noexcept { spawned = true; });
+  unsigned spawned = 0;
+  auto inline_child = ex::then(ex::just(), [&]() noexcept { ++spawned; });
   constexpr auto inline_need =
       *ext::spawn_requirements<decltype(inline_child), ex::empty_env, false>();
   alignas(inline_need.operation.alignment)
@@ -323,7 +358,7 @@ void structured() {
   check(ext::try_spawn(inline_storage, simple.get_token(),
                        std::move(inline_child))
             .has_value());
-  check(spawned && inline_storage.idle());
+  check(spawned == 1 && inline_storage.idle());
   simple.close();
   execute(simple.join(), receiver{[]() noexcept {}});
 
@@ -386,7 +421,15 @@ void arena() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 2) {
+    const std::string_view fault = argv[1];
+    check(fault == "missing-terminal" || fault == "duplicate-terminal");
+    execute(terminal_control{fault == "missing-terminal" ? 0U : 2U},
+            receiver{[]() noexcept {}});
+    return 0;
+  }
+  check(argc == 1);
   static_test::verify_instrumentation();
   auto before = static_test::snapshot();
   checked_backing();
