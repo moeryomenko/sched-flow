@@ -236,6 +236,7 @@ private:
   mailbox commands_;
   publication_gate publishers_{publication_gate::max_capacity};
   park_notification notified_;
+  std::atomic<bool> batch_owner_armed_{false};
   std::atomic<bool> online_{false};
   io_uring ring_{};
   registration_table registrations_{ring_, config_.fixed, config_.direct_files};

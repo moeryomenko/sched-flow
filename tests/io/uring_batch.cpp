@@ -90,6 +90,21 @@ struct grant_fixture {
 };
 grant_fixture *selection{};
 
+struct reverse_fixture {
+  const std::string_view mode;
+  const std::thread::id owner = std::this_thread::get_id();
+  int gate = -1;
+  std::latch at_submit{1}, allow_submit{1};
+  std::latch at_delayed_write{1}, external_stop_written{1}, allow_write{1};
+  std::counting_semaphore<> progress{0};
+  std::atomic<unsigned> helper_writes{}, cancels{};
+  unsigned timed_waits{};
+  bool force_before{}, force_after{}, before_checked{}, after_checked{};
+  bool helper_exited{};
+};
+reverse_fixture *reverse{};
+thread_local bool reverse_helper{};
+
 struct result {
   using value =
       std::variant<std::monostate, transfer_result, io_error, stopped, bool>;
@@ -112,7 +127,8 @@ struct receiver {
   void set_stopped() && noexcept { deliver(stopped{}); }
 
   void deliver(result::value value) noexcept {
-    check(std::this_thread::get_id() == active->owner &&
+    check(std::this_thread::get_id() ==
+              (reverse ? reverse->owner : active->owner) &&
           !out->terminal.index());
     out->terminal = value;
     out->delivered = time::now();
@@ -124,6 +140,27 @@ void release_gate(int fd) {
   check(::write(fd, &one, sizeof(one)) == sizeof(one));
 }
 } // namespace
+
+namespace sched_flow::io::uring {
+void test_before_reverse_park() noexcept {
+  if (!reverse || !reverse->force_before)
+    return;
+  reverse->force_before = false;
+  reverse->before_checked = true;
+  const auto writes = reverse->helper_writes.load();
+  if (reverse->mode == "reverse-ack-before")
+    reverse->allow_submit.count_down();
+  else
+    release_gate(reverse->gate);
+  reverse->progress.acquire();
+  check(reverse->helper_writes == writes);
+}
+
+void test_after_reverse_progress() noexcept {
+  if (reverse)
+    reverse->progress.release();
+}
+} // namespace sched_flow::io::uring
 
 namespace sched_flow::io::uring::poll {
 void test_before_batch_selection() noexcept {
@@ -173,6 +210,12 @@ extern "C" ssize_t __wrap_read(int fd, void *value, size_t size) {
 
 extern "C" ssize_t __real_write(int, const void *, size_t);
 extern "C" ssize_t __wrap_write(int fd, const void *value, size_t size) {
+  if (reverse_helper && size == sizeof(std::uint64_t) &&
+      reverse->helper_writes.fetch_add(1) == 0 &&
+      reverse->mode == "reverse-delayed-stop") {
+    reverse->at_delayed_write.count_down();
+    reverse->allow_write.wait();
+  }
   const auto written = __real_write(fd, value, size);
   if (park && written == sizeof(std::uint64_t)) {
     check(std::this_thread::get_id() == park->owner);
@@ -191,6 +234,7 @@ extern "C" int __real_io_uring_queue_init_params(unsigned, io_uring *,
 extern "C" int
 __wrap_io_uring_queue_init_params(unsigned entries, io_uring *ring,
                                   io_uring_params *params) noexcept {
+  reverse_helper = reverse && std::this_thread::get_id() != reverse->owner;
   if (active && active->fail_setup &&
       std::this_thread::get_id() != active->owner)
     return -ENOMEM;
@@ -202,6 +246,8 @@ extern "C" void __wrap_io_uring_queue_exit(io_uring *ring) noexcept {
   __real_io_uring_queue_exit(ring);
   if (active && std::this_thread::get_id() != active->owner)
     active->helper_exited.store(true);
+  if (reverse_helper)
+    reverse->helper_exited = true;
 }
 
 extern "C" int __real_io_uring_wait_cqe_timeout(io_uring *, io_uring_cqe **,
@@ -209,6 +255,27 @@ extern "C" int __real_io_uring_wait_cqe_timeout(io_uring *, io_uring_cqe **,
 extern "C" int
 __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
                                  __kernel_timespec *timeout) noexcept {
+  if (reverse && std::this_thread::get_id() == reverse->owner) {
+    ++reverse->timed_waits;
+    if (reverse->force_after) {
+      reverse->force_after = false;
+      reverse->after_checked = true;
+      if (reverse->mode == "reverse-delayed-stop") {
+        reverse->allow_submit.count_down();
+        reverse->external_stop_written.wait();
+      } else {
+        if (reverse->mode == "reverse-ack-after")
+          reverse->allow_submit.count_down();
+        else
+          release_gate(reverse->gate);
+        reverse->progress.acquire();
+      }
+      const auto waited =
+          __real_io_uring_wait_cqe_timeout(ring, entry, timeout);
+      check(waited == 0);
+      return waited;
+    }
+  }
   if (active && std::this_thread::get_id() == active->owner &&
       active->reads_staged && !active->park_checked) {
     active->park_checked = true;
@@ -224,6 +291,21 @@ __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
 // success CQEs are skipped; all reported data CQEs come from the real READs.
 extern "C" int __real_io_uring_submit(io_uring *) noexcept;
 extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
+  if (reverse_helper) {
+    for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
+      auto &sqe = ring->sq.sqes[i & ring->sq.ring_mask];
+      if (sqe.opcode == IORING_OP_READ) {
+        reverse->at_submit.count_down();
+        reverse->allow_submit.wait();
+        const auto id = sqe.user_data;
+        io_uring_prep_poll_add(&sqe, reverse->gate, POLLIN);
+        sqe.user_data = id;
+      }
+      if (sqe.opcode == IORING_OP_ASYNC_CANCEL &&
+          (sqe.addr & sched_flow::io::uring::native_id_bit))
+        reverse->cancels.fetch_add(1);
+    }
+  }
   if (selection) {
     for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
       auto &read = ring->sq.sqes[i & ring->sq.ring_mask];
@@ -335,6 +417,97 @@ extern "C" int __wrap_io_uring_wait_cqes_min_timeout(
 }
 
 namespace {
+void run_reverse(std::string_view mode) {
+  reverse_fixture state{.mode = mode};
+  reverse = &state;
+  {
+    auto started = file_context::start_polling(
+        sched_flow::io::uring::baseline_release,
+        sched_flow::io::uring::baseline_build,
+        {.minimum_wait = {requests, 1ms}, .separate_batch_issuer = true});
+    check(started.has_value());
+    auto &context = *started;
+    if (mode != "reverse-idle") {
+      const bool completion = mode.starts_with("reverse-completion");
+      const bool before = mode.ends_with("-before");
+      const bool delayed = mode == "reverse-delayed-stop";
+      state.gate = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      char name[] = "./sched-flow-reverse-XXXXXX";
+      const auto fd = ::mkostemp(name, O_CLOEXEC);
+      check(state.gate >= 0 && fd >= 0 && ::unlink(name) == 0);
+      auto file = context.adopt_file(fd).value();
+      result transferred, closed;
+      inplace_stop_source stop;
+      std::array<std::byte, 1> bytes{};
+      auto reading =
+          execution::connect(read_exactly_at(file, std::span{bytes}, 0),
+                             receiver{&transferred, stop.get_token()});
+      execution::start(reading);
+      context.poll();
+      state.at_submit.wait();
+      if (completion) {
+        state.allow_submit.count_down();
+        state.progress.acquire(); // Acknowledgment only; the data gate is shut.
+      } else if (!delayed) {
+        check(stop.request_stop()); // Target not yet published to the kernel.
+      }
+      context.poll();
+      context.poll();
+      check(!transferred.terminal.index() && state.cancels == 0);
+      std::optional<std::jthread> stopper;
+      if (delayed) {
+        stopper.emplace([&] {
+          state.at_delayed_write.wait();
+          check(stop.request_stop());
+          state.external_stop_written.count_down();
+        });
+      }
+
+      state.force_before = before;
+      state.force_after = !before;
+      const auto until = time::now() + 2s;
+      while (!state.before_checked && !state.after_checked &&
+             time::now() < until)
+        context.wait_until(until);
+      check(state.before_checked || state.after_checked);
+      if (before)
+        check(state.timed_waits == 0);
+      else
+        check(state.helper_writes != 0);
+      if (delayed) {
+        // The native caller wait has already returned on external stop
+        // while the claimed helper write is still blocked before syscall.
+        check(!state.allow_write.try_wait() && state.cancels == 0);
+        context.poll();
+        state.allow_write.count_down();
+        stopper->join();
+      }
+      while (!transferred.terminal.index() && time::now() < until)
+        context.wait_until(until);
+      if (completion) {
+        check(std::get<transfer_result>(transferred.terminal).bytes == 1);
+      } else {
+        const auto *error = std::get_if<io_error>(&transferred.terminal);
+        // The data gate never opens, even during retirement.
+        check(error && error->stop == stop_reason::requested &&
+              state.cancels == 1);
+      }
+      auto closing = execution::connect(close(file), receiver{&closed});
+      execution::start(closing);
+      while (!closed.terminal.index() && time::now() < until)
+        context.wait_until(until);
+      check(std::holds_alternative<bool>(closed.terminal));
+      check(::fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+    }
+  }
+  check(state.helper_exited);
+  if (mode == "reverse-idle")
+    check(state.timed_waits == 0 && state.helper_writes == 0);
+  else
+    check(::close(state.gate) == 0);
+  reverse = nullptr;
+}
+
 void run_grant_selection() {
   using namespace sched_flow::io::uring;
   using sched_flow::io::uring::poll::batch_issuer;
@@ -614,6 +787,10 @@ void run(bool retire) {
 int main(int argc, char **argv) {
   check(argc == 2);
   const std::string_view mode{argv[1]};
+  if (mode.starts_with("reverse-")) {
+    run_reverse(mode);
+    return 0;
+  }
   if (mode == "grant-selection") {
     run_grant_selection();
     return 0;

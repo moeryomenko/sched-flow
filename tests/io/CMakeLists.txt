@@ -123,12 +123,14 @@ if(TARGET sched-flow-linux-uring)
     PROPERTIES LABELS integration TIMEOUT 20)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_executable(sched-flow-uring-batch-test uring_batch.cpp)
-    # Override the archive's bridge object in this fixture only. The
-    # post-arm latch is compiled out of the shipped library.
+    # Compile the park-boundary latches only into this fixture.
     target_sources(sched-flow-uring-batch-test PRIVATE
-      "${PROJECT_SOURCE_DIR}/src/io/uring/poll/batch_issuer.cpp")
+      "${PROJECT_SOURCE_DIR}/src/io/uring/poll/batch_issuer.cpp"
+      "${PROJECT_SOURCE_DIR}/src/io/uring/ring.cpp")
     target_compile_definitions(sched-flow-uring-batch-test PRIVATE
-      SCHED_FLOW_TEST_BATCH_SELECTION)
+      SCHED_FLOW_TEST_BATCH_SELECTION
+      "SCHED_FLOW_URING_MAJOR=${uring_baseline_major}"
+      "SCHED_FLOW_URING_MINOR=${uring_baseline_minor}")
     target_include_directories(sched-flow-uring-batch-test PRIVATE
       "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
     target_link_libraries(sched-flow-uring-batch-test PRIVATE
@@ -146,7 +148,9 @@ if(TARGET sched-flow-linux-uring)
       "LINKER:--wrap=io_uring_wait_cqes_min_timeout")
     foreach(fixture IN ITEMS native retire setup-failure
                              publish-before-park publish-after-park idle-close
-                             grant-selection)
+                             grant-selection reverse-ack-before reverse-ack-after
+                             reverse-completion-before reverse-completion-after
+                             reverse-delayed-stop reverse-idle)
       add_test(NAME "sched-flow.uring-separate-batch-${fixture}"
         COMMAND sched-flow-uring-batch-test "${fixture}")
       set_tests_properties("sched-flow.uring-separate-batch-${fixture}"

@@ -58,6 +58,9 @@ public:
 
   // Only the FILE owner produces commands and consumes results.
   std::optional<std::uint64_t> commit(io_uring_sqe const &) noexcept;
+  std::uint64_t consumed_prefix() const noexcept {
+    return consumed_.load(std::memory_order_acquire);
+  }
   bool published(std::uint64_t ticket) const noexcept;
   bool consume(completion &entry) noexcept { return completions_.pop(entry); }
   bool completions_pending() const noexcept { return completions_.pending(); }

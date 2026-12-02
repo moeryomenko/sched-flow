@@ -17,6 +17,11 @@
 #include <utility>
 
 namespace sched_flow::io::uring {
+#ifdef SCHED_FLOW_TEST_BATCH_SELECTION
+void test_before_reverse_park() noexcept;
+void test_after_reverse_progress() noexcept;
+#endif
+
 namespace {
 constexpr unsigned requested_setup_flags = IORING_SETUP_SINGLE_ISSUER |
                                            IORING_SETUP_DEFER_TASKRUN |
@@ -583,7 +588,14 @@ void ring_owner::check_loss(io_uring const &ring) const noexcept {
 }
 
 void ring_owner::batch_progress(void *owner) noexcept {
-  static_cast<ring_owner *>(owner)->signal(false);
+  auto &ring = *static_cast<ring_owner *>(owner);
+  // The helper has published the submission prefix and/or completion queue.
+  // Release even without a write, so a later acquire arm sees that progress.
+  if (ring.batch_owner_armed_.exchange(false, std::memory_order_acq_rel))
+    ring.signal(false);
+#ifdef SCHED_FLOW_TEST_BATCH_SELECTION
+  test_after_reverse_progress();
+#endif
 }
 
 void ring_owner::signal(bool control) noexcept {
@@ -766,6 +778,9 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   if (storage_live_)
     check_loss(storage_);
   in_turn_ = true;
+  // Capture before the control phase: a later ACK can make a stopped
+  // request cancellable even though no native completion is available.
+  const auto batch_prefix = batch_ ? batch_->consumed_prefix() : 0;
   if (batch_)
     batch_->begin_turn();
   client_first_ = !client_first_;
@@ -828,15 +843,36 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   }
   if (delivered || commands_sealed_ || !progressed || !poll_live_ ||
       storage_outstanding_ || io_uring_sq_ready(&ring_) ||
-      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_) ||
-      (batch_ && batch_->completions_pending()) || notified_.take() ||
-      commands_.pending() || (service_ && service_->pending()) ||
-      (client_ && client_->pending()) || work.pending()) {
+      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_)) {
+    in_turn_ = false;
+    return turn_result::active;
+  }
+#ifdef SCHED_FLOW_TEST_BATCH_SELECTION
+  if (batch_)
+    test_before_reverse_park();
+#endif
+  if (batch_)
+    batch_owner_armed_.exchange(true, std::memory_order_acq_rel);
+  const auto disarm_batch_owner = [this] {
+    if (batch_)
+      batch_owner_armed_.exchange(false, std::memory_order_acq_rel);
+  };
+  // Progress before the arm is visible in the bridge recheck. Progress
+  // after it can claim a write to the live owner poll. Neither this arm
+  // nor its disarm changes the independent external park marker.
+  if ((batch_ && (batch_->completions_pending() ||
+                  batch_->consumed_prefix() != batch_prefix ||
+                  io_uring_cq_ready(&ring_))) ||
+      notified_.take() || commands_.pending() ||
+      (service_ && service_->pending()) || (client_ && client_->pending()) ||
+      work.pending()) {
+    disarm_batch_owner();
     in_turn_ = false;
     return turn_result::active;
   }
   const auto now = clock::now();
   if (deadline && *deadline <= now) {
+    disarm_batch_owner();
     in_turn_ = false;
     return turn_result::deadline;
   }
@@ -858,6 +894,7 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   } else {
     waited = io_uring_wait_cqe(&ring_, &entry);
   }
+  disarm_batch_owner();
   in_turn_ = false;
   check_loss(ring_);
   if (waited == 0) {

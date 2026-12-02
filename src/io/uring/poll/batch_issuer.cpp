@@ -91,7 +91,7 @@ batch_issuer::commit(io_uring_sqe const &sqe) noexcept {
 }
 
 bool batch_issuer::published(std::uint64_t ticket) const noexcept {
-  return ticket != 0 && ticket <= consumed_.load(std::memory_order_acquire);
+  return ticket != 0 && ticket <= consumed_prefix();
 }
 
 void batch_issuer::flush() noexcept {
