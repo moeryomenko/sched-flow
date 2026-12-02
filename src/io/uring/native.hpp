@@ -251,6 +251,7 @@ public:
   [[nodiscard]] bool pending() const noexcept;
   [[nodiscard]] std::optional<clock::time_point> deadline() const noexcept;
   [[nodiscard]] bool quiescent() const noexcept;
+  void require_cleanup_requested() const noexcept;
   [[nodiscard]] std::uint64_t completion_burst() const noexcept;
   void complete(std::uint64_t identity, unsigned flags, int result) noexcept;
 

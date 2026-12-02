@@ -38,15 +38,20 @@ if(TARGET sched-flow-linux-uring)
   set_tests_properties(sched-flow.uring-provisioning sched-flow.uring-native
     PROPERTIES LABELS integration TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-native-test)
-endif()
-
-if(TARGET sched-flow-linux-files)
   add_executable(sched-flow-files-test files.cpp)
-  target_link_libraries(sched-flow-files-test PRIVATE sched-flow-linux-files)
+  target_link_libraries(sched-flow-files-test PRIVATE sched-flow-linux-uring)
   target_link_options(sched-flow-files-test PRIVATE "LINKER:--wrap=io_uring_submit")
   add_test(NAME sched-flow.files-native COMMAND sched-flow-files-test local)
   set_tests_properties(sched-flow.files-native PROPERTIES LABELS integration TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-files-test)
+
+  foreach(test IN ITEMS sched-flow-uring-retirement-test
+                        sched-flow-uring-native-test sched-flow-files-test)
+    target_include_directories("${test}" PRIVATE "${PROJECT_SOURCE_DIR}/src/io/uring")
+    target_link_libraries("${test}" PRIVATE PkgConfig::SchedFlowLiburing
+                          sched-flow-operation-control)
+  endforeach()
+  target_include_directories(sched-flow-files-test PRIVATE "${PROJECT_SOURCE_DIR}/src/io/files")
 endif()
 
 foreach(target IN LISTS io_test_targets)
@@ -66,6 +71,7 @@ add_test(NAME sched-flow.io-installed-consumer
   COMMAND "${CMAKE_COMMAND}"
     "-Dproducer_build=${PROJECT_BINARY_DIR}"
     "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+    "-Dexpect_linux_uring=${SCHED_FLOW_BUILD_URING}"
     "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
     "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
     "-Dgenerator=${CMAKE_GENERATOR}"

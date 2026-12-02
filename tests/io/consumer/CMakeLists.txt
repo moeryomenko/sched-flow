@@ -30,6 +30,52 @@ if(exceptions OR providers OR profiles)
 endif()
 
 enable_testing()
+string(JSON ring_manifest_type TYPE "${manifest}" linux_liburing)
+string(JSON installed_targets GET "${manifest}" targets)
+string(JSON public_headers GET "${manifest}" public_headers)
+if(expect_linux_uring)
+  if(NOT TARGET sched_flow::linux_uring)
+    message(FATAL_ERROR "find_package did not load the installed Linux provider")
+  endif()
+  find_package(sched-flow CONFIG REQUIRED COMPONENTS linux_uring)
+  get_target_property(ring_features sched_flow::linux_uring INTERFACE_COMPILE_FEATURES)
+  get_target_property(ring_options sched_flow::linux_uring INTERFACE_COMPILE_OPTIONS)
+  get_target_property(ring_definitions sched_flow::linux_uring INTERFACE_COMPILE_DEFINITIONS)
+  get_target_property(ring_libraries sched_flow::linux_uring INTERFACE_LINK_LIBRARIES)
+  get_target_property(ring_headers sched_flow::linux_uring HEADER_DIRS)
+  cmake_path(IS_PREFIX CMAKE_PREFIX_PATH "${ring_headers}" NORMALIZE relocated_ring_headers)
+  if(NOT "cxx_std_23" IN_LIST ring_features OR ring_options OR ring_definitions OR
+     NOT relocated_ring_headers OR NOT "sched_flow::io" IN_LIST ring_libraries OR
+     NOT "$<LINK_ONLY:PkgConfig::SchedFlowLiburing>" IN_LIST ring_libraries OR
+     ring_libraries MATCHES "operation-control")
+    message(FATAL_ERROR "Unexpected installed Linux provider usage requirements: ${ring_libraries}")
+  endif()
+  string(JSON installed_provider GET "${manifest}" linux_liburing installed_provider)
+  string(JSON tested_tuples LENGTH "${manifest}" linux_liburing tested_exact_baseline_tuples)
+  if(NOT installed_provider OR tested_tuples OR
+     NOT installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
+     NOT public_headers MATCHES "\"sched-flow/files.hpp\"" OR
+     NOT public_headers MATCHES "\"sched-flow/linux_uring.hpp\"")
+    message(FATAL_ERROR "Installed FILE manifest overstates coverage or omits provider metadata")
+  endif()
+  add_executable(io-linux-files files.cpp)
+  target_link_libraries(io-linux-files PRIVATE sched_flow::linux_uring)
+  set_target_properties(io-linux-files PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  add_test(NAME consumer.linux-files COMMAND io-linux-files development)
+else()
+  if(TARGET sched_flow::linux_uring OR NOT ring_manifest_type STREQUAL "NULL" OR
+     installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
+     EXISTS "${sched-flow_DIR}/sched-flow-linux-uring-targets.cmake" OR
+     EXISTS "${headers}/sched-flow/files.hpp" OR
+     EXISTS "${headers}/sched-flow/linux_uring.hpp")
+    message(FATAL_ERROR "Package without Linux support exposes FILE provider features")
+  endif()
+  find_package(sched-flow CONFIG QUIET COMPONENTS linux_uring)
+  if(sched-flow_FOUND)
+    message(FATAL_ERROR "Unavailable required Linux component was accepted")
+  endif()
+endif()
+
 foreach(mode IN ITEMS hosted no-exceptions)
   add_executable(io-${mode} main.cpp)
   target_link_libraries(io-${mode} PRIVATE sched_flow::io)

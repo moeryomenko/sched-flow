@@ -52,9 +52,10 @@
   identities, checked memory lease ranges, and IPv4/IPv6 endpoint values.
   These facilities are usable with exceptions disabled and require no I/O
   provider.
-- Add opt-in Linux [FILE senders](docs/api/files.md) for positional and
-  direct transfers, owned reads, and close in the build tree. Exact/all
-  transfers preserve range ordering and report aggregate confirmed progress.
+- Add the optional installed `sched_flow::linux_uring` target and
+  [FILE senders](docs/api/files.md) for positional and direct transfers,
+  owned reads, and close. A caller-driven context adopts regular files.
+  Exact/all transfers preserve range ordering and report aggregate progress.
 - Add explicit sender, receiver and scheduler erasure in
   `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
   operation storage. Checked caller-backed connections support

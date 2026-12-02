@@ -49,6 +49,9 @@ For caller-backed root storage, request the `memory` component and link
 `sched_flow::memory`. For [bounded managed flow frontiers], request the `flow`
 component and link `sched_flow::flow`. For [portable I/O values], request the
 `io` component and link `sched_flow::io`.
+For native [Linux file transfers](docs/api/files.md), build with
+`-DSCHED_FLOW_BUILD_URING=ON` and an exact `SCHED_FLOW_LIBURING_VERSION`,
+then request the `linux_uring` component and link `sched_flow::linux_uring`.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
 For [bounded queues], [environment and cleanup adaptors], and

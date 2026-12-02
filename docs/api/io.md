@@ -107,11 +107,12 @@ lifetime rules for lease and payload access.
 
 ## Linux ring implementation status
 
-The [private Linux ring owner](../../src/io/uring/README.md) implements
+The [Linux ring owner](../../src/io/uring/README.md) implements
 bounded admission and native retirement for single-shot operations, including
 independent cancellation results and descriptor close barriers. A cancellation
 result by itself does not release a borrowed buffer. The implementation is
-an opt-in build target; `sched_flow::io` provides the portable vocabulary
-independently. The installed manifest can report the build-time liburing pin.
-The build-tree [FILE senders](files.md) use the same provider. There is no
-installed Linux sender provider or certified `LINUX-URING-6.12` profile.
+an opt-in installation; `sched_flow::io` provides the portable vocabulary
+independently. The optional `sched_flow::linux_uring` target provides
+[FILE senders](files.md) and a caller-driven file context. Its installed
+manifest reports the build-time liburing pin and no certified
+`LINUX-URING-6.12` tuple.

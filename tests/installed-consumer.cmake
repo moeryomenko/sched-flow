@@ -32,6 +32,11 @@ if(DEFINED expect_try_schedule)
   set(try_schedule_arg "-Dexpect_try_schedule=${expect_try_schedule}")
 endif()
 
+set(linux_uring_arg)
+if(DEFINED expect_linux_uring)
+  set(linux_uring_arg "-Dexpect_linux_uring=${expect_linux_uring}")
+endif()
+
 set(generator_args -G "${generator}")
 if(generator_platform)
   list(APPEND generator_args -A "${generator_platform}")
@@ -52,6 +57,7 @@ run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
   "-DCMAKE_PREFIX_PATH=${moved_prefix}"
   "-Dproducer_libdir=${producer_libdir}"
   "-Dexpect_bulk=${expect_bulk}"
+  ${linux_uring_arg}
   ${try_schedule_arg}
 )
 run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})

@@ -12,8 +12,10 @@ ctest --preset gcc -R 'sched-flow.uring-' -V
 
 `2.15` is the development host's version, not a certified Linux 6.12
 pairing. The default portable build does not look for liburing or install
-the private ring target. The feature manifest lists the build pin when
-enabled, with an empty set of tested exact baseline tuples. The inventory
+the optional `sched_flow::linux_uring` target. Its supported consumer
+interface is documented in the [FILE reference](../../../docs/api/files.md).
+The feature manifest lists the build pin when enabled, with an empty set
+of tested exact baseline tuples. The inventory
 in `docs/platforms/lab-inventory.md` describes the remaining lab requirements.
 On an exact provisioned host, the native test executable accepts
 `pinned RELEASE BUILD` to exercise the same cases through `start`.

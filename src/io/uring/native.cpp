@@ -862,6 +862,14 @@ bool native_service::quiescent() const noexcept {
                      [](auto *resource) { return !resource; });
 }
 
+void native_service::require_cleanup_requested() const noexcept {
+  check_owner();
+  if (std::any_of(resources_.begin(), resources_.end(), [](auto *resource) {
+        return resource && !resource->transfers_.is_sealed();
+      }))
+    control_failure("file context destroyed with an open handle");
+}
+
 std::uint64_t native_service::completion_burst() const noexcept {
   // Every active target can have one cancel. Each attached resource has at
   // most one close, and the ring reserves two entries for its wake family.

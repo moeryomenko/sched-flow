@@ -1,22 +1,51 @@
 # Positional file transfers
 
-The opt-in Linux provider exposes `<sched-flow/files.hpp>` through the
-build-tree `sched-flow-linux-files` target. Enable it with
-`-DSCHED_FLOW_BUILD_URING=ON` and set `SCHED_FLOW_LIBURING_VERSION` to the exact
-installed liburing version. See [ring setup](../../src/io/uring/README.md).
-The FILE provider is a build-tree component; the installed portable
-`sched_flow::io` target provides I/O value types and FILE error codes.
+The installed Linux provider supplies `<sched-flow/linux_uring.hpp>` and
+`<sched-flow/files.hpp>`. Enable it when building the package with
+`-DSCHED_FLOW_BUILD_URING=ON` and set `SCHED_FLOW_LIBURING_VERSION` to the
+exact installed liburing `major.minor`. The consumer's configuration
+locates the same pin through pkg-config. Consumer C++ sources need only
+sched-flow headers for the provider. The portable `sched_flow::io` target
+provides value types and FILE error codes without liburing.
+
+```cmake
+find_package(sched-flow CONFIG REQUIRED COMPONENTS linux_uring)
+target_link_libraries(app PRIVATE sched_flow::linux_uring)
+```
+
+## Starting and driving the provider
+
+`sched_flow::io::linux_uring::file_context::start(release, build)` takes
+the exact Linux 6.12 `uname -r` and `uname -v` values from the deployment's
+provisioned configuration. It checks that kernel identity, the package's
+liburing pin, and required native features and opcodes before returning a
+context. `start_development_probe()` explicitly omits only the kernel
+identity check; a successful probe is development evidence. No automatic
+fallback is attempted. Startup errors return native errors in the generic
+category when available, or `std::errc::operation_not_supported` for an
+unsupported identity or capability. Startup may allocate and throw.
+
+Start, move, use `adopt_file`, call `poll()`, and destroy the context on
+the starting thread. Moving transfers ownership without moving that
+thread's native state. `poll()` runs one bounded service turn without
+parking for events. It may enter the kernel and deliver receivers; do not
+reenter `poll()` or destroy the context from a receiver. Keep polling
+until all started operations have completed. Release associated handles,
+senders and operation states before destroying the context; its destructor
+drains any resulting last-handle cleanup before retiring the ring. The
+destructor may block on native retirement.
 
 ## Handles and operations
 
 `file_handle` is move-only. A default-constructed or moved-from handle is
 empty. Its Boolean conversion tests whether it names a control; it does not
-test whether that control is still open. The provider creates the handle.
-The current setup entry point, `files::attach` in the private
-`src/io/files/file_provider.hpp`, runs on the owner and validates a regular
-file descriptor. Success takes exclusive descriptor ownership; failure
-leaves ownership with the caller. Setup can allocate, block in a syscall, or
-throw on allocation failure. Writable append descriptors are rejected.
+test whether that control is still open. Acquire the handle with
+`context.adopt_file(fd)`. It validates a consumer-owned regular file
+descriptor and rejects writable append descriptors. Success transfers
+exclusive descriptor ownership; on error or exception the caller still owns
+it. Do not close the descriptor or change its file status flags after
+successful adoption. Adoption may allocate, block in a syscall or throw
+on allocation failure. Errors are `io_error` with operation kind `open`.
 
 All senders are lazy. Connect an rvalue sender to obtain an immovable
 operation state. Factories neither allocate nor perform I/O; `connect` may

@@ -9,17 +9,20 @@ endif()
 set(uring_major "${CMAKE_MATCH_1}")
 set(uring_minor "${CMAKE_MATCH_2}")
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(URING REQUIRED IMPORTED_TARGET "liburing=${SCHED_FLOW_LIBURING_VERSION}")
+pkg_check_modules(SchedFlowLiburing REQUIRED IMPORTED_TARGET GLOBAL
+  "liburing=${SCHED_FLOW_LIBURING_VERSION}")
 find_package(Threads REQUIRED)
 
 add_library(sched-flow-linux-uring STATIC native.cpp ring.cpp)
+add_library(sched_flow::linux_uring ALIAS sched-flow-linux-uring)
 set_target_properties(sched-flow-linux-uring PROPERTIES
+  EXPORT_NAME linux_uring
   CXX_EXTENSIONS OFF
   CXX_SCAN_FOR_MODULES OFF
   COMPILE_WARNING_AS_ERROR ON
   POSITION_INDEPENDENT_CODE ON
 )
-target_include_directories(sched-flow-linux-uring PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(sched-flow-linux-uring PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(sched-flow-linux-uring PUBLIC cxx_std_23)
 target_compile_options(sched-flow-linux-uring PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(sched-flow-linux-uring PRIVATE
@@ -27,6 +30,7 @@ target_compile_definitions(sched-flow-linux-uring PRIVATE
   "SCHED_FLOW_URING_MINOR=${uring_minor}"
 )
 target_link_libraries(sched-flow-linux-uring
-  PUBLIC PkgConfig::URING sched_flow::io sched-flow-operation-control
-  PRIVATE Threads::Threads
+  PUBLIC sched_flow::io
+  PRIVATE PkgConfig::SchedFlowLiburing Threads::Threads
+          "$<BUILD_LOCAL_INTERFACE:sched-flow-operation-control>"
 )

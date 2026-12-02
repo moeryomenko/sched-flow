@@ -247,6 +247,7 @@ auto attach(uring::native_service &service, int fd)
     return error({errno, std::generic_category()});
   const auto access = flags & O_ACCMODE;
   if (!S_ISREG(status.st_mode) || (flags & O_PATH) ||
+      (access != O_RDONLY && access != O_WRONLY && access != O_RDWR) ||
       (access != O_RDONLY && (flags & O_APPEND)))
     return error(std::make_error_code(std::errc::invalid_argument));
 

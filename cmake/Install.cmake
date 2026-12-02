@@ -29,6 +29,24 @@ if(SCHED_FLOW_ENABLE_BULK)
     }]=])
 endif()
 
+set(linux_uring_available FALSE)
+set(linux_uring_target "")
+set(linux_uring_headers "")
+set(linux_liburing_manifest null)
+if(TARGET sched-flow-linux-uring)
+  set(linux_uring_available TRUE)
+  set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
+  set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp"]=])
+  string(CONCAT linux_liburing_manifest
+    "{\"interface_baseline\": \"Linux 6.12\", "
+    "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
+    "\"tested_exact_baseline_tuples\": [], "
+    "\"installed_provider\": true, "
+    "\"facilities\": [\"FILE\"], "
+    "\"development_probe\": \"explicit\"}"
+  )
+endif()
+
 configure_package_config_file(
   "${CMAKE_CURRENT_LIST_DIR}/sched-flow-config.cmake.in"
   "${package_build_dir}/sched-flow-config.cmake"
@@ -43,15 +61,6 @@ write_basic_package_version_file(
 set(arena_linux_support false)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(arena_linux_support true)
-endif()
-set(linux_liburing_manifest null)
-if(TARGET sched-flow-linux-uring)
-  string(CONCAT linux_liburing_manifest
-    "{\"interface_baseline\": \"Linux 6.12\", "
-    "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
-    "\"tested_exact_baseline_tuples\": [], "
-    "\"installed_provider\": false}"
-  )
 endif()
 set(native_vector false)
 set(vector_variants "[]")
@@ -151,6 +160,19 @@ install(
   NAMESPACE sched_flow::
   DESTINATION "${package_dir}"
 )
+if(linux_uring_available)
+  install(
+    TARGETS sched-flow-linux-uring
+    EXPORT sched-flow-linux-uring-targets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+  install(
+    EXPORT sched-flow-linux-uring-targets
+    NAMESPACE sched_flow::
+    DESTINATION "${package_dir}"
+  )
+endif()
 install(
   FILES
     "${package_build_dir}/sched-flow-config.cmake"
