@@ -84,6 +84,7 @@ struct runtime_layout {
   std::size_t cpu_application_slots{};
   std::size_t io_application_slots{};
   std::size_t quiescence_slots{};
+  flow::frontier_limits managed_frontier{};
 };
 
 class runtime;
@@ -348,6 +349,52 @@ private:
   unsigned access_{};
 };
 
+// Indexed by flow::node_id; graph edges, ranges and authorization come from
+// flow::description. A callback only borrows its stage for the invocation.
+struct runtime_task_stage {
+  void *context{};
+  flow::outcome (*run)(void *, flow::node_id, flow::stage const &) noexcept {};
+};
+
+struct runtime_vector_stage {
+  cpu::kernel_handle kernel;
+  std::size_t input{};
+  std::size_t output{};
+  std::optional<std::size_t> starts{};
+  cpu::dispatch_options options{};
+};
+
+enum class runtime_file_action : std::uint8_t { read_exactly, write_all };
+struct runtime_file_stage {
+  runtime_file_action action{};
+  std::size_t file{};
+  std::size_t access{};
+  std::uint64_t offset{};
+  std::optional<std::chrono::steady_clock::time_point> deadline{};
+};
+
+using runtime_stage =
+    std::variant<runtime_task_stage, runtime_vector_stage, runtime_file_stage>;
+
+struct runtime_node_result {
+  flow::outcome outcome{};
+  std::variant<std::monostate, io::transfer_result, io::io_error,
+               cpu::dispatch_error>
+      detail{};
+};
+
+struct runtime_flow_result {
+  flow::flow_handle identity;
+  std::span<runtime_node_result const> nodes;
+  std::span<memory::lease> future; // Move out owned leases during completion.
+  std::span<std::optional<io::io_error> const> file_close_errors;
+};
+
+struct runtime_flow_completion {
+  void *context{};
+  void (*complete)(void *, runtime_flow_result) noexcept {};
+};
+
 struct file_transform_request {
   runtime_file input;
   runtime_file output;
@@ -511,6 +558,12 @@ public:
   [[nodiscard]] auto transform_file(file_transform_request request) noexcept {
     return runtime_detail::transform_sender{ref_, std::move(request)};
   }
+  [[nodiscard]] auto try_submit(flow::description const &plan,
+                                std::span<runtime_stage const> stages,
+                                std::span<runtime_file const> files,
+                                runtime_flow_completion completion,
+                                inplace_stop_token stop = {}) noexcept
+      -> std::expected<flow::flow_handle, flow::flow_error>;
   void request_shutdown(shutdown_mode mode) noexcept;
   [[nodiscard]] auto when_quiescent() const noexcept {
     return runtime_detail::quiescence_sender{ref_};

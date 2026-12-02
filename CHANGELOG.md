@@ -6,6 +6,8 @@
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings
   must account for the added member.
+- Dispatch caller-declared FLOW plans through `sched_flow::runtime` with
+  per-node CPU, registered vector, control, and native FILE bindings.
 - Add `sched_flow::runtime` for a caller-backed managed buffered FILE →
   registered AVX2 affine → FILE pipeline, timed I/O-owner scheduling, and
   coordinated shutdown. Supports caller-driven and explicitly authorized

@@ -407,7 +407,7 @@ private:
       -> std::expected<arena_preparation, arena_issue>;
   friend struct sched_flow::runtime_detail::state;
   [[nodiscard]] auto
-  validate_runtime_binding(root_account const &, arena const &, arena const &,
+  validate_runtime_binding(root_account const &, arena const *, arena const *,
                            std::span<std::byte const> execution,
                            std::span<std::byte const> control) const noexcept
       -> std::expected<void, memory_error>;

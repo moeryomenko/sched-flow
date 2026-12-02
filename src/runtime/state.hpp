@@ -23,6 +23,8 @@ inline constexpr unsigned count_mask = drain_bit - 1U;
 inline constexpr unsigned ring_entries = 8;
 inline constexpr std::size_t queue_capacity = 8;
 inline constexpr std::size_t agent_count = 3;
+inline constexpr std::size_t managed_files = 2;
+inline constexpr flow::frontier_limits managed_limits{1, 16, 64, 64, 16};
 
 extern thread_local runtime_control *active_runtime;
 
@@ -48,6 +50,16 @@ struct provider {
   turn work;
 };
 
+struct managed_file_record {
+  managed_file_record() noexcept
+      : resource(), operation(), error(), closed(false) {}
+
+  native::native_resource resource;
+  std::optional<native::native_close> operation;
+  std::optional<io::io_error> error;
+  bool closed;
+};
+
 struct pipeline {
   explicit pipeline(flow::root_gate &gate) noexcept
       : slot(gate, {nodes, accesses, edges, leases, promises}) {}
@@ -59,21 +71,12 @@ struct pipeline {
     pipeline &owner;
   };
 
-  struct close_record {
-    close_record() noexcept : resource(), operation(), error(), closed(false) {}
-
-    native::native_resource resource;
-    std::optional<native::native_close> operation;
-    std::optional<io::io_error> error;
-    bool closed;
-  };
-
   auto active_stage() noexcept -> flow::stage & {
     if (!stage)
       std::terminate();
     return *stage;
   }
-  auto file_at(std::size_t index) noexcept -> close_record & {
+  auto file_at(std::size_t index) noexcept -> managed_file_record & {
     auto &file = files[index];
     if (!file)
       std::terminate();
@@ -87,7 +90,6 @@ struct pipeline {
   std::array<memory::reservation, 2> promises{};
   flow::flow_slot slot;
   std::array<std::uint8_t, 16> graph_scratch{};
-  std::atomic<bool> occupied{};
   std::atomic<bool> ready{};
   std::optional<ext::scope_detail::association> association;
   flow::flow_handle accepted;
@@ -102,7 +104,7 @@ struct pipeline {
   std::optional<native::transfer_outcome> native_result;
   std::optional<vector_work> kernel;
   std::atomic<unsigned> vector_result{};
-  std::array<std::optional<close_record>, 2> files;
+  std::array<std::optional<managed_file_record>, 2> files;
   std::optional<file_transform_error> failure;
   io::transfer_result read;
   io::transfer_result written;
@@ -115,6 +117,70 @@ struct agent {
   runtime_lane role{};
   pthread_t handle{};
   bool started{};
+};
+
+struct managed_flow {
+  explicit managed_flow(flow::root_gate &gate) noexcept
+      : slot(gate, {nodes, accesses, edges, leases, promises}) {}
+
+  struct vector_work : cpu::detail::kernel_work {
+    vector_work(managed_flow &, runtime_vector_stage const &,
+                cpu::kernel_bindings) noexcept;
+    managed_flow &owner;
+  };
+
+  std::array<flow::node_slot, managed_limits.nodes> nodes{};
+  std::array<flow::access_slot, managed_limits.accesses> accesses{};
+  std::array<flow::edge, managed_limits.edges> edges{};
+  std::array<memory::lease, managed_limits.resources> leases{};
+  std::array<memory::reservation, managed_limits.resources> promises{};
+  flow::flow_slot slot;
+  std::array<std::uint8_t, managed_limits.nodes * managed_limits.nodes>
+      scratch{};
+  std::array<runtime_stage, managed_limits.nodes> stages{};
+  std::array<flow::stage_kind, managed_limits.nodes> kinds{};
+  std::array<runtime_node_result, managed_limits.nodes> results{};
+  std::array<bool, managed_limits.nodes> terminal{};
+  std::array<memory::lease, managed_limits.resources> outputs{};
+  std::array<runtime_file, managed_files> descriptors{};
+  std::array<std::optional<managed_file_record>, managed_files> files;
+  std::array<std::optional<io::io_error>, managed_files> close_errors;
+  std::atomic<bool> ready{};
+  std::optional<ext::scope_detail::association> association;
+  flow::flow_handle accepted;
+  runtime_flow_completion completion;
+  inplace_stop_token stop;
+  std::size_t count{};
+  std::size_t remaining{};
+  std::size_t file_count{};
+  std::size_t future_count{};
+  flow::node_id active_id{};
+  std::optional<flow::stage> stage;
+  std::optional<native::native_transfer> transfer;
+  std::optional<native::transfer_outcome> native_result;
+  std::optional<inplace_stop_source> transfer_stop;
+  std::optional<vector_work> kernel;
+  std::atomic<bool> cpu_done{};
+  flow::outcome cpu_outcome{};
+  bool attached{};
+  bool finishing{};
+  bool cancelled{};
+  bool dispatched{};
+
+  auto active_stage() noexcept -> flow::stage & {
+    if (!stage)
+      std::terminate();
+    return *stage;
+  }
+  auto file_at(std::size_t index) noexcept -> managed_file_record & {
+    auto &file = files[index];
+    if (!file)
+      std::terminate();
+    return *file;
+  }
+  bool useful() const noexcept {
+    return kinds[active_id] == flow::stage_kind::useful;
+  }
 };
 
 struct state {
@@ -156,6 +222,19 @@ struct state {
   bool start_vector() noexcept;
   void start_cleanup() noexcept;
   void finish_pipeline() noexcept;
+  auto accept_managed(flow::description const &, std::span<runtime_stage const>,
+                      std::span<runtime_file const>, runtime_flow_completion,
+                      inplace_stop_token) noexcept
+      -> std::expected<flow::flow_handle, flow::flow_error>;
+  bool managed_turn(unsigned mode) noexcept;
+  void finish_managed_node(runtime_node_result result) noexcept;
+  bool dispatch_managed_node() noexcept;
+  bool dispatch_managed_vector(runtime_vector_stage const &) noexcept;
+  void dispatch_managed_file(runtime_file_stage const &) noexcept;
+  void finish_managed_flow() noexcept;
+  void attach_file(runtime_file const &, managed_file_record &) noexcept;
+  auto retire_file(managed_file_record &) noexcept
+      -> std::optional<io::io_error>;
 
   runtime_control &control;
   runtime facade;
@@ -172,9 +251,11 @@ struct state {
   static constexpr std::array routes{flow::route{flow::domain::io, 0, 0},
                                      flow::route{flow::domain::cpu, 0, 0},
                                      flow::route{flow::domain::control, 0, 0}};
-  flow::root_gate roots{*config.storage.account, routes, {1, 4, 3, 4, 2}};
+  flow::root_gate roots{*config.storage.account, routes, managed_limits};
   ext::scope_detail::scope_state scope;
+  std::atomic<bool> managed_occupied{};
   pipeline work{roots};
+  managed_flow graph{roots};
 
   native::native_callback_retirement::static_backing callback_backing;
   native::native_callback_retirement callback_lane{callback_backing};

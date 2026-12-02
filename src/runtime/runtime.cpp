@@ -121,8 +121,14 @@ auto state::check_storage(runtime_config const &config,
                           std::span<std::byte> backing) noexcept
     -> std::expected<void, initialization_error> {
   const auto &storage = config.storage;
+  if (auto usage = storage.account->try_usage(); !usage)
+    return std::unexpected(initialization_error{
+        usage.error() == memory::memory_error::contention
+            ? initialization_failure::busy
+            : initialization_failure::invalid_configuration,
+        runtime_field::storage});
   const auto bound = storage.reclamation->validate_runtime_binding(
-      *storage.account, *storage.input, *storage.output, backing,
+      *storage.account, storage.input, storage.output, backing,
       std::as_bytes(std::span{config.control, 1}));
   if (!bound)
     return std::unexpected(initialization_error{
@@ -372,7 +378,7 @@ auto state::io_turn() noexcept -> runtime_progress {
 
   if (!execution_sealed) {
     auto &provider = active_provider();
-    const bool managed_work = flow_turn(mode);
+    const bool managed_work = flow_turn(mode) || managed_turn(mode);
     const bool scheduled_work = service_io_queue(mode);
     if (config.agent_mode == runtime_agent_mode::runtime_owned &&
         !managed_work && !scheduled_work)
@@ -383,7 +389,7 @@ auto state::io_turn() noexcept -> runtime_progress {
     bool native_work = false;
     static_cast<void>(provider.ring.run_one(provider.work, &native_work));
     progress = progress || native_work || managed_work || scheduled_work;
-    if (!sealed || work.occupied.load(std::memory_order_acquire) ||
+    if (!sealed || managed_occupied.load(std::memory_order_acquire) ||
         std::ranges::any_of(io_queue,
                             [](auto const &item) { return item.complete; }))
       return progress ? runtime_progress::progress : runtime_progress::idle;
@@ -397,8 +403,10 @@ auto state::io_turn() noexcept -> runtime_progress {
   }
 
   if (io) {
-    const bool input_detached = config.storage.input->detach_returns();
-    const bool output_detached = config.storage.output->detach_returns();
+    const bool input_detached =
+        !config.storage.input || config.storage.input->detach_returns();
+    const bool output_detached =
+        !config.storage.output || config.storage.output->detach_returns();
     if (!input_detached || !output_detached)
       return runtime_progress::idle;
     notifier_users.seal();
@@ -634,7 +642,8 @@ auto runtime_requirements(runtime_config const &config) noexcept
                         .file_descriptors = 2,
                         .cpu_application_slots = queue_capacity,
                         .io_application_slots = queue_capacity,
-                        .quiescence_slots = 8};
+                        .quiescence_slots = 8,
+                        .managed_frontier = managed_limits};
 }
 
 auto make_runtime(runtime_config const &config) noexcept
@@ -647,10 +656,7 @@ auto make_runtime(runtime_config const &config) noexcept
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::control});
   auto const &storage = config.storage;
-  if (!storage.account || !storage.reclamation || !storage.input ||
-      !storage.output || storage.input == storage.output ||
-      storage.input->state() != memory::arena_state::ready ||
-      storage.output->state() != memory::arena_state::ready)
+  if (!storage.account || !storage.reclamation)
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::storage});
   if (config.backing.size() < layout->bytes)
@@ -672,8 +678,10 @@ auto make_runtime(runtime_config const &config) noexcept
                config.kernel_build.size()) ||
       overlaps(backing, storage.account, sizeof(*storage.account)) ||
       overlaps(backing, storage.reclamation, sizeof(*storage.reclamation)) ||
-      overlaps(backing, storage.input, sizeof(*storage.input)) ||
-      overlaps(backing, storage.output, sizeof(*storage.output)))
+      (storage.input &&
+       overlaps(backing, storage.input, sizeof(*storage.input))) ||
+      (storage.output &&
+       overlaps(backing, storage.output, sizeof(*storage.output))))
     return std::unexpected(initialization_error{fail::overlapping_backing,
                                                 runtime_field::backing});
   if (const auto status = state::check_storage(config, backing); !status)

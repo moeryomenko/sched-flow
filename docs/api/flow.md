@@ -183,5 +183,7 @@ prove dependencies hidden in arbitrary callbacks; an integration must
 separately prohibit a flow waiting for a scope/runtime quiescence that
 includes that flow.
 
-The [managed runtime](runtime.md) uses this component for its bounded
-FILE → VES → FILE graph and supplies the provider and shutdown integration.
+The [managed runtime](runtime.md) accepts this same description with a
+per-node execution binding for its CPU, control and buffered FILE routes.
+It supplies provider reservation, execution, terminal results and
+shutdown integration.

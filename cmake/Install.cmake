@@ -54,12 +54,14 @@ if(TARGET sched-flow-runtime)
   set(runtime_header [=[, "sched-flow/runtime.hpp"]=])
   set(runtime_details [=[,
     "RT": {
-      "facilities": ["managed_file_affine", "schedule", "schedule_at",
+      "facilities": ["managed_flow", "managed_file_affine", "schedule", "schedule_at",
                      "request_shutdown", "when_quiescent", "join"],
       "agent_modes": ["caller-driven", "runtime-owned"],
       "caller_backed": true,
       "exceptions_disabled_forms": true,
-      "limits": {"managed_flows": 1, "io_shards": 1, "cpu_workers": 1}
+      "limits": {"managed_flows": 1, "flow_nodes": 16, "flow_edges": 64,
+                 "flow_accesses": 64, "flow_resources": 16,
+                 "io_shards": 1, "cpu_workers": 1, "owned_files": 2}
     }]=])
 endif()
 

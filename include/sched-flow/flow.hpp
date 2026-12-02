@@ -8,6 +8,10 @@
 
 #include <sched-flow/memory.hpp>
 
+namespace sched_flow::runtime_detail {
+struct state;
+}
+
 namespace sched_flow::flow {
 
 enum class flow_error : std::uint8_t {
@@ -126,6 +130,7 @@ private:
 
   node_id node_{};
   std::size_t resource_{};
+  std::size_t offset_{};
   std::span<std::byte const> bytes_;
   std::span<std::byte> writable_;
   bool transfers_{};
@@ -168,6 +173,7 @@ private:
 class flow_handle {
 public:
   flow_handle() noexcept = default;
+  bool operator==(flow_handle const &) const noexcept = default;
 
 private:
   friend class root_gate;
@@ -203,10 +209,14 @@ public:
 
 private:
   friend class root_gate;
+  friend struct sched_flow::runtime_detail::state;
   stage(flow_slot &slot, node_slot &node) noexcept
       : flow_(&slot), node_(&node) {}
   [[nodiscard]] auto find_access(std::size_t index) const noexcept
       -> access_slot const *;
+  [[nodiscard]] auto retain(std::size_t index,
+                            memory::access_mode) const noexcept
+      -> std::expected<memory::lease, flow_error>;
 
   flow_slot *flow_{};
   node_slot *node_{};
@@ -238,6 +248,14 @@ public:
       -> std::expected<void, flow_error>;
 
 private:
+  friend struct sched_flow::runtime_detail::state;
+  using validate_routes = auto (*)(void *, description const &,
+                                   std::span<std::uint8_t const>) noexcept
+      -> std::expected<void, flow_error>;
+  auto try_accept_with(flow_slot &, description const &,
+                       std::span<std::uint8_t>, validate_routes,
+                       void *) noexcept
+      -> std::expected<flow_handle, flow_error>;
   [[nodiscard]] auto owns(flow_handle flow) const noexcept -> bool;
 
   memory::root_account &account_;

@@ -17,7 +17,8 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
   "LINKER:--wrap=_ZnwmSt11align_val_t" "LINKER:--wrap=_ZnamSt11align_val_t"
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join"
 )
-foreach(scenario IN ITEMS caller owned cancel)
+foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
+                          failure-caller failure-owned)
   add_test(NAME "sched-flow.runtime-${scenario}"
     COMMAND sched-flow-runtime-flight-test "${scenario}")
   set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES

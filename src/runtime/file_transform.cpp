@@ -70,13 +70,14 @@ auto state::accept(file_transform_request &request, inplace_stop_token token,
       !valid_buffer(request.output_buffer) ||
       request.read_buffer.bytes().size() !=
           request.output_buffer.bytes().size() ||
+      !config.storage.input || !config.storage.output ||
       !config.storage.input->owns(request.read_buffer) ||
       !config.storage.output->owns(request.output_buffer))
     return runtime_error::invalid_request;
 
   bool empty = false;
-  if (!work.occupied.compare_exchange_strong(empty, true,
-                                             std::memory_order_acquire))
+  if (!managed_occupied.compare_exchange_strong(empty, true,
+                                                std::memory_order_acquire))
     return runtime_error::capacity;
   auto association = ext::scope_detail::association::acquire(&scope);
   if (!association)
@@ -102,7 +103,7 @@ auto state::accept(file_transform_request &request, inplace_stop_token token,
   auto accepted = roots.try_accept(work.slot, {nodes, edges, bindings, {}},
                                    work.graph_scratch);
   if (!accepted) {
-    work.occupied.store(false, std::memory_order_release);
+    managed_occupied.store(false, std::memory_order_release);
     return accepted.error() == flow::flow_error::contended
                ? runtime_error::busy
                : runtime_error::invalid_request;
@@ -142,26 +143,8 @@ bool state::flow_turn(unsigned mode) noexcept {
   if (!work.ready.load(std::memory_order_acquire))
     return false;
   if (!work.attached) {
-    auto attach = [this](std::size_t index, runtime_file file) noexcept {
-      auto &record = work.files[index].emplace();
-      auto &service = active_provider().service;
-      if (!service.attach(record.resource,
-                          {file.fd_, native::descriptor_kind::ordinary},
-                          native::positional_file{file.max_request_}))
-        std::terminate(); // Two dedicated resource records were reserved.
-      record.operation.emplace(
-          record.resource,
-          +[](void *context, std::optional<io::io_error> error) noexcept {
-            auto &item = *static_cast<pipeline::close_record *>(context);
-            item.error = error;
-            item.closed = true;
-          },
-          &record);
-      if (!service.reserve(*record.operation))
-        std::terminate(); // Close cannot depend on useful capacity.
-    };
-    attach(0, work.request.input);
-    attach(1, work.request.output);
+    attach_file(work.request.input, work.files[0].emplace());
+    attach_file(work.request.output, work.files[1].emplace());
     work.attached = true;
     return true;
   }
@@ -329,12 +312,10 @@ void state::finish_pipeline() noexcept {
   auto &item = work;
   std::array<std::optional<io::io_error>, 2> cleanup_errors;
   for (std::size_t index = 0; index != item.files.size(); ++index) {
-    auto &file = item.file_at(index);
-    if (active_provider().service.take_recovery(file.resource))
-      native::control_failure("managed FILE close did not retire descriptor");
-    cleanup_errors[index] = file.error;
-    if (file.error && !item.failure)
-      item.failure.emplace(file_transform_stage::close, *file.error);
+    auto error = retire_file(item.file_at(index));
+    cleanup_errors[index] = error;
+    if (error && !item.failure)
+      item.failure.emplace(file_transform_stage::close, *error);
     item.files[index].reset();
   }
   item.active_stage().finish(flow::outcome::success);
@@ -363,7 +344,7 @@ void state::finish_pipeline() noexcept {
   item.done(item.context, std::move(outcome));
   item.association.reset(); // Delivery and receiver tails precede scope join.
   item.ready.store(false, std::memory_order_relaxed);
-  item.occupied.store(false, std::memory_order_release);
+  managed_occupied.store(false, std::memory_order_release);
 }
 } // namespace runtime_detail
 } // namespace sched_flow

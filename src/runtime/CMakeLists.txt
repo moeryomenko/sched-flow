@@ -1,4 +1,4 @@
-add_library(sched-flow-runtime STATIC runtime.cpp file_transform.cpp)
+add_library(sched-flow-runtime STATIC runtime.cpp file_transform.cpp managed_flow.cpp)
 add_library(sched_flow::runtime ALIAS sched-flow-runtime)
 set_target_properties(sched-flow-runtime PROPERTIES
   EXPORT_NAME runtime

@@ -22,20 +22,24 @@ blocking, scalar, unpinned, or alternate-provider fallback.
 choices and returns one execution region's byte size and base alignment,
 plus the native plan (thread count, ring entries, and descriptor counts).
 It also reports the separate control region's size and alignment and the
-ordinary CPU, I/O and observer slot counts. It acquires nothing. Construct
+ordinary CPU, I/O and observer slot counts and the managed FLOW frontier.
+It acquires nothing. Construct
 a distinct `runtime_control` in typed caller storage. Pass the control
 and writable execution span in the same `runtime_config`. Runtime sizing
 is tied to the installed ABI.
 
-`runtime_storage` names one configured `memory::root_account` and two
-different ready `memory::arena` records prepared on that account by the
-named `memory::reclamation_domain`. The application explicitly sizes and
-prepares both arenas using the [arena API](arena.md). The domain controls
-allocated capacity; the root account controls offered/retained capacity.
-No new memory mappings, maintenance agents, or payloads are inferred
-from the runtime binding. Bind the arenas exclusively for this runtime's
-admission and return detachment. Keep the arena records, their payload
-backing, account and domain alive through independent reclamation.
+`runtime_storage` names a configured `memory::root_account` and a started
+`memory::reclamation_domain`. Applications using `transform_file` also
+bind two different ready `memory::arena` records prepared on that account
+by the domain. The application explicitly sizes and prepares those arenas
+using the [arena API](arena.md); the runtime detaches each bound arena's
+return gate before notifier retirement. For a general FLOW submission, the
+account also accepts caller-managed leases and independent reuse-unit
+reservations. The domain tracks allocated arena capacity; applications
+budget separately provisioned payload backing, and the account charges
+its reserved/retained units. No mappings, maintenance agents or payloads
+are inferred from the runtime binding. Keep records, backing, account
+and domain alive through independent reclamation.
 
 | Choice | Startup | Progress and join |
 |---|---|---|
@@ -98,15 +102,78 @@ through joining.
 - `when_quiescent()` has eight independent observer records. A full
   observer pool reports `capacity`, with no quiescence claim. Setup,
   connection, and destruction require no library heap allocation.
-  The runtime exposes one managed buffered FILE flow at a time:
-  no NET, STREAM, TRANSPORT, or advanced ring features are implied.
-  Arbitrary sender DAGs may use ordinary scheduler operations;
-  they do not acquire a managed descendant frontier or a FLOW
-  reservation. The managed entry point below binds the concrete finite
-  graph. General application-defined managed graphs are not exposed by
-  this profile.
+  Ordinary sender compositions may use the scheduler operations;
+  they do not acquire a managed frontier.
+- Both managed entry points share one live flow slot, one reserved vector
+  or task handoff slot, and one reserved native transfer slot. A general
+  plan can declare 16 nodes, 64 edges, 64 accesses, 16 live and future
+  resources combined, and two owned buffered FILE descriptors. FLOW
+  routes in this provider have class ID and target ID `0`: the CPU's
+  normal class, buffered FILE on I/O shard 0, and coordinator control.
+  Stages execute one at a time; independent ready stages need not follow
+  declaration order. There is no NET, STREAM, TRANSPORT, direct I/O,
+  durability-fence stage, or runtime queue for waiting flow roots.
 
-## Owned file → VES → file
+## Application-declared managed flows
+
+`runtime::try_submit(plan, stages, files, completion, stop)` takes the
+existing [FLOW description](flow.md) unchanged. `stages[node_id]` binds
+that node to an execution action. Submit nodes and edges in any order;
+node IDs remain their original indices. The binding is one of:
+
+| Binding | Authorized route | Arguments and placement |
+|---|---|---|
+| `runtime_task_stage` | CPU or control | A bounded, nonthrowing callback receives the original node ID and a borrowed `flow::stage const&`. On CPU it runs under a fabric permit on the worker; on control it runs on the coordinator. Report success, failed or stopped. |
+| `runtime_vector_stage` | CPU | A registered kernel certificate from this runtime and indices into the node's input, output and optional probe-start access ranges. VES uses the exact declared slices and its existing segment admission. It reports invalid kernel bindings as a node failure. |
+| `runtime_file_stage` | I/O | An index into the submitted FILE descriptors, an access index in the node, a positional offset and optional absolute deadline. READ is exact and needs a writable access; WRITE writes the complete readable access. Results come from the native owner and retain committed effect information. |
+
+Validate descriptors with `runtime_file::inspect` before submitting. Known
+overlapping positional accesses on the same descriptor index need an
+ordering path when either writes; independent aliases of an open file
+remain the application's responsibility. Native descriptors close
+after all graph nodes retire, including cleanup. The close reservations
+are independent of application scheduling and each close error is
+reported separately.
+
+Submission returns a `flow::flow_handle` on acceptance or `flow::flow_error`
+otherwise. FLOW validates the graph, storage, route, range, access hazards,
+bindings and future promises; the runtime additionally validates the
+action and file bindings. Rejection starts no node, sends no completion,
+and leaves file ownership and FLOW transfers unchanged. On acceptance
+the runtime copies the plan and action records, owns the descriptors and
+holds the declared leases and promises. No heap is allocated and no caller
+drive is required during submission. Keep callback contexts and the stop
+source alive through completion. Keep all lease records and backing alive
+through their final release. Serialize external accesses to transferred
+leases and to file descriptors through submission.
+
+Accepted nodes become eligible only after FLOW publishes their
+prerequisites. `require_success` skips a successor on failure or stop;
+`after_terminal` permits cleanup or other declared continuations. A
+cleanup node still follows its stated edges on cancel. Callbacks may use
+their authorized ranges until they return; they must not save the stage
+or borrow past the invocation, block a runtime lane, or await another
+resource while holding an active permit. Cross-resource transitions are
+edges; the runtime settles the CPU permit or retires the native request
+before authorizing the next affected node. No node can append new nodes
+or obtain a fresh public association during drain.
+
+Completion runs once on the I/O owner after all node and native close
+obligations. It can race a successful submission's return. The callback
+gets the original flow identity, node outcomes in declaration order,
+materialized future leases and close results. Spans are valid only in
+the callback. Move out the future leases to retain them; unmaterialized
+entries are empty. Status and effects determine whether data is valid.
+The scope association remains live through callback return, so waiting
+for this runtime's quiescence from the callback would be a dependency
+cycle. The optional `inplace_stop_token` requests cooperative cancellation
+of only this flow; it does not seal roots.
+
+The [installed consumer tests](../../tests/runtime/consumer/flight.cpp)
+show a mixed native/vector plan and a separate graph with an EOF failure,
+a skipped write, and a cleanup edge.
+
+## Owned file → VES → file convenience sender
 
 On an external management caller, use `runtime_file::inspect(fd)` to
 validate a required regular buffered positional file descriptor.

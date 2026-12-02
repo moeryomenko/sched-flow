@@ -11,6 +11,10 @@
 namespace sched_flow::cpu::detail {
 
 struct kernel_access {
+  static bool belongs_to(vector_scheduler const &scheduler,
+                         kernel_handle const &handle) noexcept {
+    return scheduler == handle.scheduler_;
+  }
   template <bool Vector>
   static auto bind(execution::detail::pool_backend &backend) noexcept {
     return execution::detail::pool_scheduler<Vector>{

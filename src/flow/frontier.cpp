@@ -155,6 +155,14 @@ void root_gate::seal_roots() noexcept {
 auto root_gate::try_accept(flow_slot &slot, description const &plan,
                            std::span<std::uint8_t> scratch) noexcept
     -> std::expected<flow_handle, flow_error> {
+  return try_accept_with(slot, plan, scratch, nullptr, nullptr);
+}
+
+auto root_gate::try_accept_with(flow_slot &slot, description const &plan,
+                                std::span<std::uint8_t> scratch,
+                                validate_routes validate,
+                                void *context) noexcept
+    -> std::expected<flow_handle, flow_error> {
   transaction const entry{transaction_};
   if (!entry.acquired) {
     return std::unexpected(flow_error::contended);
@@ -226,6 +234,10 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
   if (auto graph = build_reachability(plan, reachable); !graph) {
     return std::unexpected(graph.error());
   }
+  if (validate) {
+    if (auto result = validate(context, plan, reachable); !result)
+      return std::unexpected(result.error());
+  }
   std::size_t index = 0;
   for (std::size_t id = 0; id < count; ++id) {
     for (auto const &requested : plan.nodes[id].accesses) {
@@ -260,6 +272,7 @@ auto root_gate::try_accept(flow_slot &slot, description const &plan,
       auto &saved = backing.accesses[index++];
       saved.node_ = id;
       saved.resource_ = requested.resource;
+      saved.offset_ = requested.offset;
       saved.bytes_ = bound->bytes;
       saved.writable_ = bound->writable;
       saved.transfers_ = transfers;
@@ -483,6 +496,20 @@ auto stage::identity(std::size_t index) const noexcept
     return flow_->storage_.leases[access->resource_].identity();
   }
   return std::unexpected(flow_error::invalid_range);
+}
+
+auto stage::retain(std::size_t index, memory::access_mode mode) const noexcept
+    -> std::expected<memory::lease, flow_error> {
+  auto const *access = find_access(index);
+  if (!access)
+    return std::unexpected(flow_error::invalid_range);
+  if (mode == memory::access_mode::read_write && access->writable_.empty())
+    return std::unexpected(flow_error::access_denied);
+  auto slice = flow_->storage_.leases[access->resource_].slice(
+      access->offset_, access->bytes_.size(), mode);
+  if (!slice)
+    return std::unexpected(flow_error::invalid_range);
+  return std::move(*slice);
 }
 
 void stage::finish(outcome result) noexcept {

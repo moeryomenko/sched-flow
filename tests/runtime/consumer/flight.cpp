@@ -444,12 +444,237 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   check(allocations.load() == heap_before);
   return 0;
 }
+
+namespace fl = sf::flow;
+using enum sf::memory::access_mode;
+constexpr fl::route io_route{fl::domain::io, 0, 0};
+constexpr fl::route cpu_route{fl::domain::cpu, 0, 0};
+constexpr fl::route control_route{fl::domain::control, 0, 0};
+
+struct managed_observations {
+  sf::runtime *runtime{};
+  fl::flow_handle identity;
+  std::array<sf::runtime_node_result, 5> nodes{};
+  std::array<sf::memory::lease, 2> output;
+  unsigned deliveries{};
+  unsigned tasks{};
+  unsigned controls{};
+  int cpu{};
+  std::thread::id worker;
+
+  auto completion() noexcept -> sf::runtime_flow_completion {
+    return {this, +[](void *context, sf::runtime_flow_result result) noexcept {
+              auto &self = *static_cast<managed_observations *>(context);
+              check(self.runtime->join() == sf::runtime_join::would_deadlock);
+              self.identity = result.identity;
+              std::ranges::copy(result.nodes, self.nodes.begin());
+              std::ranges::move(result.future, self.output.begin());
+              check(result.file_close_errors.size() == 2 &&
+                    !result.file_close_errors[0] &&
+                    !result.file_close_errors[1]);
+              ++self.deliveries;
+            }};
+  }
+  auto task() noexcept -> sf::runtime_task_stage {
+    return {this, +[](void *context, fl::node_id id,
+                      fl::stage const &stage) noexcept {
+              auto &self = *static_cast<managed_observations *>(context);
+              check((id == 2 || id == 4) && stage.target() == cpu_route);
+              check(::sched_getcpu() == self.cpu);
+              self.worker = std::this_thread::get_id();
+              ++self.tasks;
+              return fl::outcome::success;
+            }};
+  }
+  auto cleanup() noexcept -> sf::runtime_task_stage {
+    return {this, +[](void *context, fl::node_id id,
+                      fl::stage const &stage) noexcept {
+              auto &self = *static_cast<managed_observations *>(context);
+              check((id == 0 || id == 1) && stage.target() == control_route);
+              check(self.tasks == 1);
+              if (id == 0) {
+                auto bytes = stage.writable_bytes(0);
+                check(bytes.has_value());
+                std::ranges::fill(*bytes, std::byte{0x2a});
+              }
+              ++self.controls;
+              return fl::outcome::success;
+            }};
+  }
+};
+
+auto submit_shape(sf::runtime &runtime, bool failure,
+                  std::span<sf::runtime_file const> files,
+                  std::span<sf::memory::reserve_request const> future,
+                  managed_observations &observed)
+    -> std::expected<fl::flow_handle, fl::flow_error> {
+  const std::array read_input{fl::access{0, 0, 64, read_write}};
+  const std::array write_output{fl::access{1, 0, 64, read_only}};
+  const std::array write_input{fl::access{0, 0, 64, read_only}};
+  const std::array cleanup_output{fl::access{1, 0, 64, read_write}};
+  const sf::runtime_file_stage read{sf::runtime_file_action::read_exactly, 0,
+                                    0};
+  const sf::runtime_file_stage write{sf::runtime_file_action::write_all, 1, 0};
+  const std::array unordered{fl::node{io_route, write_input},
+                             fl::node{io_route, write_input}};
+  const std::array<sf::runtime_stage, 2> overlapping_writes{write, write};
+  const auto conflict =
+      runtime.try_submit({unordered, {}, {}, future}, overlapping_writes, files,
+                         observed.completion());
+  check(!conflict && conflict.error() == fl::flow_error::conflicting_access);
+  if (failure) {
+    const std::array nodes{
+        fl::node{control_route, cleanup_output, fl::stage_kind::cleanup},
+        fl::node{io_route, write_input}, fl::node{cpu_route, {}},
+        fl::node{io_route, read_input}};
+    const std::array edges{fl::edge{3, 1},
+                           fl::edge{1, 0, fl::dependency::after_terminal},
+                           fl::edge{2, 0}};
+    const std::array<sf::runtime_stage, 4> stages{observed.cleanup(), write,
+                                                  observed.task(), read};
+    return runtime.try_submit({nodes, edges, {}, future}, stages, files,
+                              observed.completion());
+  }
+
+  auto certificate = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+  check(certificate.has_value());
+  const std::array kernel_ranges{fl::access{0, 0, 64, read_only},
+                                 fl::access{1, 0, 64, read_write}};
+  const std::array nodes{
+      fl::node{io_route, write_output}, fl::node{control_route, {}},
+      fl::node{cpu_route, kernel_ranges}, fl::node{io_route, read_input},
+      fl::node{cpu_route, {}}};
+  const std::array edges{fl::edge{3, 2}, fl::edge{2, 0}, fl::edge{0, 1},
+                         fl::edge{4, 1}};
+  const std::array<sf::runtime_stage, 5> stages{
+      write, observed.cleanup(),
+      sf::runtime_vector_stage{*certificate, 0, 1, {}, {2.0F, 1.0F}}, read,
+      observed.task()};
+  // An incompatible route is rejected with all file/backing ownership intact.
+  auto bad_nodes = nodes;
+  bad_nodes[4].target.class_id = 1;
+  auto bad = runtime.try_submit({bad_nodes, edges, {}, future}, stages, files,
+                                observed.completion());
+  check(!bad && bad.error() == fl::flow_error::unauthorized_route);
+  return runtime.try_submit({nodes, edges, {}, future}, stages, files,
+                            observed.completion());
+}
+
+int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure) {
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(128, 64, 2).has_value());
+  check(reclamation.start({0, 1}).has_value());
+  sf::runtime_control control;
+  sf::runtime_config config{
+      .agent_mode = mode,
+      .cpu = cpu,
+      .authorized_threads =
+          mode == sf::runtime_agent_mode::runtime_owned ? 3U : 0U,
+      .development_probe = true,
+      .storage = {.account = &root, .reclamation = &reclamation},
+      .control = &control};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout && layout->managed_frontier.nodes >= 5);
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment, layout->bytes + 1) ==
+        0);
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  const auto heap_before = allocations.load();
+  auto runtime = verify_startup(config);
+  if (!runtime) {
+    std::free(allocation);
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+  const int input = ::memfd_create("managed input", MFD_CLOEXEC);
+  const int output = ::memfd_create("managed output", MFD_CLOEXEC);
+  const int result_fd = ::dup(output);
+  check(input >= 0 && output >= 0 && result_fd >= 0);
+  auto source = sf::runtime_file::inspect(input);
+  auto destination = sf::runtime_file::inspect(output);
+  check(source && destination);
+  const std::array files{*source, *destination};
+  std::array<float, 16> values{};
+  for (std::size_t n = 0; n != values.size(); ++n)
+    values[n] = static_cast<float>(n);
+  if (!failure)
+    check(::pwrite(input, values.data(), sizeof(values), 0) == sizeof(values));
+  alignas(64) std::array<float, 16> read_buffer{};
+  alignas(64) std::array<float, 16> output_buffer{};
+  sf::memory::unit_slot read_unit{root};
+  sf::memory::unit_slot output_unit{root};
+  const std::array promises{
+      sf::memory::reserve_request{
+          &read_unit, std::as_writable_bytes(std::span{read_buffer}), 64, 64},
+      sf::memory::reserve_request{
+          &output_unit, std::as_writable_bytes(std::span{output_buffer}), 64,
+          64}};
+  managed_observations observed{};
+  observed.runtime = &**runtime;
+  observed.cpu = cpu;
+  auto accepted = submit_shape(**runtime, failure, files, promises, observed);
+  check(accepted.has_value());
+  if (mode == sf::runtime_agent_mode::caller_driven) {
+    const std::array nodes{fl::node{control_route, {}}};
+    const std::array<sf::runtime_stage, 1> stages{observed.cleanup()};
+    const auto full = (*runtime)->try_submit({nodes, {}, {}, {}}, stages, {},
+                                             observed.completion());
+    check(!full && full.error() == fl::flow_error::frontier_exhausted);
+  }
+  (*runtime)->request_shutdown(sf::shutdown_mode::drain);
+  auto rejected = (*runtime)->try_submit({}, {}, {}, {});
+  check(!rejected && rejected.error() == fl::flow_error::roots_sealed);
+  if (mode == sf::runtime_agent_mode::caller_driven)
+    drive_to_retirement(**runtime);
+  check((*runtime)->join() == sf::runtime_join::joined);
+  check(observed.identity == *accepted && observed.deliveries == 1 &&
+        observed.tasks == 1 && observed.controls == 1);
+  check((observed.worker != std::this_thread::get_id()) ==
+        (mode == sf::runtime_agent_mode::runtime_owned));
+  check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
+  check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
+  runtime = std::unexpected(sf::initialization_error{});
+  std::free(allocation);
+  check(control.idle());
+  check(root.try_usage()->retained == 128);
+  if (failure) {
+    check(observed.nodes[0].outcome == fl::outcome::success);
+    check(observed.nodes[1].outcome == fl::outcome::stopped);
+    check(observed.nodes[3].outcome == fl::outcome::failed);
+    const auto *error =
+        std::get_if<sf::io::io_error>(&observed.nodes[3].detail);
+    check(error && error->code == sf::io::make_error_code(
+                                      sf::io::file_errc::unexpected_eof));
+    check(::pread(result_fd, values.data(), sizeof(values), 0) == 0);
+    check(std::ranges::all_of(observed.output[1].bytes(), [](std::byte byte) {
+      return byte == std::byte{0x2a};
+    }));
+  } else {
+    check(std::ranges::all_of(observed.nodes, [](auto const &node) {
+      return node.outcome == fl::outcome::success;
+    }));
+    check(std::get<sf::io::transfer_result>(observed.nodes[0].detail).bytes ==
+          64);
+    check(::pread(result_fd, values.data(), sizeof(values), 0) ==
+          sizeof(values));
+    for (std::size_t n = 0; n != values.size(); ++n)
+      check(values[n] == static_cast<float>(n) * 2.0F + 1.0F &&
+            output_buffer[n] == values[n]);
+  }
+  for (auto &lease : observed.output)
+    lease.reset();
+  check(root.try_usage()->retained == 0 && reclamation.finish().has_value());
+  check(::close(result_fd) == 0);
+  check(allocations.load() == heap_before);
+  return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) {
   check(argc == 2);
   const std::string_view scenario = argv[1];
-  const bool owned = scenario == "owned";
+  const bool owned = scenario == "owned" || scenario.ends_with("-owned");
   const int cpu = ::sched_getcpu();
   check(cpu >= 0);
   if (!owned) {
@@ -457,7 +682,9 @@ int main(int argc, char **argv) {
     CPU_SET(cpu, &allowed);
     check(::sched_setaffinity(0, sizeof(allowed), &allowed) == 0);
   }
-  return flight(owned ? sf::runtime_agent_mode::runtime_owned
-                      : sf::runtime_agent_mode::caller_driven,
-                cpu, scenario == "cancel");
+  const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
+                          : sf::runtime_agent_mode::caller_driven;
+  if (scenario.starts_with("plan-") || scenario.starts_with("failure-"))
+    return managed_flight(mode, cpu, scenario.starts_with("failure-"));
+  return flight(mode, cpu, scenario == "cancel");
 }
