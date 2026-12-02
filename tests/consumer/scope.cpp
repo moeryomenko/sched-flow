@@ -1,3 +1,4 @@
+#include <sched-flow/ext/cleanup.hpp>
 #include <sched-flow/ext/scope.hpp>
 #include <sched-flow/hosted.hpp>
 
@@ -29,6 +30,7 @@ template <class Scheduler = ex::inline_scheduler> struct join_receiver {
   bool *failed = nullptr;
   const bool *destroyed = nullptr;
   sched_flow::inplace_stop_token stop{};
+  const bool *fan_destroyed = nullptr;
 
   auto get_env() const noexcept {
     using sched_flow::get_stop_token_t;
@@ -44,11 +46,13 @@ template <class Scheduler = ex::inline_scheduler> struct join_receiver {
   void set_value() && noexcept {
     check(failed == nullptr);
     check(destroyed == nullptr || *destroyed);
+    check(fan_destroyed == nullptr || *fan_destroyed);
     *joined = true;
   }
   void set_error(ext::scope_join_error error) && noexcept {
     check(error == ext::scope_join_error::delivery_failed);
     check(failed != nullptr && destroyed != nullptr && *destroyed);
+    check(fan_destroyed == nullptr || *fan_destroyed);
     *failed = true;
     *joined = true;
   }
@@ -140,14 +144,29 @@ struct tail_receiver {
   void set_stopped() && noexcept { std::abort(); }
 };
 
+template <bool Composed = false>
 void deferred_join_waits_for_destruction(bool fail_delivery) {
   ex::manual_execution_context child_queue;
   ex::manual_execution_context join_queue;
   ext::simple_counting_scope scope;
   bool destroyed = false;
-  auto child = scope.get_token().nest(
-      ex::let_value(ex::schedule(child_queue.get_scheduler()),
-                    finish_child{marker(destroyed)}));
+  bool fan_destroyed = false;
+  auto work = [&] {
+    auto scheduled = ex::schedule(child_queue.get_scheduler());
+    if constexpr (Composed) {
+      auto fan = ex::when_all(
+          std::move(scheduled),
+          ex::then(ex::just(7), [life = marker(fan_destroyed)](
+                                    int value) noexcept { return value; }));
+      return ext::finally_always(
+          std::move(fan),
+          ex::then(ex::just(), [life = marker(destroyed)]() noexcept {}));
+    } else {
+      return ex::let_value(std::move(scheduled),
+                           finish_child{marker(destroyed)});
+    }
+  }();
+  auto child = scope.get_token().nest(std::move(work));
   constexpr auto needs =
       *ex::static_connection_requirements<decltype(child), tail_receiver>();
   alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
@@ -175,7 +194,8 @@ void deferred_join_waits_for_destruction(bool fail_delivery) {
   auto join = ex::connect(scope.join(),
                           join_receiver{join_queue.get_scheduler(), &joined,
                                         fail_delivery ? &failed : nullptr,
-                                        &destroyed, external_stop.get_token()});
+                                        &destroyed, external_stop.get_token(),
+                                        Composed ? &fan_destroyed : nullptr});
   ex::start(join);
   // An open, joining scope can still acquire work.
   {
@@ -391,7 +411,9 @@ void hosted_spawn() {
   int ran = 0;
   auto spawned = ext::spawn(
       scope.get_token(),
-      ex::then(ex::schedule(queue.get_scheduler()), [&]() noexcept { ++ran; }));
+      ext::finally_always(
+          ex::when_all(ex::schedule(queue.get_scheduler()), ex::just()),
+          ex::then(ex::just(), [&]() noexcept { ++ran; })));
   check(spawned.has_value() && ran == 0);
   auto future = ext::spawn_future(scope.get_token(),
                                   ex::just(std::make_unique<int>(40), 2));
@@ -415,6 +437,8 @@ int main() {
   independent_result();
   deferred_join_waits_for_destruction(false);
   deferred_join_waits_for_destruction(true);
+  deferred_join_waits_for_destruction<true>(false);
+  deferred_join_waits_for_destruction<true>(true);
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
   nesting_preserves_environment_category<false>();

@@ -46,6 +46,11 @@ records, such as the inline scheduler, manual execution context or
 `run_loop.get_static_scheduler()`. Keep the resource available and drive it
 until the join completes.
 
+Scoped `when_all` and [cleanup](cleanup.md) compositions keep their retained
+child controls associated until the controls' children and captures are
+destroyed. `with_resource` also retains its own use-child retirement
+notification so it can release the acquired resource in the usual order.
+
 Concurrent association, close, stop, and join transitions synchronize on the
 scope. Bookkeeping does not invoke user code while holding its lock.
 Externally serialize destruction with calls that still access the owner or
