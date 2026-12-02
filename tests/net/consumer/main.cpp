@@ -80,7 +80,7 @@ auto run(linux_uring_context &context, auto sender) -> T {
   return std::move(*received.value);
 }
 
-void tcp(linux_uring_context &context) {
+void tcp(linux_uring_context &context, bool prefer_zero_copy = false) {
   auto listener = run<socket_handle>(context, context.listen(loopback, 4));
   auto client = run<socket_handle>(
       context, context.make_tcp_socket(address_family::ipv4));
@@ -102,8 +102,11 @@ void tcp(linux_uring_context &context) {
 
   std::array input{std::byte{1}, std::byte{2}, std::byte{3}};
   std::array<std::byte, 3> buffer{};
-  check(run<io::transfer_result>(context, send_all(client, input)).bytes ==
-            input.size(),
+  check(run<io::transfer_result>(
+            context, send_all(client, input,
+                              {.deadline = {},
+                               .prefer_zero_copy_send = prefer_zero_copy}))
+                .bytes == input.size(),
         "send_all did not transfer its payload");
   run(context, shutdown_send(client));
   check(
@@ -315,7 +318,9 @@ int main() try {
                  opened.error().message().c_str());
     return 1;
   }
-  tcp(**opened);
+  check(!(**opened).zero_copy_send_enabled(),
+        "default development probe enabled experimental SEND_ZC");
+  tcp(**opened, true); // A preference falls back when the context is disabled.
   udp_and_stop(**opened);
   close_with_delayed_operation_terminal(**opened);
   close_quota_is_reserved_at_connection(**opened);
@@ -331,6 +336,9 @@ int main() try {
   execution::start(after_exit);
   check(late.value.has_value(),
         "retired close did not resolve after owner exit");
+  auto experimental = linux_uring_context::start_development_zero_copy_probe();
+  check(experimental.has_value(), "optional send probe prevented startup");
+  tcp(**experimental, true);
 } catch (std::exception const &error) {
   std::fprintf(stderr, "public NET consumer: %s\n", error.what());
   return 1;

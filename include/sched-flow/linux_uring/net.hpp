@@ -52,7 +52,10 @@ struct accepted_socket {
 };
 
 struct socket_options {
-  std::optional<std::chrono::steady_clock::time_point> deadline;
+  std::optional<std::chrono::steady_clock::time_point> deadline{};
+  // Used by TCP send_some, send_all and send_owned on an enabled context.
+  // Borrowed payloads must remain unchanged until terminal completion.
+  bool prefer_zero_copy_send = false;
 };
 
 // Manual owner context for ordinary Linux socket operations. Creation, local
@@ -70,6 +73,13 @@ public:
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   [[nodiscard]] static auto start_development_probe()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Requests the experimental TCP SEND_ZC profile; startup still succeeds if
+  // the optional opcode or its extra CQ capacity is unavailable.
+  [[nodiscard]] static auto start_development_zero_copy_probe()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Owner-thread only. Reports selection, not kernel qualification or that a
+  // specific send avoided copying.
+  [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
 
   void run_one(clock::time_point latest_wake) noexcept;
   [[nodiscard]] bool try_close() noexcept;
@@ -89,6 +99,8 @@ public:
 
 private:
   struct state;
+  static auto start_development(bool enable_zero_copy_send)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   linux_uring_context();
   std::unique_ptr<state> state_;
 };

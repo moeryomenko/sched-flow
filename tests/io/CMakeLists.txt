@@ -22,6 +22,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(TARGET sched-flow-linux-uring)
+  add_executable(sched-flow-uring-send-test uring_send.cpp)
+  target_link_libraries(sched-flow-uring-send-test PRIVATE sched-flow-linux-uring)
+  add_test(NAME sched-flow.uring-send-model COMMAND sched-flow-uring-send-test)
+  set_tests_properties(sched-flow.uring-send-model PROPERTIES LABELS unit TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-uring-send-test)
   add_executable(sched-flow-uring-retirement-test uring_retirement.cpp)
   target_link_libraries(sched-flow-uring-retirement-test PRIVATE sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-retirement COMMAND sched-flow-uring-retirement-test)
@@ -46,7 +51,8 @@ if(TARGET sched-flow-linux-uring)
   list(APPEND io_test_targets sched-flow-files-test)
 
   foreach(test IN ITEMS sched-flow-uring-retirement-test
-                        sched-flow-uring-native-test sched-flow-files-test)
+                        sched-flow-uring-native-test sched-flow-files-test
+                        sched-flow-uring-send-test)
     target_include_directories("${test}" PRIVATE "${PROJECT_SOURCE_DIR}/src/io/uring")
     target_link_libraries("${test}" PRIVATE PkgConfig::SchedFlowLiburing
                           sched-flow-operation-control)

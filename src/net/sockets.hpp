@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ring.hpp"
+#include "send/requests.hpp"
 
 #include <sched-flow/net.hpp>
 
@@ -130,12 +131,12 @@ private:
                            deadline) noexcept -> operation;
   friend auto receive_exactly(socket_handle const &, io::mutable_buffer,
                               deadline) noexcept -> operation;
-  friend auto send_some(socket_handle const &, io::const_buffer,
-                        deadline) noexcept -> operation;
+  friend auto send_some(socket_handle const &, io::const_buffer, deadline,
+                        bool) noexcept -> operation;
   friend auto send_owned(socket_handle const &, memory::const_buffer_lease,
-                         deadline) noexcept -> operation;
-  friend auto send_all(socket_handle const &, io::const_buffer,
-                       deadline) noexcept -> operation;
+                         deadline, bool) noexcept -> operation;
+  friend auto send_all(socket_handle const &, io::const_buffer, deadline,
+                       bool) noexcept -> operation;
   friend auto receive_from(socket_handle const &, io::mutable_buffer,
                            deadline) noexcept -> operation;
   friend auto send_to(socket_handle const &, io::const_buffer, endpoint,
@@ -158,6 +159,7 @@ private:
   std::optional<memory::const_buffer_lease> owned_;
   std::shared_ptr<detail::socket_state> accepted_;
   bool stream_receive_{};
+  bool prefer_zero_copy_send_{};
   address_family family_{};
   int setup_argument_{};
 };
@@ -181,11 +183,17 @@ private:
 [[nodiscard]] auto receive_exactly(socket_handle const &, io::mutable_buffer,
                                    deadline = {}) noexcept -> operation;
 [[nodiscard]] auto send_some(socket_handle const &, io::const_buffer,
-                             deadline = {}) noexcept -> operation;
+                             deadline = {},
+                             bool prefer_zero_copy = false) noexcept
+    -> operation;
 [[nodiscard]] auto send_owned(socket_handle const &, memory::const_buffer_lease,
-                              deadline = {}) noexcept -> operation;
+                              deadline = {},
+                              bool prefer_zero_copy = false) noexcept
+    -> operation;
 [[nodiscard]] auto send_all(socket_handle const &, io::const_buffer,
-                            deadline = {}) noexcept -> operation;
+                            deadline = {},
+                            bool prefer_zero_copy = false) noexcept
+    -> operation;
 [[nodiscard]] auto receive_from(socket_handle const &, io::mutable_buffer,
                                 deadline = {}) noexcept -> operation;
 [[nodiscard]] auto send_to(socket_handle const &, io::const_buffer, endpoint,
@@ -203,6 +211,7 @@ struct socket_limits {
   unsigned close_waiters = 16;
   std::uint64_t context_generation = 1;
   std::uint32_t owner_index = 0;
+  unsigned send_notifications = 8;
 };
 
 // Ordinary Linux process descriptors only. All calls are owner-thread-only;
@@ -250,6 +259,7 @@ private:
       -> std::optional<io::uring::clock::time_point> override;
   [[nodiscard]] bool quiescent() const noexcept override;
   [[nodiscard]] std::uint64_t completion_burst() const noexcept override;
+  [[nodiscard]] unsigned send_notification_capacity() const noexcept override;
   void complete(io::uring::client_event) noexcept override;
 
   [[nodiscard]] static auto direction(action) noexcept -> lane;
@@ -264,7 +274,11 @@ private:
   void finish_native(record &, std::uint64_t, int) noexcept;
   void stop_without_target(record &) noexcept;
   static void observe_stop(record &) noexcept;
-  [[nodiscard]] bool at_lane_head(record const &) const noexcept;
+  [[nodiscard]] bool at_lane_head(record const &,
+                                  bool for_admission = false) const noexcept;
+  [[nodiscard]] bool can_admit(record const &) const noexcept;
+  [[nodiscard]] bool can_deliver(record const &) const noexcept;
+  [[nodiscard]] bool uses_zero_copy(record const &) const noexcept;
   [[nodiscard]] bool has_native_credit(lane) const noexcept;
   [[nodiscard]] std::uint64_t next_native() noexcept;
   [[nodiscard]] auto error(record const &, int, io::effect_state,
@@ -278,6 +292,7 @@ private:
   const socket_limits limits_;
   const std::thread::id owner_;
   std::vector<std::optional<record>> records_;
+  io::uring::send_requests send_requests_;
   std::vector<std::weak_ptr<detail::socket_state>> resources_;
   std::uint64_t logical_id_{};
   std::uint64_t native_id_{};

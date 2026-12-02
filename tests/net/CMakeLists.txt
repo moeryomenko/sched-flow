@@ -1,7 +1,8 @@
 add_executable(sched-flow-net-test sockets.cpp)
 target_link_libraries(sched-flow-net-test PRIVATE sched-flow-linux-net)
 target_link_options(sched-flow-net-test PRIVATE
-  "LINKER:--wrap=getsockname" "LINKER:--wrap=close"
+  "LINKER:--wrap=getsockname" "LINKER:--wrap=close" "LINKER:--wrap=io_uring_submit"
+  "LINKER:--wrap=io_uring_peek_batch_cqe"
 )
 if(TARGET sched_flow::linux_uring)
   target_include_directories(sched-flow-net-test PRIVATE
@@ -20,7 +21,10 @@ set_target_properties(sched-flow-net-test PROPERTIES
 )
 target_compile_options(sched-flow-net-test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME sched-flow.net-sockets COMMAND sched-flow-net-test)
-set_tests_properties(sched-flow.net-sockets PROPERTIES LABELS integration TIMEOUT 20)
+add_test(NAME sched-flow.net-zero-copy-send COMMAND sched-flow-net-test zero-copy)
+set_tests_properties(sched-flow.net-sockets sched-flow.net-zero-copy-send
+  PROPERTIES LABELS integration TIMEOUT 20)
+set_tests_properties(sched-flow.net-zero-copy-send PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(sched-flow-net-public-test consumer/main.cpp)
 target_link_libraries(sched-flow-net-public-test PRIVATE sched-flow-linux-net)

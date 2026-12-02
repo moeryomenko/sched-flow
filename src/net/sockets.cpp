@@ -75,6 +75,7 @@ struct detail::socket_state {
   bool shutdown_pending{};
   bool stream_receive{};
   bool ip = true;
+  bool zero_copy_eligible{};
   io::uring::ring_owner *ring{};
   std::shared_ptr<io::uring::publication_gate> close_quota;
   std::atomic<close_waiter *> waiters{};
@@ -159,6 +160,8 @@ struct socket_service::record {
   std::uint64_t target_ticket{};
   std::uint64_t last_target{};
   std::uint64_t cancel{};
+  io::uring::send_lifetime send_memory;
+  bool target_zero_copy{};
   bool cancel_sent{};
   bool committed{};
   bool managing{};
@@ -306,24 +309,25 @@ auto receive_exactly(socket_handle const &socket, io::mutable_buffer bytes,
 }
 
 auto send_some(socket_handle const &socket, io::const_buffer bytes,
-               deadline limit) noexcept -> operation {
+               deadline limit, bool prefer_zero_copy) noexcept -> operation {
   operation op{operation::action::send_some, socket, limit};
   op.input_ = bytes;
+  op.prefer_zero_copy_send_ = prefer_zero_copy;
   return op;
 }
 
 auto send_owned(socket_handle const &socket, memory::const_buffer_lease lease,
-                deadline limit) noexcept -> operation {
-  operation op{operation::action::send_some, socket, limit};
-  op.input_ = lease.bytes();
+                deadline limit, bool prefer_zero_copy) noexcept -> operation {
+  auto op = send_some(socket, lease.bytes(), limit, prefer_zero_copy);
   op.owned_.emplace(std::move(lease));
   return op;
 }
 
 auto send_all(socket_handle const &socket, io::const_buffer bytes,
-              deadline limit) noexcept -> operation {
+              deadline limit, bool prefer_zero_copy) noexcept -> operation {
   operation op{operation::action::send_all, socket, limit};
   op.input_ = bytes;
+  op.prefer_zero_copy_send_ = prefer_zero_copy;
   return op;
 }
 
@@ -349,7 +353,8 @@ auto shutdown_send(socket_handle const &socket, deadline limit) noexcept
 
 socket_service::socket_service(io::uring::ring_owner &ring,
                                socket_limits limits)
-    : ring_(ring), limits_(limits), owner_(std::this_thread::get_id()) {
+    : ring_(ring), limits_(limits), owner_(std::this_thread::get_id()),
+      send_requests_(limits.send_notifications) {
   if (!limits_.operations || !limits_.lane_depth ||
       limits_.lane_depth > limits_.operations || !limits_.resources ||
       limits_.native_requests < native_by_lane_.size() ||
@@ -700,13 +705,35 @@ auto socket_service::error(record const &op, std::error_code code,
   return {code, kind(op.op.kind_), id, op.progress, effects, op.stop};
 }
 
-bool socket_service::at_lane_head(record const &op) const noexcept {
+bool socket_service::at_lane_head(record const &op,
+                                  bool for_admission) const noexcept {
   return std::ranges::none_of(records_, [&](auto const &slot) {
     return slot && slot->id.logical_id < op.id.logical_id &&
            slot->op.socket_ == op.op.socket_ &&
            (direction(slot->op.kind_) == direction(op.op.kind_) ||
-            slot->op.kind_ == action::bind);
+            slot->op.kind_ == action::bind) &&
+           !(for_admission &&
+             slot->send_memory.releases_order(slot->result.has_value()));
   });
+}
+
+bool socket_service::uses_zero_copy(record const &op) const noexcept {
+  return op.step == native_step::transfer && op.op.prefer_zero_copy_send_ &&
+         op.op.socket_->zero_copy_eligible && !op.op.input_.empty() &&
+         ring_.zero_copy_send_enabled();
+}
+
+bool socket_service::can_admit(record const &op) const noexcept {
+  return !op.cancel &&
+         (uses_management(op) ? management_->available()
+                              : has_native_credit(direction(op.op.kind_))) &&
+         (!uses_zero_copy(op) || send_requests_.available()) &&
+         at_lane_head(op, true);
+}
+
+bool socket_service::can_deliver(record const &op) const noexcept {
+  return !op.target && !op.cancel && op.send_memory.reusable() &&
+         (!op.committed || at_lane_head(op));
 }
 
 bool socket_service::has_native_credit(lane direction) const noexcept {
@@ -847,6 +874,7 @@ bool socket_service::collect_management() noexcept {
     socket.fd = result;
     socket.family = op->op.family_;
     socket.kind = type == action::make_udp ? role::datagram : role::stream;
+    socket.zero_copy_eligible = type == action::make_tcp;
     if (type == action::listen) {
       socket.kind = role::listener;
       socket.phase = socket_phase::established;
@@ -865,12 +893,8 @@ bool socket_service::collect_management() noexcept {
 bool socket_service::admit_one() noexcept {
   record *next = nullptr;
   for (auto &slot : records_) {
-    if (slot && !slot->result && !slot->target && !slot->cancel &&
-        !slot->managing && slot->stop == io::stop_reason::none &&
-        (uses_management(*slot)
-             ? management_->available()
-             : has_native_credit(direction(slot->op.kind_))) &&
-        at_lane_head(*slot) &&
+    if (slot && !slot->result && !slot->target && !slot->managing &&
+        slot->stop == io::stop_reason::none && can_admit(*slot) &&
         (!next || slot->id.logical_id < next->id.logical_id))
       next = &*slot;
   }
@@ -902,6 +926,7 @@ bool socket_service::admit_one() noexcept {
     return true;
   }
   io_uring_sqe sqe{};
+  const bool zero_copy = uses_zero_copy(op);
   if (op.step != native_step::transfer) {
     const auto events = direction(type) == lane::receive ? POLLIN : POLLOUT;
     io_uring_prep_poll_add(&sqe, fd, events);
@@ -944,8 +969,12 @@ bool socket_service::admit_one() noexcept {
     case action::send_all:
       op.offered = static_cast<unsigned>(std::min<std::size_t>(
           request.input_.size() - op.progress, limits_.stream_segment_bytes));
-      io_uring_prep_send(&sqe, fd, request.input_.data() + op.progress,
-                         op.offered, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (zero_copy)
+        io_uring_prep_send_zc(&sqe, fd, request.input_.data() + op.progress,
+                              op.offered, MSG_DONTWAIT | MSG_NOSIGNAL, 0);
+      else
+        io_uring_prep_send(&sqe, fd, request.input_.data() + op.progress,
+                           op.offered, MSG_DONTWAIT | MSG_NOSIGNAL);
       break;
     case action::receive_from:
       op.address = {};
@@ -977,7 +1006,11 @@ bool socket_service::admit_one() noexcept {
   }
   io_uring_sqe_set_data64(&sqe, next_native());
   if (const auto ticket = ring_.commit_client(sqe, false)) {
+    // Admission found a free slot; the same owner records it before submit.
+    if (zero_copy)
+      send_requests_.track(sqe.user_data, op.send_memory);
     op.target = sqe.user_data;
+    op.target_zero_copy = zero_copy;
     op.target_ticket = *ticket;
     op.cancel_sent = false;
     op.committed = true;
@@ -1048,6 +1081,7 @@ void socket_service::finish_native(record &op, std::uint64_t native,
     }
     accepted->family = family(*peer);
     accepted->kind = role::stream;
+    accepted->zero_copy_eligible = true;
     accepted->phase = socket_phase::established;
     op.result = accepted_socket{socket_handle{std::move(accepted)}, *peer};
     return;
@@ -1103,6 +1137,11 @@ void socket_service::finish_native(record &op, std::uint64_t native,
 
 void socket_service::complete(io::uring::client_event event) noexcept {
   const auto [id, flags, result] = event;
+  if (flags & IORING_CQE_F_NOTIF) {
+    if (send_requests_.observe(event) != io::uring::send_event::notification)
+      control_failure("unknown socket notification identity");
+    return;
+  }
   for (auto &slot : records_) {
     if (!slot)
       continue;
@@ -1115,15 +1154,19 @@ void socket_service::complete(io::uring::client_event event) noexcept {
       // SOCK_NONEMPTY is an informational hint on receive CQEs.
       // It neither retains the request nor promises another useful receive.
       const auto type = op.op.kind_;
-      const auto allowed = op.step == native_step::transfer &&
-                                   (type == action::receive_some ||
-                                    type == action::receive_exactly ||
-                                    type == action::receive_from)
-                               ? IORING_CQE_F_SOCK_NONEMPTY
-                               : 0U;
-      if (flags & ~allowed)
+      const auto receive_hints = op.step == native_step::transfer &&
+                                         (type == action::receive_some ||
+                                          type == action::receive_exactly ||
+                                          type == action::receive_from)
+                                     ? IORING_CQE_F_SOCK_NONEMPTY
+                                     : 0U;
+      if (op.target_zero_copy) {
+        if (send_requests_.observe(event) != io::uring::send_event::transfer)
+          control_failure("untracked zero-copy send result");
+      } else if (flags & ~receive_hints) {
         control_failure("unexpected socket target flags",
                         static_cast<int>(flags));
+      }
       op.target = 0;
       if (!op.cancel)
         release_credit();
@@ -1154,8 +1197,7 @@ bool socket_service::deliver_one() noexcept {
     return true;
   }
   for (auto &slot : records_) {
-    if (!slot || !slot->result || slot->target || slot->cancel ||
-        (slot->committed && !at_lane_head(*slot)))
+    if (!slot || !slot->result || !can_deliver(*slot))
       continue;
 
     auto &op = *slot;
@@ -1223,15 +1265,9 @@ bool socket_service::pending() noexcept {
     if (!slot || slot->managing)
       return false;
     if (slot->result)
-      return !slot->target && !slot->cancel &&
-             (at_lane_head(*slot) || !slot->committed);
+      return can_deliver(*slot);
     if (!slot->target)
-      return slot->stop != io::stop_reason::none ||
-             (!slot->cancel &&
-              (uses_management(*slot)
-                   ? management_->available()
-                   : has_native_credit(direction(slot->op.kind_))) &&
-              at_lane_head(*slot));
+      return slot->stop != io::stop_reason::none || can_admit(*slot);
     return slot->stop != io::stop_reason::none && !slot->cancel_sent;
   });
 }
@@ -1255,6 +1291,10 @@ bool socket_service::quiescent() const noexcept {
 std::uint64_t socket_service::completion_burst() const noexcept {
   // One target and one cancellation per record. Wake is counted by the ring.
   return 2ULL * limits_.native_requests;
+}
+
+unsigned socket_service::send_notification_capacity() const noexcept {
+  return limits_.send_notifications;
 }
 
 } // namespace sched_flow::net::linux_native

@@ -9,11 +9,13 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 
@@ -24,6 +26,11 @@ std::atomic<int> held_descriptor{-1};
 std::atomic<int> tracked_close{-1};
 std::atomic<unsigned> close_calls{};
 std::thread::id owner_thread;
+std::array<std::uint64_t, 3> zero_copy_ids{};
+unsigned zero_copy_submissions{};
+unsigned zero_copy_results{};
+unsigned promised_notifications{};
+unsigned zero_copy_notifications{};
 } // namespace
 
 // GNU-compatible linker wrappers require these exact names.
@@ -55,6 +62,50 @@ __wrap_close(int fd) noexcept {
   if (fd == tracked_close.load(std::memory_order_relaxed))
     close_calls.fetch_add(1, std::memory_order_relaxed);
   return __real_close(fd);
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_submit(io_uring *);
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_submit(io_uring *ring) {
+  auto const &sq = ring->sq;
+  for (auto index = sq.sqe_head; index != sq.sqe_tail; ++index) {
+    const auto &sqe = sq.sqes[index & sq.ring_mask];
+    if (sqe.opcode == IORING_OP_SEND_ZC) {
+      if (zero_copy_submissions == zero_copy_ids.size())
+        std::abort();
+      zero_copy_ids[zero_copy_submissions++] = sqe.user_data;
+    }
+  }
+  return __real_io_uring_submit(ring);
+}
+
+extern "C" unsigned
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_peek_batch_cqe(io_uring *, io_uring_cqe **, unsigned);
+
+extern "C" unsigned
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
+                               unsigned count) {
+  const auto found = __real_io_uring_peek_batch_cqe(ring, entries, count);
+  for (auto *entry : std::span{entries, found}) {
+    if (entry->user_data == 0 ||
+        std::ranges::find(zero_copy_ids, entry->user_data) ==
+            zero_copy_ids.end())
+      continue;
+    if (entry->flags & IORING_CQE_F_NOTIF) {
+      ++zero_copy_notifications;
+    } else {
+      ++zero_copy_results;
+      if (entry->flags & IORING_CQE_F_MORE)
+        ++promised_notifications;
+    }
+  }
+  return found;
 }
 
 namespace {
@@ -110,18 +161,6 @@ struct fixture {
                           .datagram_bytes = 65535,
                           .native_requests = 3}};
 
-  explicit fixture(std::optional<io::uring::baseline_pin> pin = {}) {
-    const auto started =
-        pin ? ring.start(*pin) : ring.start_development_probe();
-    if (!started) {
-      std::fprintf(stderr, "ring startup: stage=%d errno=%d opcode=%d\n",
-                   static_cast<int>(started.error().stage),
-                   started.error().native_error, started.error().opcode);
-      std::abort();
-    }
-    check(started->development == !pin, "incorrect ring startup provenance");
-  }
-
   ~fixture() {
     for (auto result = ring.try_close();
          result != io::uring::close_result::closed; result = ring.try_close())
@@ -165,7 +204,7 @@ struct fixture {
   }
 };
 
-void tcp_ordering_and_half_close(fixture &f) {
+void tcp_ordering_and_half_close(fixture &f, bool prefer_zero_copy = false) {
   auto listener = f.run<socket_handle>(listen({loopback, 0}, 4));
   auto server = f.run<endpoint>(local_endpoint(listener));
   auto client = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
@@ -183,7 +222,7 @@ void tcp_ordering_and_half_close(fixture &f) {
   const std::array next{std::byte{7}, std::byte{8}};
   std::array<std::byte, 8> bytes{};
   std::optional<outcome> sent, second, shut, received;
-  f.post(send_all(client, first), sent);
+  f.post(send_all(client, first, {}, prefer_zero_copy), sent);
   f.post(send_some(client, next), second);
   f.post(shutdown_send(client), shut);
   const auto late = f.service.post(send_some(client, next), complete, &sent);
@@ -220,6 +259,41 @@ void tcp_ordering_and_half_close(fixture &f) {
             incomplete.confirmed_bytes == next.size() &&
             incomplete.effects == io::effect_state::confirmed_prefix,
         "receive_exactly dropped the prefix or succeeded on EOF");
+}
+
+void tcp_owned_zero_copy(fixture &f) {
+  auto listener = f.run<socket_handle>(listen({loopback, 0}, 4));
+  auto server = f.run<endpoint>(local_endpoint(listener));
+  auto client = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
+  std::optional<outcome> accepted;
+  f.post(accept(listener), accepted);
+  f.run<std::monostate>(connect(client, server));
+  f.drive([&] { return accepted.has_value(); });
+  auto peer = std::move(result_of<accepted_socket>(accepted));
+  f.close_socket(listener);
+
+  memory::root_account account;
+  account.configure(64, 64, 1).value();
+  memory::unit_slot slot{account};
+  alignas(64) std::array<std::byte, 64> backing{std::byte{0x42}};
+  const std::array request{memory::reserve_request{&slot, backing, 1, 64}};
+  std::array<memory::reservation, 1> reservation;
+  account.try_reserve(request, reservation).value();
+  auto writable = reservation[0].materialize();
+  auto lease = memory::const_buffer_lease::slice(writable, 0, 1).value();
+  writable.reset();
+
+  std::array<std::byte, 1> bytes{};
+  std::optional<outcome> sent, received;
+  f.post(send_owned(client, std::move(lease), {}, true), sent);
+  check(!slot.idle(), "queued TCP send released its payload lease");
+  f.post(receive_exactly(peer.socket, bytes), received);
+  f.drive([&] { return sent && received; });
+  check(result_of<io::transfer_result>(sent).bytes == 1 && slot.idle() &&
+            bytes[0] == std::byte{0x42},
+        "TCP owned send lost bytes or retained its lease beyond completion");
+  f.close_socket(client);
+  f.close_socket(peer.socket);
 }
 
 void failed_connect(fixture &f) {
@@ -452,16 +526,48 @@ void held_metadata_preserves_progress_and_close(fixture &f) {
 
 int main(int argc, char **argv) try {
   std::optional<io::uring::baseline_pin> pin;
-  if (argc != 1) {
+  const bool zero_copy = argc == 2 && std::string_view{argv[1]} == "zero-copy";
+  if (argc != 1 && !zero_copy) {
     if (argc != 4 || std::string_view{argv[1]} != "pinned") {
-      std::fprintf(stderr, "usage: %s [pinned RELEASE BUILD]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s [zero-copy | pinned RELEASE BUILD]\n",
+                   argv[0]);
       return 2;
     }
     pin.emplace(argv[2], argv[3]);
   }
   check(std::signal(SIGPIPE, SIG_DFL) != SIG_ERR,
         "could not restore default SIGPIPE action");
-  fixture f{pin};
+  fixture f;
+  const auto started =
+      pin ? f.ring.start(*pin) : f.ring.start_development_probe(zero_copy);
+  if (!started) {
+    std::fprintf(stderr, "ring startup: stage=%d errno=%d opcode=%d\n",
+                 static_cast<int>(started.error().stage),
+                 started.error().native_error, started.error().opcode);
+    if (zero_copy && started.error().stage == io::uring::startup_stage::setup &&
+        (started.error().native_error == ENOSYS ||
+         started.error().native_error == EPERM ||
+         started.error().native_error == EACCES))
+      return 77;
+    return 1;
+  }
+  check(started->development == !pin, "incorrect ring startup provenance");
+  if (zero_copy) {
+    tcp_ordering_and_half_close(f, true);
+    tcp_owned_zero_copy(f);
+    if (!started->zero_copy_send) {
+      check(zero_copy_submissions == 0, "disabled profile submitted SEND_ZC");
+      std::puts("SEND_ZC unavailable; copied TCP fallback passed");
+      return 77;
+    }
+    check(zero_copy_submissions == 3 && zero_copy_results == 3 &&
+              zero_copy_notifications == promised_notifications,
+          "expected two borrowed suffix requests and one owning request to "
+          "retire all promised CQEs");
+    std::printf("development loopback: %u SEND_ZC results, %u notifications\n",
+                zero_copy_results, zero_copy_notifications);
+    return 0;
+  }
   tcp_ordering_and_half_close(f);
   failed_connect(f);
   datagrams(f);

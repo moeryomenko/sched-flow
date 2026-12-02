@@ -126,6 +126,55 @@ service. Retain its context until delivery.
   returning its copied byte count, original Linux datagram length,
   truncation flag and peer. A zero-byte datagram is a message.
 
+## Experimental TCP zero-copy send
+
+`linux_uring_context::start_development_zero_copy_probe()` uses the same
+ownership, threading, allocation and startup error contract as
+`start_development_probe()`. It requests an additional local opcode and
+completion-capacity check. Call `zero_copy_send_enabled()` on the owner
+thread to see whether that context enabled the experiment. A true result
+reports startup selection only: it neither qualifies the kernel profile
+nor proves that the kernel avoided copying. Both other startup entries
+leave zero-copy send disabled.
+
+Use `socket_options::prefer_zero_copy_send` to opt in on `send_some`,
+`send_all`, or `send_owned` for nonempty payloads on TCP sockets created
+or accepted by the context. Select this preference only for payloads that
+can stay immutable until completion and a workload measured with the
+intended profile. There is no built-in size threshold. Owned sends keep
+their lease through native memory retirement and retain the existing
+send-some contract. If the optional capability is unavailable or the send
+is ineligible, the provider chooses copied sends before commitment. A
+committed `SEND_ZC` error does not trigger a replay via copied send.
+
+The profile uses `IORING_OP_SEND_ZC` for ordinary, nonfixed TCP sockets
+and unregistered payloads, with `MSG_DONTWAIT | MSG_NOSIGNAL` and no
+zero-copy modifier flags. Each committed request reserves a slot in a
+separate eight-record account (up to 64 KiB offered per record) until its
+ordinary result without `F_MORE`, or until the `F_NOTIF` CQE promised by
+`F_MORE`. This applies to errors as well as successes. Notifications
+release memory obligations and do not
+contribute bytes. When this account is full, an eligible suffix or send
+waits without occupying a native execution credit. One logical `send_all`
+may hold several notification slots as its suffixes advance.
+
+Later queued sends and send-side shutdown may start once an earlier send
+has reached its terminal transfer result, even if its notifications are
+pending. Committed send callbacks still deliver in queue order. Public
+completion and socket close wait for the applicable target, cancel and
+memory-release events; stopping an incomplete send drains pending
+notifications for every committed suffix. A cancel CQE does not release
+any of them.
+
+The development loopback test confirms local opcode execution, byte order,
+and owning lease return; the deterministic model exercises event orders
+that a loopback run need not produce. Exact qualification would require
+separate evidence for a named kernel release/build, liburing pairing, socket
+and SQE flags, including short sends, errors with `F_MORE`, cancellation
+and close interleaved with outstanding notifications, and CQ/notification
+pressure. The baseline provisioning test, opcode probe, and development
+loopback are not substitutes for that evidence.
+
 ## Cancellation and close
 
 Readiness-related `EAGAIN` retires the transfer SQE and uses an ordinary

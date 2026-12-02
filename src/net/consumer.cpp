@@ -205,6 +205,7 @@ auto operation_type(socket_action action) noexcept -> io::operation_kind {
 auto prepare(socket_request request) -> native::operation {
   auto const &socket = request.control->socket;
   auto const deadline = request.options.deadline;
+  const auto prefer_zero_copy = request.options.prefer_zero_copy_send;
   using enum socket_action;
   switch (request.action) {
   case make_tcp:
@@ -226,11 +227,12 @@ auto prepare(socket_request request) -> native::operation {
   case receive_exactly:
     return native::receive_exactly(socket, request.output, deadline);
   case send_some:
-    return native::send_some(socket, request.input, deadline);
+    return native::send_some(socket, request.input, deadline, prefer_zero_copy);
   case send_all:
-    return native::send_all(socket, request.input, deadline);
+    return native::send_all(socket, request.input, deadline, prefer_zero_copy);
   case send_owned:
-    return native::send_owned(socket, std::move(request.lease), deadline);
+    return native::send_owned(socket, std::move(request.lease), deadline,
+                              prefer_zero_copy);
   case receive_from:
     return native::receive_from(socket, request.output, deadline);
   case send_to:
@@ -456,8 +458,23 @@ auto linux_uring_context::start(std::string_view kernel_release,
 
 auto linux_uring_context::start_development_probe()
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_development(false);
+}
+
+auto linux_uring_context::start_development_zero_copy_probe()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_development(true);
+}
+
+bool linux_uring_context::zero_copy_send_enabled() const noexcept {
+  return state_->owner.zero_copy_send_enabled();
+}
+
+auto linux_uring_context::start_development(bool enable_zero_copy_send)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   std::unique_ptr<linux_uring_context> context{new linux_uring_context};
-  auto started = context->state_->owner.start_development_probe();
+  auto started =
+      context->state_->owner.start_development_probe(enable_zero_copy_send);
   if (!started)
     return std::unexpected(setup_failure(started.error()));
   context->state_->started = true;

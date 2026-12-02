@@ -64,16 +64,17 @@ void ring_owner::check_owner() const noexcept {
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start(baseline_pin pin) noexcept {
-  return start_impl(pin);
+  return start_impl(pin, false);
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start_development_probe() noexcept {
-  return start_impl(std::nullopt);
+ring_owner::start_development_probe(bool enable_zero_copy_send) noexcept {
+  return start_impl(std::nullopt, enable_zero_copy_send);
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
+ring_owner::start_impl(std::optional<baseline_pin> pin,
+                       bool enable_zero_copy_send) noexcept {
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
@@ -141,6 +142,12 @@ ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
     }
     manifest.supported[i] = true;
   }
+  const auto notifications =
+      client_ ? client_->send_notification_capacity() : 0;
+  manifest.zero_copy_send =
+      enable_zero_copy_send && manifest.development && notifications &&
+      params.cq_entries >= native_burst + client_burst + notifications &&
+      io_uring_opcode_supported(probe.get(), IORING_OP_SEND_ZC);
   const int enabled = io_uring_enable_rings(&ring_);
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
@@ -164,9 +171,15 @@ ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
     return fail(startup_stage::wake_poll,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
   }
+  zero_copy_send_ = manifest.zero_copy_send;
   started_ = true;
   online_.store(true, std::memory_order_release);
   return manifest;
+}
+
+bool ring_owner::zero_copy_send_enabled() const noexcept {
+  check_owner();
+  return zero_copy_send_;
 }
 
 void ring_owner::release_native() noexcept {

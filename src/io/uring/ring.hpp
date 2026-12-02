@@ -42,6 +42,7 @@ struct ring_manifest {
   unsigned features;
   std::array<bool, mandatory_opcodes.size()> supported;
   bool development;
+  bool zero_copy_send;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -88,6 +89,7 @@ public:
   virtual void complete(client_event event) noexcept = 0;
   virtual bool quiescent() const noexcept = 0;
   virtual std::uint64_t completion_burst() const noexcept = 0;
+  virtual unsigned send_notification_capacity() const noexcept { return 0; }
 };
 
 enum class turn_result : std::uint8_t { active, wake, deadline, interrupted };
@@ -114,7 +116,8 @@ public:
 
   // Explicit local probe; never qualifies a host for the pinned baseline.
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_development_probe() noexcept;
+  start_development_probe(bool enable_zero_copy_send = false) noexcept;
+  [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
 
   // False leaves the command with its producer. True transfers the record
   // even when adoption races the notification tail.
@@ -141,7 +144,8 @@ public:
 
 private:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_impl(std::optional<baseline_pin> pin) noexcept;
+  start_impl(std::optional<baseline_pin> pin,
+             bool enable_zero_copy_send) noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
   void signal() noexcept;
@@ -179,6 +183,7 @@ private:
   native_service *service_{};
   ring_client *client_{};
   bool client_first_{};
+  bool zero_copy_send_{};
 };
 
 } // namespace sched_flow::io::uring

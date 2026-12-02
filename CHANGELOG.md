@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in TCP `SEND_ZC` to the Linux networking development probe.
+  Borrowed and owning senders complete only after payload retirement.
+  `socket_options` has a new trailing preference field; structured bindings
+  must account for the added member.
 - Add the optional `<sched-flow/ext/bulk.hpp>` policy-bearing sender
   adaptors, with a bounded serial fallback and checked caller-backed forms.
 - Add core `when_all`, `when_all_with_variant`, `split` and `bulk`.
