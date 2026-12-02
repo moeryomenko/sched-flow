@@ -210,6 +210,7 @@ struct hardware_receive_service::state {
   }
 
 #if SCHED_FLOW_URING_HAS_ZCRX
+  bool closing{};
   bool reserved{};
   bool registration_attempted{};
   bool released{};
@@ -228,6 +229,11 @@ struct hardware_receive_service::state {
   live_identity live;
 
   ~state() {
+    // The last shared owner may be a lease on a different thread. No SQ/CQ
+    // work or deployment callback is allowed here. The plain ring fd was
+    // never registered; queue_exit only unmaps its rings and closes the fd.
+    stop_ring();
+    socket.reset();
     if (registration_attempted && !released) {
       // Permanently quarantine both address ranges and their reservation.
       // Deleting C++ metadata does not return the mappings to the allocator.
@@ -297,8 +303,12 @@ struct hardware_receive_service::state {
   }
 
   void stop_ring() noexcept {
-    if (std::exchange(ring_live, false))
-      io_uring_queue_exit(&ring);
+    if (!ring_live)
+      return;
+    if (area && area->has_held_leases())
+      std::terminate(); // Ring exit can scrub the kernel refs for these bytes.
+    ring_live = false;
+    io_uring_queue_exit(&ring);
     if (area)
       area->ring_closed();
   }
@@ -443,7 +453,7 @@ auto hardware_receive_service::poll() noexcept
   auto &self = *state_;
   self.check_owner();
 #if SCHED_FLOW_URING_HAS_ZCRX
-  if (self.socket.fd < 0 || !self.area)
+  if (self.closing || self.socket.fd < 0 || !self.area)
     return error(ENOTCONN);
   if (self.failure)
     return error(self.failure);
@@ -509,9 +519,14 @@ bool hardware_receive_service::try_close() noexcept {
   self.check_owner();
   self.used = true;
 #if SCHED_FLOW_URING_HAS_ZCRX
+  self.closing = true;
   if (self.ring_live && self.area) {
     auto &area = *self.area;
     area.seal();
+    // Publication is sealed on the issuer. Held flags can now only clear;
+    // acquire-load their releases before letting ring exit scrub kernel refs.
+    if (area.has_held_leases())
+      return false;
     io_uring_sqe request{};
     if (!self.submit_failed && area.cancel(request, self.id + 1))
       static_cast<void>(self.submit(request));
@@ -523,9 +538,9 @@ bool hardware_receive_service::try_close() noexcept {
                            io_uring_cq_ready(&self.ring) &&
                            io_uring_peek_batch_cqe(&self.ring, &cqe, 1);
            ++i) {
-        auto completed = area.complete_cqe32(*cqe);
+        const auto valid = area.observe_close_cqe(*cqe);
         io_uring_cq_advance(&self.ring, 1);
-        if (!completed)
+        if (!valid)
           break;
       }
     }

@@ -54,7 +54,8 @@ constructing thread. Keep configuration string views valid throughout
 `attach`. The service retains the deployment while release observation
 is pending. Callbacks run synchronously on the owner thread, must not
 throw or reenter the service, and receive string views valid only for
-the duration of the call. Do not fork with a live service or lease.
+the duration of the call. Do not fork with a live service or lease. All
+participating threads must share the same process file descriptor table.
 
 `poll()` advances native work and returns one completion at most. A nonempty
 `event::chunk` leases the exact immutable subspan. A move-only lease may be
@@ -79,13 +80,20 @@ does not intentionally wait for a packet or allocate memory; kernel
 entries may still run work. Attach and close make synchronous system calls.
 Neither they nor deployment callbacks carry a wall-clock bound.
 
-`try_close()` seals admission. It attempts cancellation and consumes
-available events within the finite budget, then closes the dedicated ring
-and its socket. If events are missing or malformed, close may discard
-unread data and abandon CQ observation rather than waiting indefinitely.
-No new application leases or refills are issued after close begins. After
-ring exit, including on any error after a registration attempt, the service
-calls `device_released(identity)`. Return `true` only with independent
+`try_close()` seals admission and delivery; subsequent `poll()` calls
+return `ENOTCONN`. While a lease is held, `try_close()` returns `false`
+without canceling the receive, closing the socket or ring, or calling the
+release observer. Keeping the ring open preserves the kernel references
+that keep leased bytes out of the refill path. Returning a lease during
+close clears its application hold; it does not publish a refill.
+
+Once all leases are gone, `try_close()` attempts cancellation and observes
+available terminal events within the finite budget. It discards unread
+payloads without creating leases or publishing refills. Missing or
+malformed events do not prolong this step. After closing the dedicated
+ring and socket, or after a failed registration attempt, the service
+calls `device_released(identity)` on the owner thread. Return `true` only
+with independent
 evidence that the registration attempt no longer owns either mapping: the
 queue is stopped for that attempt, the old pool and its descriptors are
 retired, DMA is unmapped, and all outstanding refill and kernel registration
@@ -96,14 +104,22 @@ When an error cannot be shown to have had no effects, apply the same
 release check as for a successful registration. The exact status of a
 failed attach does not authorize backing reuse.
 
-Retry `try_close()` until independent release and application lease
-retirement both hold, including after a failed attach. The destructor
-attempts close once more. If independent release still cannot be
-established, it permanently quarantines the backing and refill mappings
-when the final application lease goes away. The process permits at most
-four reservations, including quarantined ones. A full reservation budget
-fails with `ENOSPC`. The deployment is responsible for making device
-teardown observable, including during process shutdown.
+To reclaim the reservation, return the leases and retry `try_close()` on
+the owner until it succeeds, including after failed attach. The destructor
+attempts the same close once. If a reader still holds a lease, the shared
+state keeps the ring, the socket, the deployment object, and both mappings
+alive. Once the last lease is released, its thread may synchronously close
+the ring and socket. This path submits no work, drives no completions,
+and does not call the deployment callbacks. With no owner to verify
+release, it permanently quarantines both mappings. Destruction also
+quarantines the mappings if the owner closed the ring but could not
+confirm release.
+
+The process permits at most four reservations, including services retained
+by leases and quarantined mappings. Each reservation can retain at most
+one ring and one socket, even after service destruction. A full reservation
+budget fails with `ENOSPC`. The deployment is responsible for making
+device teardown observable, including during process shutdown.
 
 ## Query build availability
 

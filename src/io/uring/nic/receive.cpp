@@ -139,6 +139,15 @@ auto receive_area::complete_cqe32(io_uring_cqe const &cqe) noexcept
   return complete(cqe.user_data, cqe.flags, cqe.res, extra);
 }
 
+bool receive_area::observe_close_cqe(io_uring_cqe const &cqe) noexcept {
+  if (!sealed_ || ring_closed_ || cqe.res < -4095)
+    return false;
+  if (cqe.res > 0)
+    return target_ && cqe.user_data == target_ &&
+           cqe.flags == IORING_CQE_F_MORE;
+  return complete(cqe.user_data, cqe.flags, cqe.res, {}).has_value();
+}
+
 bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
                               std::span<io_uring_zcrx_rqe> entries) noexcept {
   if (detached_ || ring_closed_ || !std::has_single_bit(entries.size()))
@@ -160,11 +169,14 @@ bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
   return true;
 }
 
+bool receive_area::has_held_leases() const noexcept {
+  return std::ranges::any_of(fragments_, [](auto const &value) {
+    return value.held.load(std::memory_order_acquire);
+  });
+}
+
 bool receive_area::can_detach() const noexcept {
-  return sealed_ && (requests_retired() || ring_closed_) &&
-         std::ranges::none_of(fragments_, [](auto const &value) {
-           return value.held.load(std::memory_order_acquire);
-         });
+  return sealed_ && (requests_retired() || ring_closed_) && !has_held_leases();
 }
 
 bool receive_area::confirm_detached() noexcept {

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -66,12 +67,16 @@ struct observations {
   bool register_error{};
   bool cancel_completes{};
   bool target_first{};
+  bool failed_queue_stop{};
   int submit_result = 1;
+  std::thread::id issuer;
+  std::thread::id exit_thread;
   unsigned inits{};
   unsigned registrations{};
   unsigned ring_exits{};
   unsigned socket_closes{};
   unsigned backing_unmaps{};
+  unsigned refills_at_exit{};
   unsigned authorization_calls{};
   unsigned release_calls{};
   unsigned sq_head{};
@@ -134,8 +139,11 @@ public:
   bool
   device_released(hardware_receive_identity const &identity) noexcept override {
     ++fixture.release_calls;
-    check(fixture.ring_exits == 1 && fixture.backing_unmaps == 0 &&
-              identity.socket_cookie == 44 &&
+    check(std::this_thread::get_id() == fixture.issuer &&
+              fixture.ring_exits == 1 &&
+              (fixture.invalid_reply || fixture.register_error ||
+               fixture.socket_closes == 1) &&
+              fixture.backing_unmaps == 0 && identity.socket_cookie == 44 &&
               identity.configuration.receive_queue == request.receive_queue,
           "release observation follows ring exit and precedes unmap");
     return release_observed;
@@ -241,6 +249,7 @@ extern "C" int __wrap_io_uring_queue_init_params(unsigned entries,
                                                  io_uring *ring,
                                                  io_uring_params *params) {
   ++fixture.inits;
+  fixture.issuer = std::this_thread::get_id();
   constexpr auto flags = IORING_SETUP_SINGLE_ISSUER |
                          IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQE32 |
                          IORING_SETUP_CQSIZE;
@@ -264,7 +273,15 @@ extern "C" int __wrap_io_uring_queue_init_params(unsigned entries,
   return 0;
 }
 
-extern "C" void __wrap_io_uring_queue_exit(io_uring *) { ++fixture.ring_exits; }
+extern "C" void __wrap_io_uring_queue_exit(io_uring *) {
+  ++fixture.ring_exits;
+  fixture.exit_thread = std::this_thread::get_id();
+  if (fixture.rq_tail)
+    fixture.refills_at_exit = *fixture.rq_tail;
+  // Model an old device writing after exit scrubs an unreturned reference.
+  if (fixture.failed_queue_stop)
+    fixture.backing[0] = std::byte{99};
+}
 
 extern "C" int __wrap_io_uring_register_probe(io_uring *, io_uring_probe *probe,
                                               unsigned count) {
@@ -303,6 +320,8 @@ extern "C" int __wrap_io_uring_register_ifq(io_uring *,
 }
 
 extern "C" int __wrap_io_uring_submit(io_uring *ring) {
+  check(std::this_thread::get_id() == fixture.issuer && !fixture.ring_exits,
+        "only the issuer may submit to the open ring");
   auto const &sqe = ring->sq.sqes[(ring->sq.sqe_tail - 1) & ring->sq.ring_mask];
   fixture.sq_head = ring->sq.sqe_tail;
   if (sqe.opcode == IORING_OP_RECV_ZC) {
@@ -327,7 +346,11 @@ extern "C" int __wrap_io_uring_submit(io_uring *ring) {
   return fixture.submit_result;
 }
 
-extern "C" int __wrap_io_uring_get_events(io_uring *) { return 0; }
+extern "C" int __wrap_io_uring_get_events(io_uring *) {
+  check(std::this_thread::get_id() == fixture.issuer && !fixture.ring_exits,
+        "only the issuer may drive the open ring");
+  return 0;
+}
 
 namespace {
 void exercise_receive(bool target_first) {
@@ -367,15 +390,23 @@ void exercise_receive(bool target_first) {
         "accept refilled range again");
   fixture.cancel_completes = true;
   fixture.target_first = target_first;
+  fixture.push(2, 1, IORING_CQE_F_MORE, token | 16U);
+  check(!service.try_close() && fixture.cancels == 0 &&
+            fixture.ring_exits == 0 && fixture.socket_closes == 0 &&
+            fixture.release_calls == 0 && fixture.backing_unmaps == 0,
+        "close must not start native teardown with a readable lease");
+  check(is_error(service.poll(), ENOTCONN) &&
+            fixture.cq_head + 1 == fixture.cq_tail && *fixture.rq_tail == 1,
+        "a sealed owner cannot deliver the queued positive CQE");
+  reused->chunk = {};
+  check(is_error(service.poll(), ENOTCONN) && *fixture.rq_tail == 1,
+        "a sealed owner cannot refill a returned lease");
   check(!service.try_close() && fixture.cancels == 1 &&
             fixture.ring_exits == 1 && fixture.cq_head == fixture.cq_tail &&
-            fixture.socket_closes == 1 && fixture.backing_unmaps == 0,
-        "cancel/drain and socket close do not release an area after issued "
-        "refill");
+            fixture.socket_closes == 1 && fixture.release_calls == 1 &&
+            fixture.backing_unmaps == 0 && fixture.refills_at_exit == 1,
+        "cancel/drain cannot publish a refill or prove device retirement");
   policy->release_observed = true;
-  check(!service.try_close() && fixture.backing_unmaps == 0,
-        "device release cannot invalidate an outstanding application lease");
-  reused->chunk = {};
   check(service.try_close() && service.try_close() &&
             fixture.backing_unmaps == 2 && fixture.socket_closes == 1 &&
             fixture.release_calls == 2,
@@ -476,7 +507,24 @@ void broken_receive(bool submit_failure) {
         "release of a broken ring requires independent observation");
 }
 
-void lease_outlives_owner(bool released) {
+void destructor_without_lease() {
+  auto policy = reset();
+  policy->release_observed = true;
+  {
+    hardware_receive_service service;
+    check(service.attach(fixture.fd, request, policy).has_value() &&
+              service.poll().has_value(),
+          "start and arm without a reader or final event");
+  }
+  check(fixture.cancels == 1 && fixture.ring_exits == 1 &&
+            fixture.exit_thread == fixture.issuer &&
+            fixture.socket_closes == 1 && fixture.release_calls == 1 &&
+            fixture.backing_unmaps == 2,
+        "destruction without leases finalizes on the owner despite missing "
+        "final");
+}
+
+void lease_outlives_owner() {
   auto policy = reset();
   hardware_receive_service::lease retained;
   {
@@ -489,14 +537,65 @@ void lease_outlives_owner(bool released) {
     auto event = service.poll();
     check(event && event->chunk.bytes().size() == 1, "obtain lease");
     retained = std::move(event->chunk);
-    policy->release_observed = released;
+    fixture.failed_queue_stop = true;
   }
-  check(fixture.backing_unmaps == 0 && fixture.socket_closes == 1 &&
-            retained.bytes()[0] == std::byte{12},
-        "lease retains bytes after owner teardown");
-  retained = {};
-  check(fixture.backing_unmaps == (released ? 2 : 0),
-        "unconfirmed release quarantines both mappings");
+  check(fixture.ring_exits == 0 && fixture.backing_unmaps == 0 &&
+            fixture.socket_closes == 0 && fixture.release_calls == 0 &&
+            fixture.cancels == 0 && retained.bytes()[0] == std::byte{12},
+        "destruction with a reader defers ring exit and its simulated write");
+  std::thread releaser([chunk = std::move(retained)]() mutable {
+    check(chunk.bytes()[0] == std::byte{12},
+          "foreign reader sees protected bytes");
+    chunk = {};
+  });
+  const auto release_thread = releaser.get_id();
+  releaser.join();
+  check(
+      fixture.ring_exits == 1 && fixture.exit_thread == release_thread &&
+          fixture.socket_closes == 1 && fixture.cancels == 0 &&
+          fixture.release_calls == 0 && fixture.backing_unmaps == 0 &&
+          fixture.refills_at_exit == 0 && fixture.backing[0] == std::byte{99},
+      "last foreign reader only exits and closes, quarantining both mappings");
+}
+
+void close_races_last_reader() {
+  auto policy = reset();
+  hardware_receive_service service;
+  check(service.attach(fixture.fd, request, policy).has_value() &&
+            service.poll().has_value(),
+        "start active request with no final");
+  fixture.failed_queue_stop = true;
+  fixture.backing[0] = std::byte{12};
+  fixture.push(1, 1, IORING_CQE_F_MORE, token);
+  auto event = service.poll();
+  check(event && event->chunk.bytes().size() == 1, "obtain lease");
+  std::latch ready{1};
+  std::latch drop{1};
+  std::thread releaser(
+      [chunk = std::move(event->chunk), &ready, &drop]() mutable {
+        ready.count_down();
+        drop.wait();
+        check(chunk.bytes()[0] == std::byte{12},
+              "reader precedes failed queue stop");
+        chunk = {};
+      });
+  ready.wait();
+  check(!service.try_close() && fixture.ring_exits == 0 &&
+            fixture.release_calls == 0 && fixture.cancels == 0 &&
+            is_error(service.poll(), ENOTCONN),
+        "close seals with the foreign reader blocked and the target final "
+        "missing");
+  drop.count_down();
+  check(!service.try_close(), "no close completion without device release");
+  releaser.join();
+  check(!service.try_close() && fixture.exit_thread == fixture.issuer &&
+            fixture.ring_exits == 1 && fixture.socket_closes == 1 &&
+            fixture.backing_unmaps == 0 && fixture.refills_at_exit == 0 &&
+            fixture.cancels == 1 && fixture.backing[0] == std::byte{99},
+        "observe failed queue stop after last-reader return without unmapping");
+  policy->release_observed = true;
+  check(service.try_close() && fixture.backing_unmaps == 2,
+        "a later independent observation permits reclaiming both mappings");
 }
 
 void eof_and_corruption() {
@@ -532,7 +631,10 @@ void reject_overlapping_lease_and_cq_overflow(bool overflow) {
             *fixture.rq_tail == 0 && first->chunk.bytes().size() == 2,
         "fail closed and preserve the already published lease");
   policy->release_observed = true;
-  check(!service.try_close(), "lease remains live after failed continuation");
+  check(!service.try_close() && fixture.ring_exits == 0 &&
+            fixture.cancels == 0 && fixture.release_calls == 0 &&
+            is_error(service.poll(), ENOTCONN),
+        "lease keeps the ring alive after a failed continuation");
   first->chunk = {};
   check(service.try_close() && fixture.backing_unmaps == 2,
         "teardown releases after both barriers");
@@ -572,7 +674,8 @@ int main() {
   reject_overlapping_lease_and_cq_overflow(false);
   reject_overlapping_lease_and_cq_overflow(true);
   eof_and_corruption();
-  lease_outlives_owner(true);
-  lease_outlives_owner(false);
+  destructor_without_lease();
+  close_races_last_reader();
+  lease_outlives_owner();
   exhaustion_counts_quarantine();
 }

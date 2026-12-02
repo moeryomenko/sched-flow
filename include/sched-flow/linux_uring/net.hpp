@@ -220,8 +220,9 @@ public:
   // Drives refills and receives; does not wait for a packet. Terminal errors
   // seal receive, and EOF can be observed again. Nothing is replayed.
   [[nodiscard]] auto poll() noexcept -> std::expected<event, std::error_code>;
-  // Seals receive, attempts cancel/drain, then closes the socket and ring.
-  // Retry until leases are gone and independent release has been observed.
+  // Seals receive and returns false while any lease is held. Once all
+  // leases are gone, attempts cancel/drain and closes the ring and socket.
+  // Retry until independent device release has been observed.
   [[nodiscard]] bool try_close() noexcept;
 
 private:

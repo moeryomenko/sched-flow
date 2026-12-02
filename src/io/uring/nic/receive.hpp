@@ -84,6 +84,9 @@ public:
   [[nodiscard]] auto complete(std::uint64_t id, unsigned flags, int result,
                               io_uring_zcrx_cqe extra) noexcept
       -> std::expected<receive_lease, receive_error>;
+  // During close, account for terminal events without decoding positive
+  // payloads, taking a lease, or making a kernel reference refillable.
+  [[nodiscard]] bool observe_close_cqe(io_uring_cqe const &) noexcept;
   // Use the registered RQ; acquire the kernel head, then publish the entry
   // and tail with release ordering. A full ring leaves the record pending.
   [[nodiscard]] bool refill_one(std::uint32_t const &head, std::uint32_t &tail,
@@ -94,6 +97,7 @@ public:
   [[nodiscard]] bool requests_retired() const noexcept {
     return !target_ && !cancel_;
   }
+  [[nodiscard]] bool has_held_leases() const noexcept;
   [[nodiscard]] bool can_detach() const noexcept;
   // Ring exit ends CQ access, but does not establish device release. The
   // dedicated owner must still protect the backing, even on malformed CQEs.
