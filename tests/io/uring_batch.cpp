@@ -54,7 +54,7 @@ struct fixture {
   std::latch control_published{1};
   std::atomic<unsigned> waits{}, data_cqes{}, wake_cqes{}, cancels{};
   std::atomic<bool> in_wait{};
-  std::atomic<bool> reads_staged{}, helper_exited{};
+  std::atomic<bool> helper_exited{};
   bool park_checked{};
   time::time_point enter{}, kernel_enter{}, waited{}, cancel_submitted{};
 };
@@ -93,17 +93,27 @@ grant_fixture *selection{};
 struct reverse_fixture {
   const std::string_view mode;
   const std::thread::id owner = std::this_thread::get_id();
-  int gate = -1;
+  std::array<int, 2> gates{-1, -1};
   std::latch at_submit{1}, allow_submit{1};
+  std::latch accepted_wait{1}, at_owner_wait{1};
   std::latch at_delayed_write{1}, external_stop_written{1}, allow_write{1};
   std::counting_semaphore<> progress{0};
   std::atomic<unsigned> helper_writes{}, cancels{};
   unsigned timed_waits{};
   bool force_before{}, force_after{}, before_checked{}, after_checked{};
-  bool helper_exited{};
+  bool submitted{}, waiting_reported{}, helper_exited{};
 };
 reverse_fixture *reverse{};
 thread_local bool reverse_helper{};
+
+struct short_fixture {
+  const std::thread::id owner = std::this_thread::get_id();
+  std::array<int, 2> gates{};
+  std::latch staged{1}, first_enter{1}, suffix_enter{1}, release_suffix{1};
+  std::counting_semaphore<> progress{0};
+  unsigned cancels{};
+};
+short_fixture *short_submit{};
 
 struct result {
   using value =
@@ -148,11 +158,15 @@ void test_before_reverse_park() noexcept {
   reverse->force_before = false;
   reverse->before_checked = true;
   const auto writes = reverse->helper_writes.load();
-  if (reverse->mode == "reverse-ack-before")
+  if (reverse->mode == "reverse-ack-before" ||
+      reverse->mode == "reverse-quiet-ack") {
     reverse->allow_submit.count_down();
-  else
-    release_gate(reverse->gate);
-  reverse->progress.acquire();
+    reverse->accepted_wait.wait();
+    check(!reverse->progress.try_acquire());
+  } else {
+    release_gate(reverse->gates[0]);
+    reverse->progress.acquire();
+  }
   check(reverse->helper_writes == writes);
 }
 
@@ -196,6 +210,11 @@ extern "C" int __wrap___io_uring_get_cqe(io_uring *ring, io_uring_cqe **cqe,
     selection->reads_at_first_wait = selection->wake_reads;
     selection->at_first_wait.count_down();
     selection->resume_first_wait.wait();
+  }
+  if (reverse_helper && wait == 1 && reverse->submitted &&
+      !reverse->waiting_reported) {
+    reverse->waiting_reported = true;
+    reverse->accepted_wait.count_down();
   }
   return __real___io_uring_get_cqe(ring, cqe, submit, wait, mask);
 }
@@ -260,14 +279,18 @@ __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
     if (reverse->force_after) {
       reverse->force_after = false;
       reverse->after_checked = true;
-      if (reverse->mode == "reverse-delayed-stop") {
-        reverse->allow_submit.count_down();
+      if (reverse->mode == "reverse-delayed-stop" ||
+          reverse->mode == "reverse-quiet-ack") {
+        if (reverse->mode == "reverse-delayed-stop")
+          release_gate(reverse->gates[1]);
+        else
+          reverse->at_owner_wait.count_down();
         reverse->external_stop_written.wait();
       } else {
         if (reverse->mode == "reverse-ack-after")
           reverse->allow_submit.count_down();
         else
-          release_gate(reverse->gate);
+          release_gate(reverse->gates[0]);
         reverse->progress.acquire();
       }
       const auto waited =
@@ -277,7 +300,7 @@ __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
     }
   }
   if (active && std::this_thread::get_id() == active->owner &&
-      active->reads_staged && !active->park_checked) {
+      !active->park_checked) {
     active->park_checked = true;
     active->batch_entered.wait();
     active->caller_at_park.count_down();
@@ -291,18 +314,57 @@ __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
 // success CQEs are skipped; all reported data CQEs come from the real READs.
 extern "C" int __real_io_uring_submit(io_uring *) noexcept;
 extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
+  using sched_flow::io::uring::native_id_bit;
+  if (short_submit && std::this_thread::get_id() != short_submit->owner) {
+    auto &sq = ring->sq;
+    const unsigned head = sq.sqe_head, tail = sq.sqe_tail;
+    auto at = [&](unsigned i) -> io_uring_sqe & {
+      return sq.sqes[i & sq.ring_mask];
+    };
+    if (head != tail && at(head).opcode == IORING_OP_READ) {
+      check(tail - head == short_submit->gates.size());
+      for (unsigned i = head; i != tail; ++i) {
+        auto &read = at(i);
+        const auto id = read.user_data;
+        const auto gate = read.off;
+        check(read.opcode == IORING_OP_READ &&
+              gate < short_submit->gates.size());
+        io_uring_prep_poll_add(&read, short_submit->gates[gate], POLLIN);
+        read.user_data = id;
+      }
+      short_submit->staged.count_down();
+      short_submit->first_enter.wait();
+      sq.sqe_tail = head + 1;
+      const auto count = __real_io_uring_submit(ring);
+      sq.sqe_tail = tail;
+      check(count == 1);
+      return count;
+    }
+    if (head != tail && (at(head).user_data & native_id_bit) &&
+        at(head).opcode == IORING_OP_POLL_ADD) {
+      short_submit->suffix_enter.count_down();
+      short_submit->release_suffix.wait();
+    }
+    for (unsigned i = head; i != tail; ++i)
+      if (at(i).opcode == IORING_OP_ASYNC_CANCEL &&
+          (at(i).addr & native_id_bit))
+        ++short_submit->cancels;
+  }
   if (reverse_helper) {
     for (auto i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i) {
       auto &sqe = ring->sq.sqes[i & ring->sq.ring_mask];
       if (sqe.opcode == IORING_OP_READ) {
-        reverse->at_submit.count_down();
-        reverse->allow_submit.wait();
+        if (!reverse->submitted) {
+          reverse->at_submit.count_down();
+          reverse->allow_submit.wait();
+          reverse->submitted = true;
+        }
         const auto id = sqe.user_data;
-        io_uring_prep_poll_add(&sqe, reverse->gate, POLLIN);
+        check(sqe.off < reverse->gates.size() && reverse->gates[sqe.off] >= 0);
+        io_uring_prep_poll_add(&sqe, reverse->gates[sqe.off], POLLIN);
         sqe.user_data = id;
       }
-      if (sqe.opcode == IORING_OP_ASYNC_CANCEL &&
-          (sqe.addr & sched_flow::io::uring::native_id_bit))
+      if (sqe.opcode == IORING_OP_ASYNC_CANCEL && (sqe.addr & native_id_bit))
         reverse->cancels.fetch_add(1);
     }
   }
@@ -329,8 +391,7 @@ extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
   bool reads = false;
   for (auto i = head; i != tail; ++i) {
     auto &entry = at(i);
-    if (entry.opcode == IORING_OP_ASYNC_CANCEL &&
-        entry.addr & sched_flow::io::uring::native_id_bit) {
+    if (entry.opcode == IORING_OP_ASYNC_CANCEL && entry.addr & native_id_bit) {
       if (active->cancels.fetch_add(1, std::memory_order_relaxed) == 0)
         active->cancel_submitted = time::now();
       check(active->waits.load() == 1 && !active->in_wait.load());
@@ -348,10 +409,8 @@ extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
   }
   if (!reads || active->retire) {
     const auto submitted = __real_io_uring_submit(ring);
-    if (reads) {
+    if (reads)
       check(submitted == requests);
-      active->reads_staged.store(true);
-    }
     return submitted;
   }
 
@@ -371,7 +430,6 @@ extern "C" int __wrap_io_uring_submit(io_uring *ring) noexcept {
   }
   const auto submitted = __real_io_uring_submit(ring);
   check(submitted == 2 * requests);
-  active->reads_staged.store(true);
   return submitted;
 }
 
@@ -417,6 +475,74 @@ extern "C" int __wrap_io_uring_wait_cqes_min_timeout(
 }
 
 namespace {
+void run_ack_short() {
+  using namespace sched_flow::io::uring;
+  short_fixture state;
+  short_submit = &state;
+  for (auto &gate : state.gates) {
+    gate = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    check(gate >= 0);
+  }
+  {
+    poll::batch_issuer issuer{
+        [](void *out) noexcept {
+          static_cast<short_fixture *>(out)->progress.release();
+        },
+        &state,
+        {requests, 1ms}};
+    polling_capabilities caps;
+    check(issuer.start(caps) == 0);
+    for (unsigned i = 0; i != state.gates.size(); ++i) {
+      io_uring_sqe read{};
+      io_uring_prep_read(&read, -1, nullptr, 1, i);
+      read.user_data = native_id_bit | (19u + i);
+      check(issuer.commit(read) == i + 1);
+    }
+    issuer.flush();
+    state.staged.wait();
+    check(!issuer.await_publication(2));
+    state.first_enter.count_down();
+    state.suffix_enter.wait();
+    check(issuer.published(1) && !issuer.published(2));
+    check(!state.progress.try_acquire()); // Ticket one cannot satisfy two.
+    check(issuer.await_publication(1));   // Publication beat registration.
+    check(!issuer.await_publication(2));  // Rearm while suffix is pending.
+    state.release_suffix.count_down();
+    state.progress.acquire(); // Neither target can complete until canceled.
+    check(issuer.published(2));
+    check(!issuer.await_publication(0));
+    for (unsigned i = 0; i != state.gates.size(); ++i) {
+      io_uring_sqe cancel{};
+      io_uring_prep_cancel64(&cancel, native_id_bit | (19u + i), 0);
+      cancel.user_data = native_id_bit | (25u + i);
+      check(issuer.commit(cancel) == i + 3);
+    }
+    issuer.flush();
+    // Independent completion wakes retire both targets and both cancels.
+    std::array<bool, 4> seen{};
+    for (unsigned count = 0; count != seen.size();) {
+      poll::batch_issuer::completion cqe{};
+      if (!issuer.consume(cqe)) {
+        state.progress.acquire();
+        continue;
+      }
+      const auto id = cqe.id & ~native_id_bit;
+      check((id >= 19 && id <= 20) || (id >= 25 && id <= 26));
+      const unsigned index = id < 25 ? id - 19 : id - 23;
+      check(!seen[index] && !cqe.flags &&
+            cqe.result == (id < 25 ? -ECANCELED : 0));
+      seen[index] = true;
+      ++count;
+    }
+  }
+  check(state.cancels == 2);
+  short_submit = nullptr;
+  for (const int gate : state.gates)
+    check(::close(gate) == 0);
+  std::puts(
+      "short submission: below threshold quiet, rearm woke, 4 CQEs retired");
+}
+
 void run_reverse(std::string_view mode) {
   reverse_fixture state{.mode = mode};
   reverse = &state;
@@ -431,39 +557,50 @@ void run_reverse(std::string_view mode) {
       const bool completion = mode.starts_with("reverse-completion");
       const bool before = mode.ends_with("-before");
       const bool delayed = mode == "reverse-delayed-stop";
-      state.gate = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      const bool quiet = mode == "reverse-quiet-ack";
+      state.gates[0] = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      if (delayed) {
+        state.gates[1] = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        check(state.gates[1] >= 0);
+      }
       char name[] = "./sched-flow-reverse-XXXXXX";
       const auto fd = ::mkostemp(name, O_CLOEXEC);
-      check(state.gate >= 0 && fd >= 0 && ::unlink(name) == 0);
+      check(state.gates[0] >= 0 && fd >= 0 && ::unlink(name) == 0);
       auto file = context.adopt_file(fd).value();
-      result transferred, closed;
+      result transferred, unrelated, closed;
       inplace_stop_source stop;
-      std::array<std::byte, 1> bytes{};
+      std::array<std::byte, 1> bytes{}, other_bytes{};
       auto reading =
           execution::connect(read_exactly_at(file, std::span{bytes}, 0),
                              receiver{&transferred, stop.get_token()});
+      auto other =
+          execution::connect(read_exactly_at(file, std::span{other_bytes}, 1),
+                             receiver{&unrelated});
       execution::start(reading);
+      if (delayed)
+        execution::start(other);
       context.poll();
       state.at_submit.wait();
-      if (completion) {
+      if (completion || delayed) {
         state.allow_submit.count_down();
-        state.progress.acquire(); // Acknowledgment only; the data gate is shut.
-      } else if (!delayed) {
+        state.accepted_wait.wait();
+        check(!state.progress.try_acquire() && state.helper_writes == 0);
+      } else if (!quiet) {
         check(stop.request_stop()); // Target not yet published to the kernel.
       }
       context.poll();
       context.poll();
       check(!transferred.terminal.index() && state.cancels == 0);
       std::optional<std::jthread> stopper;
-      if (delayed) {
+      if (delayed || quiet) {
         stopper.emplace([&] {
-          state.at_delayed_write.wait();
+          (delayed ? state.at_delayed_write : state.at_owner_wait).wait();
           check(stop.request_stop());
           state.external_stop_written.count_down();
         });
       }
 
-      state.force_before = before;
+      state.force_before = before || quiet;
       state.force_after = !before;
       const auto until = time::now() + 2s;
       while (!state.before_checked && !state.after_checked &&
@@ -472,6 +609,11 @@ void run_reverse(std::string_view mode) {
       check(state.before_checked || state.after_checked);
       if (before)
         check(state.timed_waits == 0);
+      else if (quiet)
+        // An ordinary ACK arrived during the park check. The same turn
+        // still entered the kernel and only the independent stop woke it.
+        check(state.before_checked && state.after_checked &&
+              state.timed_waits == 1 && state.helper_writes == 0);
       else
         check(state.helper_writes != 0);
       if (delayed) {
@@ -479,9 +621,13 @@ void run_reverse(std::string_view mode) {
         // while the claimed helper write is still blocked before syscall.
         check(!state.allow_write.try_wait() && state.cancels == 0);
         context.poll();
+        const auto *received =
+            std::get_if<transfer_result>(&unrelated.terminal);
+        check(received && received->bytes == 1);
         state.allow_write.count_down();
-        stopper->join();
       }
+      if (stopper)
+        stopper->join();
       while (!transferred.terminal.index() && time::now() < until)
         context.wait_until(until);
       if (completion) {
@@ -490,6 +636,7 @@ void run_reverse(std::string_view mode) {
         const auto *error = std::get_if<io_error>(&transferred.terminal);
         // The data gate never opens, even during retirement.
         check(error && error->stop == stop_reason::requested &&
+              !error->confirmed_bytes && bytes[0] == std::byte{} &&
               state.cancels == 1);
       }
       auto closing = execution::connect(close(file), receiver{&closed});
@@ -503,8 +650,9 @@ void run_reverse(std::string_view mode) {
   check(state.helper_exited);
   if (mode == "reverse-idle")
     check(state.timed_waits == 0 && state.helper_writes == 0);
-  else
-    check(::close(state.gate) == 0);
+  for (const int gate : state.gates)
+    if (gate >= 0)
+      check(::close(gate) == 0);
   reverse = nullptr;
 }
 
@@ -787,6 +935,10 @@ void run(bool retire) {
 int main(int argc, char **argv) {
   check(argc == 2);
   const std::string_view mode{argv[1]};
+  if (mode == "ack-short") {
+    run_ack_short();
+    return 0;
+  }
   if (mode.starts_with("reverse-")) {
     run_reverse(mode);
     return 0;

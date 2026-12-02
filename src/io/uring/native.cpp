@@ -1300,12 +1300,19 @@ bool native_service::pending() const noexcept {
          });
 }
 
-bool native_service::stop_pending() const noexcept {
-  return std::any_of(records_.begin(), records_.end(), [](auto const &r) {
-    return r.op && !r.outcome && !r.target_retired &&
-           (r.op->reason() != stop_reason::none ||
-            r.op->resource_.transfers_.is_sealed());
-  });
+bool native_service::stop_pending(std::uint64_t &cancel_ticket) const noexcept {
+  bool stopped = false;
+  for (auto const &r : records_) {
+    if (!r.op || r.outcome || r.target_retired ||
+        (r.op->reason() == stop_reason::none &&
+         !r.op->resource_.transfers_.is_sealed()))
+      continue;
+    stopped = true;
+    if (r.target && !r.cancel && port_.can_cancel(r.target_ticket) &&
+        (!cancel_ticket || r.target_ticket < cancel_ticket))
+      cancel_ticket = r.target_ticket;
+  }
+  return stopped;
 }
 
 bool native_service::quiescent() const noexcept {

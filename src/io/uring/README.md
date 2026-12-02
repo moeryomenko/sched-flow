@@ -277,7 +277,11 @@ Every native completion is forwarded once to the existing native
 service; stop and close retain the existing target, cancel and buffer
 barriers. Neither bridge allocates during progress. The helper publishes
 the consumed kernel SQ prefix separately from CQ events so cancellation
-can address a native target before its completion arrives.
+can address a native target before its completion arrives. The caller
+registers the earliest stopped target waiting for that prefix and rechecks
+before parking. Only an advance that reaches the registered ticket can wake
+the caller for an acknowledgment. Forwarded completions can wake it
+independently, as can external stop and command publications.
 Committing to the bridge is irrevocable, like reserving a caller-owned
 SQE before submission: the caller keeps the request's native record and
 payload, and the helper still has to publish the SQE to the kernel.

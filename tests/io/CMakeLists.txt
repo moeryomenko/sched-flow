@@ -150,7 +150,8 @@ if(TARGET sched-flow-linux-uring)
                              publish-before-park publish-after-park idle-close
                              grant-selection reverse-ack-before reverse-ack-after
                              reverse-completion-before reverse-completion-after
-                             reverse-delayed-stop reverse-idle)
+                             reverse-delayed-stop reverse-idle reverse-quiet-ack
+                             ack-short)
       add_test(NAME "sched-flow.uring-separate-batch-${fixture}"
         COMMAND sched-flow-uring-batch-test "${fixture}")
       set_tests_properties("sched-flow.uring-separate-batch-${fixture}"

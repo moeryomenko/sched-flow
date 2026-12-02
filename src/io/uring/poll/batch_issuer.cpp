@@ -91,7 +91,17 @@ batch_issuer::commit(io_uring_sqe const &sqe) noexcept {
 }
 
 bool batch_issuer::published(std::uint64_t ticket) const noexcept {
-  return ticket != 0 && ticket <= consumed_prefix();
+  return ticket != 0 && ticket <= consumed_.load(std::memory_order_acquire);
+}
+
+bool batch_issuer::await_publication(std::uint64_t ticket) noexcept {
+  if (ticket != owner_ack_interest_) {
+    owner_ack_interest_ = ticket;
+    ack_interest_.store(ticket, std::memory_order_seq_cst);
+  }
+  // The helper publishes before checking interest. The single SC order
+  // makes it impossible both to miss the interest and miss its prefix.
+  return ticket != 0 && ticket <= consumed_.load(std::memory_order_seq_cst);
 }
 
 void batch_issuer::flush() noexcept {
@@ -248,8 +258,11 @@ void batch_issuer::run() noexcept {
       if (result < 0 && !retry(result))
         control_failure("batch issuer SQ submission", -result);
       const auto prefix = staged - io_uring_sq_ready(&ring);
-      owner_progress |=
-          consumed_.exchange(prefix, std::memory_order_acq_rel) != prefix;
+      const auto prior = consumed_.exchange(prefix, std::memory_order_seq_cst);
+      if (prior != prefix) {
+        const auto interest = ack_interest_.load(std::memory_order_seq_cst);
+        owner_progress |= prior < interest && interest <= prefix;
+      }
       progress_ok = !io_uring_sq_ready(&ring);
     }
     if (owner_progress)

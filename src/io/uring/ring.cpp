@@ -589,7 +589,7 @@ void ring_owner::check_loss(io_uring const &ring) const noexcept {
 
 void ring_owner::batch_progress(void *owner) noexcept {
   auto &ring = *static_cast<ring_owner *>(owner);
-  // The helper has published the submission prefix and/or completion queue.
+  // The helper has published a completion or an ACK that enables cancel.
   // Release even without a write, so a later acquire arm sees that progress.
   if (ring.batch_owner_armed_.exchange(false, std::memory_order_acq_rel))
     ring.signal(false);
@@ -778,9 +778,6 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   if (storage_live_)
     check_loss(storage_);
   in_turn_ = true;
-  // Capture before the control phase: a later ACK can make a stopped
-  // request cancellable even though no native completion is available.
-  const auto batch_prefix = batch_ ? batch_->consumed_prefix() : 0;
   if (batch_)
     batch_->begin_turn();
   client_first_ = !client_first_;
@@ -857,12 +854,11 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
     if (batch_)
       batch_owner_armed_.exchange(false, std::memory_order_acq_rel);
   };
-  // Progress before the arm is visible in the bridge recheck. Progress
-  // after it can claim a write to the live owner poll. Neither this arm
-  // nor its disarm changes the independent external park marker.
-  if ((batch_ && (batch_->completions_pending() ||
-                  batch_->consumed_prefix() != batch_prefix ||
-                  io_uring_cq_ready(&ring_))) ||
+  // Recheck the completion bridge after arming. New completions and
+  // actionable ACKs can claim a write to the live owner poll. External
+  // stop and mailbox publications retain their independent wake path.
+  if ((batch_ &&
+       (batch_->completions_pending() || io_uring_cq_ready(&ring_))) ||
       notified_.take() || commands_.pending() ||
       (service_ && service_->pending()) || (client_ && client_->pending()) ||
       work.pending()) {
@@ -877,13 +873,26 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
     return turn_result::deadline;
   }
 
+  bool stopped = false;
+  if (batch_) {
+    std::uint64_t cancel_ticket{};
+    stopped = service_->stop_pending(cancel_ticket);
+    // A crossing already published is actionable now. Otherwise the helper
+    // can claim the arm when the next prefix reaches the registered ticket.
+    if (batch_->await_publication(cancel_ticket)) {
+      disarm_batch_owner();
+      in_turn_ = false;
+      return turn_result::active;
+    }
+  }
+
   io_uring_cqe *entry = nullptr;
   int waited = 0;
   if (deadline) {
     const auto remaining = *deadline - now;
     const auto batch = config_.polling.minimum_wait;
     auto timeout = kernel_timeout(remaining);
-    if (batch_ && !service_->stop_pending())
+    if (batch_ && !stopped)
       batch_->permit(*deadline);
     if (!batch_ && batch.completions && batch.delay < remaining) {
       waited = poll::wait(ring_, batch.completions,

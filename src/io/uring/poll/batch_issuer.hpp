@@ -58,10 +58,9 @@ public:
 
   // Only the FILE owner produces commands and consumes results.
   std::optional<std::uint64_t> commit(io_uring_sqe const &) noexcept;
-  std::uint64_t consumed_prefix() const noexcept {
-    return consumed_.load(std::memory_order_acquire);
-  }
   bool published(std::uint64_t ticket) const noexcept;
+  // Replace the earliest ticket that can unblock cancellation; zero clears it.
+  bool await_publication(std::uint64_t ticket) noexcept;
   bool consume(completion &entry) noexcept { return completions_.pop(entry); }
   bool completions_pending() const noexcept { return completions_.pending(); }
   void flush() noexcept;
@@ -94,6 +93,8 @@ private:
   issuer_bridge<request, bridge_entries> requests_;
   issuer_bridge<completion, bridge_entries> completions_;
   std::atomic<std::uint64_t> consumed_{};
+  std::atomic<std::uint64_t> ack_interest_{};
+  std::uint64_t owner_ack_interest_{};
   std::atomic<std::uint64_t> ready_ticket_{};
   std::uint64_t issued_{};
   bool flush_pending_{};
