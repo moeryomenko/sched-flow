@@ -56,6 +56,9 @@ On Linux x86-64, the same provider build includes the
 [managed runtime](docs/api/runtime.md). Request the `runtime` component
 and link `sched_flow::runtime` for application-declared FLOW plans,
 the FILE → vector → FILE pipeline, and coordinated shutdown.
+For [authenticated transport services](docs/api/transport.md), build with
+`-DSCHED_FLOW_ENABLE_TRANSPORT=ON` and installed OpenSSL and c-ares. Request
+the `transport` component and link `sched_flow::transport`.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
 For [bounded queues], [environment and cleanup adaptors], and

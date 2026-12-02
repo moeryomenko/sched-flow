@@ -9,7 +9,7 @@
   "enabled_modules": ["stop", "QUEUE", "CLEANUP"@bulk_module@],
   "providers": [@try_schedule_provider@],
   "targets": ["sched_flow::core", "sched_flow::memory", "sched_flow::flow",
-              "sched_flow::io", "sched_flow::hosted", "sched_flow::extensions"@try_schedule_target@@linux_uring_target@@runtime_target@],
+               "sched_flow::io", "sched_flow::hosted", "sched_flow::extensions"@try_schedule_target@@linux_uring_target@@runtime_target@@transport_target@],
   "public_headers": ["sched-flow/version.hpp", "sched-flow/memory.hpp",
                      "sched-flow/stop_token.hpp", "sched-flow/execution.hpp",
                      "sched-flow/flow.hpp", "sched-flow/hosted.hpp",
@@ -18,7 +18,7 @@
                      "sched-flow/sync_wait.hpp", "sched-flow/static-connect.hpp",
                      "sched-flow/cpu.hpp", "sched-flow/ext/queue.hpp",
                      "sched-flow/ext/cleanup.hpp", "sched-flow/ext/scope.hpp",
-                      "sched-flow/ext/time.hpp", "sched-flow/ext/handoff.hpp"@bulk_header@@linux_uring_headers@@runtime_header@],
+                       "sched-flow/ext/time.hpp", "sched-flow/ext/handoff.hpp"@bulk_header@@linux_uring_headers@@runtime_header@@transport_header@],
   "partial_modules": {
     "execution": {
       "facilities": ["leaf_protocol", "domains", "environment_queries",
@@ -137,7 +137,7 @@
                        "with_resource"],
       "static_constraints": "checked caller backing; nonthrowing connections, post-acquisition factories and outcome capture",
       "hosted_storage": "one retained control allocation per adaptor at connect; children have their own storage contracts"
-    }@bulk_details@@try_schedule_details@@runtime_details@
+    }@bulk_details@@try_schedule_details@@runtime_details@@transport_details@
   },
   "queue": {
     "ordering": "cross-queue sequential consistency",

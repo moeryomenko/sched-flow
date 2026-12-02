@@ -18,6 +18,8 @@
   backing.
 - Add opt-in TCP multishot and incremental receive development probes to
   the installed Linux stream API. One-shot receive remains the default.
+- Add opt-in [transport services](docs/api/transport.md) with authenticated
+  TLS, bounded DNS and candidate racing, and lease-backed framed messages.
 - Add opt-in TCP `SEND_ZC` to the Linux networking development probe.
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings

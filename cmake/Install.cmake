@@ -36,6 +36,24 @@ set(linux_liburing_manifest null)
 set(runtime_target "")
 set(runtime_header "")
 set(runtime_details "")
+set(transport_available FALSE)
+set(transport_target "")
+set(transport_header "")
+set(transport_details "")
+if(TARGET sched-flow-transport)
+  set(transport_available TRUE)
+  set(transport_target [=[, "sched_flow::transport"]=])
+  set(transport_header [=[, "sched-flow/transport.hpp"]=])
+  string(CONCAT transport_details
+    ",\n    \"TRANSPORT\": {\n"
+    "      \"facilities\": [\"resolve\", \"initiate\", \"listen\", \"accept\", \"framed_messages\"],\n"
+    "      \"openssl\": \"${SCHED_FLOW_TRANSPORT_OPENSSL_VERSION}\",\n"
+    "      \"c_ares\": \"${SCHED_FLOW_TRANSPORT_CARES_VERSION}\",\n"
+    "      \"authenticated_tls_default\": true,\n"
+    "      \"early_data\": false,\n"
+    "      \"rendezvous\": false\n"
+    "    }")
+endif()
 if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
@@ -194,6 +212,19 @@ if(linux_uring_available)
   )
   install(
     EXPORT sched-flow-linux-uring-targets
+    NAMESPACE sched_flow::
+    DESTINATION "${package_dir}"
+  )
+endif()
+if(transport_available)
+  install(
+    TARGETS sched-flow-transport
+    EXPORT sched-flow-transport-targets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    FILE_SET HEADERS DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+  install(
+    EXPORT sched-flow-transport-targets
     NAMESPACE sched_flow::
     DESTINATION "${package_dir}"
   )
