@@ -60,6 +60,7 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
   set(tested_uring_tuples "[]")
   set(qualified_polling_profiles "[]")
+  set(tested_polling_fixtures "[]")
   if(SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing AND
      CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     string(CONCAT qualified_polling_profiles
@@ -67,6 +68,22 @@ if(TARGET sched-flow-linux-uring)
       "{\"ring\": \"SQPOLL\", \"requested_idle_ms\": 1, \"wait_completions\": 1}, "
       "{\"io_wq\": {\"bounded\": 2, \"unbounded\": 1}, "
       "\"rings\": [\"normal\", \"SQPOLL\"]}]")
+    # A4 functional evidence applies to this guest storage path.
+    string(CONCAT tested_polling_fixtures
+      "[{\"ring\": \"IOPOLL\", \"companion\": \"normal\", "
+      "\"activation\": \"explicit_exact_tuple_development_probe\", "
+      "\"architecture\": \"${uring_baseline_machine}\", "
+      "\"kernel_release\": \"${uring_baseline_release}\", "
+      "\"kernel_build\": \"${uring_baseline_build}\", "
+      "\"liburing_version\": \"${uring_baseline_liburing}\", "
+      "\"vm\": {\"qemu_version\": \"11.1.4\", \"machine\": \"q35\", "
+      "\"acceleration\": \"KVM\", \"cpu\": \"host\", \"vcpus\": 2, "
+      "\"memory_mib\": 512}, "
+      "\"storage\": {\"device\": \"QEMU NVMe\", \"driver\": \"nvme\", "
+      "\"max_ioqpairs\": 8, \"poll_queues\": 1, \"filesystem\": \"ext4\", "
+      "\"image_mib\": 128}, "
+      "\"minimum_wait_completions\": [1, 4], \"batched_wait_us\": 100, "
+      "\"optional_io_wq\": {\"bounded\": 2, \"unbounded\": 1}}]")
     # Observed by the named native ring test on the A3 tuple. These are
     # qualification results, not a substitute for runtime probing.
     string(CONCAT tested_uring_tuples
@@ -113,7 +130,8 @@ if(TARGET sched-flow-linux-uring)
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\", "
     "\"development_polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
-    "\"qualified_polling_profiles\": ${qualified_polling_profiles}}"
+    "\"qualified_polling_profiles\": ${qualified_polling_profiles}, "
+    "\"tested_polling_fixtures\": ${tested_polling_fixtures}}"
   )
 endif()
 if(TARGET sched-flow-runtime)

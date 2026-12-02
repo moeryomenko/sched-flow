@@ -23,7 +23,7 @@ not qualify physical storage or minimum-wait latency.
 
 ## Host requirements
 
-Tested on Arch Linux x86-64 with QEMU 11.1.3, the A3 kernel
+Tested on Arch Linux x86-64 with QEMU 11.1.4, the A3 kernel
 `7.3.6-arch1-2`, and liburing 2.15. Run as a user with access to `/dev/kvm`.
 The runner uses Bash, QEMU (`qemu-system-x86_64`), a C++23 compiler and
 liburing development files, kmod, util-linux `mount`, e2fsprogs `mkfs.ext4`,
@@ -39,9 +39,8 @@ the compiler executable.
 
 ## Sched-Flow POLL matrix
 
-For task `sched-flow-0o5.49`, also pass a trusted `sched-flow-files-test` built
-from the POLL candidate (`c3d2664`) or a revision implementing its four
-`poll-iopoll*` modes. In that checkout:
+For A4 POLL qualification, also pass a trusted `sched-flow-files-test` built
+from a revision implementing the four `poll-iopoll*` modes. In that checkout:
 
 ```sh
 cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15
@@ -58,8 +57,9 @@ After the standalone smoke check, the guest runs IOPOLL with minimum-wait
 batching off/on and io-wq ceilings unset/set. Each row passes the guest's
 kernel release and build to the candidate, checks its exit status, and
 requires its storage-ring report. An older binary without polling modes is
-not a substitute. The harness task is `sched-flow-402`; native qualification
-stays on `sched-flow-0o5.49`.
+not a substitute. The guest fixture covers FILE functionality on the
+named kernel and liburing tuple. Its timing samples are functional
+diagnostics.
 
 ## DEVICE A4
 

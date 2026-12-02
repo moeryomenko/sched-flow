@@ -56,8 +56,10 @@ optional polling and explicit worker limits disabled.
 
 `start_polling_development_probe` allows experiments with other settings.
 Its three-argument form first checks the same exact A3 tuple; its
-one-argument form omits that kernel check. The probes do not qualify a
-mode. Minimum-wait and IOPOLL are available only through these probes.
+one-argument form omits that kernel check. Minimum-wait and IOPOLL are
+available only through these probes. A4 verified IOPOLL functionality on
+the documented QEMU NVMe guest; the kernel tuple alone cannot identify
+a working filesystem and device.
 These FILE contexts do not compose polling with fixed registration,
 direct accept or NET profiles.
 
@@ -65,7 +67,7 @@ Options are requirements: an invalid combination returns `invalid_argument`;
 an unsupported or denied native capability fails startup. There is no
 silent retry with fewer options. Startup may allocate and throw.
 
-| `polling_options` member | Development behavior |
+| `polling_options` member | Requested behavior |
 |---|---|
 | `sqpoll_idle` | A positive millisecond count fitting Linux's unsigned field asks for a kernel submission thread. Zero leaves it off. This is the requested idle duration, subject to kernel tick rounding; it does not reserve a CPU. |
 | `iopoll` | Adds a dedicated storage polling ring, with a normal companion ring. Only regular `O_DIRECT` descriptors with `STATX_DIOALIGN` may be adopted. It cannot be combined with SQPOLL. |

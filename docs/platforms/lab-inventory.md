@@ -72,7 +72,7 @@ documented no-effects failure and complete retirement.
 | Buffer-table cloning | Selected 6.12 whole-table clone into an empty destination, shared registration obligations and separate application ownership. |
 | Minimum-wait batching | Functional probe on A3 only; no qualified latency/throughput comparison. |
 | SQPOLL | Explicit FILE opt-in, requested idle 1 ms and one-CQE wait on A3. See the matrix below. |
-| IOPOLL | Dedicated authorized storage fixture unavailable; enumerate supported combinations and validate the companion normal service for control/durability. |
+| IOPOLL | A4 functional qualification on the specified guest NVMe fixture, via the named development probe. See the matrix below. |
 | Hardware zero-copy receive | Compatible NIC, kernel, driver/firmware and configured queues with an authorized traffic fixture unavailable as a validated combination. The RTL8125 identity alone does not establish support. |
 | Discard/device commands | The [A4 DEVICE guest test](../../tests/io/iopoll-vm/README.md#device-a4) uses a private disposable 128 MiB regular-file-backed QEMU NVMe namespace. The private provider allows only the typed `BLOCK_URING_CMD_DISCARD` command for the authorized target generation, at byte offset 4,194,304 for 4,096 bytes. The initial VM run read back zeros in that block and unchanged adjacent sentinels. This is VM functional evidence only; the independent guest rerun is pending. No physical-device qualification or public API is claimed. |
 
@@ -81,27 +81,46 @@ documented no-effects failure and complete retirement.
 The tested A3 tuple is x86-64 `7.3.6-arch1-2`,
 `#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000`, liburing `2.15`.
 The [named FILE probes](../../src/io/uring/README.md#optional-profile-probes)
-use process-owned regular files on the workspace filesystem. SQPOLL plus
-IOPOLL is rejected. These configurations cover FILE without FIXED, DIRECT
-accept, or NET.
+use process-owned regular files. Normal and SQPOLL rows run natively on
+the XFS workspace; the IOPOLL rows run in the guest described below.
+SQPOLL plus IOPOLL is rejected. These configurations cover FILE without
+FIXED, DIRECT accept, or NET.
 
-| FILE configuration | A3 disposition |
+| FILE configuration | Fixture and disposition |
 |---|---|
 | Normal, one CQE | Baseline; flags `0x13040`, features `0x3ffff`. Tests transfer, durability, cancel and close. |
 | SQPOLL, one CQE | Explicit opt-in; requested idle 1 ms, flags `0x10042`, features `0x3ffff`. Tests remote wake after idle, transfer, cancel, durability and close. Kernel fdinfo reported the submission thread and CPU counters separately from application CPU. |
 | io-wq on normal or SQPOLL | Independent opt-in for requested `{2, 1}` (bounded, unbounded); ceilings read back from the kernel. This does not certify performance or a worker count under non-file loads. |
 | Minimum wait `{4, 100 µs}` on normal or SQPOLL, with or without io-wq settings | Named functional tests exercise idle batching, near-deadline bypass and native progress. The normal-ring comparison retained 4/5, 5/5, and 3/5 usable pairs at 6k, 24k, and 96k offers/s. Producer lag invalidated three pairs; no performance claim. Probe only. |
-| IOPOLL with normal companion, with/without batching and io-wq settings | XFS accepted writes and companion fence/close/stop drain; IOPOLL reads returned `EOPNOTSUPP`. Probe only. |
+| IOPOLL with normal companion, with/without batching and io-wq settings | All four named A4 guest rows passed polled read/write and payload verification, companion fence and close, committed stop/target drain without replay, and the configured `{2, 1}` io-wq ceiling readback where requested. Control flags `0x13040`, storage `0x11041`; both features `0x3ffff`. The earlier host XFS IOPOLL reads returned `EOPNOTSUPP`. Named development probe. |
 
-For IOPOLL qualification, use an authorized, preallocated regular scratch
+The [A4 guest](../../tests/io/iopoll-vm/README.md) runs the exact A3 kernel
+and liburing above, on QEMU 11.1.4 x86-64 q35/KVM with host CPU passthrough,
+two vCPUs and 512 MiB RAM. Its emulated QEMU NVMe controller exposes up
+to eight I/O queue pairs and uses the Linux `nvme` driver with
+`poll_queues=1`. The only disk is a disposable 128 MiB raw image mounted
+as ext4 on `/scratch`. This qualifies FILE functionality
+on that guest fixture. `tested_polling_fixtures` in the package manifest
+records it separately from the settings accepted by `start_polling`.
+
+For another IOPOLL fixture, use an authorized, preallocated regular scratch
 file (`O_DIRECT`, `STATX_DIOALIGN`) on a filesystem and storage path with
 polled direct I/O support for **both reads and writes**. Record the mount,
 block driver, device/firmware and poll-queue configuration. Test read/write,
-cancellation drain, close and
-durability while the storage ring has requests outstanding. A setup flag or
+cancellation drain, close and durability while the storage ring has requests
+outstanding. A setup flag or
 opcode probe alone proves none of the storage behavior. Test effective io-wq
 ceilings separately for bounded and unbounded work on the provisioned issuer
 and account for kernel threads as CPU interference.
+
+A separate bounded native XFS capture applied 1 ns timer slack to the
+producer thread alone. It retained 5/5, 5/5, and 4/5 usable pairs at the same
+three rates. At 96k offers/s, batch seed 701 reached 347.949 µs producer-lag
+p99 against the 250 µs limit; no replacement was run. At 24k offers/s, the
+median across the five measured foreground offer-to-delivery p99 values
+was 182.102 µs for one-CQE wait and 218.152 µs for batching. This capture
+uses warmed one-byte reads and measures the application process. It leaves
+the release workload matrix and kernel-worker interference unmeasured.
 
 For batching, compare the kernel minimum-wait policy with the one-CQE wait
 on the same ring family using the

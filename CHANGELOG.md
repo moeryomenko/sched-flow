@@ -112,6 +112,7 @@
   FILE provider. They cover queued writes and keep covered failures sticky.
 - Add explicit Linux FILE SQPOLL and io-wq ceiling opt-ins for the A3
   host tuple. Minimum-wait batching and IOPOLL remain available as probes.
+  A4 verifies the named IOPOLL probe with an NVMe/ext4 guest fixture.
 - Add explicit sender, receiver and scheduler erasure in
   `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
   operation storage. Checked caller-backed connections support

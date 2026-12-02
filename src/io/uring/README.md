@@ -240,8 +240,9 @@ and SQPOLL cases run against the exact named release/build. Invoke
 `-workers`, or `-batch-workers`, followed by `RELEASE BUILD` for a named
 run. Each invocation uses a fresh process and
 checks the selected settings, FILE transfers, a durability fence, stop and
-cleanup. Run in a directory on the authorized scratch filesystem for the
-IOPOLL cases; failed requirements produce a nonzero exit. The single remote
+cleanup. The [IOPOLL VM runner](../../../tests/io/iopoll-vm/README.md)
+exercises the four named IOPOLL profiles on the A4 guest scratch filesystem.
+Failed requirements produce a nonzero exit. The single remote
 sync offer-to-delivery sample includes producer scheduling, control-ring wake
 and filesystem synchronization. It is a functional diagnostic rather than an
 estimate of batching cost or a release benchmark capture.
