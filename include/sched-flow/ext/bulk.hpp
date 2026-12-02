@@ -8,6 +8,7 @@
 #include <execution>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -218,8 +219,8 @@ struct bulk_operation {
       : data(std::forward<D>(data)), receiver(std::forward<Receiver>(receiver)),
         child(ex::connect(std::forward<Child>(source),
                           ChildReceiver{&std::get<1>(this->data),
-                                        &std::get<2>(this->data),
-                                        &this->receiver})) {}
+                                        std::addressof(std::get<2>(this->data)),
+                                        std::addressof(this->receiver)})) {}
   bulk_operation(bulk_operation &&) = delete;
 
   constexpr void start() & noexcept { ex::start(child); }

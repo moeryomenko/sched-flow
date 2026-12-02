@@ -467,6 +467,52 @@ template <class Adaptor> void checked_storage(Adaptor bulk) {
   erased_test::fail_ordinary_allocation = false;
 }
 
+struct address_restricted_callable {
+  unsigned *visits;
+
+  void operator()(unsigned index) const noexcept {
+    check(index == *visits);
+    ++*visits;
+  }
+  void operator&() const = delete;
+};
+
+struct address_restricted_receiver {
+  using receiver_concept = ex::receiver_t;
+  unsigned *completions;
+
+  void set_value() && noexcept { ++*completions; }
+  void operator&() const = delete;
+};
+
+void deleted_address_of() {
+  unsigned visits = 0;
+  unsigned completions = 0;
+  const auto make_work = [&] {
+    return ext::bulk(ex::just(), policies::seq, 2U,
+                     address_restricted_callable{&visits});
+  };
+  run(make_work(), address_restricted_receiver{&completions});
+  check(visits == 2 && completions == 1);
+
+  visits = 0;
+  auto work = make_work();
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(work),
+                                          address_restricted_receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  erased_test::fail_ordinary_allocation = true;
+  auto prepared = ex::try_prepare_static_connection(
+      storage, std::move(work), address_restricted_receiver{&completions});
+  check(prepared.has_value());
+  ex::start(*prepared);
+  check(visits == 2 && completions == 2);
+  prepared->reset();
+  check(storage.idle());
+  erased_test::fail_ordinary_allocation = false;
+}
+
 struct releasing_sink {
   using receiver_concept = ex::receiver_t;
   std::optional<ex::static_operation> *owner;
@@ -565,6 +611,7 @@ int main() {
   checked_storage(ext::bulk);
   checked_storage(ext::bulk_chunked);
   checked_storage(ext::bulk_unchunked);
+  deleted_address_of();
   release_at_completion();
   drain<false>();
 #ifndef TEST_WITHOUT_EXCEPTIONS
