@@ -9,6 +9,13 @@ namespace sched_flow::net::linux_native {
 
 auto provided_buffer::observe(io::uring::client_event cqe) noexcept
     -> io::uring::receive::event {
+  if (bundle) {
+    const auto decoded = bundle->observe(cqe);
+    if (!decoded)
+      io::uring::control_failure("invalid receive bundle CQE", cqe.result);
+    completion = *decoded;
+    return {};
+  }
   const auto event =
       publication.observe({cqe.flags, cqe.result}, id, bytes.size(),
                           on_event != nullptr, incremental);
@@ -42,6 +49,9 @@ public:
 
   auto start(receive_profile requested) noexcept -> std::expected<void, int> {
     profile_ = requested;
+    bundled_ = owner_.bundles_enabled();
+    if (bundled_ && requested != receive_profile::one_shot)
+      ring::control_failure("receive bundles require one-shot streams");
     for (auto &entry : slots_) {
       if (const auto status = open(entry); !status) {
         for (auto &opened : slots_) {
@@ -55,17 +65,18 @@ public:
   }
 
   [[nodiscard]] auto profile() const noexcept { return profile_; }
+  [[nodiscard]] bool bundled() const noexcept { return bundled_; }
 
   [[nodiscard]] bool available() const noexcept {
     return std::ranges::any_of(
-        slots_, [](auto const &slot) { return slot.available(); });
+        slots_, [&](auto const &slot) { return available(slot); });
   }
 
   [[nodiscard]] auto
   acquire(native::provided_buffer::event_callback callback) noexcept
       -> std::expected<native::provided_buffer *, int> {
     const auto entry = std::ranges::find_if(
-        slots_, [](auto const &slot) { return slot.available(); });
+        slots_, [&](auto const &slot) { return available(slot); });
     if (entry == slots_.end())
       ring::control_failure("receive publication without capacity");
     auto &slot = *entry;
@@ -74,6 +85,10 @@ public:
         return std::unexpected(status.error());
     }
     slot.assigned = true;
+    if (bundled_) {
+      publish_bundle(slot);
+      return &slot.native;
+    }
     slot.native.on_event =
         profile_ == receive_profile::one_shot ? nullptr : callback;
     if (!slot.backing) {
@@ -136,6 +151,44 @@ public:
     slot.assigned = false;
   }
 
+  [[nodiscard]] auto
+  finish_bundle(native::provided_buffer &buffer, bool deliver,
+                std::shared_ptr<stream_buffers> const &keep) noexcept
+      -> std::array<std::optional<received_chunk>,
+                    ring::receive_bundle_entries> {
+    auto &slot = slots_[buffer.group];
+    auto &group = slot.bundle;
+    if (!slot.assigned || &slot.native != &buffer ||
+        buffer.completion.size > group.offered)
+      ring::control_failure("unowned receive bundle");
+    if (buffer.completion.final &&
+        owner_.buffer_group_head(buffer.group) !=
+            static_cast<std::uint16_t>(group.head + buffer.completion.size))
+      ring::control_failure("receive bundle CQE disagrees with group head");
+    std::array<std::optional<received_chunk>, ring::receive_bundle_entries>
+        chunks{};
+    for (unsigned i = 0; i != buffer.completion.size; ++i) {
+      const auto [id, position, length] = buffer.completion.slices[i];
+      if (position != (group.head & bundle_mask) ||
+          id != bundle_ids[position] || !group.backing[position])
+        ring::control_failure("unowned receive bundle slice");
+      if (deliver && length) {
+        auto lease = memory::const_buffer_lease::slice(group.backing[position],
+                                                       0, length);
+        if (!lease)
+          ring::control_failure("invalid receive bundle slice");
+        chunks[i] = received_chunk{keep, std::move(*lease)};
+      }
+      group.backing[position].reset();
+      --group.offered;
+      ++group.head;
+    }
+    buffer.bundle.reset();
+    buffer.completion = {};
+    slot.assigned = false;
+    return chunks;
+  }
+
 private:
   struct slot;
   [[nodiscard]] auto checked_slot(native::provided_buffer &buffer) noexcept
@@ -174,34 +227,84 @@ public:
       entry.native.bytes = {};
       entry.native.allocation = {};
       entry.backing.reset();
+      for (auto &lease : entry.bundle.backing)
+        lease.reset();
     }
   }
 
 private:
   static constexpr unsigned capacity = 4096;
+  static constexpr unsigned bundle_mask = ring::receive_bundle_entries - 1;
+  static constexpr std::array<std::uint16_t, ring::receive_bundle_entries>
+      bundle_ids{47, 19};
+  struct bundle_storage {
+    explicit bundle_storage(memory::root_account &account) noexcept
+        : units{memory::unit_slot{account}, memory::unit_slot{account}} {}
+
+    std::array<memory::unit_slot, ring::receive_bundle_entries> units;
+    std::array<std::array<std::byte, capacity>, ring::receive_bundle_entries>
+        bytes;
+    std::array<memory::buffer_lease, ring::receive_bundle_entries> backing;
+    std::uint16_t head{};
+    unsigned offered{};
+  };
   struct slot {
     slot(memory::root_account &account, std::uint16_t index) noexcept
-        : unit(account), native{index, index} {}
-
-    [[nodiscard]] bool available() const noexcept {
-      return !assigned && (backing || unit.idle());
-    }
+        : unit(account), native{index, index}, bundle(account) {}
 
     memory::unit_slot unit;
     std::array<std::byte, capacity> storage;
     native::provided_buffer native;
     io_uring_buf_ring *published_ring{};
     memory::buffer_lease backing;
+    bundle_storage bundle;
     bool assigned{};
   };
+
+  [[nodiscard]] bool available(slot const &entry) const noexcept {
+    if (entry.assigned)
+      return false;
+    auto const &group = entry.bundle;
+    return bundled_
+               ? group.offered || group.units[group.head & bundle_mask].idle()
+               : entry.backing || entry.unit.idle();
+  }
+
+  void publish_bundle(slot &entry) noexcept {
+    auto &group = entry.bundle;
+    for (; group.offered != ring::receive_bundle_entries; ++group.offered) {
+      const auto position = (group.head + group.offered) & bundle_mask;
+      if (!group.units[position].idle())
+        break;
+      memory::reservation reserved;
+      const memory::reserve_request request{&group.units[position],
+                                            group.bytes[position], capacity};
+      if (!account_.try_reserve(std::span{&request, 1},
+                                std::span{&reserved, 1}))
+        ring::control_failure("receive bundle buffer credit lost");
+      group.backing[position] = reserved.materialize();
+      const auto bytes = group.backing[position].writable_bytes();
+      if (!bytes || bytes->size() != capacity)
+        ring::control_failure("invalid receive bundle buffer");
+      io_uring_buf_ring_add(entry.published_ring, bytes->data(), capacity,
+                            bundle_ids[position], bundle_mask, 0);
+      io_uring_buf_ring_advance(entry.published_ring, 1);
+    }
+    std::array<ring::bundle_buffer, ring::receive_bundle_entries> order{};
+    for (unsigned i = 0; i != group.offered; ++i)
+      order[i] = {bundle_ids[(group.head + i) & bundle_mask], capacity};
+    entry.native.bundle.emplace(ring::bundle_direction::receive,
+                                std::span{order}.first(group.offered),
+                                group.head);
+  }
 
   auto open(slot &entry) noexcept -> std::expected<void, int> {
     entry.native.incremental =
         profile_ == receive_profile::incremental_multishot;
     auto opened = owner_.open_buffer_group(
-        entry.native.group, entry.native.incremental
-                                ? ring::receive::incremental_registration
-                                : 0U);
+        entry.native.group,
+        entry.native.incremental ? ring::receive::incremental_registration : 0U,
+        bundled_ ? ring::receive_bundle_entries : 1);
     if (!opened)
       return std::unexpected(opened.error());
     entry.published_ring = *opened;
@@ -213,7 +316,9 @@ private:
                  std::index_sequence<Indices...>) noexcept
       : owner_(owner),
         slots_{slot{account_, static_cast<std::uint16_t>(Indices)}...} {
-    if (!account_.configure(capacity * slots_.size(), capacity, 1))
+    if (!account_.configure(capacity * slots_.size() *
+                                ring::receive_bundle_entries,
+                            capacity, 1))
       ring::control_failure("invalid stream buffer account");
   }
 
@@ -222,6 +327,7 @@ private:
   memory::root_account account_;
   std::array<slot, ring::ring_owner::provided_groups> slots_;
   receive_profile profile_{};
+  bool bundled_{};
 };
 
 stream_state::stream_state(std::shared_ptr<socket_control> socket, bool accept)
@@ -304,10 +410,19 @@ void stream_state::native_done(void *context, native::outcome result) noexcept {
   auto &self = *static_cast<stream_state *>(context);
   auto const *transfer = std::get_if<io::transfer_result>(&result);
   if (auto *buffer = std::exchange(self.inflight_buffer, nullptr)) {
-    if (transfer && transfer->bytes && !self.closing)
-      self.enqueue(std::optional{
-          self.buffers->slice(*buffer, 0, transfer->bytes, self.buffers)});
-    self.buffers->finish(*buffer);
+    if (buffer->bundle) {
+      auto chunks = self.buffers->finish_bundle(
+          *buffer, transfer && !self.closing, self.buffers);
+      for (auto &chunk : chunks) {
+        if (chunk)
+          self.enqueue(std::move(chunk));
+      }
+    } else {
+      if (transfer && transfer->bytes && !self.closing)
+        self.enqueue(std::optional{
+            self.buffers->slice(*buffer, 0, transfer->bytes, self.buffers)});
+      self.buffers->finish(*buffer);
+    }
   }
   auto accepted_control = std::move(self.inflight_accept);
   if (self.closing || self.terminal ||
@@ -406,8 +521,9 @@ auto stream_service::attach(stream_state &stream, stream_waiter &waiter,
 bool stream_service::can_admit(stream_state const &stream) const noexcept {
   return !stream.closing && sockets_.lane_open(stream.lane) &&
          !stream.terminal && !stream.eof &&
-         (profile() == receive_profile::incremental_multishot &&
-                  !stream.accepting
+         (!stream.accepting &&
+                  (profile() == receive_profile::incremental_multishot ||
+                   buffers_->bundled())
               ? stream.size == 0
               : stream.size < 2) &&
          (stream.accepting

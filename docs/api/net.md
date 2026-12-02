@@ -50,8 +50,9 @@ Setup and I/O senders report `io_error` and support the receiver environment's s
 except `close`, which only has value and error channels. Successful
 `connect`, `shutdown_send`, and `close` have no value arguments; `accept`
 has one `accepted_socket`, `receive_from` has one `datagram_result`, and
-other transfers have one `io::transfer_result`. `socket_options::deadline`
-is an absolute steady-clock time. No completion scheduler is advertised.
+ordinary stream transfers have one `io::transfer_result`.
+`socket_options::deadline` is an absolute steady-clock time. No completion
+scheduler is advertised.
 
 Use the context's starting thread for driving and teardown. Keep the
 context alive and synchronize its destruction with all remote starts.
@@ -311,12 +312,67 @@ and close interleaved with outstanding notifications, and CQ/notification
 pressure. The baseline provisioning test, opcode probe, and development
 loopback are not substitutes for that evidence.
 
+## Experimental TCP bundles
+
+`linux_uring_context::start_development_bundle_probe()` requests bundles
+for an ordinary Linux ring. It follows the ownership, threading, allocation
+and error contract of `start_development_probe()`. The experiment requires
+build-time bundle interfaces, the SEND and RECV opcodes, the kernel bundle
+feature bit, and extra CQ capacity for send continuations. Check selection
+with `bundles_enabled()` on the owner thread. The production startup and
+other development startups leave bundles disabled. The feature bit and a
+successful development run do not qualify a named kernel/liburing pairing.
+
+- `open_receive_stream` on an enabled context uses bounded one-shot TCP
+  receive bundles. Each of the eight shared groups has two 4 KiB ordinary
+  entries. One receive can retire at most two entries in publication order,
+  even across ring wrap. `next` still returns one immutable `received_chunk`
+  at a time: a scatter completion queues the slices in order, and the final
+  slice exposes only the completed range. The existing detach, EOF, close,
+  and independent lease lifetime rules apply. When bundles are unavailable,
+  the stream uses its ordinary single-entry backend.
+- `send_bundle(socket, leases[, options])` copies one to four nonempty
+  `memory::const_buffer_lease` values, each at most 64 KiB, from the caller's
+  span when the sender is made. The span can then be discarded. Keep the
+  referenced bytes immutable while leased, including while any returned
+  suffix leases are alive. The sender follows the same thread, connection,
+  deadline and stop contract as the other TCP senders. A disabled context
+  reports `std::errc::operation_not_supported` without sending. Invalid
+  input and `prefer_zero_copy_send` are rejected before commitment.
+- One frozen, socket-exclusive send batch per context is admitted at a time.
+  The batch takes its place in the TCP send lane. The owner registers its
+  bounded group and keeps the inputs through all target CQEs and any cancel
+  acknowledgement; it then unregisters the group before delivery. The
+  kernel buffer group calls can allocate or take kernel locks. No entries
+  are appended after publication or retried on another backend. An
+  unexpected CQE or loss of the retirement path is a provider integrity
+  failure.
+- `send_bundle_result::bytes` is the confirmed prefix of the concatenation
+  in bytes. Its first `unsent_count` `unsent` leases own the remaining ranges
+  in order, starting at the first unsent byte of a partial entry. A complete
+  send leaves `unsent_count` zero. Copies of the result retain the same
+  immutable ranges; synchronize access to an object being modified or
+  destroyed. The provider does not send the suffix automatically. Maintain
+  application-level ordering if resubmitting a known suffix; later sends
+  already queued on that socket can proceed after the batch retires.
+  A committed native error reports `io_error` with the confirmed prefix
+  and possibly unknown effects, without publishing a retryable suffix.
+
+The development loopback test records actual target flags and results.
+The model additionally exercises continuation/final validation and suffix
+ownership using deterministic short-send events. Production enablement
+requires exact-version evidence for the selected event and retirement
+grammar. `sched-flow-net-public-test pinned-bundle RELEASE BUILD` first
+checks the provisioned baseline and then runs the experimental loopback
+test on that host; the trace identifies which events that run exercised.
+
 ## Cancellation and close
 
-Readiness-related `EAGAIN` retires the transfer SQE and uses an ordinary
-poll before retrying. The logical lane and original deadline remain in
-force. `cancel` records a stop on the owner. A requested stop before any
-native commitment delivers `stopped`; deadline expiry reports a typed
+For ordinary transfers, readiness-related `EAGAIN` retires the transfer
+SQE and uses an ordinary poll before retrying. The logical lane and
+original deadline remain in force. `cancel` records a stop on the owner.
+A requested stop before any native commitment delivers `stopped`; deadline
+expiry reports a typed
 error. After commitment, any cancel CQE and target CQE retire independently
 before delivery or buffer release. A valid final target success still wins;
 an incomplete transfer reports its confirmed prefix and stop reason.

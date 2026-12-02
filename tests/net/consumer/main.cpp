@@ -5,18 +5,104 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifdef SCHED_FLOW_TEST_BUNDLE_EVENTS
+#include <liburing.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <list>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#ifdef SCHED_FLOW_TEST_BUNDLE_EVENTS
+#ifdef IORING_RECVSEND_BUNDLE
+namespace {
+bool trace_bundles{};
+struct traced_bundle {
+  std::uint64_t id{};
+  unsigned opcode{};
+};
+std::array<traced_bundle, 16> bundles{};
+unsigned bundle_send_targets{};
+unsigned bundle_send_more{};
+unsigned bundle_send_final{};
+unsigned bundle_receive_scatter{};
+} // namespace
+#endif
+
+// GNU-compatible linker wrappers require these exact names.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_submit(io_uring *);
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_submit(io_uring *ring) {
+#ifdef IORING_RECVSEND_BUNDLE
+  if (trace_bundles) {
+    const auto &sq = ring->sq;
+    for (auto index = sq.sqe_head; index != sq.sqe_tail; ++index) {
+      const auto &entry = sq.sqes[index & sq.ring_mask];
+      if (!(entry.ioprio & IORING_RECVSEND_BUNDLE) ||
+          (entry.opcode != IORING_OP_SEND && entry.opcode != IORING_OP_RECV))
+        continue;
+      if (std::ranges::find(bundles, entry.user_data, &traced_bundle::id) !=
+          bundles.end())
+        continue;
+      auto slot = std::ranges::find(bundles, 0, &traced_bundle::id);
+      if (slot == bundles.end())
+        std::abort();
+      *slot = {entry.user_data, entry.opcode};
+      bundle_send_targets += entry.opcode == IORING_OP_SEND;
+    }
+  }
+#endif
+  return __real_io_uring_submit(ring);
+}
+
+extern "C" unsigned
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_peek_batch_cqe(io_uring *, io_uring_cqe **, unsigned);
+extern "C" unsigned
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
+                               unsigned count) {
+  const auto found = __real_io_uring_peek_batch_cqe(ring, entries, count);
+#ifdef IORING_RECVSEND_BUNDLE
+  if (!trace_bundles)
+    return found;
+  for (auto *entry : std::span{entries, found}) {
+    const auto slot =
+        std::ranges::find(bundles, entry->user_data, &traced_bundle::id);
+    if (slot == bundles.end())
+      continue;
+    const bool more = entry->flags & IORING_CQE_F_MORE;
+    std::printf("bundle %s result=%d flags=0x%x first=%u\n",
+                slot->opcode == IORING_OP_SEND ? "SEND" : "RECV", entry->res,
+                entry->flags, entry->flags >> IORING_CQE_BUFFER_SHIFT);
+    if (slot->opcode == IORING_OP_SEND) {
+      bundle_send_more += more;
+      bundle_send_final += !more;
+    } else {
+      bundle_receive_scatter += entry->res > 4096;
+    }
+    if (!more)
+      *slot = {};
+  }
+#endif
+  return found;
+}
+#endif
 
 namespace {
 using namespace sched_flow;
@@ -796,6 +882,131 @@ void close_quota_is_reserved_at_connection(linux_uring_context &context) {
   check(unused.value.has_value(), "abandoned reservation did not return quota");
   run(context, close(socket)); // Delivery returned the started waiter's quota.
 }
+
+auto bundle_tcp(linux_uring_context &context, socket_handle const &listener,
+                endpoint local) -> std::pair<socket_handle, socket_handle> {
+  auto client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
+  run(context, connect(client, local));
+  auto server = run<accepted_socket>(context, accept(listener));
+  return {std::move(client), std::move(server.socket)};
+}
+
+void disabled_bundle_rejects_before_send(linux_uring_context &context) {
+  check(!context.bundles_enabled(), "ordinary startup selected bundles");
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto [client, server] =
+      bundle_tcp(context, listener,
+                 run<endpoint>(context, context.local_endpoint(listener)));
+  result<send_bundle_result> rejected;
+  auto operation = execution::connect(send_bundle(client, {}),
+                                      receiver<send_bundle_result>{&rejected});
+  execution::start(operation);
+  drive(context, rejected);
+  check(rejected.error &&
+            rejected.error->code == std::errc::operation_not_supported &&
+            rejected.error->effects == io::effect_state::none,
+        "disabled bundle request did not reject before native commitment");
+  run(context, close(client));
+  run(context, close(server));
+  run(context, close(listener));
+}
+
+int exercise_bundles(linux_uring_context &context) {
+  if (!context.bundles_enabled()) {
+    disabled_bundle_rejects_before_send(context);
+    std::puts("bundles unavailable");
+    return 77;
+  }
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  const auto local = run<endpoint>(context, context.local_endpoint(listener));
+  {
+    auto [producer, consumer] = bundle_tcp(context, listener, local);
+    constexpr std::array seed{std::byte{23}};
+    run<io::transfer_result>(context, send_all(producer, seed));
+    auto stream = run<receive_stream>(context, open_receive_stream(consumer));
+    auto chunk = run<std::optional<received_chunk>>(context, next(stream));
+    check(chunk && std::ranges::equal(chunk->bytes(), seed),
+          "receive bundle lost seed byte");
+    run(context, close(stream));
+    run(context, close(producer));
+  }
+  auto [producer, consumer] = bundle_tcp(context, listener, local);
+
+  std::array<std::byte, 4096> first;
+  std::array<std::byte, 313> last;
+  first.fill(std::byte{19});
+  last.fill(std::byte{97});
+  memory::root_account account;
+  check(account.configure(first.size() + last.size(), 1, 2).has_value(),
+        "could not configure send bundle account");
+  memory::unit_slot first_unit{account};
+  memory::unit_slot last_unit{account};
+  const std::array requests{
+      memory::reserve_request{&first_unit, first, first.size()},
+      memory::reserve_request{&last_unit, last, last.size()}};
+  std::array<memory::reservation, 2> reservations;
+  check(account.try_reserve(requests, reservations).has_value(),
+        "could not reserve send bundle leases");
+  std::array leases{
+      *memory::const_buffer_lease::slice(reservations[0].materialize(), 0,
+                                         first.size()),
+      *memory::const_buffer_lease::slice(reservations[1].materialize(), 0,
+                                         last.size()),
+  };
+  {
+    const std::array oversized{leases[0], leases[1], leases[0], leases[1],
+                               leases[0]};
+    result<send_bundle_result> rejected;
+    auto invalid = execution::connect(send_bundle(producer, oversized),
+                                      receiver<send_bundle_result>{&rejected});
+    execution::start(invalid);
+    drive(context, rejected);
+    check(rejected.error &&
+              rejected.error->code == std::errc::invalid_argument &&
+              rejected.error->effects == io::effect_state::none,
+          "oversized batch was not rejected before native commitment");
+  }
+  auto send = send_bundle(producer, leases);
+  leases = {};
+  check(!first_unit.idle() && !last_unit.idle(),
+        "send bundle did not freeze the input leases");
+  result<send_bundle_result> sent;
+  auto sending =
+      execution::connect(std::move(send), receiver<send_bundle_result>{&sent});
+  result<> half_closed;
+  auto shutting_down = execution::connect(
+      shutdown_send(producer), receiver<std::monostate>{&half_closed});
+  execution::start(sending);
+  execution::start(shutting_down);
+  drive(context, sent);
+  drive(context, half_closed);
+  check(sent.value && sent.value->bytes == first.size() + last.size() &&
+            !sent.value->unsent_count && first_unit.idle() &&
+            last_unit.idle() && half_closed.value,
+        "send bundle did not retire both input leases with the full prefix");
+  auto stream = run<receive_stream>(context, open_receive_stream(consumer));
+  auto a = run<std::optional<received_chunk>>(context, next(stream));
+  auto b = run<std::optional<received_chunk>>(context, next(stream));
+  if (!a || !b) {
+    std::fputs("bundle ended before delivering both slices\n", stderr);
+    std::abort();
+  }
+  check(std::ranges::equal(a->bytes(), first) &&
+            std::ranges::equal(b->bytes(), last),
+        "bundle scatter was out of order or did not clip the final buffer");
+  check(!run<std::optional<received_chunk>>(context, next(stream)),
+        "bundle replayed bytes or lost clean EOF");
+  run(context, close(stream));
+  run(context, close(producer));
+  run(context, close(listener));
+  while (!context.try_close())
+    context.run_one(linux_uring_context::clock::now());
+  check(std::ranges::equal(a->bytes(), first) &&
+            std::ranges::equal(b->bytes(), last),
+        "bundle leases did not survive close and native teardown");
+  return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -851,9 +1062,44 @@ int main(int argc, char **argv) try {
     direct_accept(**context);
     return 0;
   }
+  const bool pinned_bundle =
+      argc == 4 && std::string_view(argv[1]) == "pinned-bundle";
+  if ((argc == 2 && std::string_view(argv[1]) == "bundle") || pinned_bundle) {
+    if (pinned_bundle) {
+      auto baseline = linux_uring_context::start(argv[2], argv[3]);
+      if (!baseline) {
+        std::fprintf(stderr, "bundle baseline: %s\n",
+                     baseline.error().message().c_str());
+        return 1;
+      }
+      check(!(**baseline).bundles_enabled(),
+            "pinned production startup selected experimental bundles");
+    }
+    auto context = linux_uring_context::start_development_bundle_probe();
+    if (!context) {
+      std::fprintf(stderr, "bundle probe: %s\n",
+                   context.error().message().c_str());
+      return 1;
+    }
+#if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
+    trace_bundles = true;
+#endif
+    const auto result = exercise_bundles(**context);
+#if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
+    if (result == 0) {
+      check(bundle_send_targets == 1 && bundle_send_final == 1,
+            "bundle did not submit and retire exactly one send target");
+      std::printf("observed: SEND continuation=%u final=%u, RECV scatter=%u\n",
+                  bundle_send_more, bundle_send_final, bundle_receive_scatter);
+    }
+#endif
+    return pinned_bundle && result == 77 ? 1 : result;
+  }
   const bool pinned = argc == 4 && std::string_view(argv[1]) == "pinned";
   if (argc != 1 && !pinned) {
-    std::fputs("usage: net-consumer [pinned RELEASE BUILD]\n", stderr);
+    std::fputs("usage: net-consumer [bundle | pinned RELEASE BUILD | "
+               "pinned-bundle RELEASE BUILD]\n",
+               stderr);
     return 2;
   }
   auto opened = pinned ? linux_uring_context::start(argv[2], argv[3])
@@ -881,6 +1127,7 @@ int main(int argc, char **argv) try {
           "default startup permitted a direct accept");
     run(**opened, close(listener));
   }
+  disabled_bundle_rejects_before_send(**opened);
   tcp(**opened, true); // A preference falls back when the context is disabled.
   queued_one_shot(**opened);
   stream_queued_data_precedes_reset(**opened);

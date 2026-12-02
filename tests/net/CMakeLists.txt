@@ -44,6 +44,12 @@ set_tests_properties(sched-flow.net-zero-copy-send PROPERTIES SKIP_RETURN_CODE 7
 
 add_executable(sched-flow-net-public-test consumer/main.cpp)
 target_link_libraries(sched-flow-net-public-test PRIVATE sched-flow-linux-net)
+target_compile_definitions(sched-flow-net-public-test
+  PRIVATE SCHED_FLOW_TEST_BUNDLE_EVENTS)
+target_link_libraries(sched-flow-net-public-test PRIVATE PkgConfig::SchedFlowLiburing)
+target_link_options(sched-flow-net-public-test PRIVATE
+  "LINKER:--wrap=io_uring_submit" "LINKER:--wrap=io_uring_peek_batch_cqe"
+)
 set_target_properties(sched-flow-net-public-test PROPERTIES
   CXX_EXTENSIONS OFF
   CXX_SCAN_FOR_MODULES OFF
@@ -51,6 +57,7 @@ set_target_properties(sched-flow-net-public-test PROPERTIES
 )
 target_compile_options(sched-flow-net-public-test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME sched-flow.net-public COMMAND sched-flow-net-public-test)
+add_test(NAME sched-flow.net-bundle COMMAND sched-flow-net-public-test bundle)
 set_tests_properties(sched-flow.net-public PROPERTIES LABELS integration TIMEOUT 20)
 foreach(profile IN ITEMS multishot incremental)
   add_test(NAME sched-flow.net-public-${profile}
@@ -58,6 +65,8 @@ foreach(profile IN ITEMS multishot incremental)
   set_tests_properties(sched-flow.net-public-${profile}
     PROPERTIES LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 endforeach()
+set_tests_properties(sched-flow.net-bundle
+  PROPERTIES LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 
 if(TARGET sched_flow::linux_uring)
   add_executable(sched-flow-net-receive-test receive_native.cpp)

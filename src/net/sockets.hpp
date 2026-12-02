@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accept/batch.hpp"
+#include "bundle/batch.hpp"
 #include "receive/requests.hpp"
 #include "ring.hpp"
 #include "send/requests.hpp"
@@ -14,6 +15,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -75,6 +77,8 @@ struct provided_buffer {
   using event_callback = bool (*)(void *, io::uring::receive::event, int,
                                   io::request_identity) noexcept;
   event_callback on_event{}; // Non-null only for multishot.
+  std::optional<io::uring::bundle_batch> bundle{};
+  io::uring::bundle_completion completion{};
 
   [[nodiscard]] auto observe(io::uring::client_event) noexcept
       -> io::uring::receive::event;
@@ -93,10 +97,16 @@ private:
 };
 
 struct stopped {};
+struct bundle_send_result {
+  std::uint64_t bytes{};
+  std::array<memory::const_buffer_lease, io::uring::send_bundle_entries>
+      unsent{};
+  unsigned unsent_count{};
+};
 using outcome =
     std::variant<std::monostate, io::transfer_result, datagram_result,
                  accepted_socket, socket_handle, endpoint, direct_accept_result,
-                 io::io_error, stopped>;
+                 io::io_error, stopped, bundle_send_result>;
 using completion = void (*)(void *, outcome) noexcept;
 using deadline = std::optional<io::uring::clock::time_point>;
 
@@ -147,6 +157,7 @@ private:
     receive_exactly,
     send_some,
     send_all,
+    send_bundle,
     receive_from,
     send_to,
     shutdown_send
@@ -180,6 +191,9 @@ private:
                          deadline, bool) noexcept -> operation;
   friend auto send_all(socket_handle const &, io::const_buffer, deadline,
                        bool) noexcept -> operation;
+  friend auto send_bundle(socket_handle const &,
+                          std::span<memory::const_buffer_lease const>, deadline,
+                          bool) noexcept -> operation;
   friend auto receive_from(socket_handle const &, io::mutable_buffer,
                            deadline) noexcept -> operation;
   friend auto send_to(socket_handle const &, io::const_buffer, endpoint,
@@ -206,6 +220,9 @@ private:
   io::mutable_buffer output_;
   io::const_buffer input_;
   std::optional<memory::const_buffer_lease> owned_;
+  std::array<memory::const_buffer_lease, io::uring::send_bundle_entries>
+      bundle_input_;
+  std::size_t bundle_size_{};
   std::shared_ptr<detail::socket_state> accepted_;
   std::array<std::shared_ptr<detail::socket_state>,
              io::uring::direct_accept::slots>
@@ -253,6 +270,9 @@ private:
                             deadline = {},
                             bool prefer_zero_copy = false) noexcept
     -> operation;
+[[nodiscard]] auto
+send_bundle(socket_handle const &, std::span<memory::const_buffer_lease const>,
+            deadline = {}, bool prefer_zero_copy = false) noexcept -> operation;
 [[nodiscard]] auto receive_from(socket_handle const &, io::mutable_buffer,
                                 deadline = {}) noexcept -> operation;
 [[nodiscard]] auto send_to(socket_handle const &, io::const_buffer, endpoint,
@@ -350,6 +370,8 @@ private:
   [[nodiscard]] bool can_admit(record const &) const noexcept;
   [[nodiscard]] bool can_deliver(record const &) const noexcept;
   [[nodiscard]] bool uses_zero_copy(record const &) const noexcept;
+  [[nodiscard]] bool admit_send_bundle(record &) noexcept;
+  void finish_send_bundle(record &, io::uring::client_event) noexcept;
   [[nodiscard]] bool has_native_credit(lane) const noexcept;
   [[nodiscard]] std::uint64_t next_native() noexcept;
   [[nodiscard]] auto error(record const &, int, io::effect_state,
@@ -369,6 +391,7 @@ private:
   std::uint64_t native_id_{};
   bool direct_active_{};
   unsigned native_active_{};
+  bool send_bundle_active_{};
   std::array<unsigned, 3> native_by_lane_{};
   std::unique_ptr<management> management_;
   std::shared_ptr<io::uring::publication_gate> close_quota_;

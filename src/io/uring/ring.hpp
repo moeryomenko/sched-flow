@@ -47,6 +47,7 @@ struct ring_manifest {
   bool development;
   bool zero_copy_send;
   fixed_config fixed;
+  bool bundles;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -122,13 +123,15 @@ public:
 
   // Explicit local probe; never qualifies a host for the pinned baseline.
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_development_probe(bool enable_zero_copy_send = false) noexcept;
+  start_development_probe(bool enable_zero_copy_send = false,
+                          bool enable_bundles = false) noexcept;
   [[nodiscard]] registration_table &fixed() noexcept { return registrations_; }
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
   [[nodiscard]] bool direct_accept_enabled() const noexcept;
   [[nodiscard]] bool direct_accept_configured() const noexcept {
     return config_.direct_files != 0;
   }
+  [[nodiscard]] bool bundles_enabled() const noexcept;
 
   // False leaves the command with its producer. True transfers the record
   // even when adoption races the notification tail.
@@ -150,10 +153,12 @@ public:
 
   // Owner-only provided-buffer registrations for the socket client.
   static constexpr std::size_t provided_groups = 8;
-  [[nodiscard]] auto open_buffer_group(std::uint16_t group,
-                                       unsigned flags = 0) noexcept
+  [[nodiscard]] auto open_buffer_group(std::uint16_t group, unsigned flags = 0,
+                                       unsigned entries = 1) noexcept
       -> std::expected<io_uring_buf_ring *, int>;
   void close_buffer_group(std::uint16_t group) noexcept;
+  static constexpr std::uint16_t send_bundle_group = provided_groups;
+  [[nodiscard]] std::uint16_t buffer_group_head(std::uint16_t group) noexcept;
 
   void seal_commands() noexcept;
   // After external lanes quiesce, call until closed. Drive run_one() only
@@ -163,8 +168,8 @@ public:
 
 private:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_impl(std::optional<baseline_pin> pin,
-             bool enable_zero_copy_send) noexcept;
+  start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
+             bool enable_bundles) noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
   void signal() noexcept;
@@ -191,7 +196,11 @@ private:
   std::atomic<bool> online_{false};
   io_uring ring_{};
   registration_table registrations_{ring_, config_.fixed, config_.direct_files};
-  std::array<io_uring_buf_ring *, provided_groups> buffer_groups_{};
+  struct buffer_group {
+    io_uring_buf_ring *ring{};
+    unsigned entries{};
+  };
+  std::array<buffer_group, provided_groups + 1> buffer_groups_{};
   int notifier_ = -1;
   bool ring_live_ = false;
   bool started_ = false;
@@ -208,6 +217,7 @@ private:
   ring_client *client_{};
   bool client_first_{};
   bool zero_copy_send_{};
+  bool bundles_{};
 };
 
 } // namespace sched_flow::io::uring

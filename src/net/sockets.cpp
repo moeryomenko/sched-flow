@@ -1,5 +1,7 @@
 #include "sockets.hpp"
 
+#include "bundle/suffix.hpp"
+
 #include "native_endpoint.hpp"
 
 #include <fcntl.h>
@@ -173,6 +175,7 @@ struct socket_service::record {
   std::uint64_t cancel{};
   io::uring::send_lifetime send_memory;
   std::optional<direct_batch> direct;
+  std::optional<io::uring::bundle_batch> send_batch;
   bool target_zero_copy{};
   bool cancel_sent{};
   bool committed{};
@@ -365,6 +368,17 @@ auto send_all(socket_handle const &socket, io::const_buffer bytes,
   return op;
 }
 
+auto send_bundle(socket_handle const &socket,
+                 std::span<memory::const_buffer_lease const> buffers,
+                 deadline limit, bool prefer_zero_copy) noexcept -> operation {
+  operation op{operation::action::send_bundle, socket, limit};
+  op.bundle_size_ = buffers.size();
+  op.prefer_zero_copy_send_ = prefer_zero_copy;
+  if (buffers.size() <= op.bundle_input_.size())
+    std::ranges::copy(buffers, op.bundle_input_.begin());
+  return op;
+}
+
 auto receive_from(socket_handle const &socket, io::mutable_buffer bytes,
                   deadline limit) noexcept -> operation {
   operation op{operation::action::receive_from, socket, limit};
@@ -541,6 +555,7 @@ auto socket_service::direction(action op) noexcept -> lane {
     return lane::receive;
   case action::send_some:
   case action::send_all:
+  case action::send_bundle:
   case action::send_to:
   case action::shutdown_send:
     return lane::send;
@@ -568,6 +583,7 @@ auto socket_service::kind(action op) noexcept -> io::operation_kind {
     return io::operation_kind::receive;
   case action::send_some:
   case action::send_all:
+  case action::send_bundle:
     return io::operation_kind::send;
   case action::receive_from:
     return io::operation_kind::receive_datagram;
@@ -663,14 +679,34 @@ auto socket_service::post(operation op, completion done, void *context,
       return reject(ENOTCONN);
     if (dir == lane::receive && op.stream_receive_ != state->stream_receive)
       return reject(EBUSY);
-    if (op.provided_ &&
-        (op.provided_->bytes.empty() ||
-         op.provided_->bytes.size() > limits_.stream_segment_bytes))
-      return reject(EINVAL);
+    if (op.provided_) {
+      const auto size = op.provided_->bundle ? op.provided_->bundle->total()
+                                             : op.provided_->bytes.size();
+      if (!size || size > limits_.stream_segment_bytes)
+        return reject(EINVAL);
+    }
     if (op.owned_ && !*op.owned_)
       return reject(EINVAL);
+    if (op.kind_ == action::send_bundle) {
+      if (!ring_.bundles_enabled())
+        return reject(EOPNOTSUPP);
+      if (op.prefer_zero_copy_send_ || !op.bundle_size_ ||
+          op.bundle_size_ > op.bundle_input_.size())
+        return reject(EINVAL);
+      const auto buffers = std::span{op.bundle_input_}.first(op.bundle_size_);
+      std::size_t total = 0;
+      for (auto const &buffer : buffers) {
+        if (buffer.bytes().empty())
+          return reject(EINVAL);
+        if (buffer.bytes().size() > limits_.stream_segment_bytes ||
+            buffer.bytes().size() > INT_MAX - total)
+          return reject(EMSGSIZE);
+        total += buffer.bytes().size();
+      }
+    }
     if (dir == lane::send &&
-        (op.kind_ == action::shutdown_send || !op.input_.empty()) &&
+        (op.kind_ == action::shutdown_send || op.kind_ == action::send_bundle ||
+         !op.input_.empty()) &&
         (state->phase == socket_phase::send_half_closed ||
          state->shutdown_pending))
       return reject(EPIPE);
@@ -835,6 +871,7 @@ bool socket_service::can_admit(record const &op) const noexcept {
          (uses_management(op) ? management_->available()
                               : has_native_credit(direction(op.op.kind_))) &&
          (!uses_zero_copy(op) || send_requests_.available()) &&
+         (op.op.kind_ != action::send_bundle || !send_bundle_active_) &&
          at_lane_head(op, true);
 }
 
@@ -1034,6 +1071,8 @@ bool socket_service::admit_one() noexcept {
   }
   const auto &request = op.op;
   const auto type = request.kind_;
+  if (type == action::send_bundle)
+    return admit_send_bundle(op);
   const auto fd = request.socket_->fd;
   if (uses_management(op)) {
     op.management_fd = fd;
@@ -1081,13 +1120,21 @@ bool socket_service::admit_one() noexcept {
     case action::receive_some:
     case action::receive_exactly:
       if (auto *provided = request.provided_) {
-        op.offered = static_cast<unsigned>(provided->bytes.size());
+        op.offered = provided->bundle
+                         ? provided->bundle->total()
+                         : static_cast<unsigned>(provided->bytes.size());
         if (provided->on_event) {
           io::uring::receive::prepare_multishot(sqe, fd, {provided->group});
           if (!io::uring::receive::valid_multishot(sqe))
             control_failure("invalid multishot receive SQE");
         } else {
-          io_uring_prep_recv(&sqe, fd, nullptr, op.offered, 0);
+          provided->completion = {};
+          io_uring_prep_recv(&sqe, fd, nullptr,
+                             provided->bundle ? 0 : op.offered, 0);
+#ifdef IORING_RECVSEND_BUNDLE
+          if (provided->bundle)
+            sqe.ioprio |= IORING_RECVSEND_BUNDLE;
+#endif
           sqe.flags |= IOSQE_BUFFER_SELECT;
           sqe.buf_group = provided->group;
         }
@@ -1109,6 +1156,8 @@ bool socket_service::admit_one() noexcept {
         io_uring_prep_send(&sqe, fd, request.input_.data() + op.progress,
                            op.offered, MSG_DONTWAIT | MSG_NOSIGNAL);
       break;
+    case action::send_bundle:
+      control_failure("bundle submitted as an ordinary transfer");
     case action::receive_from:
       op.address = {};
       op.address.size = sizeof(op.address.storage);
@@ -1222,6 +1271,79 @@ void socket_service::complete_direct(record &op, direct_batch &batch,
       socket_handle{std::move(accepted)};
 }
 
+bool socket_service::admit_send_bundle(record &op) noexcept {
+#ifdef IORING_RECVSEND_BUNDLE
+  namespace ring = io::uring;
+  constexpr auto group = ring::ring_owner::send_bundle_group;
+  constexpr auto entries = ring::send_bundle_entries;
+  const auto opened = ring_.open_buffer_group(group, 0, entries);
+  if (!opened) {
+    op.result = error(op, opened.error(), io::effect_state::none);
+    return true;
+  }
+  io_uring_sqe sqe{};
+  io_uring_prep_send(&sqe, op.op.socket_->fd, nullptr, 0, MSG_NOSIGNAL);
+  sqe.ioprio |= IORING_RECVSEND_BUNDLE;
+  sqe.flags |= IOSQE_BUFFER_SELECT;
+  sqe.buf_group = group;
+  io_uring_sqe_set_data64(&sqe, next_native());
+  const auto ticket = ring_.commit_client(sqe, false);
+  if (!ticket) {
+    ring_.close_buffer_group(group);
+    return false;
+  }
+
+  constexpr std::array<std::uint16_t, entries> ids{53, 17, 91, 24};
+  std::array<ring::bundle_buffer, entries> order{};
+  for (unsigned i = 0; i != op.op.bundle_size_; ++i) {
+    const auto bytes = op.op.bundle_input_[i].bytes();
+    const auto size = static_cast<unsigned>(bytes.size());
+    order[i] = {ids[i], size};
+    // The SEND operation only reads these immutable leases.
+    io_uring_buf_ring_add(*opened, const_cast<std::byte *>(bytes.data()), size,
+                          ids[i], entries - 1, static_cast<int>(i));
+  }
+  op.send_batch.emplace(ring::bundle_direction::send,
+                        std::span{order}.first(op.op.bundle_size_), 0);
+  io_uring_buf_ring_advance(*opened, static_cast<int>(op.op.bundle_size_));
+  send_bundle_active_ = true;
+  op.target = sqe.user_data;
+  op.target_ticket = *ticket;
+  op.committed = true;
+  ++native_active_;
+  ++native_by_lane_[static_cast<std::size_t>(lane::send)];
+  return true;
+#else
+  static_cast<void>(op);
+  control_failure("bundle option enabled without native interfaces");
+#endif
+}
+
+void socket_service::finish_send_bundle(
+    record &op, io::uring::client_event event) noexcept {
+  if (!op.send_batch)
+    control_failure("missing active send bundle");
+  auto &batch = *op.send_batch;
+  const auto decoded = batch.observe(event);
+  if (!decoded)
+    control_failure("invalid send bundle completion", event.result);
+  op.progress = batch.confirmed();
+  if (!decoded->final)
+    return;
+  // A positive short terminal reports the prefix once; the remaining
+  // logical sends (including the partial entry) are never re-submitted here.
+  if (event.result >= 0 && op.progress) {
+    bundle_send_result result{.bytes = op.progress};
+    result.unsent_count = io::uring::retain_send_suffix(
+        std::span{op.op.bundle_input_}.first(op.op.bundle_size_),
+        batch.confirmed(), result.unsent);
+    op.result = std::move(result);
+  } else {
+    op.result = error(op, event.result < 0 ? -event.result : EIO,
+                      io::effect_state::unknown, event.identity);
+  }
+}
+
 void socket_service::finish_native(record &op, std::uint64_t native,
                                    int result) noexcept {
   const auto type = op.op.kind_;
@@ -1242,7 +1364,8 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   if (result < 0) {
     if (op.step == native_step::transfer &&
         (result == -EAGAIN || result == -EWOULDBLOCK) &&
-        (!op.op.provided_ || !op.op.provided_->publication.selected) &&
+        (!op.op.provided_ || (!op.op.provided_->bundle &&
+                              !op.op.provided_->publication.selected)) &&
         type != action::connect && type != action::shutdown_send) {
       op.step = native_step::readiness;
     } else if (type == action::connect &&
@@ -1265,6 +1388,7 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   case action::bind:
   case action::local_endpoint:
   case action::adopt_stream:
+  case action::send_bundle:
     control_failure("unexpected native result for socket management");
   case action::connect:
   case action::shutdown_send:
@@ -1374,6 +1498,10 @@ void socket_service::complete(io::uring::client_event event) noexcept {
           control_failure("unexpected direct accept target event", result);
         if (flags & IORING_CQE_F_MORE)
           return;
+      } else if (op.send_batch) {
+        finish_send_bundle(op, event);
+        if (!op.result)
+          return;
       } else if (op.target_zero_copy) {
         if (send_requests_.observe(event) != io::uring::send_event::transfer)
           control_failure("untracked zero-copy send result");
@@ -1454,6 +1582,17 @@ bool socket_service::deliver_one() noexcept {
         op.op.provided_ && op.op.provided_->on_event;
     if (op.direct)
       direct_active_ = false;
+    if (op.send_batch) {
+      // The final target and any cancellation have retired. Unregistration
+      // ends ownership of even the buffers that produced no selected CQE.
+      constexpr auto group = io::uring::ring_owner::send_bundle_group;
+      const auto removed = ring_.buffer_group_head(group);
+      if (removed < op.send_batch->consumed() || removed > op.op.bundle_size_)
+        control_failure("send bundle CQE disagrees with group head");
+      ring_.close_buffer_group(group);
+      send_bundle_active_ = false;
+    }
+
     slot.reset();
     const bool closing =
         --state->pending == 0 && state->phase == socket_phase::closing;

@@ -185,6 +185,7 @@ auto operation_type(socket_action action) noexcept -> io::operation_kind {
   case send_some:
   case send_all:
   case send_owned:
+  case send_bundle:
     return io::operation_kind::send;
   case receive_from:
     return io::operation_kind::receive_datagram;
@@ -231,6 +232,10 @@ auto prepare(socket_request request) -> native::operation {
   case send_owned:
     return native::send_owned(socket, std::move(request.lease), deadline,
                               prefer_zero_copy);
+  case send_bundle:
+    return native::send_bundle(
+        socket, std::span{request.bundle}.first(request.bundle_size), deadline,
+        prefer_zero_copy);
   case receive_from:
     return native::receive_from(socket, request.output, deadline);
   case send_to:
@@ -410,6 +415,9 @@ struct socket_storage::state {
       self.finish(*local);
     } else if (auto *result = std::get_if<io::transfer_result>(&value)) {
       self.finish(*result);
+    } else if (auto *bundle = std::get_if<native::bundle_send_result>(&value)) {
+      self.finish(send_bundle_result{bundle->bytes, std::move(bundle->unsent),
+                                     bundle->unsent_count});
     } else if (auto *datagram = std::get_if<datagram_result>(&value)) {
       self.finish(*datagram);
     } else if (auto *error = std::get_if<io::io_error>(&value)) {
@@ -587,9 +595,18 @@ auto linux_uring_context::receive_stream_profile() const noexcept
     std::terminate();
   return state_->streams.profile();
 }
+auto linux_uring_context::start_development_bundle_probe()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_development(false, receive_profile::one_shot, true);
+}
+
+bool linux_uring_context::bundles_enabled() const noexcept {
+  return state_->owner.bundles_enabled();
+}
 
 auto linux_uring_context::start_development(bool enable_zero_copy_send,
-                                            receive_profile profile)
+                                            receive_profile profile,
+                                            bool enable_bundles)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   using result =
       std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
@@ -601,8 +618,8 @@ auto linux_uring_context::start_development(bool enable_zero_copy_send,
   const auto start = [&](receive_profile selected) -> result {
     std::unique_ptr<linux_uring_context> context{
         new linux_uring_context{selected}};
-    auto started =
-        context->state_->owner.start_development_probe(enable_zero_copy_send);
+    auto started = context->state_->owner.start_development_probe(
+        enable_zero_copy_send, enable_bundles);
     if (!started)
       return std::unexpected(detail::setup_failure(started.error()));
     context->state_->started = true;
@@ -773,6 +790,20 @@ auto send_owned(socket_handle const &socket, memory::const_buffer_lease lease,
       socket, {.action = detail::socket_action::send_owned,
                .lease = std::move(lease),
                .options = options});
+}
+
+auto send_bundle(socket_handle const &socket,
+                 std::span<memory::const_buffer_lease const> buffers,
+                 socket_options options) noexcept
+    -> detail::socket_sender<send_bundle_result> {
+  detail::socket_request request{.action = detail::socket_action::send_bundle,
+                                 .options = options};
+  if (buffers.size() <= request.bundle.size()) {
+    std::ranges::copy(buffers, request.bundle.begin());
+    request.bundle_size = static_cast<unsigned>(buffers.size());
+  }
+  return detail::socket_access::sender_for<send_bundle_result>(
+      socket, std::move(request));
 }
 
 auto receive_from(socket_handle const &socket, io::mutable_buffer bytes,

@@ -34,6 +34,9 @@
   the installed Linux stream API. One-shot receive remains the default.
 - Add opt-in [transport services](docs/api/transport.md) with authenticated
   TLS, bounded DNS and candidate racing, and lease-backed framed messages.
+- Add experimental TCP send and receive bundles to the Linux networking
+  development probe, with ordered receive slices and retained short-send
+  suffixes. Production startup keeps bundles disabled.
 - Add opt-in TCP `SEND_ZC` to the Linux networking development probe.
   Borrowed and owning senders complete only after payload retirement.
   `socket_options` has a new trailing preference field; structured bindings

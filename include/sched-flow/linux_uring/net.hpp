@@ -69,6 +69,15 @@ struct direct_accept_result {
   std::optional<io::io_error> tail_error{};
 };
 
+// The first unsent_count entries retain the unsent ranges in logical order.
+// Copies retain the same immutable ranges; synchronize access to an object
+// that is being moved, changed or destroyed.
+struct send_bundle_result {
+  std::uint64_t bytes{};
+  std::array<memory::const_buffer_lease, 4> unsent{};
+  unsigned unsent_count{};
+};
+
 struct socket_options {
   std::optional<std::chrono::steady_clock::time_point> deadline{};
   // Used by TCP send_some, send_all and send_owned on an enabled context.
@@ -168,6 +177,11 @@ public:
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   // Owner-thread only. Reports the selected backend, not qualification.
   [[nodiscard]] auto receive_stream_profile() const noexcept -> receive_profile;
+  // Requests experimental TCP bundles. Ordinary receive streams remain
+  // available if the optional profile cannot be selected.
+  [[nodiscard]] static auto start_development_bundle_probe()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  [[nodiscard]] bool bundles_enabled() const noexcept;
 
   void run_one(clock::time_point latest_wake) noexcept;
   [[nodiscard]] bool try_close() noexcept;
@@ -191,7 +205,8 @@ private:
                           std::string_view kernel_build, bool direct_accept)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   static auto start_development(bool enable_zero_copy_send,
-                                receive_profile = receive_profile::one_shot)
+                                receive_profile = receive_profile::one_shot,
+                                bool enable_bundles = false)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   explicit linux_uring_context(receive_profile = receive_profile::one_shot,
                                bool direct_accept = false);
@@ -212,6 +227,7 @@ enum class socket_action : std::uint8_t {
   send_some,
   send_all,
   send_owned,
+  send_bundle,
   receive_from,
   send_to,
   shutdown_send,
@@ -232,6 +248,8 @@ struct socket_request {
   io::mutable_buffer output{};
   io::const_buffer input{};
   memory::const_buffer_lease lease{};
+  std::array<memory::const_buffer_lease, 4> bundle{};
+  unsigned bundle_size{};
   socket_options options{};
   std::shared_ptr<stream_state> stream{};
 };
@@ -242,7 +260,7 @@ using socket_outcome =
                  accepted_socket, socket_handle, endpoint, receive_stream,
                  accept_stream, std::optional<received_chunk>,
                  std::optional<accepted_socket>, io::io_error, stopped,
-                 direct_accept_result>;
+                 direct_accept_result, send_bundle_result>;
 
 struct stop_notification {
   void (*notify)(void *) noexcept;
@@ -418,6 +436,13 @@ private:
 [[nodiscard]] auto send_owned(socket_handle const &, memory::const_buffer_lease,
                               socket_options = {}) noexcept
     -> detail::socket_sender<io::transfer_result>;
+// Copies up to four immutable leases; the span itself need not survive the
+// call. The result is a confirmed prefix of the concatenation. No automatic
+// suffix submission is performed. Requires an enabled development context.
+[[nodiscard]] auto send_bundle(socket_handle const &,
+                               std::span<memory::const_buffer_lease const>,
+                               socket_options = {}) noexcept
+    -> detail::socket_sender<send_bundle_result>;
 [[nodiscard]] auto receive_from(socket_handle const &, io::mutable_buffer,
                                 socket_options = {}) noexcept
     -> detail::socket_sender<datagram_result>;

@@ -2,6 +2,7 @@
 
 #include "accept/batch.hpp"
 #include "baseline.hpp"
+#include "bundle/batch.hpp"
 
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -61,17 +62,19 @@ void ring_owner::check_owner() const noexcept {
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start(baseline_pin pin) noexcept {
-  return start_impl(pin, false);
+  return start_impl(pin, false, false);
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start_development_probe(bool enable_zero_copy_send) noexcept {
-  return start_impl(std::nullopt, enable_zero_copy_send);
+ring_owner::start_development_probe(bool enable_zero_copy_send,
+                                    bool enable_bundles) noexcept {
+  return start_impl(std::nullopt, enable_zero_copy_send, enable_bundles);
 }
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start_impl(std::optional<baseline_pin> pin,
-                       bool enable_zero_copy_send) noexcept {
+                       bool enable_zero_copy_send,
+                       bool enable_bundles) noexcept {
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
@@ -177,6 +180,17 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
                             notifications &&
                             params.cq_entries >= burst + notifications &&
                             io_uring_opcode_supported(probe, IORING_OP_SEND_ZC);
+#if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
+  // At most one frozen send group, whose positive continuation events each
+  // consume at least one entry. A final error can follow the last continuation.
+  const auto extra =
+      send_bundle_entries - 1 + (manifest.zero_copy_send ? notifications : 0U);
+  manifest.bundles = enable_bundles && manifest.development && client_ &&
+                     (params.features & IORING_FEAT_RECVSEND_BUNDLE) &&
+                     params.cq_entries >= native_burst + client_burst + extra;
+#else
+  static_cast<void>(enable_bundles);
+#endif
   const int enabled = io_uring_enable_rings(&ring_);
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
@@ -203,6 +217,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
   }
   zero_copy_send_ = manifest.zero_copy_send;
+  bundles_ = manifest.bundles;
   started_ = true;
   online_.store(true, std::memory_order_release);
   return manifest;
@@ -218,10 +233,15 @@ bool ring_owner::direct_accept_enabled() const noexcept {
   return started_ && config_.direct_files;
 }
 
+bool ring_owner::bundles_enabled() const noexcept {
+  check_owner();
+  return bundles_;
+}
+
 void ring_owner::release_native() noexcept {
   if (ring_live_) {
     for (std::size_t i = 0; i != buffer_groups_.size(); ++i) {
-      if (buffer_groups_[i])
+      if (buffer_groups_[i].ring)
         close_buffer_group(static_cast<std::uint16_t>(i));
     }
     io_uring_queue_exit(&ring_);
@@ -235,26 +255,44 @@ void ring_owner::release_native() noexcept {
   }
 }
 
-auto ring_owner::open_buffer_group(std::uint16_t group, unsigned flags) noexcept
+auto ring_owner::open_buffer_group(std::uint16_t group, unsigned flags,
+                                   unsigned entries) noexcept
     -> std::expected<io_uring_buf_ring *, int> {
   check_owner();
   if (!client_accepting() || group >= buffer_groups_.size() ||
-      buffer_groups_[group])
+      buffer_groups_[group].ring)
     control_failure("invalid socket buffer group registration");
   int error{};
-  auto *buffer = io_uring_setup_buf_ring(&ring_, 1, group, flags, &error);
+  auto *buffer = io_uring_setup_buf_ring(&ring_, entries, group, flags, &error);
   if (!buffer)
     return std::unexpected(-error);
-  buffer_groups_[group] = buffer;
+  buffer_groups_[group] = {buffer, entries};
   return buffer;
+}
+
+std::uint16_t ring_owner::buffer_group_head(std::uint16_t group) noexcept {
+  check_owner();
+  if (group >= buffer_groups_.size() || !buffer_groups_[group].ring)
+    control_failure("invalid socket buffer group status");
+#if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
+  std::uint16_t head{};
+  if (const auto status = io_uring_buf_ring_head(&ring_, group, &head);
+      status < 0)
+    control_failure("querying socket buffer group", -status);
+  return head;
+#else
+  control_failure("bundle group status without native interfaces");
+#endif
 }
 
 void ring_owner::close_buffer_group(std::uint16_t group) noexcept {
   check_owner();
-  if (!ring_live_ || group >= buffer_groups_.size() || !buffer_groups_[group])
-    control_failure("invalid socket buffer group unregistration");
-  auto *buffer = std::exchange(buffer_groups_[group], nullptr);
-  const auto result = io_uring_free_buf_ring(&ring_, buffer, 1, group);
+  if (!ring_live_ || group >= buffer_groups_.size() ||
+      !buffer_groups_[group].ring)
+    control_failure("invalid socket buffer group retirement");
+  const auto removed = std::exchange(buffer_groups_[group], {});
+  const auto result =
+      io_uring_free_buf_ring(&ring_, removed.ring, removed.entries, group);
   if (result < 0)
     control_failure("retiring socket buffer group", -result);
 }
