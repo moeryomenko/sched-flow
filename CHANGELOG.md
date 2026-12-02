@@ -8,6 +8,8 @@
   submission traces and optional off-path Linux memory and perf samples.
   `runtime_config` adds a trailing sampler field; structured bindings
   must account for the added member.
+  Runtime creation rejects a sampler object that overlaps its execution
+  backing.
 - Add opt-in TCP multishot and incremental receive development probes to
   the installed Linux stream API. One-shot receive remains the default.
 - Add opt-in TCP `SEND_ZC` to the Linux networking development probe.

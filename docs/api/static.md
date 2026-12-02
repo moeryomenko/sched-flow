@@ -321,6 +321,16 @@ explicitly called for by a selected operation within its provider limits
 No directory opens, registrations or OS threads are inferred from the
 presence of spare caller bytes.
 
+For the managed Linux runtime, the sizing plan includes the CPU and I/O
+trace buffers in execution backing and the submission trace buffers in
+`runtime_control`. `metrics()` samples a live runtime, including after join.
+`drain_trace()` copies into a caller-owned output span separate from runtime
+backing. Neither starts a collector or acquires a native resource. The
+optional hardware sampler is a separate caller-owned object. Its
+management-thread collection and explicitly enabled native resources have
+separate lifetimes and budgets. See
+[managed-runtime observability](runtime.md#managed-runtime-observability).
+
 Startup is a transaction. Validate policy fields, mode and capabilities,
 backing layout and minimum control capacity before publishing any handle.
 Construct records in place, acquire authorized native objects and register

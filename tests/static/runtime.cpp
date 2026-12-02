@@ -61,12 +61,14 @@ void report_unavailable(const sf::initialization_error &error) {
 }
 
 struct fixture {
-  sf::memory::root_account root;
-  sf::memory::reclamation_domain reclamation;
   alignas(64) samples input{};
   alignas(64) samples output{};
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
   sf::memory::arena input_arena{root};
   sf::memory::arena output_arena{root};
+  sf::runtime_hardware_sampler sampler;
+  std::optional<std::uint64_t> sampled_faults;
   std::uint64_t input_generation{};
   std::uint64_t output_generation{};
   sf::runtime_control control;
@@ -133,6 +135,11 @@ struct fixture {
     output_generation = out->generation;
     config.storage.input = &input_arena;
     config.storage.output = &output_arena;
+    check(sampler.prepare({.sample_thread_pmu = false}));
+    sampler.collect();
+    sampled_faults = sampler.latest().page_faults;
+    check(sampled_faults.has_value());
+    config.hardware_sampler = &sampler;
     unchanged(before);
     check(native_snapshot() == native_before);
   }
@@ -175,6 +182,16 @@ void validate_backing(fixture &test) {
       reinterpret_cast<sf::runtime_control *>(config.backing.data()));
   reject(cause::overlapping_backing, sf::runtime_field::backing);
   std::destroy_at(config.control);
+
+  config = test.config;
+  auto *sampler = std::construct_at(
+      reinterpret_cast<sf::runtime_hardware_sampler *>(config.backing.data()));
+  config.hardware_sampler = sampler;
+  // If validation regresses, stop startup before any native resource opens.
+  config.checkpoint =
+      +[](void *, sf::runtime_startup_step) noexcept { return ECANCELED; };
+  reject(cause::overlapping_backing, sf::runtime_field::backing);
+  std::destroy_at(sampler);
   unchanged(before);
   check(native_snapshot() == native_before);
 }
@@ -456,6 +473,30 @@ void seal_and_drain(sf::runtime &owner, coordinator *external,
   }
 }
 
+void check_observation(sf::runtime &runtime, std::uint64_t expected_rejections,
+                       std::optional<std::uint64_t> sampled_faults) {
+  const auto sample = runtime.metrics();
+  check(sample.owner_generation != 0 && sample.active_flows == 0 &&
+        !sample.managed_slot_occupied && sample.cpu.has_value() &&
+        sample.device.operations == 0 && sample.device.bytes == 0);
+  check(sample.offers.offered == expected_rejections + 1 &&
+        sample.offers.accepted == 1 && sample.offers.delivered == 1 &&
+        sample.offers.rejected == expected_rejections &&
+        sample.offers.validating == 0 && !sample.offers.unfinished);
+  check(sample.hardware.page_faults == sampled_faults &&
+        !sample.hardware.pmu_scaling && !sample.hardware.mapped_bytes &&
+        !sample.hardware.memory_traffic);
+  using enum sf::runtime_trace_lane;
+  for (auto lane : {submission, io, cpu}) {
+    std::array<sf::runtime_trace_event, 2> trace{};
+    trace.back().offer = 99;
+    check(runtime.drain_trace(lane, {}) == 0);
+    check(runtime.drain_trace(lane, std::span{trace}.first(1)) == 1 &&
+          trace.front().owner_generation == sample.owner_generation &&
+          trace.back().offer == 99);
+  }
+}
+
 void saturate_and_close(fixture &test, owner_slot &lifetime,
                         coordinator *external) {
   if (!lifetime)
@@ -647,6 +688,7 @@ void drain_plan(fixture &test, owner_slot &lifetime, coordinator *external) {
   check(observed.cleanup == 0 && observed.deliveries == 0);
   file.check_output_pending();
   seal_and_drain(*owner, external, barrier);
+  check_observation(*owner, 3, {});
   lifetime.reset();
   check(observed.deliveries == 1 && observed.cleanup == 1 &&
         observed.handle == *accepted);
@@ -702,7 +744,9 @@ void drain_transform(fixture &test, owner_slot &lifetime,
   check_frontier_full(*owner);
   file.check_output_pending();
   seal_and_drain(*owner, external, barrier);
+  check_observation(*owner, 2, test.sampled_faults);
   lifetime.reset();
+  check(test.sampler.latest().page_faults == test.sampled_faults);
   if (!result)
     static_test::fail(std::source_location::current());
   auto &completed = *result;

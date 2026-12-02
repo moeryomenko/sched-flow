@@ -680,6 +680,8 @@ auto make_runtime(runtime_config const &config) noexcept
                config.kernel_release.size()) ||
       overlaps(backing, config.kernel_build.data(),
                config.kernel_build.size()) ||
+      (config.hardware_sampler && overlaps(backing, config.hardware_sampler,
+                                           sizeof(*config.hardware_sampler))) ||
       overlaps(backing, storage.account, sizeof(*storage.account)) ||
       overlaps(backing, storage.reclamation, sizeof(*storage.reclamation)) ||
       (storage.input &&

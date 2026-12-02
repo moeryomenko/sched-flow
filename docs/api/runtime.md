@@ -269,7 +269,10 @@ once and `collect()` as needed from a management thread. These functions
 may make blocking OS calls; the runtime starts no collector thread. Keep
 the sampler alive through all runtime observations. Serialize preparation,
 collection and destruction. Keep the mapping and scratch valid through
-collection. `latest()` and runtime snapshots can run
+collection. The sampler object must be outside the runtime's execution and
+control backing; `make_runtime` rejects overlap of that object with the
+execution region it uses. Keep writable residency scratch separate from all live
+runtime backing. `latest()` and runtime snapshots can run
 concurrently with collection; an overlapping publication can return an
 empty sample. `prepare` returns false for invalid residency backing or a
 second successful preparation. Optional event open failures do not fail
