@@ -373,7 +373,7 @@ bool ring_owner::consume_one() noexcept {
   }
   if ((identity & (native_id_bit | client_id_bit)) == client_id_bit &&
       client_) {
-    client_->complete(identity, flags, result);
+    client_->complete({identity, flags, result});
     return true;
   }
   if (identity == poll_id_ && poll_live_ && flags == 0) {

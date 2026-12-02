@@ -105,6 +105,8 @@ Separate values can be used concurrently. Synchronize modifications to a
 shared value or text output and follow MEMORY's synchronization and backing
 lifetime rules for lease and payload access.
 
+See the [socket service reference](net.md) for owner-side Linux operations.
+
 ## Linux ring implementation status
 
 The [Linux ring owner](../../src/io/uring/README.md) implements

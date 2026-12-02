@@ -77,10 +77,15 @@ public:
 // A second service family on the same ring. Its IDs occupy the namespace
 // between wake IDs and native_service IDs.
 inline constexpr std::uint64_t client_id_bit = native_id_bit >> 1U;
+struct client_event {
+  std::uint64_t identity;
+  unsigned flags;
+  int result;
+};
+
 class ring_client : public owner_work {
 public:
-  virtual void complete(std::uint64_t identity, unsigned flags,
-                        int result) noexcept = 0;
+  virtual void complete(client_event event) noexcept = 0;
   virtual bool quiescent() const noexcept = 0;
   virtual std::uint64_t completion_burst() const noexcept = 0;
 };

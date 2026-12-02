@@ -100,9 +100,10 @@ An intermediate suffix releases native credits only once its target and
 any cancellation retire; the logical record, payload and range stay live.
 Service-family callers validate descriptor capabilities and flags before
 attachment and retain stable resource controls through remote calls and
-attached operation/waiter lifetimes. Native resource registration, sockets,
-persistent receive, and zero-copy event grammars are separate service-family
-work.
+attached operation/waiter lifetimes. Ordinary sockets use the
+[NET service](../../../docs/api/net.md) on the same ring. Native resource
+registration, persistent receive, and zero-copy event grammars are separate
+service-family work.
 
 - Posting uses separate accounts for commands, logical operations, retained
   payloads, timers, stop callback records and terminal delivery. A rejected
