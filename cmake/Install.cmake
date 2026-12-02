@@ -98,7 +98,8 @@ if(TARGET sched-flow-linux-uring)
     "\"optional_selection\": [\"explicit_development_probe\", \"named_qualification_probe\"], "
     "\"receive_groups\": 8, \"receive_entries_per_group\": 2, "
     "\"send_batches_per_context\": 1, \"send_entries_per_batch\": 4, "
-    "\"extra_cqes\": 3, "
+    "\"extra_cqes\": 3, \"named_send_physical_entries\": 512, "
+    "\"named_send_segments_per_lease\": 128, \"named_extra_cqes\": 511, "
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\"}"
   )

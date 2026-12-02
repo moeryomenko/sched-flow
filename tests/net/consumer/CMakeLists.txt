@@ -29,10 +29,14 @@ string(JSON bundle_send_bound GET "${manifest}" linux_liburing bundle_profiles s
 string(JSON bundle_receive_groups GET "${manifest}" linux_liburing bundle_profiles receive_groups)
 string(JSON bundle_active_sends GET "${manifest}" linux_liburing bundle_profiles send_batches_per_context)
 string(JSON bundle_cq_bound GET "${manifest}" linux_liburing bundle_profiles extra_cqes)
+string(JSON named_physical_entries GET "${manifest}" linux_liburing bundle_profiles named_send_physical_entries)
+string(JSON named_segments_per_lease GET "${manifest}" linux_liburing bundle_profiles named_send_segments_per_lease)
+string(JSON named_cq_bound GET "${manifest}" linux_liburing bundle_profiles named_extra_cqes)
 if(NOT default_bundle STREQUAL "disabled" OR NOT certified_bundle EQUAL 0 OR
    NOT bundle_receive_bound EQUAL 2 OR NOT bundle_send_bound EQUAL 4 OR
    NOT bundle_receive_groups EQUAL 8 OR NOT bundle_active_sends EQUAL 1 OR
-   NOT bundle_cq_bound EQUAL 3)
+   NOT bundle_cq_bound EQUAL 3 OR NOT named_physical_entries EQUAL 512 OR
+   NOT named_segments_per_lease EQUAL 128 OR NOT named_cq_bound EQUAL 511)
   message(FATAL_ERROR "Installed bundle selection, certification, or budgets do not match.")
 endif()
 add_executable(net-consumer main.cpp)
@@ -42,7 +46,8 @@ enable_testing()
 if(named_uring)
   target_compile_definitions(net-consumer PRIVATE SCHED_FLOW_TEST_BUNDLE_EVENTS)
   target_link_options(net-consumer PRIVATE
-    "LINKER:--wrap=io_uring_submit" "LINKER:--wrap=io_uring_peek_batch_cqe")
+    "LINKER:--wrap=io_uring_submit" "LINKER:--wrap=io_uring_peek_batch_cqe"
+    "LINKER:--wrap=io_uring_free_buf_ring")
   string(JSON tuple GET "${manifest}" linux_liburing tested_exact_baseline_tuples 0)
   string(JSON release GET "${tuple}" kernel_release)
   string(JSON build GET "${tuple}" kernel_build)

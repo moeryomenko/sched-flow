@@ -295,8 +295,7 @@ private:
     std::array<ring::bundle_buffer, ring::receive_bundle_entries> order{};
     for (unsigned i = 0; i != group.offered; ++i)
       order[i] = {bundle_ids[(group.head + i) & bundle_mask], capacity};
-    entry.native.bundle.emplace(ring::bundle_direction::receive,
-                                std::span{order}.first(group.offered),
+    entry.native.bundle.emplace(std::span{order}.first(group.offered),
                                 group.head);
   }
 

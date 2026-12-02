@@ -352,6 +352,15 @@ successful development run do not qualify a named kernel/liburing pairing.
   unexpected CQE or loss of the retirement path is a provider integrity
   failure. SEND uses `MSG_DONTWAIT | MSG_NOSIGNAL` and can complete with a
   short prefix or report would-block without a userspace retry.
+- The named probe exposes the same logical send contract over a bounded
+  segmented publication. It publishes views into the original leases:
+  no more than 128 physical entries per lease or 512 per batch. For a lease
+  of length `n`, each segment other than the last has length
+  `max(32, ceil(n / 128))`. The last is clipped to the lease boundary.
+  The profile reserves up to 511 additional CQ entries for a single active
+  batch, since a positive continuation retires at least one entry and
+  must leave at least one for the final event. The development probe
+  keeps one physical entry per lease and reserves three extra CQ entries.
 - `send_bundle_result::bytes` is the confirmed prefix of the concatenation
   in bytes. Its first `unsent_count` `unsent` leases own the remaining ranges
   in order, starting at the first unsent byte of a partial entry. A complete
@@ -369,8 +378,14 @@ ownership using deterministic short-send events. Production enablement
 requires exact-version evidence for the selected event and retirement
 grammar. `sched-flow-net-public-test pinned-bundle RELEASE BUILD` drives the
 named qualification probe; it also runs as a relocated installed consumer.
-The separate exact-tuple raw test uses a wider group than the provider to
-exercise native SEND continuation and records its results separately.
+The installed consumer checks real SEND continuation and final CQEs, the
+confirmed concatenation, and a short final SEND with retained suffixes.
+On the A3 kernel build, the separate raw test shows the continuation
+boundary: 256 one-byte entries complete in one CQE; 257 yield a 256-byte
+`F_MORE` result and a one-byte final. A short send under backpressure can
+remove more physical entries from the kernel group than its CQE confirms
+as bytes. Retirement checks that removal stays within the frozen table;
+the logical suffix is computed from confirmed bytes only.
 
 ## Cancellation and close
 

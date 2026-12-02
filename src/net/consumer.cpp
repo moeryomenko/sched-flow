@@ -63,8 +63,11 @@ using retirement_service =
 
 constexpr native::socket_limits limits{};
 
-constexpr auto receive_cq_entries(receive_profile profile) noexcept
+constexpr auto socket_cq_entries(receive_profile profile, bool bundles) noexcept
     -> unsigned {
+  if (bundles)
+    return std::bit_ceil(ring::send_bundle_segments - 1 +
+                         2U * limits.native_requests + 2U);
   if (profile == receive_profile::one_shot)
     return 0;
   const auto groups = static_cast<unsigned>(ring::ring_owner::provided_groups);
@@ -93,10 +96,10 @@ auto new_limits() noexcept -> native::socket_limits {
 
 class provider_context : public ring::owner_work {
 public:
-  explicit provider_context(receive_profile profile, bool direct_accept)
+  provider_context(receive_profile profile, bool direct_accept, bool bundles)
       : owner{ring::ring_config{
             .budgets = {},
-            .cq_entries = receive_cq_entries(profile),
+            .cq_entries = socket_cq_entries(profile, bundles),
             .fixed = {.files = direct_accept ? ring::direct_accept::slots : 0U},
             .direct_files = direct_accept ? ring::direct_accept::slots : 0U}} {
     link->owner.store(this, std::memory_order_release);
@@ -506,8 +509,8 @@ struct linux_uring_context::state : detail::provider_context {
 };
 
 linux_uring_context::linux_uring_context(receive_profile profile,
-                                         bool direct_accept)
-    : state_(std::make_unique<state>(profile, direct_accept)) {}
+                                         bool direct_accept, bool bundles)
+    : state_(std::make_unique<state>(profile, direct_accept, bundles)) {}
 
 linux_uring_context::~linux_uring_context() {
   if (!state_->started || state_->closed)
@@ -563,8 +566,8 @@ auto linux_uring_context::start_named(std::string_view kernel_release,
                                       std::string_view kernel_build,
                                       bool direct_accept, bool bundles)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  std::unique_ptr<linux_uring_context> context{
-      new linux_uring_context{receive_profile::one_shot, direct_accept}};
+  std::unique_ptr<linux_uring_context> context{new linux_uring_context{
+      receive_profile::one_shot, direct_accept, bundles}};
   auto started =
       context->state_->owner.start({kernel_release, kernel_build}, bundles);
   if (!started)

@@ -183,7 +183,8 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
   // At most one frozen send group, whose positive continuation events each
   // consume at least one entry. A final error can follow the last continuation.
-  constexpr auto extra = send_bundle_entries - 1;
+  const auto bundle_capacity = pin ? send_bundle_segments : send_bundle_leases;
+  const auto extra = bundle_capacity - 1;
   manifest.bundles = enable_bundles && !enable_zero_copy_send && client_ &&
                      (params.features & IORING_FEAT_RECVSEND_BUNDLE) &&
                      params.cq_entries >= burst + extra;
@@ -216,7 +217,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
   }
   zero_copy_send_ = manifest.zero_copy_send;
-  bundles_ = manifest.bundles;
+#if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
+  send_bundle_capacity_ = manifest.bundles ? bundle_capacity : 0U;
+#endif
   started_ = true;
   online_.store(true, std::memory_order_release);
   return manifest;
@@ -233,8 +236,12 @@ bool ring_owner::direct_accept_enabled() const noexcept {
 }
 
 bool ring_owner::bundles_enabled() const noexcept {
+  return send_bundle_capacity() != 0;
+}
+
+unsigned ring_owner::send_bundle_capacity() const noexcept {
   check_owner();
-  return bundles_;
+  return send_bundle_capacity_;
 }
 
 void ring_owner::release_native() noexcept {

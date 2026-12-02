@@ -175,7 +175,6 @@ struct socket_service::record {
   std::uint64_t cancel{};
   io::uring::send_lifetime send_memory;
   std::optional<direct_batch> direct;
-  std::optional<io::uring::bundle_batch> send_batch;
   bool target_zero_copy{};
   bool cancel_sent{};
   bool committed{};
@@ -871,7 +870,7 @@ bool socket_service::can_admit(record const &op) const noexcept {
          (uses_management(op) ? management_->available()
                               : has_native_credit(direction(op.op.kind_))) &&
          (!uses_zero_copy(op) || send_requests_.available()) &&
-         (op.op.kind_ != action::send_bundle || !send_bundle_active_) &&
+         (op.op.kind_ != action::send_bundle || !send_batch_) &&
          at_lane_head(op, true);
 }
 
@@ -1275,7 +1274,7 @@ bool socket_service::admit_send_bundle(record &op) noexcept {
 #ifdef IORING_RECVSEND_BUNDLE
   namespace ring = io::uring;
   constexpr auto group = ring::ring_owner::send_bundle_group;
-  constexpr auto entries = ring::send_bundle_entries;
+  const auto entries = ring_.send_bundle_capacity();
   const auto opened = ring_.open_buffer_group(group, 0, entries);
   if (!opened) {
     op.result = error(op, opened.error(), io::effect_state::none);
@@ -1294,20 +1293,32 @@ bool socket_service::admit_send_bundle(record &op) noexcept {
     return false;
   }
 
-  constexpr std::array<std::uint16_t, entries> ids{53, 17, 91, 24};
-  std::array<ring::bundle_buffer, entries> order{};
-  for (unsigned i = 0; i != op.op.bundle_size_; ++i) {
-    const auto bytes = op.op.bundle_input_[i].bytes();
+  std::array<ring::bundle_buffer, ring::send_bundle_segments> order{};
+  unsigned count = 0;
+  for (auto const &lease :
+       std::span{op.op.bundle_input_}.first(op.op.bundle_size_)) {
+    auto bytes = lease.bytes();
     const auto size = static_cast<unsigned>(bytes.size());
-    order[i] = {ids[i], size};
-    // The SEND operation only reads these immutable leases.
-    io_uring_buf_ring_add(*opened, const_cast<std::byte *>(bytes.data()), size,
-                          ids[i], entries - 1, static_cast<int>(i));
+    const auto extent = entries == ring::send_bundle_segments
+                            ? ring::send_segment_extent(size)
+                            : size;
+    while (!bytes.empty()) {
+      if (count == entries)
+        control_failure("send segment budget exceeded");
+      const auto length = std::min(extent, static_cast<unsigned>(bytes.size()));
+      const auto id = static_cast<std::uint16_t>(53 + count);
+      order[count] = {id, length};
+      // Segment views share the immutable original lease; the target and
+      // cancel retain every lease until the group has been unregistered.
+      io_uring_buf_ring_add(*opened, const_cast<std::byte *>(bytes.data()),
+                            length, id, static_cast<int>(entries - 1),
+                            static_cast<int>(count));
+      bytes = bytes.subspan(length);
+      ++count;
+    }
   }
-  op.send_batch.emplace(ring::bundle_direction::send,
-                        std::span{order}.first(op.op.bundle_size_), 0);
-  io_uring_buf_ring_advance(*opened, static_cast<int>(op.op.bundle_size_));
-  send_bundle_active_ = true;
+  send_batch_.emplace(std::span{order}.first(count), 0);
+  io_uring_buf_ring_advance(*opened, static_cast<int>(count));
   op.target = sqe.user_data;
   op.target_ticket = *ticket;
   op.committed = true;
@@ -1322,9 +1333,9 @@ bool socket_service::admit_send_bundle(record &op) noexcept {
 
 void socket_service::finish_send_bundle(
     record &op, io::uring::client_event event) noexcept {
-  if (!op.send_batch)
+  if (!send_batch_)
     control_failure("missing active send bundle");
-  auto &batch = *op.send_batch;
+  auto &batch = *send_batch_;
   const auto decoded = batch.observe(event);
   if (!decoded)
     control_failure("invalid send bundle completion", event.result);
@@ -1499,7 +1510,7 @@ void socket_service::complete(io::uring::client_event event) noexcept {
           control_failure("unexpected direct accept target event", result);
         if (flags & IORING_CQE_F_MORE)
           return;
-      } else if (op.send_batch) {
+      } else if (type == action::send_bundle) {
         finish_send_bundle(op, event);
         if (!op.result)
           return;
@@ -1583,15 +1594,16 @@ bool socket_service::deliver_one() noexcept {
         op.op.provided_ && op.op.provided_->on_event;
     if (op.direct)
       direct_active_ = false;
-    if (op.send_batch) {
+    if (op.op.kind_ == action::send_bundle && op.committed) {
       // The final target and any cancellation have retired. Unregistration
       // ends ownership of even the buffers that produced no selected CQE.
       constexpr auto group = io::uring::ring_owner::send_bundle_group;
       const auto removed = ring_.buffer_group_head(group);
-      if (removed < op.send_batch->consumed() || removed > op.op.bundle_size_)
+      if (!send_batch_ || removed < send_batch_->consumed() ||
+          removed > send_batch_->published())
         control_failure("send bundle CQE disagrees with group head");
       ring_.close_buffer_group(group);
-      send_bundle_active_ = false;
+      send_batch_.reset();
     }
 
     slot.reset();

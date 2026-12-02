@@ -15,7 +15,7 @@ void check(bool valid) {
 
 void receive_wrap_and_partial_tail() {
   constexpr std::array offered{bundle_buffer{73, 4}, bundle_buffer{11, 6}};
-  bundle_batch batch{bundle_direction::receive, offered, 65535};
+  receive_bundle_batch batch{offered, 65535};
   const auto decoded = batch.observe(
       {1, (73U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER, 7});
   if (!decoded)
@@ -27,22 +27,22 @@ void receive_wrap_and_partial_tail() {
 }
 
 void send_continuation_and_suffix() {
-  constexpr std::array offered{bundle_buffer{91, 4}, bundle_buffer{22, 6},
-                               bundle_buffer{42, 8}};
-  bundle_batch batch{bundle_direction::send, offered, 0};
+  constexpr std::array offered{bundle_buffer{91, 4}, bundle_buffer{92, 6},
+                               bundle_buffer{93, 8}};
+  send_bundle_batch batch{offered, 0};
   const auto first = batch.observe({2,
                                     (91U << IORING_CQE_BUFFER_SHIFT) |
                                         IORING_CQE_F_BUFFER | IORING_CQE_F_MORE,
                                     4});
   check(first && !first->final && batch.confirmed() == 4);
   check(!batch.observe({2,
-                        (22U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER |
+                        (92U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER |
                             IORING_CQE_F_MORE,
                         3}));
   check(!batch.observe(
       {2, (91U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER, 4}));
   const auto last = batch.observe(
-      {2, (22U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER, 3});
+      {2, (92U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER, 3});
   check(last && last->final && last->size == 1);
   check(batch.confirmed() == 7 && batch.consumed() == 2);
   check(!batch.observe({2, 0, 0}));
@@ -83,7 +83,7 @@ void validate_terminal_metadata() {
   constexpr std::array offered{bundle_buffer{73, 4}, bundle_buffer{11, 6}};
   constexpr auto selected =
       (73U << IORING_CQE_BUFFER_SHIFT) | IORING_CQE_F_BUFFER;
-  bundle_batch receive{bundle_direction::receive, offered, 0};
+  receive_bundle_batch receive{offered, 0};
   check(!receive.observe({3, selected, 11}));
   check(!receive.observe({3, selected | IORING_CQE_F_MORE, 4}));
   check(!receive.observe({3, selected | IORING_CQE_F_NOTIF, 0}));
@@ -92,19 +92,29 @@ void validate_terminal_metadata() {
   check(ended && ended->final && ended->size == 1 &&
         ended->slices[0] == bundle_slice{73, 0, 0});
   check(receive.confirmed() == 0 && receive.consumed() == 1);
-  bundle_batch send{bundle_direction::send, offered, 0};
+  constexpr std::array send_order{bundle_buffer{73, 4}, bundle_buffer{74, 6}};
+  send_bundle_batch send{send_order, 0};
   check(!send.observe({4, selected | IORING_CQE_F_MORE, -ECANCELED}));
   check(!send.observe({4, selected | IORING_CQE_F_MORE, 10}));
   check(send.observe({4, selected | IORING_CQE_F_MORE, 4}).has_value());
   const auto cancelled = send.observe({4, 0, -ECANCELED});
   check(cancelled && cancelled->final && cancelled->size == 0 &&
         send.confirmed() == 4 && send.consumed() == 1);
-  constexpr std::array full{bundle_buffer{73, 4}, bundle_buffer{11, 6},
-                            bundle_buffer{42, 3}, bundle_buffer{70, 2}};
-  bundle_batch full_send{bundle_direction::send, full, 0};
+  constexpr std::array full{bundle_buffer{73, 4}, bundle_buffer{74, 6},
+                            bundle_buffer{75, 3}, bundle_buffer{76, 2}};
+  send_bundle_batch full_send{full, 0};
   const auto sent = full_send.observe({5, selected, 15});
-  check(sent && sent->final && sent->size == send_bundle_entries &&
+  check(sent && sent->final && sent->size == send_bundle_leases &&
         full_send.consumed() == full.size() && full_send.confirmed() == 15);
+}
+
+void segment_account_is_bounded() {
+  for (unsigned length = 1; length <= 65536; ++length) {
+    const auto extent = send_segment_extent(length);
+    check((length - 1) / extent + 1 <= send_segments_per_lease);
+  }
+  check(send_segment_extent(1) == 32 && send_segment_extent(4096) == 32 &&
+        send_segment_extent(65536) == 512);
 }
 } // namespace
 
@@ -112,4 +122,5 @@ int main() {
   receive_wrap_and_partial_tail();
   send_continuation_and_suffix();
   validate_terminal_metadata();
+  segment_account_is_bounded();
 }

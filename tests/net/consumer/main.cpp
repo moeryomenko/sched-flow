@@ -39,6 +39,15 @@ unsigned bundle_send_targets{};
 unsigned bundle_send_more{};
 unsigned bundle_send_final{};
 unsigned bundle_receive_scatter{};
+sched_flow::memory::unit_slot const *continuing_lease{};
+struct send_group_trace {
+  io_uring *owner{};
+  unsigned group{};
+  bool final_seen{};
+  unsigned retired{};
+  unsigned last_published{};
+  unsigned last_removed{};
+} traced_send;
 } // namespace
 #endif
 
@@ -71,7 +80,14 @@ __wrap_io_uring_submit(io_uring *ring) {
       if (slot == bundles.end())
         std::abort();
       *slot = {entry.user_data, entry.opcode};
-      bundle_send_targets += entry.opcode == IORING_OP_SEND;
+      if (entry.opcode == IORING_OP_SEND) {
+        if (traced_send.owner)
+          std::abort();
+        traced_send.owner = ring;
+        traced_send.group = entry.buf_group;
+        traced_send.final_seen = false;
+        ++bundle_send_targets;
+      }
     }
   }
 #endif
@@ -99,8 +115,11 @@ __wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
                 slot->opcode == IORING_OP_SEND ? "SEND" : "RECV", entry->res,
                 entry->flags, entry->flags >> IORING_CQE_BUFFER_SHIFT);
     if (slot->opcode == IORING_OP_SEND) {
+      if (continuing_lease && continuing_lease->idle())
+        std::abort();
       bundle_send_more += more;
       bundle_send_final += !more;
+      traced_send.final_seen = !more;
     } else {
       bundle_receive_scatter += entry->res > 4096;
     }
@@ -109,6 +128,32 @@ __wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
   }
 #endif
   return found;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_free_buf_ring(io_uring *, io_uring_buf_ring *, unsigned, int);
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_free_buf_ring(io_uring *ring, io_uring_buf_ring *buffers,
+                              unsigned entries, int group) {
+#ifdef IORING_RECVSEND_BUNDLE
+  if (traced_send.owner == ring &&
+      traced_send.group == static_cast<unsigned>(group)) {
+    std::uint16_t head{};
+    if (!traced_send.final_seen ||
+        (continuing_lease && continuing_lease->idle()) ||
+        io_uring_buf_ring_head(ring, group, &head) != 0)
+      std::abort();
+    traced_send.last_published = buffers->tail;
+    traced_send.last_removed = head;
+    ++traced_send.retired;
+    traced_send.owner = nullptr;
+    std::printf("bundle SEND group retirement: published=%u removed=%u\n",
+                traced_send.last_published, traced_send.last_removed);
+  }
+#endif
+  return __real_io_uring_free_buf_ring(ring, buffers, entries, group);
 }
 #endif
 
@@ -1044,6 +1089,59 @@ int exercise_bundles(linux_uring_context &context) {
 }
 
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
+void bundle_continuing_send(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto [sender, peer] =
+      bundle_tcp(context, listener,
+                 run<endpoint>(context, context.local_endpoint(listener)));
+  constexpr std::size_t extent = 4096;
+  std::array<std::byte, 3 * extent> input{};
+  for (std::size_t i = 0; i != input.size(); ++i)
+    input[i] = static_cast<std::byte>(i % 251);
+  memory::root_account account;
+  check(account.configure(input.size(), 1, 1).has_value(),
+        "could not configure continuing batch account");
+  memory::unit_slot unit{account};
+  memory::reservation reserved;
+  const memory::reserve_request request{&unit, input, input.size()};
+  check(account.try_reserve(std::span{&request, 1}, std::span{&reserved, 1})
+            .has_value(),
+        "could not reserve continuing batch backing");
+  std::array<memory::const_buffer_lease, 3> leases;
+  auto backing = reserved.materialize();
+  for (std::size_t i = 0; i != leases.size(); ++i)
+    leases[i] = *memory::const_buffer_lease::slice(backing, i * extent, extent);
+  backing.reset();
+  auto send = send_bundle(sender, leases);
+  leases = {};
+  const auto previous_more = bundle_send_more;
+  const auto previous_targets = bundle_send_targets;
+  const auto previous_retired = traced_send.retired;
+  continuing_lease = &unit;
+  const auto sent = run<send_bundle_result>(context, std::move(send));
+  continuing_lease = nullptr;
+  check(sent.bytes == input.size() && !sent.unsent_count && unit.idle() &&
+            bundle_send_more == previous_more + 1 &&
+            bundle_send_targets == previous_targets + 1 &&
+            traced_send.retired == previous_retired + 1 &&
+            traced_send.last_published == 384 &&
+            traced_send.last_removed == 384,
+        "installed provider did not retire one continuing SEND in full");
+  run(context, shutdown_send(sender));
+  std::array<std::byte, input.size()> output{};
+  check(
+      run<io::transfer_result>(context, receive_exactly(peer, output)).bytes ==
+              output.size() &&
+          output == input,
+      "continuing SEND lost or replayed bytes");
+  check(run<io::transfer_result>(context, receive_some(peer, output)).end ==
+            io::end_condition::end_of_stream,
+        "continuing SEND left unconfirmed bytes");
+  run(context, close(sender));
+  run(context, close(peer));
+  run(context, close(listener));
+}
+
 void bundle_partial_send(linux_uring_context &context) {
   auto listener = run<socket_handle>(context, context.listen(loopback, 4));
   auto [sender, peer] =
@@ -1073,7 +1171,9 @@ void bundle_partial_send(linux_uring_context &context) {
   constrain_next_bundle_send = true;
   auto sent = run<send_bundle_result>(context, std::move(send));
   check(!constrain_next_bundle_send && sent.bytes > 0 && sent.bytes < extent &&
-            sent.unsent_count == inputs.size(),
+            sent.unsent_count == inputs.size() &&
+            traced_send.last_published == 512 &&
+            traced_send.last_removed == 256,
         "bounded socket did not produce the expected short final SEND");
   check(sent.unsent[0].bytes().data() == inputs[0].data() + sent.bytes &&
             sent.unsent[0].bytes().size() == extent - sent.bytes,
@@ -1182,13 +1282,15 @@ int main(int argc, char **argv) try {
     }
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     trace_bundles = true;
-    if (pinned_bundle)
+    if (pinned_bundle) {
+      bundle_continuing_send(**context);
       bundle_partial_send(**context);
+    }
 #endif
     const auto result = exercise_bundles(**context);
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     if (result == 0) {
-      const auto expected_targets = pinned_bundle ? 2U : 1U;
+      const auto expected_targets = pinned_bundle ? 3U : 1U;
       check(bundle_send_targets == expected_targets &&
                 bundle_send_final == expected_targets &&
                 bundle_receive_scatter == 1,

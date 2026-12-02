@@ -206,7 +206,7 @@ struct fixture {
   }
 };
 
-void bundle_cq_budget() {
+void bundle_cq_budget(io::uring::baseline_pin pin) {
   {
     // Two wake completions plus two for each of the three active targets.
     // Fit the ordinary path exactly, leaving no send continuation reserve.
@@ -226,6 +226,20 @@ void bundle_cq_budget() {
     const auto incompatible = f.ring.start_development_probe(true, true);
     check(incompatible && !incompatible->bundles,
           "bundle selected together with SEND_ZC");
+  }
+  {
+    fixture f{
+        {.entries = 8, .commands = 128, .budgets = {}, .cq_entries = 512}};
+    const auto ordinary_only = f.ring.start(pin, true);
+    check(ordinary_only && !ordinary_only->bundles,
+          "segmented bundle exceeded the available CQ credits");
+  }
+  {
+    fixture f{
+        {.entries = 8, .commands = 128, .budgets = {}, .cq_entries = 1024}};
+    const auto funded = f.ring.start(pin, true);
+    check(funded && funded->bundles && f.ring.send_bundle_capacity() == 512,
+          "named host did not fund a bounded segmented bundle");
   }
 }
 
@@ -550,8 +564,8 @@ void held_metadata_preserves_progress_and_close(fixture &f) {
 } // namespace
 
 int main(int argc, char **argv) try {
-  if (argc == 2 && std::string_view{argv[1]} == "bundle-cq-budget") {
-    bundle_cq_budget();
+  if (argc == 4 && std::string_view{argv[1]} == "bundle-cq-budget") {
+    bundle_cq_budget({argv[2], argv[3]});
     return 0;
   }
   std::optional<io::uring::baseline_pin> pin;

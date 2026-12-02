@@ -77,7 +77,7 @@ struct provided_buffer {
   using event_callback = bool (*)(void *, io::uring::receive::event, int,
                                   io::request_identity) noexcept;
   event_callback on_event{}; // Non-null only for multishot.
-  std::optional<io::uring::bundle_batch> bundle{};
+  std::optional<io::uring::receive_bundle_batch> bundle{};
   io::uring::bundle_completion completion{};
 
   [[nodiscard]] auto observe(io::uring::client_event) noexcept
@@ -99,7 +99,7 @@ private:
 struct stopped {};
 struct bundle_send_result {
   std::uint64_t bytes{};
-  std::array<memory::const_buffer_lease, io::uring::send_bundle_entries>
+  std::array<memory::const_buffer_lease, io::uring::send_bundle_leases>
       unsent{};
   unsigned unsent_count{};
 };
@@ -220,7 +220,7 @@ private:
   io::mutable_buffer output_;
   io::const_buffer input_;
   std::optional<memory::const_buffer_lease> owned_;
-  std::array<memory::const_buffer_lease, io::uring::send_bundle_entries>
+  std::array<memory::const_buffer_lease, io::uring::send_bundle_leases>
       bundle_input_;
   std::size_t bundle_size_{};
   std::shared_ptr<detail::socket_state> accepted_;
@@ -391,7 +391,7 @@ private:
   std::uint64_t native_id_{};
   bool direct_active_{};
   unsigned native_active_{};
-  bool send_bundle_active_{};
+  std::optional<io::uring::send_bundle_batch> send_batch_;
   std::array<unsigned, 3> native_by_lane_{};
   std::unique_ptr<management> management_;
   std::shared_ptr<io::uring::publication_gate> close_quota_;

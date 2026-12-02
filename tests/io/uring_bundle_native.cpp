@@ -77,7 +77,8 @@ struct native_ring {
 };
 
 template <std::size_t Entries>
-void send_case(unsigned published, unsigned stride, const char *name) {
+void send_case(unsigned published, unsigned stride, const char *name,
+               unsigned expected_continuations, bool short_case = false) {
   local_tcp tcp;
   native_ring context;
   auto &queue = context.queue;
@@ -90,13 +91,13 @@ void send_case(unsigned published, unsigned stride, const char *name) {
   for (unsigned i = 0; i != published * stride; ++i)
     input[i] = static_cast<unsigned char>(i % 251);
   for (unsigned i = 0; i != published; ++i)
-    io_uring_buf_ring_add(buffers, input.data() + i * stride, stride,
-                          static_cast<std::uint16_t>(i * 3 + 17), Entries - 1,
-                          static_cast<int>(i));
+    io_uring_buf_ring_add(buffers,
+                          input.data() + static_cast<std::size_t>(i) * stride,
+                          stride, static_cast<std::uint16_t>(i * 3 + 17),
+                          Entries - 1, static_cast<int>(i));
   io_uring_buf_ring_advance(buffers, static_cast<int>(published));
   auto *sqe = io_uring_get_sqe(&queue);
   check(sqe != nullptr, "allocate raw bundle SQE");
-  const bool short_case = stride > 1;
   io_uring_prep_send_bundle(sqe, tcp.writer.fd, 0, MSG_NOSIGNAL | MSG_DONTWAIT);
   sqe->flags |= IOSQE_BUFFER_SELECT;
   sqe->buf_group = group;
@@ -111,6 +112,8 @@ void send_case(unsigned published, unsigned stride, const char *name) {
     auto wait = timeout;
     check(io_uring_wait_cqe_timeout(&queue, &cqe, &wait) == 0,
           "wait for raw bundle CQE");
+    std::printf("raw %s SEND res=%d flags=0x%x first=%u\n", name, cqe->res,
+                cqe->flags, cqe->flags >> IORING_CQE_BUFFER_SHIFT);
     check(cqe->user_data == 1 && cqe->res > 0 &&
               (cqe->flags & IORING_CQE_F_BUFFER) &&
               cqe->flags >> IORING_CQE_BUFFER_SHIFT ==
@@ -118,8 +121,6 @@ void send_case(unsigned published, unsigned stride, const char *name) {
               static_cast<unsigned>(cqe->res) <= published * stride - confirmed,
           "invalid raw send progress");
     const auto more = cqe->flags & IORING_CQE_F_MORE;
-    std::printf("raw %s SEND res=%d flags=0x%x first=%u\n", name, cqe->res,
-                cqe->flags, cqe->flags >> IORING_CQE_BUFFER_SHIFT);
     confirmed += static_cast<unsigned>(cqe->res);
     io_uring_cqe_seen(&queue, cqe);
     if (!more)
@@ -150,11 +151,12 @@ void send_case(unsigned published, unsigned stride, const char *name) {
   }
   check(read == confirmed, "raw peer did not receive confirmed prefix");
   if (short_case)
-    check(confirmed < stride && continuations == 0,
-          "raw short SEND did not end inside the first buffer");
+    check(confirmed < published * stride && confirmed % stride != 0,
+          "raw short SEND did not end inside a buffer");
   else
-    check(confirmed == published * stride && continuations != 0,
-          "raw continuation missing or lost bytes");
+    check(confirmed == published * stride, "raw SEND lost bytes");
+  check(continuations == expected_continuations,
+        "raw SEND did not match the named continuation boundary");
   std::printf(
       "raw %s: offered=%u confirmed=%u continuations=%u group_head=%u\n", name,
       published * stride, confirmed, continuations,
@@ -170,6 +172,8 @@ int main() {
             io_uring_major_version() == ring::baseline_liburing_major &&
             io_uring_minor_version() == ring::baseline_liburing_minor,
         "raw bundle test requires the named kernel/liburing tuple");
-  send_case<2048>(2048, 1, "wide");
-  send_case<4>(4, 65536, "nonwaiting");
+  send_case<256>(256, 1, "boundary-256", 0);
+  send_case<512>(257, 1, "boundary-257", 1);
+  send_case<4>(4, 65536, "nonwaiting", 0, true);
+  send_case<512>(512, 512, "wide-backpressure", 0, true);
 }

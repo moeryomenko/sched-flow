@@ -132,6 +132,7 @@ public:
     return config_.direct_files != 0;
   }
   [[nodiscard]] bool bundles_enabled() const noexcept;
+  [[nodiscard]] unsigned send_bundle_capacity() const noexcept;
 
   // False leaves the command with its producer. True transfers the record
   // even when adoption races the notification tail.
@@ -217,7 +218,7 @@ private:
   ring_client *client_{};
   bool client_first_{};
   bool zero_copy_send_{};
-  bool bundles_{};
+  unsigned send_bundle_capacity_{};
 };
 
 } // namespace sched_flow::io::uring

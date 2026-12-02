@@ -216,7 +216,8 @@ private:
                                 bool enable_bundles = false)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   explicit linux_uring_context(receive_profile = receive_profile::one_shot,
-                               bool direct_accept = false);
+                               bool direct_accept = false,
+                               bool segmented_bundles = false);
   std::unique_ptr<state> state_;
 };
 

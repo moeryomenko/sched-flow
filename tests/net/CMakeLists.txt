@@ -43,7 +43,8 @@ set_tests_properties(sched-flow.net-sockets sched-flow.net-zero-copy-send
 set_tests_properties(sched-flow.net-zero-copy-send PROPERTIES SKIP_RETURN_CODE 77)
 if(SCHED_FLOW_TEST_NAMED_URING)
   add_test(NAME sched-flow.net-bundle-cq-budget
-    COMMAND sched-flow-net-test bundle-cq-budget)
+    COMMAND sched-flow-net-test bundle-cq-budget
+      "${uring_baseline_release}" "${uring_baseline_build}")
   set_tests_properties(sched-flow.net-bundle-cq-budget PROPERTIES
     LABELS "integration;named-uring" TIMEOUT 20)
 endif()
@@ -55,6 +56,7 @@ target_compile_definitions(sched-flow-net-public-test
 target_link_libraries(sched-flow-net-public-test PRIVATE PkgConfig::SchedFlowLiburing)
 target_link_options(sched-flow-net-public-test PRIVATE
   "LINKER:--wrap=io_uring_submit" "LINKER:--wrap=io_uring_peek_batch_cqe"
+  "LINKER:--wrap=io_uring_free_buf_ring"
 )
 set_target_properties(sched-flow-net-public-test PROPERTIES
   CXX_EXTENSIONS OFF
