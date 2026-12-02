@@ -79,12 +79,15 @@ public:
     }
 
     void retire(operation_control::drain_ref &&drain) && noexcept {
+      auto *service = service_;
       auto *record = std::exchange(slot_, nullptr);
       if (record == nullptr || record->destroy == nullptr)
         std::terminate();
       record->acknowledgement.emplace(std::move(drain));
       record->state.store(queued, std::memory_order_release);
-      service_->post(pending);
+      // The worker can acknowledge immediately; the notification tail does
+      // not access the reservation or the operation that may contain it.
+      service->post(pending);
     }
 
   private:

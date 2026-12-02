@@ -198,22 +198,27 @@ private:
   }
 
   void retire(word amount) noexcept {
+    const auto wake = wake_;
     const auto previous = state_.fetch_sub(amount, std::memory_order_acq_rel);
-    announce(previous, previous - amount);
+    announce(wake, previous, previous - amount);
   }
 
   void record_flag(word flag) noexcept {
+    const auto wake = wake_;
     const auto previous = state_.fetch_or(flag, std::memory_order_acq_rel);
-    announce(previous, previous | flag);
+    announce(wake, previous, previous | flag);
   }
 
-  void announce(word previous, word next) const noexcept {
+  static void announce(notification wake, word previous, word next) noexcept {
     // Both readiness predicates are monotonic. Only the changing RMW
     // publishes each event, even when notifications are delayed.
+    // A finalizer can reclaim the control as soon as the RMW is visible.
+    // Only the detached notification and its independently-lived context
+    // may be used here.
     if (drain_ready(next) && !drain_ready(previous))
-      wake_.signal(wake_.context, progress::drain);
+      wake.signal(wake.context, progress::drain);
     if (finalizer_ready(next) && !finalizer_ready(previous))
-      wake_.signal(wake_.context, progress::finalizer);
+      wake.signal(wake.context, progress::finalizer);
   }
 
   const notification wake_;

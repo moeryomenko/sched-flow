@@ -120,9 +120,11 @@ zero-copy event grammars are separate service-family work.
 - The target, its optional cancel, and a descriptor close have distinct
   identities. Stop is recorded and wakes the owner without a command;
   callback removal uses the reserved callback retirement service before
-  terminal delivery. A committed target is submitted even if stop arrives
-  before enter. Neither cancel success nor `ENOENT`/`EALREADY` is a target
-  result. The request keeps its native credit, record and buffer until both
+  terminal delivery. The acknowledgement's readiness transition is the
+  retirement lane's last use of the transfer; its subsequent notification
+  uses the independently-lived port. A committed target is submitted even if
+  stop arrives before enter. Neither cancel success nor `ENOENT`/`EALREADY`
+  is a target result. The request keeps its native credit, record and buffer until both
   required CQEs retire. A valid target success wins over postcommit stop.
   An incomplete committed result carries `io_error`; a precommit external
   stop delivers stopped and a precommit deadline reports no effect.

@@ -7,7 +7,9 @@ This private primitive implements the closing protocol in specification
 
 - Construct the control record in stable storage before starting the operation.
   The runtime retains that storage independently of the public operation state
-  for all control calls, live tokens that refer to it, and notification tails.
+  through the last access by each control call or live token. Retirement
+  snapshots notification data before publishing a transition that lets
+  another thread reclaim the record.
   A caller racing close must already have this storage lifetime; a raw pointer
   obtained from the public operation is not sufficient. The notifier context
   has the same independent lifetime requirement.
@@ -151,8 +153,12 @@ Keep the callback context, borrowed token state and operation control
 valid through the acknowledgement. An inplace source has no automatic
 lifetime extension; concurrent callers of `request_stop` must also retain
 the source until their own calls return, independently of receiver delivery.
-Keep the control record and its notifier alive through notification tails,
-and keep the service alive through all submitter tails. Once reservations
+Before the acknowledgement makes the finalizer eligible, the drain ticket
+relinquishes its reference and the control snapshots its notification.
+After the readiness transition, the notification tail uses only the
+detached function and its independently-lived context. Keep that context
+alive through notification tails, and keep the service alive through all
+submitter tails. Once reservations
 and acknowledgements are drained and callers are quiescent, destroy the
 service on a management/setup thread that can join the lane. Service
 destruction is potentially blocking and must not run on a protected owner.

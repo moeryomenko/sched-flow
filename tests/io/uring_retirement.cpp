@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <latch>
+#include <thread>
 
 namespace {
 using namespace sched_flow::io;
@@ -28,7 +30,7 @@ Result const &outcome(std::optional<transfer_outcome> const &value) {
 
 // Each enter consumes only the prefix the test permits. Completion injection
 // is independent of submission, including the order of target and cancel.
-class scripted_port final : public native_port {
+class scripted_port : public native_port {
 public:
   bool post(command &record) noexcept override {
     if (!commands.reserve())
@@ -104,6 +106,60 @@ void drain(native_service &service, phase current) {
 void adopt(scripted_port &port) {
   while (port.commands.service_one()) {
   }
+}
+
+void callback_acknowledgement_uses_only_the_port() {
+  class pausing_port final : public scripted_port {
+  public:
+    void wake() noexcept override {
+      if (std::this_thread::get_id() == owner) {
+        scripted_port::wake();
+        return;
+      }
+      entered.count_down();
+      resume.wait();
+      finished.count_down();
+    }
+
+    const std::thread::id owner = std::this_thread::get_id();
+    std::latch entered{1};
+    std::latch resume{1};
+    std::latch finished{1};
+  } port;
+  device_group device{{1, 4}, {&port}};
+  native_service service{port, device};
+  native_resource file;
+  check(service.attach(file, {61, descriptor_kind::ordinary}), "attach file");
+  sched_flow::inplace_stop_source source;
+  check(source.request_stop(), "could not request precommit stop");
+  std::array<std::byte, 4> payload{};
+  observations result;
+  native_transfer op{file,    mutable_buffer{payload},
+                     0,       transfer_done,
+                     &result, {.stop_token = source.get_token()}};
+
+  check(service.post(op) == start_result::accepted, "could not post transfer");
+  adopt(port);
+  drain(service, phase::control);
+  check(!result.transfer && port.prepared == 0,
+        "precommit stop touched the kernel or was delivered during control");
+  // This delivery pass queues callback retirement, after which the
+  // retirement lane enters the port wake. It can race this first pass.
+  drain(service, phase::delivery);
+  port.entered.wait();
+  // The control acknowledgement is visible while the detached port
+  // notification is paused. Keep every object alive through the test.
+  drain(service, phase::delivery);
+  static_cast<void>(outcome<stopped>(result.transfer));
+  check(!port.finished.try_wait(), "acknowledgement wake was not paused");
+  port.resume.count_down();
+  port.finished.wait();
+
+  service.request_cleanup(file);
+  drain(service, phase::control);
+  port.submit(1);
+  port.finish(service, 0, 0);
+  check(service.quiescent(), "resource did not retire after stop delivery");
 }
 
 void retirement_and_exhaustion() {
@@ -332,6 +388,7 @@ void precommit_deadline_and_close_recovery() {
 } // namespace
 
 int main() {
+  callback_acknowledgement_uses_only_the_port();
   retirement_and_exhaustion();
   shared_device_turn();
   precommit_deadline_and_close_recovery();
