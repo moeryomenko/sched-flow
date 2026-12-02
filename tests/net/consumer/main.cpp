@@ -723,7 +723,7 @@ int main(int argc, char **argv) try {
     return 1;
   }
   check(!(**opened).zero_copy_send_enabled(),
-        "default development probe enabled experimental SEND_ZC");
+        "default startup enabled experimental SEND_ZC");
   check((**opened).receive_stream_profile() == receive_profile::one_shot,
         "default startup enabled experimental multishot receive");
   tcp(**opened, true); // A preference falls back when the context is disabled.
@@ -780,6 +780,9 @@ int main(int argc, char **argv) try {
               experimental_chunk.bytes().front() == std::byte{1},
           "SEND_ZC context teardown invalidated a delivered receive chunk");
   }
+  std::printf(
+      "NET TCP/UDP loopback, one-shot streams and shutdown passed (%s)\n",
+      pinned ? "named" : "development");
 } catch (std::exception const &error) {
   std::fprintf(stderr, "public NET consumer: %s\n", error.what());
   return 1;

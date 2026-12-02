@@ -10,26 +10,36 @@ cmake --build --preset gcc
 ctest --preset gcc -R 'sched-flow.uring-' -V
 ```
 
-`2.15` is the development host's version, not a certified Linux 6.12
-pairing. The default portable build does not look for liburing or install
+The default portable build does not look for liburing or install
 the optional `sched_flow::linux_uring` target. Its supported consumer
 interface is documented in the [FILE reference](../../../docs/api/files.md).
-The feature manifest lists the build pin when enabled, with an empty set
-of tested exact baseline tuples. The inventory
-in `docs/platforms/lab-inventory.md` describes the remaining lab requirements.
-On an exact provisioned host, the native test executable accepts
-`pinned RELEASE BUILD` to exercise the same cases through `start`.
+The feature manifest lists the build pin and, for the matching provider
+build, the tested exact `LINUX-URING-7.3` tuple and observed capabilities.
+The [lab inventory](../../../docs/platforms/lab-inventory.md) describes the
+remaining fixture and performance requirements.
+On the provisioned A3 host, run the named ring, relocated FILE and NET
+consumers, and both installed STATIC modes together:
+
+```shell
+cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15 \
+  -DSCHED_FLOW_TEST_NAMED_URING=ON
+cmake --build --preset gcc --parallel 2
+export SCHED_FLOW_STATIC_KERNEL_RELEASE='7.3.6-arch1-2'
+export SCHED_FLOW_STATIC_KERNEL_BUILD='#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000'
+CMAKE_BUILD_PARALLEL_LEVEL=2 ctest --preset gcc -j1 -L '^named-uring$' -V
+```
 
 ## Start and tear down
 
 Construct, start, drive and close each ring on one thread. Keep that
 thread and the object alive until all remote callers have returned.
-`start` requires Linux 6.12 and exact `uname` release and build values from
-the caller's provisioned configuration. Both startup paths require the
-liburing header and linked runtime versions to match the CMake pin. The
-explicit `start_development_probe` path omits only the kernel identity
-restriction and marks its report as development. Neither path attempts a
-fallback. A successful report includes observed kernel identity, liburing
+`start` requires the approved A3 x86-64 kernel release and build, the same
+values from the caller's provisioned configuration, and liburing `2.15`.
+Both startup paths require the liburing header and linked runtime versions
+to match the CMake pin. The explicit `start_development_probe` path omits
+the named host tuple restriction and marks its report as development.
+Neither path attempts a fallback. A successful report includes observed
+kernel identity, liburing
 version, effective setup and feature bits returned by liburing, and the
 mandatory opcode results; no optional profiles are enabled.
 

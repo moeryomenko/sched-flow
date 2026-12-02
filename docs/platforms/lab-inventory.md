@@ -35,10 +35,9 @@ On this host a standalone liburing program created a private ring with
 `0x3ffff` including `NODROP`, queried the registered opcode probe, enabled
 the ring, and tore it down. The kernel advertised `READ`, `WRITE`, `CLOSE`,
 `FSYNC`, `SEND`, `RECV`, `CONNECT`, `ACCEPT`, `POLL_ADD`, and `ASYNC_CANCEL`.
-The probe submitted no I/O SQEs. These results identify a development host;
-they do not validate operations, flag combinations, deferred `GETEVENTS`
-progress, cancellation, or ownership and retirement, and cannot stand in for
-an exact tested Linux 6.12 build.
+The inventory probe submitted no I/O SQEs. It preceded the A3 named tests;
+it did not validate operations, deferred `GETEVENTS`, cancellation, or
+ownership and retirement.
 
 ## Build and provider profile matrix
 
@@ -46,9 +45,9 @@ an exact tested Linux 6.12 build.
 |---|---|
 | `R10-NC23`, `HOSTED`, `SCOPE`, `CLEANUP`, `TIME`, `MEMORY` | Required. Linux GCC and Clang are available. Standalone toolchain smoke only; run the protocol, corrections, hosted and memory suites when the implementation exists. R10-NC23 excludes coroutine interop and arbitrary aggregate decomposition beyond its documented opt-ins. |
 | `CPU` | Required for integrated Linux. This host is a candidate for TS/VES experiments. Check per-worker ISA/OS state, portable dispatch and stable affinity or the capability intersection across the migration domain. Compare one pressure-sensitive VES segment per physical core with compatible TS sibling work, a parked sibling and an explicit throughput profile; measure before tuning. Count workers, I/O owners and retirement/management threads separately from active-work permits. Affinity does not reserve the core. |
-| `IO`, `NET`, `LINUX-URING-6.12` | Required for integrated Linux. Setup and opcode inventory only on 7.3.6. An authorized exact Linux 6.12 build and its pinned compatible liburing are unavailable. Record setup flags, no-drop capability and mandatory ops per enabled family; validate single-owner submission, wakeup, bounded progress with `GETEVENTS`, CQ pressure, cancellation and close. Initialization fails when required capabilities are missing or denied. |
+| `IO`, `NET`, `LINUX-URING-7.3` | Required for integrated Linux. A3 selects the [exact x86-64 tuple](../api/files.md#starting-and-driving-the-provider) for the basic ring and installed FILE/NET paths. Initialization fails when identity or required capabilities are missing or denied. The integrated hardware fixtures and performance gates below still apply. |
 | `BULK`, `QUEUE`, `ERASED`, `TRY-SCHEDULE` | Optional and unverified. Validate the selected policy-bearing bulk, bounded queue and erasure contracts independently; `TRY-SCHEDULE` additionally requires provider evidence for the entire signal-safe initiation contract. |
-| `STATIC` | Optional restricted profile; unverified. List the supported facilities and callable constraints, prove caller-storage exhaustion handling, and check that there is no hidden heap/thread fallback. |
+| `STATIC` | Optional restricted profile. The installed audit covers [the selected facilities and constraints](../api/static.md), including both managed runtime agent modes on the A3 tuple. |
 | Compiler assistance | Optional and unverified. Clang and LLVM `23.1.5` are present; no pinned plugin build or semantic-manifest, cost-hint or flow-generation verification. |
 | `TRANSPORT` | Optional and unverified. Installed TLS and resolver libraries are candidate inputs only. A controlled DNS/TLS lab with trust material, eligible/ineligible endpoints and stop/deadline cases is unavailable. Test authenticated default, hard requirement filtering, first eligible fully handshaken success, loser drain, typed unsupported errors, framing bounds and no silent downgrade or replay. |
 

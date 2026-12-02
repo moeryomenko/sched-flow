@@ -67,16 +67,18 @@ auto transfer(context &owner, auto sender) {
 } // namespace
 
 int main(int argc, char **argv) {
-  auto refused = context::start("6.12.0-sched-flow-nonexistent", "#unknown");
+  auto refused = context::start("7.3.6-arch1-3", "#unknown");
   check(!refused && refused.error() == std::errc::operation_not_supported,
         "unpinned kernel passed production startup");
-  if (argc != 2 || std::string_view{argv[1]} != "development")
+  const bool pinned = argc == 4 && std::string_view{argv[1]} == "pinned";
+  if (!pinned && (argc != 2 || std::string_view{argv[1]} != "development"))
     return 2;
   std::optional<context> active;
-  auto started = context::start_development_probe();
+  auto started = pinned ? context::start(argv[2], argv[3])
+                        : context::start_development_probe();
   if (!started) {
-    std::fprintf(stderr, "explicit development startup failed: %d\n",
-                 started.error().value());
+    std::fprintf(stderr, "%s FILE startup failed: %d\n",
+                 pinned ? "named" : "development", started.error().value());
     return 1;
   }
   active.emplace(std::move(*started));
@@ -125,6 +127,7 @@ int main(int argc, char **argv) {
   active.reset();
   check(::fcntl(dropped, F_GETFD) == -1 && errno == EBADF,
         "owner destruction did not drain last-handle cleanup");
-  std::puts("relocated FILE consumer round-trip, sync and close passed "
-            "(development)");
+  std::printf(
+      "relocated FILE consumer round-trip, sync and close passed (%s)\n",
+      pinned ? "named" : "development");
 }

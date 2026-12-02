@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Replace the `LINUX-URING-6.12` qualification target with
+  `LINUX-URING-7.3`: x86-64 Linux `7.3.6-arch1-2` at the A3 build identity,
+  with liburing `2.15`. Named FILE, NET and managed runtime startup now
+  reject other tuples. The startup signatures and explicit development
+  probes are unchanged.
 - Add opt-in adaptive prefetch for managed CPU probes, with separate
   queue/service windows that expire across owner gaps, an eligible
   deadline miss rate, bounded dwell and rollback, and reasoned status

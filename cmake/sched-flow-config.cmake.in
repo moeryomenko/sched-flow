@@ -20,6 +20,8 @@ endif()
 set(sched-flow_linux_uring_FOUND FALSE)
 set(sched-flow_runtime_FOUND FALSE)
 if(@linux_uring_available@ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Resolve the producer's exact liburing dependency pin. The installed manifest
+  # describes named kernel qualification; native startup checks the host.
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(SchedFlowLiburing QUIET IMPORTED_TARGET
@@ -36,7 +38,7 @@ endif()
 if(sched-flow_FIND_REQUIRED_linux_uring AND NOT sched-flow_linux_uring_FOUND)
   if(@linux_uring_available@)
     set(sched-flow_NOT_FOUND_MESSAGE
-      "The linux_uring component requires Linux and pkg-config with liburing @SCHED_FLOW_LIBURING_VERSION@.")
+      "The linux_uring component requires Linux and pkg-config with exactly liburing @SCHED_FLOW_LIBURING_VERSION@.")
   else()
     set(sched-flow_NOT_FOUND_MESSAGE "This package has no linux_uring component.")
   endif()

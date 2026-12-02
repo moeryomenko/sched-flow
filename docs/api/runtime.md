@@ -9,11 +9,12 @@ target_link_libraries(app PRIVATE sched_flow::runtime)
 
 The target is installed on Linux x86-64 with supported GCC or Clang GNU
 drivers when `SCHED_FLOW_BUILD_URING=ON` and the exact liburing version is
-configured. The runtime shares the FILE
-provider's Linux 6.12 identity and capability checks. A configuration may
+configured. The runtime shares the FILE provider's
+[exact `LINUX-URING-7.3` identity](files.md#starting-and-driving-the-provider)
+and capability checks. A configuration may
 explicitly select `development_probe` with both kernel strings empty.
-This keeps the native feature checks and omits the Linux 6.12 identity
-check; a successful probe is development evidence only. There is no
+This keeps the native feature checks and the package's liburing pin;
+a successful probe is development evidence only. There is no
 blocking, scalar, unpinned, or alternate-provider fallback.
 
 ## Checked setup and ownership

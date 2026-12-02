@@ -16,11 +16,21 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 ## Starting and driving the provider
 
 `sched_flow::io::linux_uring::file_context::start(release, build)` takes
-the exact Linux 6.12 `uname -r` and `uname -v` values from the deployment's
-provisioned configuration. It checks that kernel identity, the package's
-liburing pin, and required native features and opcodes before returning a
-context. `start_development_probe()` explicitly omits only the kernel
-identity check; a successful probe is development evidence. No automatic
+the exact `uname -r` and `uname -v` values from the deployment's provisioned
+`LINUX-URING-7.3` configuration:
+
+| Requirement | Exact value |
+|---|---|
+| Architecture | `x86_64` |
+| `uname -r` | `7.3.6-arch1-2` |
+| `uname -v` | `#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000` |
+| liburing | `2.15` |
+
+It checks the provisioned strings and running kernel against this tuple,
+the compile-time and linked liburing versions, and the required native
+features and opcodes before returning a context. `start_development_probe()`
+uses the package's exact liburing pin without imposing the named host tuple;
+a successful probe is development evidence. No automatic
 fallback is attempted. Startup errors return native errors in the generic
 category when available, or `std::errc::operation_not_supported` for an
 unsupported identity or capability. Startup may allocate and throw.

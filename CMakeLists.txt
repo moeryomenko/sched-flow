@@ -15,6 +15,7 @@ include(GNUInstallDirs)
 include(CTest)
 
 include(cmake/Toolchain.cmake)
+include(cmake/UringBaseline.cmake)
 add_subdirectory(src/core)
 add_subdirectory(src/extensions)
 add_subdirectory(src/memory)

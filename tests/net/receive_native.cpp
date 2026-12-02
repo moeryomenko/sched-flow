@@ -1,3 +1,4 @@
+#include "baseline.hpp"
 #include "receive/requests.hpp"
 
 #include <netinet/in.h>
@@ -232,11 +233,15 @@ int main(int argc, char **argv) {
   utsname identity{};
   check(::uname(&identity) == 0, "cannot identify the native kernel");
   if (pinned) {
-    const std::string_view release{identity.release};
-    check((release == "6.12" || release.starts_with("6.12.")) &&
-              release == argv[2] &&
-              std::string_view{identity.version} == argv[3],
-          "exact Linux 6.12 release/build does not match");
+    namespace uring = sched_flow::io::uring;
+    check(uring::baseline_machine == identity.machine &&
+              uring::baseline_release == argv[2] &&
+              uring::baseline_release == identity.release &&
+              uring::baseline_build == argv[3] &&
+              uring::baseline_build == identity.version &&
+              uring::baseline_liburing_major == io_uring_major_version() &&
+              uring::baseline_liburing_minor == io_uring_minor_version(),
+          "host tuple does not match the named baseline for this experiment");
   }
   std::printf("kernel=%s build=%s liburing=%d.%d profile=%s\n",
               identity.release, identity.version, io_uring_major_version(),

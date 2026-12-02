@@ -423,10 +423,13 @@ allocations inside the OS.
 
 The runtime's development probe uses the host kernel with the configured
 liburing version. It supplies development evidence only. For the named
-`LINUX-URING-6.12` cases, provision the exact qualified kernel and pinned
-liburing, and export `SCHED_FLOW_STATIC_KERNEL_RELEASE` and
+`LINUX-URING-7.3` cases, provision the
+[exact qualified tuple](files.md#starting-and-driving-the-provider) and
+export `SCHED_FLOW_STATIC_KERNEL_RELEASE` and
 `SCHED_FLOW_STATIC_KERNEL_BUILD` with the exact `uname -r` and `uname -v`
-strings before running CTest. The named cases are explicitly skipped when
-neither input is supplied. Incomplete or mismatched values fail the
-named cases. Supplying the tuple requires both named modes to complete
-the same audited workloads without the development override.
+strings before running CTest. Configure with `-DSCHED_FLOW_TEST_NAMED_URING=ON`
+and run `ctest --preset gcc -L '^named-uring$' -V` to require both named modes
+and show their installed-consumer results. With strict qualification off,
+the named STATIC cases skip when neither input is supplied. Incomplete or
+mismatched inputs fail the named cases. Both modes must complete the same
+audited workloads without the development override.

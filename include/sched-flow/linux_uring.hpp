@@ -17,7 +17,7 @@ public:
   file_context &operator=(file_context &&) = delete;
   ~file_context();
 
-  // Both strings must match the provisioned Linux 6.12 uname identity.
+  // Both strings must match the provisioned LINUX-URING-7.3 uname identity.
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<file_context, std::error_code>;

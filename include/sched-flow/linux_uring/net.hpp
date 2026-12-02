@@ -131,6 +131,7 @@ public:
   auto operator=(linux_uring_context const &) -> linux_uring_context & = delete;
   ~linux_uring_context();
 
+  // Both strings must match the provisioned LINUX-URING-7.3 uname identity.
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;

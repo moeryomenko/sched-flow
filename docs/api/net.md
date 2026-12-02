@@ -14,10 +14,10 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 ### Consumer entry
 
 `sched_flow::net::linux_uring_context::start(release, build)` checks the
-provisioned exact kernel identity, liburing pairing, and mandatory ring
-capabilities, including ordinary provided-buffer registration.
-`start_development_probe()` omits only the exact kernel
-identity check; this development entry does not certify the host. Startup
+provisioned [exact kernel and liburing tuple](files.md#starting-and-driving-the-provider)
+and mandatory ring capabilities, including ordinary provided-buffer
+registration. `start_development_probe()` uses the package's liburing pin
+without imposing the named host tuple. Startup
 returns an owning context or `std::error_code` and can allocate and start
 the socket management and stop-callback retirement threads. Startup never
 selects another backend.
@@ -150,11 +150,10 @@ No new publication reuses its ID until all old slice leases also retire.
 
 Development tests exercise positive final and exhaustion CQEs on ordinary
 process-owned TCP loopback, and the installed API exercises fragment
-exhaustion, cancellation, and retained leases. These checks do not qualify
-the production Linux 6.12 profile. On an authorized exact host with the
-intended installed liburing, run `sched-flow-net-receive-test pinned RELEASE
-BUILD PROFILE` with `multishot` and `incremental`, and run both modes of the
-installed NET consumer there as well.
+exhaustion, cancellation, and retained leases. Named startup uses the
+[exact `LINUX-URING-7.3` tuple](files.md#starting-and-driving-the-provider)
+and one-shot receive. The experimental receive and SEND_ZC profiles require
+separate qualification and explicit development probes.
 
 ### Provider implementation
 

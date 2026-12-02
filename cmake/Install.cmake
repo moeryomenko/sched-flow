@@ -58,10 +58,26 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
+  set(tested_uring_tuples "[]")
+  if(SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing AND
+     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    # Observed by the named native ring test on the A3 tuple. These are
+    # qualification results, not a substitute for runtime probing.
+    string(CONCAT tested_uring_tuples
+      "[{\"architecture\": \"${uring_baseline_machine}\", "
+      "\"kernel_release\": \"${uring_baseline_release}\", "
+      "\"kernel_build\": \"${uring_baseline_build}\", "
+      "\"liburing_version\": \"${uring_baseline_liburing}\", "
+      "\"setup_flags\": \"0x13040\", \"features\": \"0x3ffff\", "
+      "\"supported_opcodes\": [\"READ\", \"WRITE\", \"CLOSE\", \"FSYNC\", "
+      "\"SEND\", \"RECV\", \"CONNECT\", \"ACCEPT\", \"POLL_ADD\", "
+      "\"ASYNC_CANCEL\", \"SENDMSG\", \"RECVMSG\", \"SHUTDOWN\"], "
+      "\"enabled_optional_profiles\": []}]")
+  endif()
   string(CONCAT linux_liburing_manifest
-    "{\"interface_baseline\": \"Linux 6.12\", "
+    "{\"interface_baseline\": \"${uring_baseline_name}\", "
     "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
-    "\"tested_exact_baseline_tuples\": [], "
+    "\"tested_exact_baseline_tuples\": ${tested_uring_tuples}, "
     "\"installed_provider\": true, "
     "\"facilities\": [\"FILE\", \"NET\", \"STREAM\"], "
     "\"receive_stream_profiles\": {\"default\": \"one_shot\", "

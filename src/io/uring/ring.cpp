@@ -1,5 +1,7 @@
 #include "ring.hpp"
 
+#include "baseline.hpp"
+
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -34,13 +36,6 @@ constexpr std::uint64_t wake_cancel = 1;
 namespace {
 bool retry_enter(int result) noexcept {
   return result == -EINTR || result == -EAGAIN || result == -EBUSY;
-}
-
-bool selected_kernel(std::string_view release) noexcept {
-  constexpr std::string_view prefix = "6.12.";
-  return release == "6.12" ||
-         (release.starts_with(prefix) && release.size() > prefix.size() &&
-          release[prefix.size()] >= '0' && release[prefix.size()] <= '9');
 }
 } // namespace
 
@@ -88,9 +83,11 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     return std::unexpected(
         startup_error{startup_stage::kernel_identity, errno});
   }
-  if (pin && (!selected_kernel(pin->kernel_release) ||
-              pin->kernel_release != manifest.kernel.release ||
-              pin->kernel_build != manifest.kernel.version)) {
+  if (pin && (pin->kernel_release != baseline_release ||
+              pin->kernel_build != baseline_build ||
+              baseline_machine != manifest.kernel.machine ||
+              baseline_release != manifest.kernel.release ||
+              baseline_build != manifest.kernel.version)) {
     return std::unexpected(startup_error{startup_stage::baseline_provisioning});
   }
   manifest.development = !pin.has_value();
@@ -99,7 +96,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   if (IO_URING_VERSION_MAJOR != SCHED_FLOW_URING_MAJOR ||
       IO_URING_VERSION_MINOR != SCHED_FLOW_URING_MINOR ||
       manifest.liburing_major != SCHED_FLOW_URING_MAJOR ||
-      manifest.liburing_minor != SCHED_FLOW_URING_MINOR) {
+      manifest.liburing_minor != SCHED_FLOW_URING_MINOR ||
+      (pin && (manifest.liburing_major != baseline_liburing_major ||
+               manifest.liburing_minor != baseline_liburing_minor))) {
     return std::unexpected(startup_error{startup_stage::liburing_identity});
   }
 

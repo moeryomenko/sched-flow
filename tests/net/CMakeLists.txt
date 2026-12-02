@@ -46,7 +46,7 @@ endforeach()
 if(TARGET sched_flow::linux_uring)
   add_executable(sched-flow-net-receive-test receive_native.cpp)
   target_include_directories(sched-flow-net-receive-test PRIVATE
-    "${PROJECT_SOURCE_DIR}/src/io/uring")
+    "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
   target_link_libraries(sched-flow-net-receive-test PRIVATE
     sched_flow::linux_uring PkgConfig::SchedFlowLiburing)
   set_target_properties(sched-flow-net-receive-test PROPERTIES
@@ -66,6 +66,8 @@ if(TARGET sched_flow::linux_uring)
     COMMAND "${CMAKE_COMMAND}"
       "-Dproducer_build=${PROJECT_BINARY_DIR}"
       "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+      "-Dconsumer_named_uring=${SCHED_FLOW_TEST_NAMED_URING}"
+      -Dconsumer_verbose=ON
       "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
       "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
       "-Dgenerator=${CMAKE_GENERATOR}"
@@ -78,4 +80,7 @@ if(TARGET sched_flow::linux_uring)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake"
   )
   set_tests_properties(sched-flow.net-installed-consumer PROPERTIES LABELS consumer TIMEOUT 180)
+  if(SCHED_FLOW_TEST_NAMED_URING)
+    set_property(TEST sched-flow.net-installed-consumer APPEND PROPERTY LABELS named-uring)
+  endif()
 endif()

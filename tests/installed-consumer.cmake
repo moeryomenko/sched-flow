@@ -48,6 +48,11 @@ if(DEFINED expect_runtime)
   set(runtime_arg "-Dexpect_runtime=${expect_runtime}")
 endif()
 
+set(named_uring_arg)
+if(DEFINED consumer_named_uring)
+  set(named_uring_arg "-Dnamed_uring=${consumer_named_uring}")
+endif()
+
 set(generator_args -G "${generator}")
 if(generator_platform)
   list(APPEND generator_args -A "${generator_platform}")
@@ -70,6 +75,7 @@ run("${CMAKE_COMMAND}" -S "${work_dir}/${consumer_directory}" -B "${consumer_bui
   ${bulk_arg}
   ${runtime_arg}
   ${linux_uring_arg}
+  ${named_uring_arg}
   ${try_schedule_arg}
 )
 set(build_parallel_args)

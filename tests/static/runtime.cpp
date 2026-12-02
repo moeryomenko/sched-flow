@@ -848,7 +848,7 @@ int main(int argc, char **argv) {
     const char *release_var = std::getenv("SCHED_FLOW_STATIC_KERNEL_RELEASE");
     const char *build_var = std::getenv("SCHED_FLOW_STATIC_KERNEL_BUILD");
     if (!release_var && !build_var) {
-      std::puts("Named Linux 6.12 tuple not provisioned");
+      std::puts("Named Linux io_uring tuple not provisioned");
       return 77;
     }
     if (!release_var || !*release_var || !build_var || !*build_var) {
@@ -859,11 +859,11 @@ int main(int argc, char **argv) {
     release = release_var;
     build = build_var;
     utsname actual{};
-    if (!(release == "6.12" || release.starts_with("6.12.")) ||
-        ::uname(&actual) != 0 || release != actual.release ||
+    if (::uname(&actual) != 0 || release != actual.release ||
         build != actual.version) {
-      std::fputs("Configured named Linux 6.12 tuple does not match the host\n",
-                 stderr);
+      std::fputs(
+          "Configured named Linux io_uring tuple does not match the host\n",
+          stderr);
       return 1;
     }
   }

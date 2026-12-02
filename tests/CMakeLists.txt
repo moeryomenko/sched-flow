@@ -1,3 +1,9 @@
+option(SCHED_FLOW_TEST_NAMED_URING "Require the A3 named Linux io_uring tests" OFF)
+if(SCHED_FLOW_TEST_NAMED_URING AND
+   (NOT TARGET sched-flow-runtime OR NOT SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing))
+  message(FATAL_ERROR "The named io_uring tests require the Linux x86-64 runtime and liburing ${uring_baseline_liburing}.")
+endif()
+
 add_subdirectory(stop)
 add_subdirectory(execution)
 add_subdirectory(control)
@@ -90,12 +96,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
         "-Dconfig=$<CONFIG>"
         "-Dctest=${CMAKE_CTEST_COMMAND}"
         "-Dexpect_runtime=$<TARGET_EXISTS:sched-flow-runtime>"
+        "-Dconsumer_named_uring=${SCHED_FLOW_TEST_NAMED_URING}"
         -Dconsumer_parallel=2
         -Dconsumer_verbose=ON
         -P "${CMAKE_CURRENT_SOURCE_DIR}/installed-consumer.cmake")
     set_tests_properties(sched-flow.static-installed-consumer PROPERTIES
       LABELS "consumer;static" TIMEOUT 120)
   endif()
+endif()
+if(SCHED_FLOW_TEST_NAMED_URING)
+  if(NOT TEST sched-flow.static-installed-consumer)
+    message(FATAL_ERROR "The named io_uring tests require the installed STATIC audit.")
+  endif()
+  set_property(TEST sched-flow.static-installed-consumer APPEND PROPERTY LABELS named-uring)
 endif()
 
 if(CMAKE_GENERATOR MATCHES "^Ninja" AND

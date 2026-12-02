@@ -18,9 +18,33 @@ namespace {
 std::optional<unsigned> effective_setup_flags;
 bool request_short_enter = false;
 bool saw_short_enter = false;
+bool wrong_liburing_version = false;
+std::optional<utsname> simulated_kernel;
 } // namespace
 
-// GNU-compatible --wrap requires these two exact linker symbol names.
+// GNU-compatible --wrap requires the exact __real_ and __wrap_ names.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_minor_version() noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_minor_version() noexcept {
+  const int linked_version = __real_io_uring_minor_version();
+  return wrong_liburing_version ? linked_version + 1 : linked_version;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_uname(utsname *) noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_uname(utsname *kernel) noexcept {
+  if (!simulated_kernel)
+    return __real_uname(kernel);
+  *kernel = *simulated_kernel;
+  return 0;
+}
+
 extern "C" int
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
 __real_io_uring_queue_init_params(unsigned entries, io_uring *ring,
@@ -194,26 +218,65 @@ void live_transfers(ring_owner &ring, native_service &service) {
       "native temporary-file short submit, readback and joined close passed");
 }
 
-int provisioning() {
+int provisioning(baseline_pin pin) {
   ring_owner invalid{ring_config{.entries = 1, .commands = 1, .budgets = {}}};
   const auto bad_config = invalid.start_development_probe();
   check(!bad_config && bad_config.error().stage == startup_stage::configuration,
         "invalid configuration reached native startup");
   ring_owner ring{{}};
   check(!ring.notify(), "notifier exposed before startup");
-  const auto refused =
-      ring.start({"6.12.0-sched-flow-nonexistent", "#unknown"});
-  check(!refused &&
-            refused.error().stage == startup_stage::baseline_provisioning,
-        "unprovisioned exact build accepted");
+  const auto wrong_release = ring.start({"7.3.6-arch1-3", pin.kernel_build});
+  check(!wrong_release &&
+            wrong_release.error().stage == startup_stage::baseline_provisioning,
+        "unprovisioned release accepted");
+  const auto wrong_build = ring.start({pin.kernel_release, "#unknown"});
+  check(!wrong_build &&
+            wrong_build.error().stage == startup_stage::baseline_provisioning,
+        "unprovisioned build accepted");
+  simulated_kernel.emplace();
+  std::snprintf(simulated_kernel->machine, sizeof(simulated_kernel->machine),
+                "x86_64");
+  std::snprintf(simulated_kernel->release, sizeof(simulated_kernel->release),
+                "7.3.6-arch1-3");
+  std::snprintf(simulated_kernel->version, sizeof(simulated_kernel->version),
+                "%.*s", static_cast<int>(pin.kernel_build.size()),
+                pin.kernel_build.data());
+  const auto matching_wrong_release =
+      ring.start({simulated_kernel->release, simulated_kernel->version});
+  check(!matching_wrong_release && matching_wrong_release.error().stage ==
+                                       startup_stage::baseline_provisioning,
+        "caller matching an unqualified host release passed");
+  std::snprintf(simulated_kernel->release, sizeof(simulated_kernel->release),
+                "%.*s", static_cast<int>(pin.kernel_release.size()),
+                pin.kernel_release.data());
+  std::snprintf(simulated_kernel->version, sizeof(simulated_kernel->version),
+                "#different build of the named release");
+  const auto matching_wrong_build =
+      ring.start({simulated_kernel->release, simulated_kernel->version});
+  check(!matching_wrong_build && matching_wrong_build.error().stage ==
+                                     startup_stage::baseline_provisioning,
+        "caller matching an unqualified host build passed");
+  simulated_kernel.reset();
   check(!ring.notify(), "notifier exposed after startup failure");
   check(ring.try_close() == close_result::closed,
         "failed startup retained an obligation");
-  std::puts("exact Linux 6.12 build pin unavailable: explicit refusal");
+  std::puts("incorrect release and build refused");
   return 0;
 }
 
 int native(std::optional<baseline_pin> pin) {
+  if (pin) {
+    ring_owner mismatch{{}};
+    wrong_liburing_version = true;
+    const auto wrong_version = mismatch.start(*pin);
+    wrong_liburing_version = false;
+    check(
+        !wrong_version &&
+            wrong_version.error().stage == startup_stage::liburing_identity &&
+            !mismatch.notify() && mismatch.try_close() == close_result::closed,
+        "named startup did not reject the mismatched linked liburing version");
+    std::puts("incorrect linked liburing version refused");
+  }
   ring_owner refused{
       ring_config{.entries = std::numeric_limits<unsigned>::max(),
                   .commands = 1,
@@ -235,7 +298,8 @@ int native(std::optional<baseline_pin> pin) {
         static_cast<int>(error.stage), error.native_error, error.opcode);
     return 1;
   }
-  check(started->development == !pin, "incorrect startup provenance");
+  check(started->development == !pin && !started->zero_copy_send,
+        "incorrect startup provenance or optional profile enabled");
   if (!effective_setup_flags) {
     std::fputs("successful native setup not captured\n", stderr);
     std::abort();
@@ -324,8 +388,8 @@ int native(std::optional<baseline_pin> pin) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc == 2 && std::string_view{argv[1]} == "provisioning") {
-    return provisioning();
+  if (argc == 4 && std::string_view{argv[1]} == "provisioning") {
+    return provisioning({argv[2], argv[3]});
   }
   if (argc == 2 && std::string_view{argv[1]} == "local") {
     return native(std::nullopt);

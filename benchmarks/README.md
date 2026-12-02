@@ -166,7 +166,7 @@ or counter limits rather than inferring per-task DRAM use.
 The release matrix requires an integrated runtime, its trace/accounting
 adapter and valid fixtures. The local calibration does not exercise TS/VES,
 SMT pair policies, native I/O, network, cancellation, deliberate memory
-pressure, or runtime shutdown. The authorized exact Linux 6.12/liburing
-profile and device/network fixtures remain unavailable as described in the
-lab inventory. Performance results would complement the correctness
-evidence required by §35.6.
+pressure, or runtime shutdown. The A3 named Linux tuple provides local
+correctness evidence; the device/network fixture and authorization
+requirements in the lab inventory still apply. Performance results would
+complement the correctness evidence required by §35.6.
