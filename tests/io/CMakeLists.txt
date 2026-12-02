@@ -22,9 +22,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(TARGET sched-flow-linux-uring)
+  add_executable(sched-flow-uring-retirement-test uring_retirement.cpp)
+  target_link_libraries(sched-flow-uring-retirement-test PRIVATE sched-flow-linux-uring)
+  add_test(NAME sched-flow.uring-retirement COMMAND sched-flow-uring-retirement-test)
+  set_tests_properties(sched-flow.uring-retirement PROPERTIES LABELS unit TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-uring-retirement-test)
   add_executable(sched-flow-uring-native-test uring_native.cpp)
   target_link_libraries(sched-flow-uring-native-test PRIVATE sched-flow-linux-uring Threads::Threads)
-  target_link_options(sched-flow-uring-native-test PRIVATE "LINKER:--wrap=io_uring_queue_init_params")
+  target_link_options(sched-flow-uring-native-test PRIVATE
+    "LINKER:--wrap=io_uring_queue_init_params"
+    "LINKER:--wrap=io_uring_submit"
+  )
   add_test(NAME sched-flow.uring-provisioning COMMAND sched-flow-uring-native-test provisioning)
   add_test(NAME sched-flow.uring-native COMMAND sched-flow-uring-native-test local)
   set_tests_properties(sched-flow.uring-provisioning sched-flow.uring-native

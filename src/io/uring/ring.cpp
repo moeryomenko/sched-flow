@@ -17,8 +17,9 @@ constexpr unsigned requested_setup_flags = IORING_SETUP_SINGLE_ISSUER |
                                            IORING_SETUP_R_DISABLED;
 constexpr unsigned required_features = IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
 constexpr std::uint64_t wake_cancel = 1;
+} // namespace
 
-[[noreturn]] void control_failure(const char *action, int error = 0) noexcept {
+[[noreturn]] void control_failure(const char *action, int error) noexcept {
   std::array<char, 128> message{};
   const int length = std::snprintf(message.data(), message.size(),
                                    "sched-flow ring: %s (%d)\n", action, error);
@@ -29,6 +30,7 @@ constexpr std::uint64_t wake_cancel = 1;
   std::abort();
 }
 
+namespace {
 bool retry_enter(int result) noexcept {
   return result == -EINTR || result == -EAGAIN || result == -EBUSY;
 }
@@ -50,6 +52,8 @@ ring_owner::~ring_owner() {
   if (started_ && !closed_) {
     control_failure("owner destroyed before close");
   }
+  if (service_)
+    control_failure("owner destroyed with attached native service");
 }
 
 void ring_owner::check_owner() const noexcept {
@@ -116,6 +120,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
   ring_live_ = true;
   manifest.setup_flags = params.flags;
   manifest.features = params.features;
+  if (service_ && params.cq_entries < service_->completion_burst()) {
+    return fail(startup_stage::configuration, ENOSPC);
+  }
   if ((params.features & required_features) != required_features) {
     return fail(startup_stage::features);
   }
@@ -143,6 +150,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin) noexcept {
   if (submitted != 1) {
     return fail(startup_stage::wake_poll, submitted < 0 ? -submitted : EIO);
   }
+  submissions_.observe(1, io_uring_sq_ready(&ring_), submitted);
   const int progressed = io_uring_get_events(&ring_);
   if (progressed < 0) {
     return fail(startup_stage::wake_poll, -progressed);
@@ -194,6 +202,45 @@ bool ring_owner::notify() noexcept {
   return true;
 }
 
+void ring_owner::wake() noexcept { static_cast<void>(notify()); }
+
+void ring_owner::bind(native_service *service) noexcept {
+  check_owner();
+  if (in_turn_ || (service && (service_ || started_ || closed_)))
+    control_failure("invalid native service binding");
+  service_ = service;
+}
+
+std::optional<std::uint64_t> ring_owner::commit(io_uring_sqe const &sqe,
+                                                bool management) noexcept {
+  check_owner();
+  if (!in_turn_ || !service_)
+    control_failure("native commitment outside owner turn");
+  // One SQ slot remains available for a wake poll. Management can take
+  // the last other slot even under CQ pressure. Ordinary active-request
+  // limits are independent of this check on SQ occupancy.
+  const auto space = io_uring_sq_space_left(&ring_);
+  if (space <= 1 ||
+      (!management && (io_uring_cq_has_overflow(&ring_) ||
+                       io_uring_cq_ready(&ring_) >= ring_.cq.ring_entries / 2)))
+    return std::nullopt;
+  auto *entry = io_uring_get_sqe(&ring_);
+  if (!entry)
+    control_failure("reserved SQ slot missing");
+  *entry = sqe;
+  return submissions_.ticket(io_uring_sq_ready(&ring_));
+}
+
+bool ring_owner::published(std::uint64_t ticket) const noexcept {
+  return submissions_.published(ticket);
+}
+
+void ring_owner::check_loss() const noexcept {
+  if (IO_URING_READ_ONCE(*ring_.sq.kdropped) ||
+      IO_URING_READ_ONCE(*ring_.cq.koverflow))
+    control_failure("native entries lost");
+}
+
 void ring_owner::signal() noexcept {
   // This is a park predicate, not a notification coalescer.
   notified_.publish();
@@ -234,7 +281,7 @@ void ring_owner::drain_notifier() noexcept {
 }
 
 bool ring_owner::prepare_poll() noexcept {
-  if (poll_id_ == std::numeric_limits<std::uint64_t>::max()) {
+  if (poll_id_ == native_id_bit - 1) {
     control_failure("wake poll identity exhausted");
   }
   auto *sqe = io_uring_get_sqe(&ring_);
@@ -248,16 +295,22 @@ bool ring_owner::prepare_poll() noexcept {
 }
 
 void ring_owner::submit() noexcept {
-  if (io_uring_sq_ready(&ring_)) {
+  const auto pending = io_uring_sq_ready(&ring_);
+  if (pending) {
     const int result = io_uring_submit(&ring_);
+    // Liburing has already published the prepared tail even on an error.
+    // The shared SQ head is the consumed prefix, including on short enters.
+    submissions_.observe(pending, io_uring_sq_ready(&ring_), result);
     if (result < 0 && !retry_enter(result)) {
       control_failure("SQ submission", -result);
     }
   }
+  check_loss();
 }
 
 bool ring_owner::progress() noexcept {
   const int result = io_uring_get_events(&ring_);
+  check_loss();
   if (result >= 0) {
     return true;
   }
@@ -281,6 +334,10 @@ bool ring_owner::consume_one() noexcept {
   const auto flags = entry->flags;
   const auto result = entry->res;
   io_uring_cqe_seen(&ring_, entry);
+  if ((identity & native_id_bit) && service_) {
+    service_->complete(identity, flags, result);
+    return true;
+  }
   if (identity == poll_id_ && poll_live_ && flags == 0) {
     poll_live_ = false;
     if (result == -ECANCELED && retiring_) {
@@ -308,6 +365,7 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
   if (!started_ || closed_ || retiring_ || in_turn_) {
     control_failure("invalid owner turn");
   }
+  check_loss();
   in_turn_ = true;
   bool progressed = false;
   run_cycle(config_.budgets, [&](phase current) noexcept {
@@ -326,15 +384,23 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
       progressed = progress();
       return true;
     default:
+      if (service_ && service_->service_one(current))
+        return true;
       return work.service_one(current);
     }
   });
 
-  const auto deadline = work.deadline();
+  auto deadline = work.deadline();
+  if (service_) {
+    const auto native_deadline = service_->deadline();
+    if (native_deadline && (!deadline || *native_deadline < *deadline))
+      deadline = native_deadline;
+  }
   if (commands_sealed_ || !progressed || !poll_live_ ||
       io_uring_sq_ready(&ring_) || io_uring_cq_ready(&ring_) ||
       io_uring_cq_has_overflow(&ring_) || notified_.take() ||
-      commands_.pending() || work.pending()) {
+      commands_.pending() || (service_ && service_->pending()) ||
+      work.pending()) {
     in_turn_ = false;
     return turn_result::active;
   }
@@ -359,6 +425,7 @@ turn_result ring_owner::run_one(owner_work &work) noexcept {
     waited = io_uring_wait_cqe(&ring_, &entry);
   }
   in_turn_ = false;
+  check_loss();
   if (waited == 0) {
     return turn_result::wake; // The bounded CQ phase adopts it next turn.
   }
@@ -399,6 +466,9 @@ close_result ring_owner::try_close() noexcept {
   seal_commands();
   if (!commands_.drained()) {
     return close_result::commands_pending;
+  }
+  if (service_ && !service_->quiescent()) {
+    return close_result::service_pending;
   }
   publishers_.seal();
   if (!publishers_.drained()) {

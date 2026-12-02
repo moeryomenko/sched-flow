@@ -108,8 +108,10 @@ lifetime rules for lease and payload access.
 ## Linux ring implementation status
 
 The [private Linux ring owner](../../src/io/uring/README.md) implements
-setup, command publication, wake polling and owner progress. It is an opt-in
-build target; `sched_flow::io` remains usable independently. The installed
-manifest can report the build-time liburing pin, but this implementation
-does not yet export `sched_flow::linux_uring` or claim a tested
+bounded admission and native retirement for single-shot operations, including
+independent cancellation results and descriptor close barriers. A cancellation
+result by itself does not release a borrowed buffer. The implementation is
+an opt-in build target; `sched_flow::io` provides the portable vocabulary
+independently. The installed manifest can report the build-time liburing pin.
+The private provider has no installed sender interface or certified
 `LINUX-URING-6.12` profile.

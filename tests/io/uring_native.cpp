@@ -1,5 +1,10 @@
 #include "ring.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -11,7 +16,9 @@
 
 namespace {
 std::optional<unsigned> effective_setup_flags;
-}
+bool request_short_enter = false;
+bool saw_short_enter = false;
+} // namespace
 
 // GNU-compatible --wrap requires these two exact linker symbol names.
 extern "C" int
@@ -30,6 +37,27 @@ __wrap_io_uring_queue_init_params(unsigned entries, io_uring *ring,
   return result;
 }
 
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_submit(io_uring *ring) noexcept;
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_submit(io_uring *ring) noexcept {
+  const auto pending = io_uring_sq_ready(ring);
+  if (!request_short_enter || pending <= 1)
+    return __real_io_uring_submit(ring);
+  request_short_enter = false;
+  const auto tail = ring->sq.sqe_tail;
+  // Present just the first prepared entry to the real kernel. The production
+  // owner sees one consumed shared-head entry and the remaining local suffix.
+  ring->sq.sqe_tail -= pending - 1;
+  const int result = __real_io_uring_submit(ring);
+  ring->sq.sqe_tail = tail;
+  saw_short_enter = result == 1;
+  return result;
+}
+
 namespace {
 using namespace sched_flow::io::uring;
 using namespace std::chrono_literals;
@@ -39,6 +67,16 @@ void check(bool value, const char *reason) {
     std::fprintf(stderr, "%s\n", reason);
     std::abort();
   }
+}
+
+template <typename Result>
+Result const &outcome(std::optional<transfer_outcome> const &value) {
+  if (value) {
+    if (const auto *result = std::get_if<Result>(&*value))
+      return *result;
+  }
+  check(false, "unexpected transfer outcome");
+  std::abort();
 }
 
 void adopt(void *context) noexcept { ++*static_cast<unsigned *>(context); }
@@ -69,6 +107,92 @@ public:
   unsigned *adopted = nullptr;
   std::optional<sched_flow::io::uring::clock::time_point> end;
 };
+
+void transfer_done(void *context,
+                   sched_flow::io::uring::transfer_outcome outcome) noexcept {
+  auto &value = *static_cast<std::optional<transfer_outcome> *>(context);
+  check(!value, "native transfer delivered twice");
+  value = outcome;
+}
+
+void close_done(void *context,
+                std::optional<sched_flow::io::io_error> error) noexcept {
+  check(!error, "ordinary native close failed");
+  ++*static_cast<unsigned *>(context);
+}
+
+void live_transfers(ring_owner &ring, native_service &service) {
+  using namespace sched_flow::io;
+  auto *file = std::tmpfile();
+  check(file != nullptr, "could not create process-owned temporary file");
+  const int fd = ::fcntl(::fileno(file), F_DUPFD_CLOEXEC, 0);
+  check(std::fclose(file) == 0 && fd >= 0,
+        "could not own temporary descriptor");
+  native_resource resource;
+  check(service.attach(resource, {fd, descriptor_kind::ordinary}),
+        "could not attach temporary descriptor");
+
+  const std::array first{std::byte{1}, std::byte{2}};
+  const std::array second{std::byte{3}, std::byte{4}};
+  std::optional<transfer_outcome> first_done, second_done, read_done;
+  native_transfer a{resource, const_buffer{first}, 0, transfer_done,
+                    &first_done};
+  native_transfer b{resource, const_buffer{second}, first.size(), transfer_done,
+                    &second_done};
+  work_state work;
+  work.continuous = true;
+  auto drive = [&](auto settled) {
+    const auto limit = sched_flow::io::uring::clock::now() + 1s;
+    while (!settled() && sched_flow::io::uring::clock::now() < limit)
+      static_cast<void>(ring.run_one(work));
+    check(settled(), "live operation did not settle");
+  };
+  check(service.post(a) == start_result::accepted &&
+            service.post(b) == start_result::accepted,
+        "could not publish both writes");
+  request_short_enter = true;
+  drive([&] { return first_done && second_done; });
+  check(saw_short_enter && outcome<transfer_result>(first_done).bytes == 2 &&
+            outcome<transfer_result>(second_done).bytes == 2,
+        "real short enter lost a write");
+
+  std::array<std::byte, 4> target{};
+  native_transfer read{resource, mutable_buffer{target}, 0, transfer_done,
+                       &read_done};
+  check(service.post(read) == start_result::accepted, "could not publish read");
+  drive([&] { return read_done.has_value(); });
+  check(outcome<transfer_result>(read_done).bytes == target.size() &&
+            target == std::array{first[0], first[1], second[0], second[1]},
+        "private provider did not read expected bytes");
+
+  sched_flow::inplace_stop_source source;
+  check(source.request_stop(), "could not request precommit stop");
+  std::optional<transfer_outcome> stopped_read;
+  native_transfer pre_stopped{resource,
+                              mutable_buffer{target},
+                              0,
+                              transfer_done,
+                              &stopped_read,
+                              {.stop_token = source.get_token()}};
+  check(service.post(pre_stopped) == start_result::accepted,
+        "could not publish pre-stopped transfer");
+  drive([&] { return stopped_read.has_value(); });
+  check(stopped_read && std::holds_alternative<stopped>(*stopped_read),
+        "precommit stop did not retire its registered callback");
+
+  unsigned closes = 0;
+  native_close release{resource, close_done, &closes};
+  native_close joined{resource, close_done, &closes};
+  check(service.reserve(release) && service.reserve(joined),
+        "could not connect native close waiters");
+  service.start(release);
+  service.start(joined);
+  drive([&] { return closes == 2; });
+  check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF && service.quiescent(),
+        "close waiters returned before the descriptor was released");
+  std::puts(
+      "native temporary-file short submit, readback and joined close passed");
+}
 
 int provisioning() {
   ring_owner invalid{ring_config{.entries = 1, .commands = 1, .budgets = {}}};
@@ -101,6 +225,8 @@ int native(std::optional<baseline_pin> pin) {
         "failed native setup did not unwind");
 
   ring_owner ring{{}};
+  device_group device{{8, 4096}, {&ring}};
+  native_service service{ring, device};
   const auto started = pin ? ring.start(*pin) : ring.start_development_probe();
   if (!started) {
     const auto error = started.error();
@@ -170,6 +296,8 @@ int native(std::optional<baseline_pin> pin) {
     result = ring.run_one(work);
   }
   check(result == turn_result::deadline, "one-completion wait missed timeout");
+
+  live_transfers(ring, service);
 
   command last{adopt, &calls};
   check(ring.post(last), "final command rejected before seal");

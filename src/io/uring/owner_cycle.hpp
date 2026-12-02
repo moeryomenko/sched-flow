@@ -28,8 +28,19 @@ public:
 
   void release() noexcept { state_.fetch_sub(1, std::memory_order_release); }
   void seal() noexcept { state_.fetch_or(sealed, std::memory_order_acq_rel); }
+  [[nodiscard]] bool is_sealed() const noexcept {
+    return (state_.load(std::memory_order_acquire) & sealed) != 0;
+  }
+  // Requires an already counted obligation; this only orders its next
+  // commitment against seal().
+  [[nodiscard]] bool authorize() noexcept {
+    return (state_.fetch_or(0, std::memory_order_acq_rel) & sealed) == 0;
+  }
   [[nodiscard]] bool drained() const noexcept {
     return state_.load(std::memory_order_acquire) == sealed;
+  }
+  [[nodiscard]] bool empty() const noexcept {
+    return state_.load(std::memory_order_acquire) == 0;
   }
 
 private:

@@ -1,6 +1,7 @@
 # Private Linux ring owner
 
-This is the owner, mailbox, and wake loop from frozen design §23.
+This is the private owner, mailbox, and native retirement implementation from
+frozen design §§23, 24 and 29.
 Build it against an explicitly selected, already installed liburing:
 
 ```shell
@@ -40,10 +41,12 @@ enter the kernel. A successful instance must close explicitly.
 
 Seal command publication, service all accepted commands, and quiesce the
 external control and work lanes before closing. `try_close` checks for
-accepted commands, seals notifier acquisition and returns pending until all
-previously accepted publisher guards retire. It then cancels any live wake
+accepted commands and attached native resources, then seals notifier acquisition
+and returns pending until all previously accepted publisher guards retire. It
+then cancels any live wake
 poll and drains both corresponding CQEs before destroying the ring and
-closing the eventfd. Run non-parking owner turns for `commands_pending`;
+closing the eventfd. Run non-parking owner turns for `commands_pending` and
+`service_pending`; initiate resource cleanup before waiting for teardown.
 retry `try_close` for pending publisher guards or native events. Post-seal
 commands stay with their producer. When notifier acquisition has sealed, a
 caller uses its offline path. An unexpected notifier, enter or CQ identity
@@ -81,6 +84,65 @@ returns control to the caller. The phase hooks are internal, bounded,
 nonthrowing and non-reentrant. Reserved control paths do not consume
 ordinary mailbox space.
 
-The current native event set is the wake poll and its cancellation. Opcode
-availability is not operation support. File/socket operations, registration
-tables, and their native lifetimes belong to later service-family nodes.
+## Native admission and retirement
+
+Construct a `device_group` over the participating ports, bind one
+`native_service` per port on its owner thread before startup, and attach
+descriptors after successful startup. Participants and the ring outlive
+services, remote publisher calls and control notification tails.
+
+The private native path supports borrowed, finite positional read/write-some
+requests and numeric/direct close. Service-family callers validate descriptor
+capabilities and flags before attachment (for example, positional write
+requires a non-append descriptor). They retain stable resource controls
+through remote calls and attached operation/waiter lifetimes. Native resource
+registration, exact/all composition, sockets, persistent receive, and
+zero-copy event grammars are separate service-family work.
+
+- Posting uses separate accounts for commands, logical operations, retained
+  payloads, timers, stop callback records and terminal delivery. A rejected
+  post has no native effect. Native requests and SQ space are counted
+  separately; activity cannot consume the wake-poll SQ reservation.
+- Device operation and byte credits are one atomic transaction across
+  participating shards. A loser retains its logical and payload lifetime
+  accounts and retries after a release notification. Weighted round-robin
+  chooses between classes, with bounded priority values and FIFO ties.
+  A nonzero resource ordering key prevents younger requests with that key
+  from passing. Once a request reaches the configured bypass count, it can
+  claim a group release turn with no partial active permits. Finite work and
+  control continue while conflicting younger traffic waits.
+- SQE commitment and shared-head consumption are separate. A short enter or
+  retryable error preserves the unconsumed suffix; the owner never prepares
+  it again. Startup checks that the effective CQ can hold the configured
+  target/cancel, close and wake burst. CQ pressure pauses useful SQE
+  admission while CQ draining and `GETEVENTS` continue. A dropped entry or
+  impossible event is fatal.
+- The target, its optional cancel, and a descriptor close have distinct
+  identities. Stop is recorded and wakes the owner without a command;
+  callback removal uses the reserved callback retirement service before
+  terminal delivery. A committed target is submitted even if stop arrives
+  before enter. Neither cancel success nor `ENOENT`/`EALREADY` is a target
+  result. The request keeps its native credit, record and buffer until both
+  required CQEs retire. A valid target success wins over postcommit stop.
+  An incomplete committed result carries `io_error`; a precommit external
+  stop delivers stopped and a precommit deadline reports no effect.
+- Attachment reserves a cleanup record. Close connection reserves an
+  independent management waiter and delivery slot; `start` seals useful
+  acceptance and never looks for another ordinary slot. Started waiters
+  join one cleanup. The owner waits for accepted operations to release the
+  resource before issuing close. A retired control can resolve a reserved
+  waiter inline even after ring shutdown. Last-handle cleanup can signal the
+  same embedded record without allocating a waiter.
+- Direct close uses the direct helper without `IOSQE_FIXED_FILE`. An ordinary
+  close error never retries the numeric descriptor. An uncertain canceled
+  close (or a failed direct close that does not prove the slot absent)
+  leaves the descriptor claim in the resource control for reconciliation.
+  `take_recovery` transfers this claim; it does not authorize a retry of a
+  possibly reused numeric descriptor. A close error does not imply
+  successful reclamation.
+
+`sched-flow.uring-retirement` injects short enters and both CQ orders through
+the native service using the same submission ledger as the ring port.
+`sched-flow.uring-native` uses a process-owned temporary file and forces a
+short enter through the real development ring. It verifies readback and
+joined close without certifying a host for the pinned profile.

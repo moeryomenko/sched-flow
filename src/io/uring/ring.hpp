@@ -1,6 +1,6 @@
 #pragma once
 
-#include "owner_cycle.hpp"
+#include "native.hpp"
 
 #include <liburing.h>
 #include <sys/utsname.h>
@@ -63,8 +63,6 @@ struct startup_error {
   int opcode = -1;      // Missing mandatory opcode, if applicable.
 };
 
-using clock = std::chrono::steady_clock;
-
 // Internal phase hooks. Each invocation may service one bounded unit. External
 // wake sources publish through their reserved lanes before calling notify().
 class owner_work {
@@ -78,6 +76,7 @@ public:
 enum class turn_result : std::uint8_t { active, wake, deadline, interrupted };
 enum class close_result : std::uint8_t {
   commands_pending,
+  service_pending,
   publishers_pending,
   native_pending,
   closed
@@ -85,7 +84,7 @@ enum class close_result : std::uint8_t {
 
 // The constructing thread owns startup, turns and teardown. Only post/notify
 // are remote entry points; their caller retains the ring_owner object itself.
-class ring_owner {
+class ring_owner : public native_port {
 public:
   explicit ring_owner(ring_config config) noexcept;
   ~ring_owner();
@@ -102,7 +101,7 @@ public:
 
   // False leaves the command with its producer. True transfers the record
   // even when adoption races the notification tail.
-  [[nodiscard]] bool post(command &record) noexcept;
+  [[nodiscard]] bool post(command &record) noexcept override;
   // False means no guard could be acquired. A caller that cannot lose a
   // notification must use the declared offline/teardown path after refusal.
   [[nodiscard]] bool notify() noexcept;
@@ -112,7 +111,8 @@ public:
 
   void seal_commands() noexcept;
   // After external lanes quiesce, call until closed. Drive run_one() only
-  // for commands_pending; for other pending results retry try_close().
+  // for commands_pending or service_pending; for other pending results retry
+  // try_close(). The caller must initiate cleanup for attached resources.
   [[nodiscard]] close_result try_close() noexcept;
 
 private:
@@ -123,6 +123,12 @@ private:
   void signal() noexcept;
   void drain_notifier() noexcept;
   [[nodiscard]] bool prepare_poll() noexcept;
+  void wake() noexcept override;
+  std::optional<std::uint64_t> commit(io_uring_sqe const &sqe,
+                                      bool management) noexcept override;
+  bool published(std::uint64_t ticket) const noexcept override;
+  void bind(native_service *) noexcept override;
+  void check_loss() const noexcept;
   void submit() noexcept;
   [[nodiscard]] bool progress() noexcept;
   [[nodiscard]] bool consume_one() noexcept;
@@ -145,6 +151,8 @@ private:
   bool retiring_ = false;
   std::uint64_t poll_id_ = 1;
   std::uint64_t wake_events_ = 0;
+  submission_progress submissions_;
+  native_service *service_{};
 };
 
 } // namespace sched_flow::io::uring
