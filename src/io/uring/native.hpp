@@ -24,20 +24,23 @@ namespace sched_flow::io::uring {
 
 using clock = std::chrono::steady_clock;
 inline constexpr std::uint64_t native_id_bit = std::uint64_t{1} << 63U;
+inline constexpr std::uint64_t storage_lane_bit = native_id_bit >> 1U;
 
 class native_service;
 
-// Owner-local ledger for a non-SQPOLL ring. Prepared tickets are absolute;
-// the shared head, rather than the syscall return on failure, retires the
-// consumed prefix. Liburing retains the pending SQ suffix.
+// Owner-local absolute tickets. Normal rings qualify the consumed prefix
+// using the shared head. SQPOLL qualifies the release-published prefix;
+// its CQ may become visible before its asynchronous shared head update.
 class submission_progress {
 public:
   void observe(unsigned before, unsigned after, int result) noexcept;
+  void observe_flush(unsigned tail) noexcept;
   [[nodiscard]] std::uint64_t ticket(unsigned pending) const noexcept;
   [[nodiscard]] bool published(std::uint64_t ticket) const noexcept;
 
 private:
-  std::uint64_t consumed_{};
+  std::uint64_t qualified_{};
+  unsigned flushed_{};
 };
 
 // Only the ring owner commits and observes tickets. Wake and post are remote
@@ -50,6 +53,7 @@ public:
   virtual std::optional<std::uint64_t> commit(io_uring_sqe const &sqe,
                                               bool management) noexcept = 0;
   virtual bool published(std::uint64_t ticket) const noexcept = 0;
+  virtual bool can_cancel(std::uint64_t) const noexcept { return true; }
   virtual void bind(native_service *) noexcept {}
   virtual registration_table *registrations() noexcept { return nullptr; }
 };

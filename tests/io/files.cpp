@@ -1,6 +1,8 @@
 #include "file_provider.hpp"
 #include "ring.hpp"
 
+#include <sched-flow/linux_uring.hpp>
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,10 +16,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,6 +36,13 @@ unsigned failed_write = 0;
 unsigned syncs = 0;
 unsigned last_sync_flags = 0;
 unsigned writes_at_sync = 0;
+unsigned polled_writes = 0;
+unsigned polled_reads = 0;
+unsigned normal_syncs = 0;
+unsigned normal_closes = 0;
+unsigned native_cancels = 0;
+unsigned minimum_wait_calls = 0;
+std::latch *park_entered = nullptr;
 } // namespace
 
 // Rewrite selected SQEs at real submission to get kernel zero/error CQEs
@@ -44,15 +55,22 @@ extern "C" int
 __wrap_io_uring_submit(io_uring *ring) noexcept {
   for (auto index = ring->sq.sqe_head; index != ring->sq.sqe_tail; ++index) {
     auto &sqe = ring->sq.sqes[index & ring->sq.ring_mask];
-    if (sqe.opcode == IORING_OP_READ)
+    if (sqe.opcode == IORING_OP_READ) {
       ++reads;
+      if (ring->flags & IORING_SETUP_IOPOLL)
+        ++polled_reads;
+    }
     if (sqe.opcode == IORING_OP_FSYNC) {
       ++syncs;
+      if (!(ring->flags & IORING_SETUP_IOPOLL))
+        ++normal_syncs;
       last_sync_flags = sqe.fsync_flags;
       writes_at_sync = writes;
     }
     if (sqe.opcode == IORING_OP_WRITE) {
       ++writes;
+      if (ring->flags & IORING_SETUP_IOPOLL)
+        ++polled_writes;
       if (writes == zero_write)
         sqe.len = 0;
       if (writes == short_write)
@@ -60,9 +78,46 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
       if (writes == failed_write)
         sqe.fd = -1;
     }
+    if (sqe.opcode == IORING_OP_CLOSE && !(ring->flags & IORING_SETUP_IOPOLL))
+      ++normal_closes;
+    if (sqe.opcode == IORING_OP_ASYNC_CANCEL)
+      ++native_cancels;
   }
   return __real_io_uring_submit(ring);
 }
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_wait_cqe_timeout(io_uring *, io_uring_cqe **,
+                                 __kernel_timespec *) noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **entry,
+                                 __kernel_timespec *timeout) noexcept {
+  if (auto *entered = std::exchange(park_entered, nullptr))
+    entered->count_down();
+  return __real_io_uring_wait_cqe_timeout(ring, entry, timeout);
+}
+
+#ifdef IORING_FEAT_MIN_TIMEOUT
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_wait_cqes_min_timeout(io_uring *, io_uring_cqe **, unsigned,
+                                      __kernel_timespec *, unsigned,
+                                      sigset_t *) noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_wait_cqes_min_timeout(io_uring *ring, io_uring_cqe **entry,
+                                      unsigned count,
+                                      __kernel_timespec *timeout,
+                                      unsigned delay, sigset_t *mask) noexcept {
+  ++minimum_wait_calls;
+  if (auto *entered = std::exchange(park_entered, nullptr))
+    entered->count_down();
+  return __real_io_uring_wait_cqes_min_timeout(ring, entry, count, timeout,
+                                               delay, mask);
+}
+#endif
 
 namespace {
 using namespace sched_flow;
@@ -140,6 +195,214 @@ int make_file() {
   check(std::fclose(file) == 0 && fd >= 0,
         "could not own temporary descriptor");
   return fd;
+}
+
+void polling_configuration() {
+  using namespace sched_flow::io::linux_uring;
+  const auto combined = file_context::start_polling_development_probe(
+      {.sqpoll_idle = 1ms, .iopoll = true});
+  check(!combined && combined.error() == std::errc::invalid_argument,
+        "combined SQPOLL and IOPOLL was not rejected before setup");
+  const auto unbatched = file_context::start_polling_development_probe(
+      {.minimum_wait = {.completions = 1, .delay = 50us}});
+  check(!unbatched && unbatched.error() == std::errc::invalid_argument,
+        "a minimum wait without batching was accepted");
+  const auto workers = file_context::start_polling_development_probe(
+      {.workers = io_worker_limits{0, 1}});
+  check(!workers && workers.error() == std::errc::invalid_argument,
+        "a partial worker limit was accepted");
+  const auto excessive = file_context::start_polling_development_probe(
+      {.minimum_wait = {.completions = 2, .delay = 1001us}});
+  check(!excessive && excessive.error() == std::errc::invalid_argument,
+        "excessive minimum wait was accepted");
+  ring_owner ring{{.polling = {.iopoll = true}}};
+  const auto pinned = ring.start({"6.12", "unqualified"});
+  check(!pinned && pinned.error().stage == startup_stage::polling_profile,
+        "optional polling profile was accepted for pinned startup");
+}
+
+bool polling_live(std::string_view mode) {
+  using namespace sched_flow::io::linux_uring;
+  const bool storage = mode.starts_with("poll-iopoll");
+  const bool sqpoll = mode.starts_with("poll-sqpoll");
+  const bool batch = mode.contains("-batch");
+  const bool workers = mode.ends_with("-workers");
+  const auto family = storage  ? std::string_view{"poll-iopoll"}
+                      : sqpoll ? std::string_view{"poll-sqpoll"}
+                               : std::string_view{"poll-normal"};
+  mode.remove_prefix(family.size());
+  check(mode == "" || mode == "-batch" || mode == "-workers" ||
+            mode == "-batch-workers",
+        "unknown polling test configuration");
+  const polling_options options{
+      .sqpoll_idle = sqpoll ? 1ms : 0ms,
+      .iopoll = storage,
+      .minimum_wait =
+          batch ? minimum_wait_batch{4, 100us} : minimum_wait_batch{},
+      .workers =
+          workers ? std::optional{io_worker_limits{2, 1}} : std::nullopt};
+  auto opened = file_context::start_polling_development_probe(options);
+  if (!opened) {
+    std::fprintf(stderr, "%.*s%.*s setup refused: errno=%d (%s)\n",
+                 static_cast<int>(family.size()), family.data(),
+                 static_cast<int>(mode.size()), mode.data(),
+                 opened.error().value(), opened.error().message().c_str());
+    std::exit(1);
+  }
+  auto &context = *opened;
+  const auto caps = context.polling();
+  check(caps.sqpoll == sqpoll && caps.iopoll == storage &&
+            caps.minimum_wait.delay == options.minimum_wait.delay &&
+            caps.minimum_wait.completions == options.minimum_wait.completions,
+        "enabled polling settings differ from accepted configuration");
+  if (options.workers)
+    check(caps.control_workers && caps.control_workers->bounded == 2 &&
+              caps.control_workers->unbounded == 1 &&
+              (storage ? caps.storage_workers &&
+                             caps.storage_workers->bounded == 2 &&
+                             caps.storage_workers->unbounded == 1
+                       : !caps.storage_workers),
+          "reported io-wq maxima did not match the test provision");
+  else
+    check(!caps.control_workers && !caps.storage_workers,
+          "untested limits were reported as effective");
+
+  if (batch) {
+    check(minimum_wait_calls == 1, "no startup probe of minimum wait");
+    const auto now = io::uring::clock::now();
+    context.wait_until(now + 1us);
+    check(minimum_wait_calls == 1, "minimum wait masked a near deadline");
+    const auto cutoff = io::uring::clock::now() + 1s;
+    while (minimum_wait_calls == 1 && io::uring::clock::now() < cutoff)
+      context.wait_until(io::uring::clock::now() + 1ms);
+    check(minimum_wait_calls == 2, "idle wait did not use configured batching");
+  }
+
+  int fd = make_file();
+  if (storage) {
+    const auto buffered = context.adopt_file(fd);
+    check(!buffered &&
+              buffered.error().code == std::errc::operation_not_supported &&
+              ::fcntl(fd, F_GETFD) != -1,
+          "IOPOLL accepted buffered I/O or consumed its descriptor");
+    check(::close(fd) == 0, "could not close rejected descriptor");
+    char path[] = "./sched-flow-poll-XXXXXX";
+    const auto original = ::mkstemp(path);
+    check(original >= 0, "could not create process-owned IOPOLL fixture");
+    fd = ::open(path, O_DIRECT | O_RDWR | O_CLOEXEC);
+    check(::unlink(path) == 0 && ::close(original) == 0 && fd >= 0,
+          "fixture does not support O_DIRECT");
+    struct statx info{};
+    check(::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 &&
+              (info.stx_mask & STATX_DIOALIGN) && info.stx_dio_mem_align &&
+              info.stx_dio_offset_align &&
+              chunk % info.stx_dio_mem_align == 0 &&
+              chunk % info.stx_dio_offset_align == 0,
+          "fixture does not support the aligned test requests");
+    check(::posix_fallocate(fd, 0, 3 * chunk) == 0,
+          "could not preallocate regular-file IOPOLL fixture");
+  }
+  auto file = context.adopt_file(fd).value();
+  auto drive_context = [&](auto settled) {
+    const auto until = io::uring::clock::now() + 2s;
+    while (!settled() && io::uring::clock::now() < until)
+      context.poll();
+    check(settled(), "configured context did not retire pending work");
+  };
+  observation<bool> initial_sync;
+  auto prepare =
+      execution::connect(sync_all(file), receiver<bool>{&initial_sync});
+  std::latch parked{1};
+  park_entered = &parked;
+  io::uring::clock::time_point offered;
+  std::jthread producer{[&] {
+    parked.wait();
+    offered = io::uring::clock::now();
+    execution::start(prepare);
+  }};
+  const auto cutoff = io::uring::clock::now() + 2s;
+  while (!initial_sync.result.index() && io::uring::clock::now() < cutoff)
+    context.wait_until(cutoff);
+  const auto observed = io::uring::clock::now();
+  check(initial_sync.result.index() != 0, "parked owner missed a remote offer");
+  producer.join();
+  check(std::holds_alternative<bool>(initial_sync.result) && normal_syncs == 1,
+        "initial durability operation did not use the normal service");
+  std::printf("development single remote sync offer-to-delivery: %lld ns\n",
+              static_cast<long long>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      observed - offered)
+                      .count()));
+
+  const auto backing = std::unique_ptr<void, decltype(&std::free)>{
+      std::aligned_alloc(chunk, 2 * chunk), std::free};
+  check(backing != nullptr, "could not allocate file I/O buffer");
+  auto bytes =
+      mutable_buffer{static_cast<std::byte *>(backing.get()), 2 * chunk};
+  std::ranges::fill(bytes, std::byte{1});
+  observation<transfer_result> written;
+  observation<bool> fenced;
+  auto write = execution::connect(write_all_at(file, bytes.first(chunk), 0),
+                                  receiver<transfer_result>{&written});
+  auto fence = execution::connect(sync_data(file), receiver<bool>{&fenced});
+  execution::start(write);
+  execution::start(fence);
+  drive_context(
+      [&] { return written.result.index() && fenced.result.index(); });
+  if (const auto *failure = std::get_if<io_error>(&written.result))
+    std::fprintf(stderr, "fixture transfer failed: %s (%d)\n",
+                 failure->code.message().c_str(), failure->code.value());
+  const auto *write_result = std::get_if<transfer_result>(&written.result);
+  check(write_result && write_result->bytes == chunk &&
+            std::holds_alternative<bool>(fenced.result) && normal_syncs == 2 &&
+            writes_at_sync == 1 && polled_writes == (storage ? 1U : 0U),
+        "transfer routing or companion durability fence failed");
+
+  std::ranges::fill(bytes, std::byte{0});
+  observation<transfer_result> readback;
+  auto read = execution::connect(read_exactly_at(file, bytes.first(chunk), 0),
+                                 receiver<transfer_result>{&readback});
+  execution::start(read);
+  drive_context([&] { return readback.result.index() != 0; });
+  const auto *received = std::get_if<transfer_result>(&readback.result);
+  if (const auto *failure = std::get_if<io_error>(&readback.result))
+    std::fprintf(stderr, "fixture readback failed: %s (%d)\n",
+                 failure->code.message().c_str(), failure->code.value());
+  check(reads == 1 && polled_reads == (storage ? 1U : 0U),
+        "native read was routed incorrectly or replayed");
+  if (received)
+    check(received->bytes == chunk && std::ranges::all_of(bytes.first(chunk),
+                                                          [](auto value) {
+                                                            return value ==
+                                                                   std::byte{1};
+                                                          }),
+          "file readback did not match the written bytes");
+  else
+    check(storage && std::holds_alternative<io_error>(readback.result),
+          "normal ring lost readback");
+
+  inplace_stop_source stop;
+  observation<transfer_result> interrupted;
+  observation<bool> closed;
+  auto pending = execution::connect(
+      write_all_at(file, bytes, chunk),
+      receiver<transfer_result>{&interrupted, stop.get_token()});
+  auto closing = execution::connect(close(file), receiver<bool>{&closed});
+  execution::start(pending);
+  drive_context([&] { return writes == 2; });
+  check(stop.request_stop(), "could not request postcommit stop");
+  execution::start(closing);
+  check(::fcntl(fd, F_GETFD) != -1, "close preceded native retirement");
+  drive_context([&] { return closed.result.index() != 0; });
+  const auto *failure = std::get_if<io_error>(&interrupted.result);
+  check(failure && failure->stop == stop_reason::requested &&
+            failure->confirmed_bytes <= chunk && writes == 2 &&
+            (!storage || !native_cancels) &&
+            std::holds_alternative<bool>(closed.result) && normal_closes == 1 &&
+            ::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+        "stop or companion close failed to drain native obligations");
+  std::puts("development polling profile: write, fence, stop and close passed");
+  return received != nullptr;
 }
 
 void positional(ring_owner &ring, native_service &service) {
@@ -454,6 +717,17 @@ void durability(ring_owner &ring, native_service &service) {
 } // namespace
 
 int main(int argc, char **argv) try {
+  if (argc == 2 && std::string_view{argv[1]} == "poll-config") {
+    polling_configuration();
+    return 0;
+  }
+  if (argc == 2) {
+    const std::string_view mode{argv[1]};
+    if (mode.starts_with("poll-normal") || mode.starts_with("poll-sqpoll") ||
+        mode.starts_with("poll-iopoll")) {
+      return polling_live(mode) ? 0 : 1;
+    }
+  }
   ring_owner ring{{}};
   device_group device{{8, chunk}, {&ring}};
   native_service service{ring, device};

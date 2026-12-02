@@ -73,17 +73,22 @@ void submission_progress::observe(unsigned before, unsigned after,
   if (after > before ||
       (result >= 0 && static_cast<unsigned>(result) != before - after))
     control_failure("irreconcilable SQ submission", result);
-  consumed_ = ticket(before - after);
+  qualified_ = ticket(before - after);
+}
+
+void submission_progress::observe_flush(unsigned tail) noexcept {
+  qualified_ = ticket(tail - flushed_);
+  flushed_ = tail;
 }
 
 std::uint64_t submission_progress::ticket(unsigned pending) const noexcept {
-  if (consumed_ > std::numeric_limits<std::uint64_t>::max() - pending)
+  if (qualified_ > std::numeric_limits<std::uint64_t>::max() - pending)
     control_failure("SQ ticket exhausted");
-  return consumed_ + pending;
+  return qualified_ + pending;
 }
 
 bool submission_progress::published(std::uint64_t ticket) const noexcept {
-  return ticket != 0 && ticket <= consumed_;
+  return ticket != 0 && ticket <= qualified_;
 }
 
 device_group::device_group(device_limit limit,
@@ -537,7 +542,7 @@ std::uint64_t native_service::next_logical() noexcept {
 }
 
 std::uint64_t native_service::identity() noexcept {
-  if (sequence_ == native_id_bit - 1)
+  if (sequence_ == storage_lane_bit - 1)
     control_failure("native identity exhausted");
   return native_id_bit | ++sequence_;
 }
@@ -597,7 +602,8 @@ bool native_service::control() noexcept {
       stop_waiting(r, reason);
       return true;
     }
-    if (r.target_retired || r.cancel || !port_.published(r.target_ticket))
+    if (r.target_retired || r.cancel || !port_.can_cancel(r.target_ticket) ||
+        !port_.published(r.target_ticket))
       continue;
     io_uring_sqe sqe{};
     io_uring_prep_cancel64(&sqe, r.target, 0);
@@ -1287,6 +1293,7 @@ bool native_service::pending() const noexcept {
          more_delivery_ ||
          std::any_of(records_.begin(), records_.end(), [&](auto const &r) {
            return r.target && !r.target_retired && !r.outcome && !r.cancel &&
+                  port_.can_cancel(r.target_ticket) &&
                   port_.published(r.target_ticket) &&
                   (r.op->reason() != stop_reason::none ||
                    r.op->resource_.transfers_.is_sealed());

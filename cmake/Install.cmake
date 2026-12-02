@@ -105,7 +105,9 @@ if(TARGET sched-flow-linux-uring)
     "\"extra_cqes\": 3, \"named_send_physical_entries\": 512, "
     "\"named_send_segments_per_lease\": 128, \"named_extra_cqes\": 511, "
     "\"certified_optional_profiles\": []}, "
-    "\"development_probe\": \"explicit\"}"
+    "\"development_probe\": \"explicit\", "
+    "\"development_polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
+    "\"qualified_polling_profiles\": []}"
   )
 endif()
 if(TARGET sched-flow-runtime)

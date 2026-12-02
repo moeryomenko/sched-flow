@@ -2,12 +2,40 @@
 
 #include <sched-flow/files.hpp>
 
+#include <chrono>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <system_error>
 
 namespace sched_flow::io::linux_uring {
+
+struct io_worker_limits {
+  unsigned bounded = 0;
+  unsigned unbounded = 0;
+};
+
+struct minimum_wait_batch {
+  unsigned completions = 0;
+  std::chrono::microseconds delay{};
+};
+
+// Explicit opt-ins for development probes. Default settings use a normal ring.
+struct polling_options {
+  std::chrono::milliseconds sqpoll_idle{};
+  bool iopoll = false;
+  minimum_wait_batch minimum_wait{};
+  std::optional<io_worker_limits> workers{};
+};
+
+struct polling_capabilities {
+  bool sqpoll = false;
+  bool iopoll = false;
+  minimum_wait_batch minimum_wait{};
+  std::optional<io_worker_limits> control_workers{};
+  std::optional<io_worker_limits> storage_workers{};
+};
 
 struct fixed_registration_config {
   unsigned files{};
@@ -51,6 +79,13 @@ public:
   [[nodiscard]] static auto start_development_probe()
       -> std::expected<file_context, std::error_code>;
 
+  [[nodiscard]] static auto
+  start_polling_development_probe(polling_options options)
+      -> std::expected<file_context, std::error_code>;
+
+  // Effective modes and observed io-wq ceilings at startup, if requested.
+  [[nodiscard]] auto polling() const noexcept -> polling_capabilities;
+
   // Success transfers exclusive ownership. A failed result or exception
   // leaves ownership with the caller.
   [[nodiscard]] auto adopt_file(int descriptor)
@@ -79,6 +114,10 @@ public:
 
   // Process one bounded owner turn without waiting for events.
   void poll() noexcept;
+
+  // Drive one turn and, if idle, wait at most until the supplied deadline.
+  // Run another turn to process completions received during the wait.
+  void wait_until(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:
   struct state;

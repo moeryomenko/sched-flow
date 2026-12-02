@@ -57,7 +57,11 @@ if(expect_linux_uring)
   string(JSON tested_tuples LENGTH "${manifest}" linux_liburing tested_exact_baseline_tuples)
   string(JSON baseline GET "${manifest}" linux_liburing interface_baseline)
   string(JSON build_pin GET "${manifest}" linux_liburing build_version_pin)
+  string(JSON development_polling LENGTH "${manifest}" linux_liburing development_polling_options)
+  string(JSON qualified_polling LENGTH "${manifest}" linux_liburing qualified_polling_profiles)
   if(NOT installed_provider OR NOT baseline STREQUAL "LINUX-URING-7.3" OR
+     qualified_polling OR
+     NOT development_polling EQUAL 4 OR
      NOT installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
      NOT public_headers MATCHES "\"sched-flow/files.hpp\"" OR
      NOT public_headers MATCHES "\"sched-flow/linux_uring.hpp\"")

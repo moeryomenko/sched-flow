@@ -10,35 +10,45 @@ namespace sched_flow::io::linux_uring {
 namespace {
 class polling_work final : public uring::owner_work {
 public:
+  explicit polling_work(
+      std::optional<uring::clock::time_point> deadline = {}) noexcept
+      : deadline_(deadline) {}
+
   bool service_one(uring::phase) noexcept override { return false; }
-  bool pending() noexcept override { return true; }
+  bool pending() noexcept override { return !deadline_; }
   auto deadline() noexcept -> std::optional<uring::clock::time_point> override {
-    return std::nullopt;
+    return deadline_;
   }
+
+private:
+  std::optional<uring::clock::time_point> deadline_;
 };
 
 } // namespace
 
 struct file_context::state {
-  explicit state(fixed_registration_config fixed)
-      : ring({.budgets = {}, .fixed = fixed}) {}
+  state(fixed_registration_config fixed, polling_options options)
+      : ring({.fixed = fixed, .polling = options}) {}
 
   uring::ring_owner ring;
   uring::device_group device{{8, std::uint64_t{64} * 1024}, {&ring}};
   uring::native_service service{
       ring, device, {.context_generation = uring::next_context_generation()}};
-  polling_work work;
+  polling_capabilities capabilities;
 
   static auto start(std::optional<uring::baseline_pin> pin,
                     fixed_registration_config fixed = {},
+                    polling_options options = {},
                     uring::ring_owner *source = nullptr)
       -> std::expected<file_context, std::error_code> {
-    auto storage = std::make_unique<state>(fixed);
+    auto storage = std::make_unique<state>(fixed, options);
     auto result = source ? storage->ring.start_cloned(*source)
                   : pin  ? storage->ring.start(*pin)
                          : storage->ring.start_development_probe();
-    if (result)
+    if (result) {
+      storage->capabilities = result->polling;
       return file_context{std::move(storage)};
+    }
     if (const auto error = result.error(); error.native_error)
       return std::unexpected(
           std::error_code{error.native_error, std::generic_category()});
@@ -99,7 +109,16 @@ auto file_context::start_cloned(file_context &source)
   auto count = ring.clone_source_count();
   if (!count)
     return std::unexpected(count.error());
-  return state::start(std::nullopt, {.buffers = *count}, &ring);
+  return state::start(std::nullopt, {.buffers = *count}, {}, &ring);
+}
+
+auto file_context::start_polling_development_probe(polling_options options)
+    -> std::expected<file_context, std::error_code> {
+  return state::start(std::nullopt, {}, options);
+}
+
+auto file_context::polling() const noexcept -> polling_capabilities {
+  return state_ ? state_->capabilities : polling_capabilities{};
 }
 
 auto file_context::adopt_file(int descriptor)
@@ -111,7 +130,8 @@ auto file_context::adopt_file(int descriptor)
                  {},
                  0,
                  effect_state::none});
-  return files::attach(state_->service, descriptor);
+  return files::attach(state_->service, descriptor,
+                       state_->capabilities.iopoll);
 }
 
 auto file_context::register_file(unsigned index,
@@ -179,7 +199,15 @@ auto file_context::cloned_buffer(unsigned index) const noexcept
 void file_context::poll() noexcept {
   if (!state_)
     uring::control_failure("poll on moved-from file context");
-  static_cast<void>(state_->ring.run_one(state_->work));
+  polling_work work;
+  static_cast<void>(state_->ring.run_one(work));
+}
+
+void file_context::wait_until(uring::clock::time_point deadline) noexcept {
+  if (!state_)
+    uring::control_failure("wait on moved-from file context");
+  polling_work work{deadline};
+  static_cast<void>(state_->ring.run_one(work));
 }
 
 } // namespace sched_flow::io::linux_uring

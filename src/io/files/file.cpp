@@ -334,11 +334,18 @@ auto inspect_file(int fd) noexcept -> std::expected<file_profile, io_error> {
   return file_profile{profile, access, (flags & O_DIRECT) != 0};
 }
 
-auto attach(uring::native_service &service, int fd)
+auto attach(uring::native_service &service, int fd, bool require_direct)
     -> std::expected<file_handle, io_error> {
   auto const profile = inspect_file(fd);
   if (!profile)
     return std::unexpected(profile.error());
+  if (require_direct && !profile->direct)
+    return std::unexpected(
+        io_error{std::make_error_code(std::errc::operation_not_supported),
+                 operation_kind::open,
+                 {},
+                 0,
+                 effect_state::none});
   auto control =
       std::make_shared<detail::file_control>(service, profile->access);
   if (!service.attach(control->resource, {fd, uring::descriptor_kind::ordinary},

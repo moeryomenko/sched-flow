@@ -111,9 +111,16 @@ if(TARGET sched-flow-linux-uring)
   list(APPEND io_test_targets sched-flow-uring-native-test)
   add_executable(sched-flow-files-test files.cpp)
   target_link_libraries(sched-flow-files-test PRIVATE sched-flow-linux-uring)
-  target_link_options(sched-flow-files-test PRIVATE "LINKER:--wrap=io_uring_submit")
+  target_link_options(sched-flow-files-test PRIVATE
+    "LINKER:--wrap=io_uring_submit"
+    "LINKER:--wrap=io_uring_wait_cqe_timeout"
+    "LINKER:--wrap=io_uring_wait_cqes_min_timeout"
+  )
+  target_link_libraries(sched-flow-files-test PRIVATE Threads::Threads)
   add_test(NAME sched-flow.files-native COMMAND sched-flow-files-test local)
-  set_tests_properties(sched-flow.files-native PROPERTIES LABELS integration TIMEOUT 20)
+  add_test(NAME sched-flow.uring-poll-config COMMAND sched-flow-files-test poll-config)
+  set_tests_properties(sched-flow.files-native sched-flow.uring-poll-config
+    PROPERTIES LABELS integration TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-files-test)
 
   foreach(test IN ITEMS sched-flow-uring-retirement-test

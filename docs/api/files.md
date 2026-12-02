@@ -45,6 +45,60 @@ senders and operation states before destroying the context; its destructor
 drains any resulting last-handle cleanup before retiring the ring. The
 destructor may block on native retirement.
 
+### Development polling profiles
+
+`file_context::start_polling_development_probe(polling_options)` explicitly
+requests optional native modes. The regular `start` and
+`start_development_probe()` entry points leave all these modes disabled.
+Options are requirements: an invalid combination returns `invalid_argument`;
+an unsupported or denied native capability fails startup. There is no
+silent retry with fewer options. These modes have no certified production
+configuration.
+
+| `polling_options` member | Development behavior |
+|---|---|
+| `sqpoll_idle` | A positive millisecond count fitting Linux's unsigned field asks for a kernel submission thread. Zero leaves it off. This is the requested idle duration, subject to kernel tick rounding; it does not reserve a CPU. |
+| `iopoll` | Adds a dedicated storage polling ring, with a normal companion ring. Only regular `O_DIRECT` descriptors with `STATX_DIOALIGN` may be adopted. It cannot be combined with SQPOLL. |
+| `minimum_wait` | A zero count and delay leave one-completion waits in effect. Otherwise specify at least two CQEs (within the control CQ capacity) and a positive delay up to 1 ms. Requires liburing's minimum-timeout interface (2.8+) and kernel `IORING_FEAT_MIN_TIMEOUT`. |
+| `workers` | Optional `io_worker_limits{bounded, unbounded}`; both counts must be between 1 and `INT_MAX`. The kernel may clamp them. The provider queries the effective maxima separately after applying the request. |
+
+Batching and worker limits may be chosen independently for each supported
+ring configuration. `polling()` returns a copy of the active ring modes,
+batch policy and the observed `control_workers` and `storage_workers`
+ceilings, if configured. A missing value means no ceiling was verified by
+this context; it does not mean zero workers. These are startup observations,
+not per-ring worker reservations or a limit on total process threads. Use a
+dedicated issuer thread when configuring io-wq limits: non-SQPOLL rings on
+that thread can share the same kernel worker pool. A limit change may
+persist in the issuer's kernel pool after context destruction, so retire
+the dedicated issuer thread after the experiment. No caller thread is
+pinned or given elevated privileges. A moved-from context reports empty
+capabilities.
+
+`wait_until(steady_clock_deadline)` drives one bounded owner turn and may
+then park until a CQE, an interrupt, or the earlier of the supplied and
+nearest operation deadlines. Call it again or call `poll()` to process
+completions received during the wait. `poll()` never parks or uses batching.
+The batch window applies only to idle waits on the control ring and is
+bypassed when the remaining timeout is no longer than the configured delay.
+The batch window can delay a wake notification by that window; it is not an
+end-to-end latency guarantee. Both functions can enter the kernel and deliver
+receivers on the owner thread; the same lifetime and reentrancy rules apply.
+
+With IOPOLL, positional transfers use the storage ring. Durability fences,
+close, wakeups and stop arbitration use the companion service. A committed
+storage request drains to its own target completion: Linux 6.12 does not
+accept an `ASYNC_CANCEL` SQE on that ring, and a companion-ring cancel cannot
+name its requests. Stop or shutdown prevents further suffix commitment but
+cannot promise to abort a device operation; the owner keeps driving both
+rings and retains the payload until retirement. A full success already
+committed can still win the race. Storage-ring setup does not establish
+device/filesystem support; an error from a committed transfer retains its
+normal effect information and is never replayed on the companion.
+
+See the [lab inventory](../platforms/lab-inventory.md#polling-profile-qualification)
+for the required fixtures and measurements.
+
 ## Handles and operations
 
 `file_handle` is move-only. A default-constructed or moved-from handle is

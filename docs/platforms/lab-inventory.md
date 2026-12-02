@@ -76,6 +76,45 @@ documented no-effects failure and complete retirement.
 | Hardware zero-copy receive | Compatible NIC, kernel, driver/firmware and configured queues with an authorized traffic fixture unavailable as a validated combination. The RTL8125 identity alone does not establish support. |
 | Discard/device commands | The [A4 DEVICE guest test](../../tests/io/iopoll-vm/README.md#device-a4) uses a private disposable 128 MiB regular-file-backed QEMU NVMe namespace. The private provider allows only the typed `BLOCK_URING_CMD_DISCARD` command for the authorized target generation, at byte offset 4,194,304 for 4,096 bytes. The initial VM run read back zeros in that block and unchanged adjacent sentinels. This is VM functional evidence only; the independent guest rerun is pending. No physical-device qualification or public API is claimed. |
 
+### Polling profile qualification
+
+The development configuration matrix is a normal ring, SQPOLL, or a normal
+ring plus IOPOLL storage ring, each with batching and io-wq limits independently
+off or on. SQPOLL plus IOPOLL is rejected. The configuration matrix in
+[the ring-owner test reference](../../src/io/uring/README.md#optional-profile-probes)
+exercises process-owned regular files. An observed
+transfer on a development filesystem is not a qualified hardware pairing.
+In the local Linux 7.3.6/liburing 2.15 development probe, the XFS scratch
+fixture accepted IOPOLL writes but returned `EOPNOTSUPP` for IOPOLL
+reads. The companion handled durability and close, including after stop.
+These profiles remain disabled for production startup.
+
+To qualify an exact pairing, record the Linux 6.12 `uname -r` and `uname -v`,
+the pinned compatible liburing build and the effective setup flags, feature
+bits and worker settings for each ring. For SQPOLL, use an authorized CPU
+placement and scheduling envelope and record the poll-thread identity,
+CPU use and idle wake, including cancellation and shutdown under load. For
+IOPOLL, use an authorized, preallocated regular scratch file (`O_DIRECT`,
+`STATX_DIOALIGN`) on a filesystem and storage path with polled direct I/O
+support, and record the actual mount, block driver, device/firmware and
+poll-queue configuration. Test read/write, cancellation drain, close and
+durability while the storage ring has requests outstanding. A setup flag or
+opcode probe alone proves none of the storage behavior. Test effective io-wq
+ceilings separately for bounded and unbounded work on the provisioned issuer
+and account for kernel threads as CPU interference.
+
+For batching, compare the kernel minimum-wait policy with the one-CQE wait
+on the same ring family using the
+[frozen benchmark procedure](../../benchmarks/README.md#measurement-and-decisions).
+Predeclare sizes, nominal/near-knee/overload loads, stop and shutdown cases,
+and absolute arrival schedules; use separate calibration and held-out traces
+and at least five alternating fresh-process pairs per case and load. Capture
+independently timestamped offers and authoritative native/control/retirement
+events, including wake-to-delivery delay, pending work, loss and kernel-thread
+CPU time. Apply the existing sample floors, producer-lag/trace-loss gates,
+paired uncertainty and per-class progress/latency/cost criteria. Development
+smoke runs do not establish a batching latency pass.
+
 ## Portable consumer configurations (§34)
 
 The specification calls for `find_package(sched-flow CONFIG REQUIRED)` and

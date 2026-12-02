@@ -41,7 +41,10 @@ the named host tuple restriction and marks its report as development.
 Neither path attempts a fallback. A successful report includes observed
 kernel identity, liburing
 version, effective setup and feature bits returned by liburing, and the
-mandatory opcode results; no optional profiles are enabled.
+mandatory opcode results. The regular start paths do not enable optional
+profiles. The [polling development API](../../../docs/api/files.md#development-polling-profiles)
+can explicitly request the optional profiles; their private setup lives in
+`poll/`.
 
 Startup opens a nonblocking, close-on-exec eventfd and creates a private
 `SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED` ring. It checks `NODROP`,
@@ -127,8 +130,11 @@ attached operation/waiter lifetimes. Ordinary sockets use the
   control continue while conflicting younger traffic waits.
 - SQE commitment and shared-head consumption are separate. A short enter or
   retryable error preserves the unconsumed suffix; the owner never prepares
-  it again. Startup checks that the effective CQ can hold the configured
-  target/cancel, close and wake burst. CQ pressure pauses useful SQE
+  it again. With SQPOLL, publish is the liburing release-flush boundary; the
+  syscall result is not a consumption count, and a CQE can precede the
+  kernel's shared-head update. The SQ still uses the shared head for space
+  and teardown checks. Startup checks that the effective CQ can hold the
+  configured target/cancel, close and wake burst. CQ pressure pauses useful SQE
   admission while CQ draining and `GETEVENTS` continue. A dropped entry or
   impossible event is fatal.
 - The target, its optional cancel, and a descriptor close have distinct
@@ -225,3 +231,16 @@ userspace. The [DEVICE guest runner](../../../tests/io/iopoll-vm/README.md#devic
 checks the live authorization, release sequence, and effects on disposable
 virtual media. Keep the fixture unmounted, with no competing I/O in the
 authorized range during the command.
+
+## Optional profile probes
+
+`sched-flow.uring-poll-config` checks invalid and production-gated requests
+without opening a ring. Invoke `sched-flow-files-test` separately with
+`poll-normal`, `poll-sqpoll`, or `poll-iopoll`, and with no suffix, `-batch`,
+`-workers`, or `-batch-workers`. Each invocation uses a fresh process and
+checks the selected settings, FILE transfers, a durability fence, stop and
+cleanup. Run in a directory on the authorized scratch filesystem for the
+IOPOLL cases; failed requirements produce a nonzero exit. The single remote
+sync offer-to-delivery sample includes producer scheduling, control-ring wake
+and filesystem synchronization. It is a functional diagnostic rather than an
+estimate of batching cost or a release benchmark capture.

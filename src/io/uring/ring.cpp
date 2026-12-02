@@ -22,6 +22,14 @@ constexpr unsigned requested_setup_flags = IORING_SETUP_SINGLE_ISSUER |
                                            IORING_SETUP_R_DISABLED;
 constexpr unsigned required_features = IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG;
 constexpr std::uint64_t wake_cancel = 1;
+
+auto kernel_timeout(clock::duration remaining) noexcept -> __kernel_timespec {
+  const auto seconds =
+      std::chrono::duration_cast<std::chrono::seconds>(remaining);
+  const auto nanoseconds =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(remaining - seconds);
+  return {seconds.count(), nanoseconds.count()};
+}
 } // namespace
 
 [[noreturn]] void control_failure(const char *action, int error) noexcept {
@@ -127,9 +135,18 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
       !config_.commands || config_.commands > publication_gate::max_capacity ||
       !config_.budgets.valid() ||
       (config_.direct_files &&
-       (!pin || config_.direct_files != direct_accept::slots))) {
-    return std::unexpected(startup_error{startup_stage::configuration});
+       (!pin || config_.direct_files != direct_accept::slots)) ||
+      !poll::valid(config_.polling, std::numeric_limits<unsigned>::max())) {
+    return std::unexpected(startup_error{startup_stage::configuration, EINVAL});
   }
+  if (poll::enabled(config_.polling) &&
+      (config_.fixed.files || config_.fixed.buffers || config_.direct_files ||
+       client_ || enable_zero_copy_send))
+    return std::unexpected(
+        startup_error{startup_stage::polling_profile, EOPNOTSUPP});
+  if (pin && poll::enabled(config_.polling))
+    return std::unexpected(
+        startup_error{startup_stage::polling_profile, EOPNOTSUPP});
 
   ring_manifest manifest{};
   if (::uname(&manifest.kernel) < 0) {
@@ -167,6 +184,11 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   };
   io_uring_params params{};
   params.flags = requested_setup_flags;
+  if (config_.polling.sqpoll_idle.count()) {
+    params.flags = IORING_SETUP_SQPOLL | IORING_SETUP_R_DISABLED;
+    params.sq_thread_idle =
+        static_cast<unsigned>(config_.polling.sqpoll_idle.count());
+  }
   if (config_.cq_entries) {
     params.flags |= IORING_SETUP_CQSIZE;
     params.cq_entries = config_.cq_entries;
@@ -179,16 +201,24 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   ring_live_ = true;
   manifest.setup_flags = params.flags;
   manifest.features = params.features;
+  manifest.polling.sqpoll = (params.flags & IORING_SETUP_SQPOLL) != 0;
+  if ((params.flags & IORING_SETUP_IOPOLL) ||
+      manifest.polling.sqpoll != (config_.polling.sqpoll_idle.count() != 0))
+    return fail(startup_stage::polling_profile, EOPNOTSUPP);
   const auto native_burst = service_ ? service_->completion_burst() : 2;
   const auto client_burst = client_ ? client_->completion_burst() : 0;
   const auto burst = native_burst + client_burst + config_.fixed.files +
                      config_.fixed.buffers + device.has_value();
-  if (params.cq_entries < burst || params.cq_entries < config_.cq_entries) {
+  if (params.cq_entries < burst || params.cq_entries < config_.cq_entries)
     return fail(startup_stage::configuration, ENOSPC);
-  }
   if ((params.features & required_features) != required_features) {
     return fail(startup_stage::features);
   }
+  if (!poll::valid(config_.polling, params.cq_entries))
+    return fail(startup_stage::configuration, EINVAL);
+  if (config_.polling.minimum_wait.completions &&
+      !poll::supports_minimum_wait(params.features))
+    return fail(startup_stage::minimum_wait, EOPNOTSUPP);
 
   constexpr auto opcodes = 256;
   alignas(io_uring_probe)
@@ -253,6 +283,10 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #else
   static_cast<void>(enable_bundles);
 #endif
+  if (config_.polling.iopoll) {
+    if (const auto storage = start_storage(manifest); !storage)
+      return fail(storage.error().stage, storage.error().native_error);
+  }
   const int enabled = io_uring_enable_rings(&ring_);
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
@@ -263,10 +297,15 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     return fail(startup_stage::wake_poll, ENOSPC);
   }
   const int submitted = io_uring_submit(&ring_);
-  if (submitted != 1) {
+  if (submitted < 0 || (!manifest.polling.sqpoll && submitted != 1)) {
     return fail(startup_stage::wake_poll, submitted < 0 ? -submitted : EIO);
   }
-  submissions_.observe(1, io_uring_sq_ready(&ring_), submitted);
+  if (manifest.polling.sqpoll) {
+    if (const int error = probe_sqpoll_wake(); error)
+      return fail(startup_stage::wake_poll, -error);
+  } else {
+    submissions_.observe(1, io_uring_sq_ready(&ring_), submitted);
+  }
   const int progressed = io_uring_get_events(&ring_);
   if (progressed < 0) {
     return fail(startup_stage::wake_poll, -progressed);
@@ -277,6 +316,27 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     const unsigned count = io_uring_peek_batch_cqe(&ring_, &entry, 1);
     return fail(startup_stage::wake_poll,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
+  }
+  if (const auto batch = config_.polling.minimum_wait; batch.completions) {
+    __kernel_timespec timeout{0, 100'000};
+    const int waited = poll::wait(ring_, 2, 1, timeout);
+    if (waited != -ETIME)
+      return fail(startup_stage::minimum_wait, waited < 0 ? -waited : EIO);
+    manifest.polling.minimum_wait = batch;
+  }
+  if (const auto workers = config_.polling.workers) {
+    linux_uring::io_worker_limits effective{};
+    const int configured = poll::configure_workers(ring_, *workers, effective);
+    if (configured < 0)
+      return fail(startup_stage::io_workers, -configured);
+    manifest.polling.control_workers = effective;
+    if (storage_live_) {
+      const int configured =
+          poll::configure_workers(storage_, *workers, effective);
+      if (configured < 0)
+        return fail(startup_stage::io_workers, -configured);
+      manifest.polling.storage_workers = effective;
+    }
   }
   // No fallible stage follows a successful clone: both native and userspace
   // registration claims are installed before the destination is published.
@@ -319,6 +379,10 @@ unsigned ring_owner::send_bundle_capacity() const noexcept {
 void ring_owner::release_native() noexcept {
   device_.reset();
   discard_provider_.close();
+  if (storage_live_) {
+    io_uring_queue_exit(&storage_);
+    storage_live_ = false;
+  }
   if (ring_live_) {
     for (std::size_t i = 0; i != buffer_groups_.size(); ++i) {
       if (buffer_groups_[i].ring)
@@ -328,6 +392,7 @@ void ring_owner::release_native() noexcept {
     ring_live_ = false;
   }
   poll_live_ = false;
+  submissions_ = {};
   if (notifier_ >= 0) {
     // Linux may already have released the descriptor when close returns EINTR.
     static_cast<void>(::close(notifier_));
@@ -444,28 +509,48 @@ std::optional<std::uint64_t> ring_owner::commit(io_uring_sqe const &sqe,
 
 std::optional<std::uint64_t> ring_owner::commit_sqe(io_uring_sqe const &sqe,
                                                     bool management) noexcept {
-  // One SQ slot remains available for a wake poll. Management can take
-  // the last other slot even under CQ pressure. Ordinary active-request
-  // limits are independent of this check on SQ occupancy.
-  const auto space = io_uring_sq_space_left(&ring_);
-  if (space <= 1 ||
-      (!management && (io_uring_cq_has_overflow(&ring_) ||
-                       io_uring_cq_ready(&ring_) >= ring_.cq.ring_entries / 2)))
+  const bool storage =
+      storage_live_ && (sqe.user_data & native_id_bit) &&
+      (sqe.opcode == IORING_OP_READ || sqe.opcode == IORING_OP_WRITE);
+  if (storage && (sqe.flags & IOSQE_FIXED_FILE))
+    control_failure("ring-local file index on IOPOLL");
+  auto &ring = storage ? storage_ : ring_;
+  // Only the normal/service ring needs a reserved wake SQ slot. Sync and
+  // ordinary admission still yield to CQ pressure; close and cancel may
+  // use the last non-wake slot.
+  const auto space = io_uring_sq_space_left(&ring);
+  if (space <= (storage ? 0U : 1U) ||
+      (!management && (io_uring_cq_has_overflow(&ring) ||
+                       io_uring_cq_ready(&ring) >= ring.cq.ring_entries / 2)))
     return std::nullopt;
-  auto *entry = io_uring_get_sqe(&ring_);
+  auto *entry = io_uring_get_sqe(&ring);
   if (!entry)
     control_failure("reserved SQ slot missing");
   *entry = sqe;
-  return submissions_.ticket(io_uring_sq_ready(&ring_));
+  std::uint64_t ticket;
+  if (storage) {
+    ticket = storage_submissions_.ticket(io_uring_sq_ready(&storage_));
+    entry->user_data |= storage_lane_bit;
+    ++storage_outstanding_;
+  } else if (ring_.flags & IORING_SETUP_SQPOLL) {
+    ticket = submissions_.ticket(ring_.sq.sqe_tail - ring_.sq.sqe_head);
+  } else {
+    ticket = submissions_.ticket(io_uring_sq_ready(&ring_));
+  }
+  if (ticket >= storage_lane_bit)
+    control_failure("ring submission ticket exhausted");
+  return storage ? ticket | storage_lane_bit : ticket;
 }
 
 bool ring_owner::published(std::uint64_t ticket) const noexcept {
+  if (ticket & storage_lane_bit)
+    return storage_submissions_.published(ticket & ~storage_lane_bit);
   return submissions_.published(ticket);
 }
 
-void ring_owner::check_loss() const noexcept {
-  if (IO_URING_READ_ONCE(*ring_.sq.kdropped) ||
-      IO_URING_READ_ONCE(*ring_.cq.koverflow))
+void ring_owner::check_loss(io_uring const &ring) const noexcept {
+  if (IO_URING_READ_ONCE(*ring.sq.kdropped) ||
+      IO_URING_READ_ONCE(*ring.cq.koverflow))
     control_failure("native entries lost");
 }
 
@@ -522,50 +607,76 @@ bool ring_owner::prepare_poll() noexcept {
   return true;
 }
 
-void ring_owner::submit() noexcept {
-  const auto pending = io_uring_sq_ready(&ring_);
+void ring_owner::submit(io_uring &ring,
+                        submission_progress &submissions) noexcept {
+  const auto pending = io_uring_sq_ready(&ring);
   if (pending) {
-    const int result = io_uring_submit(&ring_);
+    const int result = io_uring_submit(&ring);
     // Liburing has already published the prepared tail even on an error.
     // The shared SQ head is the consumed prefix, including on short enters.
-    submissions_.observe(pending, io_uring_sq_ready(&ring_), result);
+    if (ring.flags & IORING_SETUP_SQPOLL)
+      submissions.observe_flush(ring.sq.sqe_head);
+    else
+      submissions.observe(pending, io_uring_sq_ready(&ring), result);
     if (result < 0 && !retry_enter(result)) {
       control_failure("SQ submission", -result);
     }
   }
-  check_loss();
+  check_loss(ring);
 }
 
 bool ring_owner::progress() noexcept {
-  const int result = io_uring_get_events(&ring_);
-  check_loss();
-  if (result >= 0) {
-    return true;
-  }
-  if (!retry_enter(result)) {
-    control_failure("GETEVENTS progress", -result);
-  }
-  return false;
+  const auto enter = [this](io_uring &ring) {
+    const int result = io_uring_get_events(&ring);
+    check_loss(ring);
+    if (result < 0 && !retry_enter(result))
+      control_failure("GETEVENTS progress", -result);
+    return result >= 0;
+  };
+  const bool control = enter(ring_);
+  const bool storage = !storage_live_ || enter(storage_);
+  return control && storage;
 }
 
 bool ring_owner::consume_one() noexcept {
+  if (storage_live_ && prefer_storage_ && consume_one(storage_, true)) {
+    prefer_storage_ = false;
+    return true;
+  }
+  if (consume_one(ring_, false)) {
+    prefer_storage_ = true;
+    return true;
+  }
+  return storage_live_ && !prefer_storage_ && consume_one(storage_, true);
+}
+
+bool ring_owner::consume_one(io_uring &ring, bool storage) noexcept {
   // Do not call peek_cqe here: some liburing paths make an implicit kernel
   // progress call on an empty CQ. The dedicated phase owns such entries.
-  if (!io_uring_cq_ready(&ring_)) {
+  if (!io_uring_cq_ready(&ring)) {
     return false;
   }
   io_uring_cqe *entry = nullptr;
-  if (io_uring_peek_batch_cqe(&ring_, &entry, 1) != 1) {
+  if (io_uring_peek_batch_cqe(&ring, &entry, 1) != 1) {
     control_failure("CQ entry missing");
   }
   const auto identity = entry->user_data;
   const auto flags = entry->flags;
   const auto result = entry->res;
-  io_uring_cqe_seen(&ring_, entry);
+  io_uring_cqe_seen(&ring, entry);
   if ((identity & native_id_bit) && service_) {
-    service_->complete(identity, flags, result);
+    if (storage != ((identity & storage_lane_bit) != 0))
+      control_failure("unexpected CQ ring");
+    if (storage) {
+      if (!storage_outstanding_)
+        control_failure("unaccounted storage completion");
+      --storage_outstanding_;
+    }
+    service_->complete(identity & ~storage_lane_bit, flags, result);
     return true;
   }
+  if (storage)
+    control_failure("non-native storage completion");
   if ((identity & (native_id_bit | client_id_bit)) == client_id_bit &&
       client_) {
     client_->complete({identity, flags, result});
@@ -585,12 +696,10 @@ bool ring_owner::consume_one() noexcept {
   }
   if (identity == poll_id_ && poll_live_ && flags == 0) {
     poll_live_ = false;
-    if (result == -ECANCELED && retiring_) {
+    if (result == -ECANCELED && retiring_)
       return true;
-    }
-    if (result != POLLIN) {
+    if (result != POLLIN)
       control_failure("wake poll result", result);
-    }
     drain_notifier();
     ++wake_events_;
     return true;
@@ -610,11 +719,14 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   if (!started_ || closed_ || retiring_ || in_turn_) {
     control_failure("invalid owner turn");
   }
-  check_loss();
+  check_loss(ring_);
+  if (storage_live_)
+    check_loss(storage_);
   in_turn_ = true;
   client_first_ = !client_first_;
   bool progressed = false;
   bool serviced = false;
+  bool delivered = false;
   run_cycle(config_.budgets, [&](phase current) noexcept {
     switch (current) {
     case phase::commands:
@@ -633,20 +745,24 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
       if (!poll_live_ && !prepare_poll()) {
         control_failure("no SQE for reserved wake poll");
       }
-      submit();
+      submit(ring_, submissions_);
+      if (storage_live_)
+        submit(storage_, storage_submissions_);
       return true;
     case phase::getevents:
       progressed = progress();
       return true;
-    default:
-      if ((client_first_ && client_ && client_->service_one(current)) ||
+    default: {
+      const bool did_service =
+          (client_first_ && client_ && client_->service_one(current)) ||
           (service_ && service_->service_one(current)) ||
           (!client_first_ && client_ && client_->service_one(current)) ||
-          work.service_one(current)) {
-        serviced = true;
-        return true;
-      }
-      return false;
+          work.service_one(current);
+      serviced |= did_service;
+      if (current == phase::delivery && did_service)
+        delivered = true;
+      return did_service;
+    }
     }
   });
   if (did_work)
@@ -663,11 +779,12 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
     if (client_deadline && (!deadline || *client_deadline < *deadline))
       deadline = client_deadline;
   }
-  if (commands_sealed_ || !progressed || !poll_live_ ||
-      io_uring_sq_ready(&ring_) || io_uring_cq_ready(&ring_) ||
-      io_uring_cq_has_overflow(&ring_) || notified_.take() ||
-      commands_.pending() || (service_ && service_->pending()) ||
-      (client_ && client_->pending()) || work.pending()) {
+  if (delivered || commands_sealed_ || !progressed || !poll_live_ ||
+      storage_outstanding_ || io_uring_sq_ready(&ring_) ||
+      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_) ||
+      notified_.take() || commands_.pending() ||
+      (service_ && service_->pending()) || (client_ && client_->pending()) ||
+      work.pending()) {
     in_turn_ = false;
     return turn_result::active;
   }
@@ -681,18 +798,19 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
   int waited = 0;
   if (deadline) {
     const auto remaining = *deadline - now;
-    const auto seconds =
-        std::chrono::duration_cast<std::chrono::seconds>(remaining);
-    const auto nanoseconds =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining -
-                                                             seconds);
-    __kernel_timespec timeout{seconds.count(), nanoseconds.count()};
-    waited = io_uring_wait_cqe_timeout(&ring_, &entry, &timeout);
+    const auto batch = config_.polling.minimum_wait;
+    auto timeout = kernel_timeout(remaining);
+    if (batch.completions && batch.delay < remaining) {
+      waited = poll::wait(ring_, batch.completions,
+                          static_cast<unsigned>(batch.delay.count()), timeout);
+    } else {
+      waited = io_uring_wait_cqe_timeout(&ring_, &entry, &timeout);
+    }
   } else {
     waited = io_uring_wait_cqe(&ring_, &entry);
   }
   in_turn_ = false;
-  check_loss();
+  check_loss(ring_);
   if (waited == 0) {
     return turn_result::wake; // The bounded CQ phase adopts it next turn.
   }
@@ -757,10 +875,15 @@ close_result ring_owner::try_close() noexcept {
   }
   for (unsigned i = 0; i != config_.budgets.cq && consume_one(); ++i) {
   }
-  submit();
+  submit(ring_, submissions_);
+  if (storage_live_)
+    submit(storage_, storage_submissions_);
   if (!progress() || poll_live_ || cancel_live_ || io_uring_sq_ready(&ring_) ||
       io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_) ||
-      registrations_.draining()) {
+      registrations_.draining() ||
+      (storage_live_ &&
+       (storage_outstanding_ || io_uring_sq_ready(&storage_) ||
+        io_uring_cq_ready(&storage_) || io_uring_cq_has_overflow(&storage_)))) {
     return close_result::native_pending;
   }
   if (registrations_.shutdown() == registration_shutdown::draining)

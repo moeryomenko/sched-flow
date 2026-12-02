@@ -2,6 +2,7 @@
 
 #include "device/block_discard.hpp"
 #include "native.hpp"
+#include "poll/profile.hpp"
 
 #include <liburing.h>
 #include <sys/types.h>
@@ -26,10 +27,11 @@ struct baseline_pin {
 struct ring_config {
   unsigned entries = 32;
   std::uint32_t commands = 128;
-  phase_budgets budgets;
+  phase_budgets budgets{};
   unsigned cq_entries{};
   fixed_config fixed{};
   unsigned direct_files{};
+  linux_uring::polling_options polling{};
 };
 
 inline constexpr std::array mandatory_opcodes{
@@ -52,6 +54,9 @@ struct ring_manifest {
   bool bundles;
   bool cloned_buffers;
   bool block_discard;
+  unsigned storage_setup_flags;
+  unsigned storage_features;
+  linux_uring::polling_capabilities polling;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -68,7 +73,10 @@ enum class startup_stage : std::uint8_t {
   direct_accept,
   device_provisioning,
   enable,
-  wake_poll
+  wake_poll,
+  polling_profile,
+  minimum_wait,
+  io_workers
 };
 
 struct startup_error {
@@ -188,6 +196,9 @@ private:
   start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
              bool enable_bundles, ring_owner *source = nullptr,
              std::optional<resource_identity> device = {}) noexcept;
+  [[nodiscard]] std::expected<void, startup_error>
+  start_storage(ring_manifest &) noexcept;
+  [[nodiscard]] int probe_sqpoll_wake() noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
   void signal() noexcept;
@@ -199,14 +210,16 @@ private:
   std::optional<std::uint64_t> commit_sqe(io_uring_sqe const &sqe,
                                           bool management) noexcept;
   bool published(std::uint64_t ticket) const noexcept override;
+  bool can_cancel(std::uint64_t ticket) const noexcept override;
   void bind(native_service *) noexcept override;
   registration_table *registrations() noexcept override {
     return &registrations_;
   }
-  void check_loss() const noexcept;
-  void submit() noexcept;
+  void check_loss(io_uring const &) const noexcept;
+  void submit(io_uring &, submission_progress &) noexcept;
   [[nodiscard]] bool progress() noexcept;
   [[nodiscard]] bool consume_one() noexcept;
+  [[nodiscard]] bool consume_one(io_uring &, bool storage) noexcept;
 
   const ring_config config_;
   const std::thread::id owner_;
@@ -223,8 +236,11 @@ private:
     unsigned entries{};
   };
   std::array<buffer_group, provided_groups + 1> buffer_groups_{};
+  io_uring storage_{};
   int notifier_ = -1;
   bool ring_live_ = false;
+  bool storage_live_ = false;
+  bool prefer_storage_ = false;
   bool started_ = false;
   pid_t qualified_process_{};
   bool commands_sealed_ = false;
@@ -236,6 +252,8 @@ private:
   std::uint64_t poll_id_ = 1;
   std::uint64_t wake_events_ = 0;
   submission_progress submissions_;
+  submission_progress storage_submissions_;
+  unsigned storage_outstanding_ = 0;
   native_service *service_{};
   ring_client *client_{};
   bool client_first_{};

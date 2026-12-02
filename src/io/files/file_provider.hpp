@@ -16,7 +16,8 @@ struct file_profile {
 
 // Provider setup entry point. On success the control takes exclusive
 // ownership of fd; on failure the caller retains it.
-[[nodiscard]] auto attach(uring::native_service &service, int fd)
+[[nodiscard]] auto attach(uring::native_service &service, int fd,
+                          bool require_direct = false)
     -> std::expected<file_handle, io_error>;
 [[nodiscard]] auto resource(file_handle const &file) noexcept
     -> uring::native_resource *;

@@ -80,7 +80,7 @@ auto transfer(context &owner, auto sender) {
   sf::execution::start(operation);
   const auto timeout = std::chrono::steady_clock::now() + 2s;
   while (!result && std::chrono::steady_clock::now() < timeout)
-    owner.poll();
+    owner.wait_until(timeout);
   if (!result)
     fail("file operation timed out");
   return std::move(*result);
@@ -451,6 +451,10 @@ int main(int argc, char **argv) {
   const bool pinned = argc == 4 && std::string_view{argv[1]} == "pinned";
   if (!pinned && (argc != 2 || std::string_view{argv[1]} != "development"))
     return 2;
+  const auto incompatible = context::start_polling_development_probe(
+      {.sqpoll_idle = 1ms, .iopoll = true});
+  check(!incompatible && incompatible.error() == std::errc::invalid_argument,
+        "installed provider accepted conflicting polling modes");
   std::optional<context> active;
   auto started = pinned ? context::start(argv[2], argv[3])
                         : context::start_development_probe();
@@ -461,6 +465,11 @@ int main(int argc, char **argv) {
   }
   active.emplace(std::move(*started));
   auto &owner = *active;
+  const auto polling = owner.polling();
+  check(!polling.sqpoll && !polling.iopoll &&
+            !polling.minimum_wait.completions && !polling.control_workers &&
+            !polling.storage_workers,
+        "installed normal provider activated an optional polling profile");
   std::array<int, 2> pipe_fds{};
   check(::pipe(pipe_fds.data()) == 0,
         "could not create non-regular descriptor");
