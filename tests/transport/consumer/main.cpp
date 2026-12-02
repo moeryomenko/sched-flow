@@ -1,3 +1,5 @@
+#include "lifecycle.hpp"
+
 #include <sched-flow/transport.hpp>
 
 #include <algorithm>
@@ -24,6 +26,13 @@ namespace memory = sched_flow::memory;
 using namespace std::chrono_literals;
 
 namespace {
+
+template <class T>
+concept can_send_message = requires(
+    T &target, memory::const_buffer_lease data) { target.begin_send(data); };
+
+static_assert(can_send_message<tr::connection>);
+static_assert(!can_send_message<tr::establishment>);
 
 constexpr net::ipv4_address loopback{{127, 0, 0, 1}};
 constexpr tr::message_limits limits{.max_message_bytes = 8,
@@ -280,7 +289,11 @@ void exchange_messages(tls_peers peers) {
   options.permit_replay = true;
   expect_error(client.begin_send(outgoing, options), tr::errc::replay_forbidden,
                "transport permission does not replace application policy");
+  options.permit_replay = false;
   options.application_allows_replay = true;
+  expect_error(client.begin_send(outgoing, options), tr::errc::replay_forbidden,
+               "application policy does not supply replay permission");
+  options.permit_replay = true;
   expect_error(client.begin_send(outgoing, options), tr::errc::unsupported,
                "permitted early data still requires a provider");
 
@@ -333,6 +346,7 @@ void exchange_messages(tls_peers peers) {
 }
 
 void test_race(std::string const &fixture) {
+  lifecycle::observations observed;
   dns_fixture dns;
   auto listener = tls_server(fixture);
   auto const good = take(listener.local_endpoint(), "TLS listener endpoint");
@@ -375,6 +389,9 @@ void test_race(std::string const &fixture) {
                          }
                        }),
                 "race authenticated connection");
+  check(observed.dns_started == 2 && observed.dns_completed == 2 &&
+            observed.dns_destroyed == 1,
+        "winner delivery must retire the unanswered DNS callback");
   if (!server) {
     server = completed(finish([&] { return accepting.poll(); }),
                        "complete TLS accept");
@@ -403,6 +420,123 @@ void test_race(std::string const &fixture) {
     std::abort();
   }
   exchange_messages({client, *server});
+}
+
+void test_two_eligible_peers(std::string const &fixture) {
+  for (std::size_t selected = 0; selected < 2; ++selected) {
+    lifecycle::observations observed;
+    std::array listeners{tls_server(fixture), tls_server(fixture)};
+    std::array endpoints{
+        take(listeners[0].local_endpoint(), "first TLS peer"),
+        take(listeners[1].local_endpoint(), "second TLS peer")};
+    std::array accepting{take(listeners[0].accept(), "first accept"),
+                         take(listeners[1].accept(), "second accept")};
+    tr::preconnection_config config;
+    config.remotes = {{endpoints[0], {}}, {endpoints[1], {}}};
+    config.security = tls_client(fixture);
+    config.messages = limits;
+    config.race = {.max_candidates = 2, .max_attempts = 2, .max_concurrent = 2};
+    auto plan = take(tr::preconnection::make(config), "two eligible TLS peers");
+    auto client_ops = take(plan.initiate(), "begin both TLS handshakes");
+    auto started = finish([&]() -> tr::progress<bool> {
+      auto pending = take(client_ops.poll(), "poll both client attempts");
+      check(!pending && observed.client_successes == 0,
+            "TCP or a client hello must not publish the connection");
+      if (observed.client_count == 2) {
+        return true;
+      }
+      return std::nullopt;
+    });
+    check(started && *started, "both clients advanced before opening a gate");
+
+    // Both peers have trusted certificates. Advance only the chosen server
+    // until the client publishes; selecting the second must beat list order.
+    auto &winning_accept = accepting[selected];
+    std::optional<tr::connection> server;
+    auto client = completed(finish([&] { return client_ops.poll(); },
+                                   [&] {
+                                     if (!server) {
+                                       server = take(winning_accept.poll(),
+                                                     "advance chosen server");
+                                     }
+                                   }),
+                            "deliver the first completed TLS handshake");
+    check(client.properties().peer == endpoints[selected] &&
+              observed.client_successes == 1 && observed.client_releases == 1,
+          "publish one winner only after releasing the other TLS engine");
+    expect_error(client_ops.poll(), tr::errc::closed,
+                 "establishment cannot publish a second connection");
+    auto &losing_accept = accepting[1 - selected];
+    auto loser = finish([&] { return losing_accept.poll(); });
+    check(!loser && (loser.error().code == tr::errc::tls_failed ||
+                     loser.error().code == tr::errc::socket_failed),
+          "losing server observes termination of its unselected socket");
+    if (!server) {
+      server = completed(finish([&] { return winning_accept.poll(); }),
+                         "finish chosen server");
+    }
+    if (!server) {
+      std::abort();
+    }
+    exchange_messages({client, *server});
+    check(observed.client_count == 2 && observed.client_successes == 1,
+          "application exchange must not start another handshake or replay");
+  }
+}
+
+void test_queue_budget() {
+  tr::listener_config config;
+  config.local = {loopback, 0};
+  config.security.mode = tr::security_mode::plaintext;
+  config.messages = limits;
+  config.messages.max_queued_bytes = 6;
+  auto listener =
+      take(tr::listener::listen(config), "independent queue budget");
+  tr::preconnection_config outgoing;
+  outgoing.remotes = {{take(listener.local_endpoint(), "queue fixture"), {}}};
+  outgoing.security.mode = tr::security_mode::plaintext;
+  outgoing.messages = limits;
+  outgoing.messages.max_queued_bytes = 12;
+  auto plan = take(tr::preconnection::make(outgoing), "queue fixture plan");
+  auto accepting = take(listener.accept(), "queue fixture accept");
+  auto connecting = take(plan.initiate(), "queue fixture initiate");
+  auto client = completed(finish([&] { return connecting.poll(); }),
+                          "queue fixture client");
+  auto server = completed(finish([&] { return accepting.poll(); }),
+                          "queue fixture server");
+  backing payload;
+  auto send_buffer = payload.lease();
+  expect_error(
+      client.begin_send(*memory::const_buffer_lease::slice(send_buffer, 0, 9)),
+      tr::errc::limit_exceeded, "message ceiling below outbound queue budget");
+  auto send = [&](std::size_t size) {
+    check(client
+              .begin_send(
+                  *memory::const_buffer_lease::slice(send_buffer, 0, size))
+              .has_value(),
+          "sender admits payload within its message and queue limits");
+    check(completed(finish([&] { return client.send(); }),
+                    "queue fixture send") == size,
+          "queued payload local acceptance");
+  };
+  expect_error(
+      server.begin_send(*memory::const_buffer_lease::slice(send_buffer, 0, 7)),
+      tr::errc::limit_exceeded, "outbound queue limit below message ceiling");
+  backing input;
+  auto storage = input.lease();
+  auto queue_sized = *storage.slice(0, 6, memory::access_mode::read_write);
+  send(6);
+  check(server.begin_next(queue_sized).has_value(),
+        "queue-sized receive backing");
+  {
+    auto delivered = completed(finish([&] { return server.next(); }),
+                               "receive exactly at the queue limit");
+    check(delivered.buffer.bytes().size() == 6, "queue limit is inclusive");
+  }
+  send(7);
+  check(server.begin_next(queue_sized).has_value(), "start beyond queue cap");
+  expect_error(finish([&] { return server.next(); }), tr::errc::limit_exceeded,
+               "inbound queue limit below message ceiling");
 }
 
 void test_authentication(std::string const &fixture) {
@@ -450,6 +584,64 @@ void test_authentication(std::string const &fixture) {
                       }),
                tr::errc::authentication_failed,
                "listener must reject missing client certificate");
+}
+
+void test_default_has_no_plaintext_fallback(std::string const &fixture) {
+  auto listener = tls_server(fixture);
+  auto accepting = take(listener.accept(), "prepare wrong-name TLS peer");
+  descriptor plaintext{::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)};
+  bind_loopback(plaintext);
+  check(::listen(plaintext.get(), 2) == 0, "prepare plaintext endpoint");
+  tr::preconnection_config config;
+  config.remotes = {
+      {take(listener.local_endpoint(), "wrong-name TLS peer"), {}},
+      {net::endpoint{loopback, bound_port(plaintext)}, {}}};
+  config.security = tls_client(fixture);
+  config.security.peer_identity = "not-service.test";
+  config.race.max_concurrent = 1;
+  auto plan = take(tr::preconnection::make(config), "default security plan");
+  auto connecting = take(plan.initiate(), "begin default security race");
+  std::optional<descriptor> peer;
+  bool tls_done{};
+  bool observed_tls{};
+  auto result = finish(
+      [&] { return connecting.poll(); },
+      [&] {
+        if (!tls_done) {
+          auto status = accepting.poll();
+          check(!status || !*status, "wrong-name TLS peer must not establish");
+          tls_done = !status;
+        }
+        if (observed_tls) {
+          return;
+        }
+        if (!peer) {
+          auto fd = ::accept4(plaintext.get(), nullptr, nullptr, SOCK_NONBLOCK);
+          if (fd < 0) {
+            check(errno == EAGAIN || errno == EWOULDBLOCK,
+                  "accept plaintext witness");
+            return;
+          }
+          peer.emplace(fd);
+        }
+        unsigned char first{};
+        auto const size = ::recv(peer->get(), &first, sizeof(first), 0);
+        if (size < 0) {
+          check(errno == EAGAIN || errno == EWOULDBLOCK,
+                "read default TLS record");
+          return;
+        }
+        check(
+            size == 1 && first == 0x16,
+            "after authentication failure, the next candidate still gets TLS");
+        observed_tls = true;
+        peer.reset();
+      });
+  expect_error(result, tr::errc::authentication_failed,
+               "default security must not publish the plaintext candidate");
+  check(observed_tls, "authentication failure must not end the candidate race");
+  check(::accept(plaintext.get(), nullptr, nullptr) < 0 && errno == EAGAIN,
+        "default security must not retry the candidate in plaintext");
 }
 
 void test_race_limits(std::string const &fixture) {
@@ -589,6 +781,10 @@ void test_frame_errors() {
         "prepare partial receive");
   expect_error(finish([&] { return server.next(); }), tr::errc::framing_error,
                "expired write cannot complete peer message");
+  expect_error(client.send(), tr::errc::closed,
+               "expired write cannot resume on the connection");
+  expect_error(connecting.poll(), tr::errc::closed,
+               "expired write cannot resume the finished establishment");
 }
 
 } // namespace
@@ -596,8 +792,11 @@ void test_frame_errors() {
 int main(int argc, char **argv) try {
   check(argc == 2, "missing TLS test fixture");
   test_configuration();
+  test_queue_budget();
   test_race(argv[1]);
+  test_two_eligible_peers(argv[1]);
   test_authentication(argv[1]);
+  test_default_has_no_plaintext_fallback(argv[1]);
   test_race_limits(argv[1]);
   test_frame_errors();
 } catch (std::exception const &error) {

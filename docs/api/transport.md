@@ -119,13 +119,15 @@ Each connection has one active operation at a time: `begin_next()`/`next()`,
 `begin_send()`/`send()`, or `begin_shutdown_send()`/`shutdown_send()`.
 An overlapping begin returns `busy`. `message_limits` bounds the message
 bytes, frame bytes (up to 64 KiB), queued payload bytes and fragments
-(`max_fragments` is 64). The entire message must fit the configured frame and
-fragment product and the queued byte limit. There is no independent
-prefetch or queued send. Socket and provider protocol buffering are separate
-from this application-payload budget.
+(`max_fragments` is 64). The message-size ceiling must fit the configured
+frame and fragment product. A smaller queued byte budget independently
+limits the payload that a connection may retain for a send or receive.
+There is no independent prefetch or queued send. Socket and provider
+protocol buffering are separate from this application-payload budget.
 
-`begin_next()` takes a writable `memory::buffer_lease` at least
-`max_message_bytes` long. Do not reuse or access that range until completion.
+`begin_next()` takes a writable `memory::buffer_lease` at least the smaller
+of `max_message_bytes` and `max_queued_bytes` long. Do not reuse or access
+that range until completion.
 The result `message` retains a read-only lease for exactly the delivered
 length, which can outlive the connection under the normal memory ownership
 contract. It also owns fixed-size `fragment` metadata: `fragment_count`

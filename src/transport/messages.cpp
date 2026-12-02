@@ -15,7 +15,7 @@ auto valid_messages(message_limits const &value) noexcept -> bool {
          value.max_message_bytes > 0 &&
          value.max_message_bytes <=
              value.max_frame_bytes * value.max_message_fragments &&
-         value.max_message_bytes <= value.max_queued_bytes &&
+         value.max_queued_bytes > 0 &&
          value.max_queued_bytes <= frame_cap * max_fragments;
 }
 
@@ -62,6 +62,10 @@ using detail::io_status;
 
 constexpr std::uint32_t continuation = 0x80000000U;
 
+auto payload_capacity(message_limits const &limits) noexcept -> std::size_t {
+  return std::min(limits.max_message_bytes, limits.max_queued_bytes);
+}
+
 auto prepare(connection_state *state, operation_options const &options) noexcept
     -> result<void> {
   if (!state || !state->wire.fd) {
@@ -98,7 +102,7 @@ auto connection::begin_next(memory::buffer_lease buffer,
   auto &self = *state_;
   if (!self.read_ended) {
     if (!buffer || buffer.mode() != memory::access_mode::read_write ||
-        buffer.bytes().size() < self.limits.max_message_bytes) {
+        buffer.bytes().size() < payload_capacity(self.limits)) {
       return fail(errc::invalid_buffer);
     }
     self.input = std::move(buffer);
@@ -148,7 +152,7 @@ auto connection::next() noexcept -> progress<message> {
     }
     self.more = (word & continuation) != 0;
     self.frame_size = word & ~continuation;
-    auto const remaining = self.limits.max_message_bytes - self.total;
+    auto const remaining = payload_capacity(self.limits) - self.total;
     auto const count = self.incoming.fragment_count + 1;
     if (self.frame_size > self.limits.max_frame_bytes ||
         self.frame_size > remaining ||
@@ -210,7 +214,7 @@ auto connection::begin_send(memory::const_buffer_lease buffer,
   if (!buffer) {
     return fail(errc::invalid_buffer);
   }
-  if (buffer.bytes().size() > state_->limits.max_message_bytes) {
+  if (buffer.bytes().size() > payload_capacity(state_->limits)) {
     return fail(errc::limit_exceeded);
   }
   state_->output = std::move(buffer);
