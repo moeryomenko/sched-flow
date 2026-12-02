@@ -197,12 +197,15 @@ polled independently.
 
 ## Device commands (§28.2)
 
-The private `device/commands.hpp` lane defaults to disabled. A trusted
-provisioner must bind an exclusive provider and a grant naming a command, a
-stable target generation, an aligned byte window, and its required
-alignment. The lane recognizes discard only. A request outside the grant
-cannot reach the provider. There is no generic ioctl, raw command or path
-interface.
+The private `device/commands.hpp` lane defaults to disabled. Explicit
+`ring_owner::start_device` requires the exact A3 kernel build and liburing
+version and reserves one extra CQ entry. It checks `IORING_OP_URING_CMD`
+and binds an exclusive descriptor for the A4 guest's QEMU NVMe namespace.
+Startup verifies the model, serial, capacity, discard capability and that
+the opened block descriptor matches the kernel namespace. The grant
+names the target generation and authorizes `BLOCK_URING_CMD_DISCARD` only:
+4,096 bytes at byte offset 4,194,304. There is no generic ioctl, raw
+command, descriptor or path interface.
 
 The owner polls one event at a time. A committed request retains its slot
 and exact byte charge until the provider reports both a correlated terminal
@@ -211,8 +214,14 @@ reuse or teardown. A provider may refuse before commitment with no effect;
 a committed error preserves the reported effect certainty without retry or
 fallback.
 
-Ring startup supplies no device-command provider. The recording-provider
-test checks authorization and accounting in userspace. Enabling a native
-provider requires the exact tested kernel/liburing/device configuration
-and release and effect evidence on an explicitly authorized disposable
-target. Native conformance remains unresolved.
+The selected one-shot block command ends access at the correlated
+zero-flag terminal CQE. The provider reports the terminal result and
+access release separately to the lane. The owner cannot close with an
+active request. A negative CQE is an error with unknown effects; it is
+never retried through another backend.
+
+The recording-provider test checks authorization and accounting in
+userspace. The [DEVICE guest runner](../../../tests/io/iopoll-vm/README.md#device-a4)
+checks the live authorization, release sequence, and effects on disposable
+virtual media. Keep the fixture unmounted, with no competing I/O in the
+authorized range during the command.

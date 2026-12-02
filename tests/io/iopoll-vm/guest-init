@@ -2,14 +2,27 @@
 set -eu
 /bin/mount -t devtmpfs devtmpfs /dev
 exec >/dev/console 2>&1
-trap 'echo "IOPOLL_VM_EXIT=$?"; /bin/busybox poweroff -f' EXIT
+marker=IOPOLL_VM_EXIT
+if [ -x /bin/device-test ]; then marker=DEVICE_VM_EXIT; fi
+trap 'echo "$marker=$?"; /bin/busybox poweroff -f' EXIT
 /bin/mount -t proc proc /proc
 /bin/mount -t sysfs sysfs /sys
 /bin/busybox uname -a
 
 while read -r module; do
     case "$module" in
-        nvme.ko) /bin/insmod "/modules/$module" poll_queues=1 ;;
+        nvme-core.ko)
+            if [ "$marker" = DEVICE_VM_EXIT ]; then
+                /bin/insmod "/modules/$module" multipath=0
+            else
+                /bin/insmod "/modules/$module"
+            fi ;;
+        nvme.ko)
+            if [ "$marker" = IOPOLL_VM_EXIT ]; then
+                /bin/insmod "/modules/$module" poll_queues=1
+            else
+                /bin/insmod "/modules/$module"
+            fi ;;
         *) /bin/insmod "/modules/$module" ;;
     esac
 done </modules/order
@@ -17,6 +30,18 @@ for _ in 1 2 3 4 5; do
     [ ! -b /dev/nvme0n1 ] || break
     /bin/busybox sleep 1
 done
+if [ "$marker" = DEVICE_VM_EXIT ]; then
+    disk=/sys/class/block/nvme0n1
+    read -r serial <"$disk/device/serial"
+    capacity=$(/bin/busybox cat "$disk/size")
+    [ "$serial" = SCHEDFLOW-DEVICE-A4 ]
+    [ "$capacity" = 262144 ]
+    driver=$(/bin/busybox readlink /sys/class/nvme/nvme0/device/driver)
+    [ "${driver##*/}" = nvme ]
+    echo "DEVICE fixture: serial=$serial sectors512=$capacity capacity_bytes=134217728 driver=${driver##*/}"
+    /bin/device-test
+    exit 0
+fi
 /bin/mount -t ext4 /dev/nvme0n1 /scratch
 cd /scratch
 echo "NVMe poll_queues=$(/bin/busybox cat /sys/module/nvme/parameters/poll_queues)"

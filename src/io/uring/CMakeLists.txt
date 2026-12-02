@@ -16,7 +16,7 @@ find_package(Threads REQUIRED)
 configure_file(baseline.hpp.in "${PROJECT_BINARY_DIR}/private/uring/baseline.hpp" @ONLY)
 add_library(sched-flow-linux-uring STATIC native.cpp registration.cpp ring.cpp
                                         accept/probe.cpp receive/probe.cpp
-                                        device/commands.cpp)
+                                        device/block_discard.cpp device/commands.cpp)
 add_library(sched_flow::linux_uring ALIAS sched-flow-linux-uring)
 set_target_properties(sched-flow-linux-uring PROPERTIES
   EXPORT_NAME linux_uring

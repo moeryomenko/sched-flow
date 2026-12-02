@@ -60,3 +60,39 @@ kernel release and build to the candidate, checks its exit status, and
 requires its storage-ring report. An older binary without polling modes is
 not a substitute. The harness task is `sched-flow-402`; native qualification
 stays on `sched-flow-0o5.49`.
+
+## DEVICE A4
+
+Build the private DEVICE guest binary and pass it to the same VM runner:
+
+```sh
+cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15
+cmake --build --preset gcc --target sched-flow-uring-device-guest --parallel 2
+tests/io/iopoll-vm/run.sh --device build/gcc/tests/io/sched-flow-uring-device-guest
+```
+
+DEVICE mode boots the guest from the initramfs and attaches only a newly
+created, unmounted 128 MiB regular-file-backed QEMU NVMe namespace with
+`discard=unmap` and serial `SCHEDFLOW-DEVICE-A4`. The guest verifies the
+serial, capacity, and `nvme` driver before invoking the test. The DEVICE
+profile's explicit ring startup independently checks the target before
+granting access.
+
+The test checks ordinary and development startup are disabled, then checks
+rejection of a wrong generation, unknown command, out-of-window range and
+unaligned range before any device SQE. The SQE is `IORING_OP_URING_CMD`
+with `BLOCK_URING_CMD_DISCARD`, offset 4,194,304 and count 4,096, both in
+bytes. The guest compares direct reads before and after the command. The
+middle block must change from `0xa5` to zero, and the 4 KiB sentinels at
+4,190,208 (`0x5a`) and 4,198,400 (`0x3c`) must remain intact. This is the
+expected effect of this virtual fixture; discard does not generally
+promise zero reads on other devices.
+
+Success requires one terminal CQE, retention of the byte charge and
+close barrier through the terminal result, and a quiescent owner after the
+access-release event. The runner requires `DEVICE_VM_EXIT=0` and removes
+the private disk and initramfs on exit.
+
+The named A4 fixture was exercised on QEMU 11.1.4 with KVM, `q35`, two
+x86-64 vCPUs and 512 MiB of RAM, using the A3 kernel build and liburing
+2.15. The live discard produced one CQE with `res=0` and `flags=0`.

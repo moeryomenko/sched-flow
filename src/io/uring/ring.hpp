@@ -1,5 +1,6 @@
 #pragma once
 
+#include "device/block_discard.hpp"
 #include "native.hpp"
 
 #include <liburing.h>
@@ -50,6 +51,7 @@ struct ring_manifest {
   fixed_config fixed;
   bool bundles;
   bool cloned_buffers;
+  bool block_discard;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -64,6 +66,7 @@ enum class startup_stage : std::uint8_t {
   missing_opcode,
   fixed_registration,
   direct_accept,
+  device_provisioning,
   enable,
   wake_poll
 };
@@ -124,6 +127,12 @@ public:
   start(baseline_pin pin, bool probe_bundles = false) noexcept;
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_cloned(ring_owner &source) noexcept;
+  // Explicit private A4 fixture startup. Never accepts a caller's path or fd.
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start_device(baseline_pin pin, resource_identity target) noexcept;
+  [[nodiscard]] std::error_code submit_device(device_request const &) noexcept;
+  [[nodiscard]] std::optional<device_result> poll_device() noexcept;
+  [[nodiscard]] std::uint64_t device_active_bytes() const noexcept;
   [[nodiscard]] std::expected<unsigned, std::error_code>
   clone_source_count() const noexcept;
 
@@ -174,9 +183,11 @@ public:
   [[nodiscard]] close_result try_close() noexcept;
 
 private:
+  friend class block_discard_provider;
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
-             bool enable_bundles, ring_owner *source = nullptr) noexcept;
+             bool enable_bundles, ring_owner *source = nullptr,
+             std::optional<resource_identity> device = {}) noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
   void signal() noexcept;
@@ -185,6 +196,8 @@ private:
   void wake() noexcept override;
   std::optional<std::uint64_t> commit(io_uring_sqe const &sqe,
                                       bool management) noexcept override;
+  std::optional<std::uint64_t> commit_sqe(io_uring_sqe const &sqe,
+                                          bool management) noexcept;
   bool published(std::uint64_t ticket) const noexcept override;
   void bind(native_service *) noexcept override;
   registration_table *registrations() noexcept override {
@@ -203,6 +216,8 @@ private:
   std::atomic<bool> online_{false};
   io_uring ring_{};
   registration_table registrations_{ring_, config_.fixed, config_.direct_files};
+  block_discard_provider discard_provider_{*this};
+  std::optional<device_commands> device_;
   struct buffer_group {
     io_uring_buf_ring *ring{};
     unsigned entries{};

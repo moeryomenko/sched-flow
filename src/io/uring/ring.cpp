@@ -65,6 +65,31 @@ ring_owner::start(baseline_pin pin, bool probe_bundles) noexcept {
   return start_impl(pin, false, probe_bundles);
 }
 
+std::expected<ring_manifest, startup_error>
+ring_owner::start_device(baseline_pin pin, resource_identity target) noexcept {
+  return start_impl(pin, false, false, nullptr, target);
+}
+
+std::error_code
+ring_owner::submit_device(device_request const &request) noexcept {
+  check_owner();
+  if (!device_)
+    return std::make_error_code(std::errc::operation_not_supported);
+  if (commands_sealed_)
+    return std::make_error_code(std::errc::operation_canceled);
+  return device_->submit(request);
+}
+
+std::optional<device_result> ring_owner::poll_device() noexcept {
+  check_owner();
+  return device_ ? device_->poll() : std::nullopt;
+}
+
+std::uint64_t ring_owner::device_active_bytes() const noexcept {
+  check_owner();
+  return device_ ? device_->active_bytes() : 0;
+}
+
 std::expected<unsigned, std::error_code>
 ring_owner::clone_source_count() const noexcept {
   check_owner();
@@ -95,7 +120,8 @@ ring_owner::start_development_probe(bool enable_zero_copy_send,
 std::expected<ring_manifest, startup_error>
 ring_owner::start_impl(std::optional<baseline_pin> pin,
                        bool enable_zero_copy_send, bool enable_bundles,
-                       ring_owner *source) noexcept {
+                       ring_owner *source,
+                       std::optional<resource_identity> device) noexcept {
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
@@ -155,8 +181,8 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   manifest.features = params.features;
   const auto native_burst = service_ ? service_->completion_burst() : 2;
   const auto client_burst = client_ ? client_->completion_burst() : 0;
-  const auto burst =
-      native_burst + client_burst + config_.fixed.files + config_.fixed.buffers;
+  const auto burst = native_burst + client_burst + config_.fixed.files +
+                     config_.fixed.buffers + device.has_value();
   if (params.cq_entries < burst || params.cq_entries < config_.cq_entries) {
     return fail(startup_stage::configuration, ENOSPC);
   }
@@ -189,6 +215,21 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   if (config_.direct_files &&
       !io_uring_opcode_supported(probe, IORING_OP_FIXED_FD_INSTALL))
     return fail(startup_stage::missing_opcode, 0, IORING_OP_FIXED_FD_INSTALL);
+  if (device) {
+#ifdef BLOCK_URING_CMD_DISCARD
+    if (!io_uring_opcode_supported(probe, IORING_OP_URING_CMD))
+      return fail(startup_stage::missing_opcode, 0, IORING_OP_URING_CMD);
+    if (const auto error = discard_provider_.open(*device))
+      return fail(startup_stage::device_provisioning, error);
+    device_.emplace(discard_provider_,
+                    device_authorization{*device, device_command::discard,
+                                         discard_fixture::window,
+                                         discard_fixture::alignment});
+    manifest.block_discard = true;
+#else
+    return fail(startup_stage::device_provisioning, EOPNOTSUPP);
+#endif
+  }
   if ((config_.fixed.files || config_.fixed.buffers) &&
       !(params.features & IORING_FEAT_RSRC_TAGS))
     return fail(startup_stage::features, EOPNOTSUPP);
@@ -276,6 +317,8 @@ unsigned ring_owner::send_bundle_capacity() const noexcept {
 }
 
 void ring_owner::release_native() noexcept {
+  device_.reset();
+  discard_provider_.close();
   if (ring_live_) {
     for (std::size_t i = 0; i != buffer_groups_.size(); ++i) {
       if (buffer_groups_[i].ring)
@@ -396,6 +439,11 @@ std::optional<std::uint64_t> ring_owner::commit(io_uring_sqe const &sqe,
   check_owner();
   if (!in_turn_ || (!service_ && !client_))
     control_failure("native commitment outside owner turn");
+  return commit_sqe(sqe, management);
+}
+
+std::optional<std::uint64_t> ring_owner::commit_sqe(io_uring_sqe const &sqe,
+                                                    bool management) noexcept {
   // One SQ slot remains available for a wake poll. Management can take
   // the last other slot even under CQ pressure. Ordinary active-request
   // limits are independent of this check on SQ occupancy.
@@ -461,7 +509,7 @@ void ring_owner::drain_notifier() noexcept {
 }
 
 bool ring_owner::prepare_poll() noexcept {
-  if (poll_id_ == registration_id_bit - 1) {
+  if (poll_id_ == device_id_bit - 1) {
     control_failure("wake poll identity exhausted");
   }
   auto *sqe = io_uring_get_sqe(&ring_);
@@ -527,6 +575,12 @@ bool ring_owner::consume_one() noexcept {
       registration_id_bit) {
     registrations_.complete(identity, flags, result);
     notified_.publish(); // Revisit control work unblocked by the tag.
+    return true;
+  }
+  if ((identity & (native_id_bit | client_id_bit | registration_id_bit |
+                   device_id_bit)) == device_id_bit) {
+    discard_provider_.complete(identity, flags, result);
+    notified_.publish(); // Revisit result and access release before parking.
     return true;
   }
   if (identity == poll_id_ && poll_live_ && flags == 0) {
@@ -682,7 +736,7 @@ close_result ring_owner::try_close() noexcept {
     return close_result::commands_pending;
   }
   if ((service_ && !service_->quiescent()) ||
-      (client_ && !client_->quiescent())) {
+      (client_ && !client_->quiescent()) || device_active_bytes() != 0) {
     return close_result::service_pending;
   }
   publishers_.seal();

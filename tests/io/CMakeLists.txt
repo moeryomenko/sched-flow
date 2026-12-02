@@ -45,10 +45,24 @@ if(TARGET sched-flow-linux-uring)
   set_tests_properties(sched-flow.uring-send-model PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-send-test)
   add_executable(sched-flow-uring-device-test uring_device.cpp)
+  target_include_directories(sched-flow-uring-device-test PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/io/uring")
   target_link_libraries(sched-flow-uring-device-test PRIVATE sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-device COMMAND sched-flow-uring-device-test)
   set_tests_properties(sched-flow.uring-device PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-device-test)
+  if(SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing)
+    # Built here; run only inside the private guest with its disposable disk.
+    add_executable(sched-flow-uring-device-guest iopoll-vm/device.cpp)
+    target_include_directories(sched-flow-uring-device-guest PRIVATE
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+    target_link_libraries(sched-flow-uring-device-guest PRIVATE
+      sched-flow-linux-uring PkgConfig::SchedFlowLiburing
+      sched-flow-operation-control Threads::Threads)
+    target_link_options(sched-flow-uring-device-guest PRIVATE
+      "LINKER:--wrap=io_uring_submit" "LINKER:--wrap=io_uring_peek_batch_cqe")
+    list(APPEND io_test_targets sched-flow-uring-device-guest)
+  endif()
 
   add_executable(sched-flow-uring-retirement-test uring_retirement.cpp)
   target_link_libraries(sched-flow-uring-retirement-test PRIVATE sched-flow-linux-uring)
