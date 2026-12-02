@@ -376,3 +376,41 @@ join while its holders still exist.
   abandoned, and backing can be reused. Exercise managed work and shutdown
   with caller-driven progress and with explicitly authorized runtime-owned
   progress against the same retirement conditions.
+
+### Installed acceptance probe
+
+Run `ctest --preset gcc -R '^sched-flow.static-installed-consumer$' -V`
+after building the package, or use the `clang` preset. The probe relocates
+an install, checks the advertised forms, and compiles the consumer with
+exceptions disabled. On Linux/glibc LP64 it audits the portable core,
+manual scheduling, checked scope/cleanup/time and caller-backed memory.
+When the installed package includes `sched_flow::runtime`, it also runs
+both agent modes. Those tests inject startup failures, verify that backing
+can be rebound, fill CPU, I/O and observer queues, and cancel with the
+queues full. A separate drain case exhausts the retention account, retries
+a buffered FILE flow, and holds the returned lease past runtime join.
+
+The audit counts calls from the consumer and the linked Sched-Flow
+archives to the C heap APIs and ordinary, array, aligned, sized-delete and
+nothrow C++ allocation/deallocation forms. It also interposes `pthread`
+creation, join and detach, including requests made through `std::thread`.
+Positive controls exercise those hooks. Caller-supplied storage and the
+test's external joiner are provisioned outside protected runtime work.
+Startup allows precisely the runtime's declared agents, the ring and
+its notifier; caller-driven startup creates no agent. Work and shutdown
+require zero heap calls or fresh agents. The audit checks retirement of
+the ring, notifier and accepted file descriptor, and detects first-party
+mapping calls. GNU linker wrapping does not observe heap calls internal
+to shared dependencies, direct system calls or kernel allocations.
+Liburing's queue open/exit records cover the ownership of its mapping
+bundle; the probe does not count mappings inside liburing or thread stack
+allocations inside the OS.
+
+The runtime's development probe uses the host kernel with the configured
+liburing version. It supplies development evidence only. For the named
+`LINUX-URING-6.12` cases, provision the exact qualified kernel and pinned
+liburing, and export `SCHED_FLOW_STATIC_KERNEL_RELEASE` and
+`SCHED_FLOW_STATIC_KERNEL_BUILD` with the exact `uname -r` and `uname -v`
+strings before running CTest. The named cases are explicitly skipped when
+that tuple is not supplied. Supplying the tuple requires the named cases
+to complete without the development override.

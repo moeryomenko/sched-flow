@@ -71,6 +71,33 @@ add_test(NAME sched-flow.installed-consumer
 )
 set_tests_properties(sched-flow.installed-consumer PROPERTIES LABELS consumer TIMEOUT 180)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU" AND NOT CMAKE_CROSSCOMPILING)
+  include(CheckCXXSymbolExists)
+  check_cxx_symbol_exists(__GLIBC__ "features.h" static_audit_glibc)
+  if(static_audit_glibc)
+    add_test(NAME sched-flow.static-installed-consumer
+      COMMAND "${CMAKE_COMMAND}"
+        "-Dproducer_build=${PROJECT_BINARY_DIR}"
+        "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+        "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/static"
+        "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
+        "-Dgenerator=${CMAKE_GENERATOR}"
+        "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
+        "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+        "-Dmulti_config=${consumer_multi_config}"
+        "-Dcompiler=${CMAKE_CXX_COMPILER}"
+        "-Dconfig=$<CONFIG>"
+        "-Dctest=${CMAKE_CTEST_COMMAND}"
+        "-Dexpect_runtime=$<TARGET_EXISTS:sched-flow-runtime>"
+        -Dconsumer_parallel=2
+        -Dconsumer_verbose=ON
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/installed-consumer.cmake")
+    set_tests_properties(sched-flow.static-installed-consumer PROPERTIES
+      LABELS "consumer;static" TIMEOUT 120)
+  endif()
+endif()
+
 if(CMAKE_GENERATOR MATCHES "^Ninja" AND
    CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$" AND
    CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU" AND NOT CMAKE_CROSSCOMPILING)

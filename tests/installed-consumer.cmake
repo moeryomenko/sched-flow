@@ -20,6 +20,7 @@ endif()
 run("${CMAKE_COMMAND}" --install "${producer_build}" --prefix "${prefix}" ${config_args})
 file(RENAME "${prefix}" "${moved_prefix}")
 file(COPY "${consumer_source}" DESTINATION "${work_dir}")
+cmake_path(GET consumer_source FILENAME consumer_directory)
 if(DEFINED hosted_test_source AND DEFINED hosted_example_source)
   file(COPY_FILE "${hosted_test_source}" "${work_dir}/consumer/hosted-tests.cpp")
   file(COPY_FILE "${hosted_example_source}" "${work_dir}/consumer/hosted-example.cpp")
@@ -37,6 +38,16 @@ if(DEFINED expect_linux_uring)
   set(linux_uring_arg "-Dexpect_linux_uring=${expect_linux_uring}")
 endif()
 
+set(bulk_arg)
+if(DEFINED expect_bulk)
+  set(bulk_arg "-Dexpect_bulk=${expect_bulk}")
+endif()
+
+set(runtime_arg)
+if(DEFINED expect_runtime)
+  set(runtime_arg "-Dexpect_runtime=${expect_runtime}")
+endif()
+
 set(generator_args -G "${generator}")
 if(generator_platform)
   list(APPEND generator_args -A "${generator_platform}")
@@ -50,17 +61,26 @@ if(multi_config)
 else()
   set(consumer_config_arg "-DCMAKE_BUILD_TYPE=${config}")
 endif()
-run("${CMAKE_COMMAND}" -S "${work_dir}/consumer" -B "${consumer_build}"
+run("${CMAKE_COMMAND}" -S "${work_dir}/${consumer_directory}" -B "${consumer_build}"
   ${generator_args}
   "-DCMAKE_CXX_COMPILER=${compiler}"
   "${consumer_config_arg}"
   "-DCMAKE_PREFIX_PATH=${moved_prefix}"
   "-Dproducer_libdir=${producer_libdir}"
-  "-Dexpect_bulk=${expect_bulk}"
+  ${bulk_arg}
+  ${runtime_arg}
   ${linux_uring_arg}
   ${try_schedule_arg}
 )
-run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args})
+set(build_parallel_args)
+if(DEFINED consumer_parallel)
+  set(build_parallel_args --parallel "${consumer_parallel}")
+endif()
+run("${CMAKE_COMMAND}" --build "${consumer_build}" ${config_args} ${build_parallel_args})
+set(ctest_verbose_args)
+if(consumer_verbose)
+  set(ctest_verbose_args --verbose)
+endif()
 run("${ctest}" --test-dir "${consumer_build}" ${ctest_config_args}
-  --output-on-failure --no-tests=error)
+  ${ctest_verbose_args} --output-on-failure --no-tests=error)
 file(REMOVE_RECURSE "${work_dir}")
