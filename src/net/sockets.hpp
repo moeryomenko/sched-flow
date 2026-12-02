@@ -5,6 +5,7 @@
 #include <sched-flow/net.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -183,7 +184,8 @@ public:
   [[nodiscard]] auto claim_receive_lane(socket_handle const &) noexcept
       -> std::expected<receive_lane, io::io_error>;
 
-  [[nodiscard]] auto post(operation, completion, void *) noexcept
+  [[nodiscard]] auto post(operation, completion, void *,
+                          std::atomic<bool> const *requested = nullptr) noexcept
       -> std::expected<io::request_identity, io::io_error>;
   [[nodiscard]] bool cancel(io::request_identity) noexcept;
   // Seals useful acceptance; the optional waiter completes after retirement.
@@ -223,6 +225,7 @@ private:
   [[nodiscard]] bool deliver_one() noexcept;
   void finish_native(record &, std::uint64_t, int) noexcept;
   void stop_without_target(record &) noexcept;
+  static void observe_stop(record &) noexcept;
   [[nodiscard]] bool at_lane_head(record const &) const noexcept;
   [[nodiscard]] bool has_native_credit(lane) const noexcept;
   [[nodiscard]] std::uint64_t next_native() noexcept;

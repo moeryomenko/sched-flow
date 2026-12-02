@@ -100,3 +100,6 @@
   `<sched-flow/ext/handoff.hpp>` via `sched_flow::extensions`. A typed
   delivery error retains the original owned source outcome and scheduling
   cause after operation destruction.
+- Add ordinary Linux socket senders and manual handle setup in
+  `<sched-flow/linux_uring/net.hpp>` via the optional `linux_uring` component.
+  TCP lanes, datagrams, and one-shot accept use the checked io_uring provider.

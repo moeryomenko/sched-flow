@@ -1,0 +1,612 @@
+#include <sched-flow/linux_uring/net.hpp>
+
+#include "callback_retirement.hpp"
+#include "sockets.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <limits>
+#include <thread>
+
+namespace sched_flow::net {
+namespace native = linux_native;
+namespace ring = io::uring;
+
+namespace {
+class provider_context;
+
+struct provider_link {
+  std::atomic<provider_context *> owner{};
+};
+
+struct recorded_stop_token;
+
+// Keep receiver-specific callback storage in the connected operation. The
+// shared retirement service owns this small registration until deregistration
+// is acknowledged, off the I/O owner.
+class registered_stop {
+public:
+  registered_stop(recorded_stop_token const &,
+                  control::stop_notification) noexcept;
+  ~registered_stop() { destroy_(callback_); }
+  registered_stop(registered_stop const &) = delete;
+  auto operator=(registered_stop const &) -> registered_stop & = delete;
+
+private:
+  void *callback_;
+  void (*destroy_)(void *) noexcept;
+};
+
+struct recorded_stop_token {
+  template <class> using callback_type = registered_stop;
+  detail::stop_binding binding;
+  std::atomic<bool> const *requested;
+
+  [[nodiscard]] bool stop_requested() const noexcept {
+    return requested->load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool stop_possible() const noexcept {
+    return binding.construct != nullptr;
+  }
+  bool operator==(recorded_stop_token const &other) const noexcept {
+    return requested == other.requested;
+  }
+};
+
+registered_stop::registered_stop(
+    recorded_stop_token const &token,
+    control::stop_notification notification) noexcept
+    : callback_(token.binding.construct(
+          token.binding.context, {notification.signal, notification.context})),
+      destroy_(token.binding.destroy) {}
+
+using retirement_service =
+    control::callback_retirement_service<sizeof(registered_stop),
+                                         alignof(registered_stop)>;
+
+constexpr native::socket_limits limits{};
+
+auto new_limits() noexcept -> native::socket_limits {
+  static std::atomic<std::uint64_t> last{};
+  auto generation = last.load(std::memory_order_relaxed);
+  for (;;) {
+    if (generation == std::numeric_limits<std::uint64_t>::max())
+      ring::control_failure("socket context generation exhausted");
+    if (last.compare_exchange_weak(generation, generation + 1,
+                                   std::memory_order_relaxed)) {
+      auto configured = limits;
+      configured.context_generation = generation + 1;
+      return configured;
+    }
+  }
+}
+
+class provider_context : public ring::owner_work {
+public:
+  provider_context() { link->owner.store(this, std::memory_order_release); }
+
+  ~provider_context() override {
+    link->owner.store(nullptr, std::memory_order_release);
+  }
+
+  bool service_one(ring::phase phase) noexcept override {
+    if (phase != ring::phase::delivery)
+      return false;
+    for (auto &delivery : deliveries) {
+      if (!delivery)
+        continue;
+      if (auto final = delivery->try_take_finalizer()) {
+        delivery = nullptr;
+        std::move(*final).deliver();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Retirement acknowledgements notify the ring independently of the
+  // operation. The configured delivery budget covers all reserved slots.
+  bool pending() noexcept override { return false; }
+  auto deadline() noexcept -> native::deadline override { return latest_wake; }
+  [[nodiscard]] bool has_waiters() const noexcept {
+    return std::ranges::any_of(deliveries, [](auto *slot) { return slot; });
+  }
+  [[nodiscard]] bool on_owner() const noexcept {
+    return owner_thread == std::this_thread::get_id();
+  }
+
+  const std::shared_ptr<provider_link> link = std::make_shared<provider_link>();
+  const std::thread::id owner_thread = std::this_thread::get_id();
+  ring::ring_owner owner{{}};
+  native::socket_service sockets{owner, new_limits()};
+  retirement_service retirement{limits.operations};
+  std::array<control::operation_control *, limits.operations> deliveries{};
+  ring::clock::time_point latest_wake{};
+  bool started{};
+  bool closed{};
+  bool driving{};
+  bool native_retiring{};
+};
+
+auto setup_failure(ring::startup_error failure) noexcept -> std::error_code {
+  if (failure.native_error)
+    return {failure.native_error, std::generic_category()};
+  return std::make_error_code(std::errc::not_supported);
+}
+
+auto management_error(std::errc code) noexcept -> io::io_error {
+  return {std::make_error_code(code),
+          io::operation_kind::provider_management,
+          {},
+          0,
+          io::effect_state::none};
+}
+
+auto native_family(address_family family) noexcept -> native::address_family {
+  return static_cast<native::address_family>(family);
+}
+} // namespace
+
+namespace detail {
+struct socket_control {
+  std::shared_ptr<provider_link> link;
+  native::socket_handle socket;
+};
+
+struct socket_access {
+  static auto handle(std::shared_ptr<socket_control> control) noexcept {
+    return socket_handle{std::move(control)};
+  }
+
+  static auto control(socket_handle const &socket) noexcept {
+    return socket.control_;
+  }
+
+  template <class R = io::transfer_result, bool Stoppable = true>
+  static auto sender_for(socket_handle const &socket,
+                         socket_request request) noexcept {
+    request.control = socket.control_;
+    return socket_sender<R, Stoppable>{std::move(request)};
+  }
+};
+
+namespace {
+auto operation_type(socket_action action) noexcept -> io::operation_kind {
+  using enum socket_action;
+  switch (action) {
+  case connect:
+    return io::operation_kind::connect;
+  case accept:
+    return io::operation_kind::accept;
+  case receive_some:
+  case receive_exactly:
+    return io::operation_kind::receive;
+  case send_some:
+  case send_all:
+  case send_owned:
+    return io::operation_kind::send;
+  case receive_from:
+    return io::operation_kind::receive_datagram;
+  case send_to:
+    return io::operation_kind::send_datagram;
+  case shutdown_send:
+    return io::operation_kind::shutdown_send;
+  case close:
+    return io::operation_kind::close;
+  }
+  std::terminate();
+}
+
+auto prepare(socket_request request) -> native::operation {
+  auto const &socket = request.control->socket;
+  auto const deadline = request.options.deadline;
+  using enum socket_action;
+  switch (request.action) {
+  case connect:
+    return native::connect(socket, request.peer, deadline);
+  case accept:
+    return native::accept(socket, deadline);
+  case receive_some:
+    return native::receive_some(socket, request.output, deadline);
+  case receive_exactly:
+    return native::receive_exactly(socket, request.output, deadline);
+  case send_some:
+    return native::send_some(socket, request.input, deadline);
+  case send_all:
+    return native::send_all(socket, request.input, deadline);
+  case send_owned:
+    return native::send_owned(socket, std::move(request.lease), deadline);
+  case receive_from:
+    return native::receive_from(socket, request.output, deadline);
+  case send_to:
+    return native::send_to(socket, request.input, request.peer, deadline);
+  case shutdown_send:
+    return native::shutdown_send(socket, deadline);
+  case close:
+    std::terminate();
+  }
+  std::terminate();
+}
+} // namespace
+
+struct socket_storage::state {
+  state(socket_request request, stop_binding stop, completion done,
+        void *target)
+      : resource(request.control), action(request.action), binding(stop),
+        complete(done), target(target) {
+    if (!resource || action == socket_action::close)
+      return;
+    if (action == socket_action::accept)
+      accepted =
+          std::make_shared<socket_control>(socket_control{resource->link, {}});
+    operation.emplace(prepare(std::move(request)));
+  }
+
+  void start() noexcept {
+    if (!resource) {
+      finish(error(std::errc::bad_file_descriptor));
+      return;
+    }
+    auto *context = resource->link->owner.load(std::memory_order_acquire);
+    if (!context) {
+      finish(error(std::errc::operation_canceled, io::stop_reason::shutdown));
+      return;
+    }
+    owner = context;
+    if (action == socket_action::close) {
+      // The owner-side close gate uses the existing resource control and
+      // does not compete with ordinary publication or transfer capacity.
+      if (!context->on_owner()) {
+        finish(error(std::errc::operation_not_permitted));
+        return;
+      }
+      const auto closing =
+          context->sockets.close(resource->socket, native_done, this);
+      if (!closing)
+        finish(closing.error());
+      return;
+    }
+    if (context->on_owner()) {
+      on_adopt();
+      return;
+    }
+    if (!context->owner.post(command))
+      finish(error(std::errc::resource_unavailable_try_again));
+  }
+
+  static void adopt(void *record) noexcept {
+    auto &self = *static_cast<state *>(record);
+    self.on_adopt();
+  }
+
+  void on_adopt() noexcept {
+    if (binding.construct) {
+      auto &deliveries = owner->deliveries;
+      auto free = std::ranges::find(deliveries, nullptr);
+      auto claim = owner->retirement.try_reserve();
+      if (free == deliveries.end() || !claim) {
+        finish(error(std::errc::no_buffer_space));
+        return;
+      }
+      retirement.emplace(std::move(*claim));
+      progress.emplace(
+          control::operation_control::notification{&owner->owner, wake},
+          control::operation_control::completion{this, retired});
+      *free = &*progress;
+      retirement->register_callback(recorded_stop_token{binding, &requested},
+                                    {this, notify_stop});
+      if (requested.load(std::memory_order_acquire)) {
+        finish(stopped{});
+        return;
+      }
+    }
+    if (!operation)
+      std::terminate();
+    const auto posted =
+        owner->sockets.post(std::move(*operation), native_done, this,
+                            binding.construct ? &requested : nullptr);
+    operation.reset();
+    if (!posted)
+      finish(posted.error());
+  }
+
+  static void notify_stop(void *record) noexcept {
+    auto &self = *static_cast<state *>(record);
+    self.requested.store(true, std::memory_order_release);
+    static_cast<void>(self.owner->owner.notify());
+  }
+
+  static void wake(void *context, control::progress) noexcept {
+    static_cast<void>(static_cast<ring::ring_owner *>(context)->notify());
+  }
+
+  static void native_done(void *record, native::outcome value) noexcept {
+    auto &self = *static_cast<state *>(record);
+    if (auto *accepted = std::get_if<native::accepted_socket>(&value)) {
+      self.accepted->socket = std::move(accepted->socket);
+      self.finish(accepted_socket{
+          socket_access::handle(std::move(self.accepted)), accepted->peer});
+    } else if (auto *result = std::get_if<io::transfer_result>(&value)) {
+      self.finish(*result);
+    } else if (auto *datagram = std::get_if<datagram_result>(&value)) {
+      self.finish(*datagram);
+    } else if (auto *error = std::get_if<io::io_error>(&value)) {
+      self.finish(*error);
+    } else if (std::holds_alternative<native::stopped>(value)) {
+      self.finish(stopped{});
+    } else if (std::holds_alternative<std::monostate>(value)) {
+      self.finish(std::monostate{});
+    } else {
+      std::terminate();
+    }
+  }
+
+  void finish(socket_outcome result) noexcept {
+    operation.reset();
+    resource.reset();
+    accepted.reset();
+    if (!progress) {
+      complete(target, std::move(result));
+      return;
+    }
+    terminal.emplace(std::move(result));
+    progress->seal();
+    auto drain = progress->try_take_drain();
+    if (!drain || !retirement)
+      std::terminate();
+    std::move(*retirement).retire(std::move(*drain));
+  }
+
+  static void retired(void *record) noexcept {
+    auto &self = *static_cast<state *>(record);
+    if (!self.terminal)
+      std::terminate();
+    auto result = std::move(*self.terminal);
+    self.complete(self.target, std::move(result));
+  }
+
+  [[nodiscard]] auto error(std::errc condition,
+                           io::stop_reason stop = {}) const noexcept
+      -> io::io_error {
+    return {std::make_error_code(condition),
+            operation_type(action),
+            {},
+            0,
+            io::effect_state::none,
+            stop};
+  }
+
+  std::shared_ptr<socket_control> resource;
+  const socket_action action;
+  const stop_binding binding;
+  completion complete;
+  void *target;
+  std::shared_ptr<socket_control> accepted;
+  std::optional<native::operation> operation;
+  provider_context *owner{};
+  std::atomic<bool> requested{};
+  ring::command command{adopt, this};
+  std::optional<control::operation_control> progress;
+  std::optional<retirement_service::reservation> retirement;
+  std::optional<socket_outcome> terminal;
+};
+
+socket_storage::socket_storage(socket_request request, stop_binding stop,
+                               completion done, void *target)
+    : state_(std::make_unique<state>(std::move(request), stop, done, target)) {}
+socket_storage::~socket_storage() = default;
+void socket_storage::start() noexcept { state_->start(); }
+} // namespace detail
+
+struct linux_uring_context::state : provider_context {};
+
+linux_uring_context::linux_uring_context()
+    : state_(std::make_unique<state>()) {}
+
+linux_uring_context::~linux_uring_context() {
+  if (!state_->started || state_->closed)
+    return;
+  // Idle contexts can finish retiring the wake request on destruction.
+  // Outstanding operations require explicit draining by the owner.
+  if (!state_->on_owner() || state_->driving || state_->has_waiters())
+    std::terminate();
+  for (;;) {
+    switch (state_->owner.try_close()) {
+    case ring::close_result::closed:
+      return;
+    case ring::close_result::native_pending:
+    case ring::close_result::publishers_pending:
+      break;
+    case ring::close_result::commands_pending:
+    case ring::close_result::service_pending:
+      std::terminate();
+    }
+  }
+}
+
+auto linux_uring_context::start(std::string_view kernel_release,
+                                std::string_view kernel_build)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  std::unique_ptr<linux_uring_context> context{new linux_uring_context};
+  auto started = context->state_->owner.start({kernel_release, kernel_build});
+  if (!started)
+    return std::unexpected(setup_failure(started.error()));
+  context->state_->started = true;
+  return context;
+}
+
+auto linux_uring_context::start_development_probe()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  std::unique_ptr<linux_uring_context> context{new linux_uring_context};
+  auto started = context->state_->owner.start_development_probe();
+  if (!started)
+    return std::unexpected(setup_failure(started.error()));
+  context->state_->started = true;
+  return context;
+}
+
+void linux_uring_context::run_one(clock::time_point latest_wake) noexcept {
+  if (!state_->on_owner() || state_->driving)
+    std::terminate();
+  if (state_->closed)
+    return;
+  if (state_->native_retiring) {
+    static_cast<void>(try_close());
+    return;
+  }
+  state_->driving = true;
+  state_->latest_wake = latest_wake;
+  static_cast<void>(state_->owner.run_one(*state_));
+  state_->driving = false;
+}
+
+bool linux_uring_context::try_close() noexcept {
+  if (!state_->on_owner() || state_->driving)
+    std::terminate();
+  if (state_->closed)
+    return true;
+  state_->owner.seal_commands();
+  if (state_->has_waiters())
+    return false;
+  const auto status = state_->owner.try_close();
+  state_->native_retiring = status == ring::close_result::native_pending;
+  state_->closed = status == ring::close_result::closed;
+  return state_->closed;
+}
+
+namespace {
+auto wrap(provider_context &context,
+          std::expected<native::socket_handle, io::io_error> socket)
+    -> std::expected<socket_handle, io::io_error> {
+  if (!socket)
+    return std::unexpected(socket.error());
+  return detail::socket_access::handle(std::make_shared<detail::socket_control>(
+      detail::socket_control{context.link, std::move(*socket)}));
+}
+} // namespace
+
+auto linux_uring_context::make_tcp_socket(address_family family)
+    -> std::expected<socket_handle, io::io_error> {
+  return wrap(*state_, state_->sockets.make_tcp_socket(native_family(family)));
+}
+
+auto linux_uring_context::make_udp_socket(address_family family)
+    -> std::expected<socket_handle, io::io_error> {
+  return wrap(*state_, state_->sockets.make_udp_socket(native_family(family)));
+}
+
+auto linux_uring_context::listen(endpoint local, int backlog)
+    -> std::expected<socket_handle, io::io_error> {
+  return wrap(*state_, state_->sockets.listen(local, backlog));
+}
+
+auto linux_uring_context::bind(socket_handle const &socket,
+                               endpoint local) noexcept
+    -> std::expected<void, io::io_error> {
+  auto resource = detail::socket_access::control(socket);
+  if (!resource || resource->link != state_->link)
+    return std::unexpected(management_error(std::errc::bad_file_descriptor));
+  return state_->sockets.bind(resource->socket, local);
+}
+
+auto linux_uring_context::local_endpoint(socket_handle const &socket) noexcept
+    -> std::expected<endpoint, io::io_error> {
+  auto resource = detail::socket_access::control(socket);
+  if (!resource || resource->link != state_->link)
+    return std::unexpected(management_error(std::errc::bad_file_descriptor));
+  return state_->sockets.local_endpoint(resource->socket);
+}
+
+auto connect(socket_handle const &socket, endpoint peer,
+             socket_options options) noexcept -> detail::socket_sender<void> {
+  return detail::socket_access::sender_for<void>(
+      socket, {.action = detail::socket_action::connect,
+               .peer = peer,
+               .options = options});
+}
+
+auto accept(socket_handle const &socket, socket_options options) noexcept
+    -> detail::socket_sender<accepted_socket> {
+  return detail::socket_access::sender_for<accepted_socket>(
+      socket, {.action = detail::socket_action::accept, .options = options});
+}
+
+auto receive_some(socket_handle const &socket, io::mutable_buffer bytes,
+                  socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::receive_some,
+               .output = bytes,
+               .options = options});
+}
+
+auto receive_exactly(socket_handle const &socket, io::mutable_buffer bytes,
+                     socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::receive_exactly,
+               .output = bytes,
+               .options = options});
+}
+
+auto send_some(socket_handle const &socket, io::const_buffer bytes,
+               socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::send_some,
+               .input = bytes,
+               .options = options});
+}
+
+auto send_all(socket_handle const &socket, io::const_buffer bytes,
+              socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::send_all,
+               .input = bytes,
+               .options = options});
+}
+
+auto send_owned(socket_handle const &socket, memory::const_buffer_lease lease,
+                socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::send_owned,
+               .lease = std::move(lease),
+               .options = options});
+}
+
+auto receive_from(socket_handle const &socket, io::mutable_buffer bytes,
+                  socket_options options) noexcept
+    -> detail::socket_sender<datagram_result> {
+  return detail::socket_access::sender_for<datagram_result>(
+      socket, {.action = detail::socket_action::receive_from,
+               .output = bytes,
+               .options = options});
+}
+
+auto send_to(socket_handle const &socket, io::const_buffer bytes, endpoint peer,
+             socket_options options) noexcept
+    -> detail::socket_sender<io::transfer_result> {
+  return detail::socket_access::sender_for(
+      socket, {.action = detail::socket_action::send_to,
+               .peer = peer,
+               .input = bytes,
+               .options = options});
+}
+
+auto shutdown_send(socket_handle const &socket, socket_options options) noexcept
+    -> detail::socket_sender<void> {
+  return detail::socket_access::sender_for<void>(
+      socket,
+      {.action = detail::socket_action::shutdown_send, .options = options});
+}
+
+auto close(socket_handle const &socket) noexcept
+    -> detail::socket_sender<void, false> {
+  return detail::socket_access::sender_for<void, false>(
+      socket, {.action = detail::socket_action::close});
+}
+
+} // namespace sched_flow::net

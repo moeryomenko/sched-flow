@@ -1,13 +1,62 @@
 # Socket service
 
-The installed endpoint and datagram value types are described in the
-[I/O reference](io.md). The Linux socket service implements ordinary,
-one-shot operations on the private `sched-flow-linux-net` target when
-`SCHED_FLOW_BUILD_URING=ON`. See `src/net/sockets.hpp` for the owner-side
-interface. The provider target and its header are private build interfaces;
-`<sched-flow/net.hpp>` and the `io` component supply the portable values.
+Include `<sched-flow/linux_uring/net.hpp>` for the ordinary Linux socket
+senders. Request the `linux_uring` component and link `sched_flow::linux_uring`
+from a package built with `SCHED_FLOW_BUILD_URING=ON`. For portable endpoint
+and datagram values alone, use `<sched-flow/net.hpp>` and the
+[`io` component](io.md).
 
-## Setup and ownership
+```cmake
+find_package(sched-flow CONFIG REQUIRED COMPONENTS linux_uring)
+target_link_libraries(app PRIVATE sched_flow::linux_uring)
+```
+
+### Consumer entry
+
+`sched_flow::net::linux_uring_context::start(release, build)` checks the
+provisioned exact kernel identity, liburing pairing, and mandatory ring
+capabilities. `start_development_probe()` omits only the exact kernel
+identity check; this development entry does not certify the host. Startup
+returns an owning context or `std::error_code` and can allocate and start
+the stop-callback retirement thread. Startup never selects another backend.
+
+On the context's starting thread, obtain move-only handles using
+`make_tcp_socket(address_family)`, `make_udp_socket(address_family)`, or
+`listen(endpoint, backlog)`. These synchronous management methods return
+`std::expected<socket_handle, io_error>`. Use `bind` for an explicit local
+address, such as a UDP receiver bound to a port selected by the kernel,
+and `local_endpoint` to read that address. Setup can enter the kernel;
+allocation failures during handle creation can throw. Bind and metadata
+lookup are `noexcept`. Run local setup between `run_one` calls.
+
+`connect`, `accept`, `receive_some`, `receive_exactly`, `send_some`, `send_all`,
+`send_owned`, `receive_from`, `send_to`, `shutdown_send`, and `close` are lazy
+senders. The factory copies the endpoint and options; connecting to a
+receiver can allocate stable operation storage. Start once and retain the
+operation through a terminal completion. `run_one(latest_wake)` drives the
+owner and uses the given monotonic time to cap its wait for the next event;
+use `clock::now()` for a nonparking turn. An I/O sender can start remotely
+through bounded publication; an unavailable publication completes with
+`io_error` and no effect. Start `close` on the owner: it uses the resource's
+reserved cleanup path. Successful completion is on the owner; an error
+before owner acceptance can complete on the starting thread.
+
+Senders report `io_error` and support the receiver environment's stop token,
+except `close`, which only has value and error channels. Successful
+`connect`, `shutdown_send`, and `close` have no value arguments; `accept`
+has one `accepted_socket`, `receive_from` has one `datagram_result`, and
+other transfers have one `io::transfer_result`. `socket_options::deadline`
+is an absolute steady-clock time. No completion scheduler is advertised.
+
+Use the context's starting thread for driving and teardown. Keep the
+context alive and synchronize its destruction with all remote starts.
+`try_close()` seals new submissions. Stop pending transfers or start close
+on their handles, then keep driving with `run_one` until `try_close()` returns
+true. Idle context destruction retires its own wake
+request. Moving or destroying a handle requires synchronization with accesses
+to that handle; each connected operation retains the resource independently.
+
+### Provider implementation
 
 - Construct `socket_service` on the ring owner before startup. It shares the
   ring with the file service, with a separate bounded socket request account.

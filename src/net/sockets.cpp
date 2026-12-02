@@ -77,13 +77,15 @@ struct detail::socket_state {
 
 struct socket_service::record {
   record(operation op, io::request_identity id, completion complete,
-         void *context) noexcept
-      : op(std::move(op)), id(id), done(complete), context(context) {}
+         void *context, std::atomic<bool> const *requested) noexcept
+      : op(std::move(op)), id(id), done(complete), context(context),
+        requested(requested) {}
 
   operation op;
   io::request_identity id;
   completion done;
   void *context;
+  std::atomic<bool> const *requested;
   native_endpoint address;
   iovec vector{};
   msghdr message{};
@@ -409,7 +411,8 @@ auto socket_service::kind(action op) noexcept -> io::operation_kind {
   control_failure("invalid socket action");
 }
 
-auto socket_service::post(operation op, completion done, void *context) noexcept
+auto socket_service::post(operation op, completion done, void *context,
+                          std::atomic<bool> const *requested) noexcept
     -> std::expected<io::request_identity, io::io_error> {
   check_owner();
   const auto reject = [type = kind(op.kind_)](int code) {
@@ -472,7 +475,7 @@ auto socket_service::post(operation op, completion done, void *context) noexcept
   ++state->pending;
   io::request_identity id{limits_.context_generation, limits_.owner_index,
                           io::uring::native_id_bit | ++logical_id_, 0};
-  free->emplace(std::move(op), id, done, context);
+  free->emplace(std::move(op), id, done, context, requested);
   return id;
 }
 
@@ -590,9 +593,12 @@ void socket_service::stop_without_target(record &op) noexcept {
 
 bool socket_service::stop_one() noexcept {
   for (auto &slot : records_) {
-    if (!slot || slot->result || slot->stop == io::stop_reason::none)
+    if (!slot || slot->result)
       continue;
     auto &op = *slot;
+    observe_stop(op);
+    if (op.stop == io::stop_reason::none)
+      continue;
     if (!op.target) {
       stop_without_target(op);
       return true;
@@ -612,6 +618,12 @@ bool socket_service::stop_one() noexcept {
   return false;
 }
 
+void socket_service::observe_stop(record &op) noexcept {
+  if (op.stop == io::stop_reason::none && op.requested &&
+      op.requested->load(std::memory_order_acquire))
+    op.stop = io::stop_reason::requested;
+}
+
 bool socket_service::admit_one() noexcept {
   record *next = nullptr;
   for (auto &slot : records_) {
@@ -624,6 +636,11 @@ bool socket_service::admit_one() noexcept {
   if (!next)
     return false;
   auto &op = *next;
+  observe_stop(op);
+  if (op.stop != io::stop_reason::none) {
+    stop_without_target(op);
+    return true;
+  }
   if (op.op.deadline_ && clock::now() >= *op.op.deadline_) {
     op.stop = io::stop_reason::deadline;
     stop_without_target(op);

@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 4.4)
+project(SchedFlowNetConsumer LANGUAGES CXX)
+
+find_package(sched-flow CONFIG REQUIRED COMPONENTS linux_uring)
+add_executable(net-consumer main.cpp)
+target_link_libraries(net-consumer PRIVATE sched_flow::linux_uring)
+set_target_properties(net-consumer PROPERTIES CXX_EXTENSIONS OFF)
+enable_testing()
+add_test(NAME consumer.net COMMAND net-consumer)
+set_tests_properties(consumer.net PROPERTIES TIMEOUT 20)

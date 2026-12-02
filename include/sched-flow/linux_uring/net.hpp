@@ -1,0 +1,302 @@
+#pragma once
+
+#include <sched-flow/execution.hpp>
+#include <sched-flow/io.hpp>
+#include <sched-flow/net.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
+#include <utility>
+#include <variant>
+
+namespace sched_flow::net {
+
+namespace detail {
+struct socket_control;
+struct socket_access;
+} // namespace detail
+
+enum class address_family : std::uint8_t { ipv4, ipv6 };
+
+// Owns a TCP socket, listener or UDP socket. A sender captures an independent
+// reference to the resource. Synchronize moves/destruction of the same handle.
+class socket_handle {
+public:
+  socket_handle() noexcept = default;
+  socket_handle(socket_handle &&) noexcept = default;
+  auto operator=(socket_handle &&) noexcept -> socket_handle & = default;
+
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return static_cast<bool>(control_);
+  }
+
+private:
+  friend struct detail::socket_access;
+  explicit socket_handle(
+      std::shared_ptr<detail::socket_control> control) noexcept
+      : control_(std::move(control)) {}
+  std::shared_ptr<detail::socket_control> control_;
+};
+
+struct accepted_socket {
+  socket_handle socket;
+  endpoint peer;
+};
+
+struct socket_options {
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+};
+
+// Manual owner context for ordinary Linux socket operations. Creation, local
+// setup, driving and teardown use one owner thread. Startup never falls back
+// to a different provider. See docs/api/net.md for the lifecycle contract.
+class linux_uring_context {
+public:
+  using clock = std::chrono::steady_clock;
+  linux_uring_context(linux_uring_context const &) = delete;
+  auto operator=(linux_uring_context const &) -> linux_uring_context & = delete;
+  ~linux_uring_context();
+
+  [[nodiscard]] static auto start(std::string_view kernel_release,
+                                  std::string_view kernel_build)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  [[nodiscard]] static auto start_development_probe()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+
+  void run_one(clock::time_point latest_wake) noexcept;
+  [[nodiscard]] bool try_close() noexcept;
+
+  [[nodiscard]] auto make_tcp_socket(address_family)
+      -> std::expected<socket_handle, io::io_error>;
+  [[nodiscard]] auto make_udp_socket(address_family)
+      -> std::expected<socket_handle, io::io_error>;
+  [[nodiscard]] auto listen(endpoint local, int backlog)
+      -> std::expected<socket_handle, io::io_error>;
+  [[nodiscard]] auto bind(socket_handle const &, endpoint local) noexcept
+      -> std::expected<void, io::io_error>;
+  [[nodiscard]] auto local_endpoint(socket_handle const &) noexcept
+      -> std::expected<endpoint, io::io_error>;
+
+private:
+  struct state;
+  linux_uring_context();
+  std::unique_ptr<state> state_;
+};
+
+namespace detail {
+enum class socket_action : std::uint8_t {
+  connect,
+  accept,
+  receive_some,
+  receive_exactly,
+  send_some,
+  send_all,
+  send_owned,
+  receive_from,
+  send_to,
+  shutdown_send,
+  close
+};
+
+struct socket_request {
+  std::shared_ptr<socket_control> control{};
+  socket_action action;
+  endpoint peer{};
+  io::mutable_buffer output{};
+  io::const_buffer input{};
+  memory::const_buffer_lease lease{};
+  socket_options options{};
+};
+
+struct stopped {};
+using socket_outcome =
+    std::variant<std::monostate, io::transfer_result, datagram_result,
+                 accepted_socket, io::io_error, stopped>;
+
+struct stop_notification {
+  void (*notify)(void *) noexcept;
+  void *context;
+  void operator()() const noexcept { notify(context); }
+};
+
+struct stop_binding {
+  void *context{};
+  void *(*construct)(void *, stop_notification) noexcept {};
+  void (*destroy)(void *) noexcept {};
+};
+
+class socket_storage {
+public:
+  using completion = void (*)(void *, socket_outcome) noexcept;
+  socket_storage(socket_request, stop_binding, completion, void *);
+  ~socket_storage();
+  socket_storage(socket_storage const &) = delete;
+  auto operator=(socket_storage const &) -> socket_storage & = delete;
+  void start() noexcept;
+
+private:
+  struct state;
+  std::unique_ptr<state> state_;
+};
+
+template <class Result, bool Stoppable> struct socket_signatures {
+  using type =
+      execution::completion_signatures<execution::set_value_t(Result),
+                                       execution::set_error_t(io::io_error),
+                                       execution::set_stopped_t()>;
+};
+
+template <> struct socket_signatures<void, true> {
+  using type =
+      execution::completion_signatures<execution::set_value_t(),
+                                       execution::set_error_t(io::io_error),
+                                       execution::set_stopped_t()>;
+};
+
+template <> struct socket_signatures<void, false> {
+  using type =
+      execution::completion_signatures<execution::set_value_t(),
+                                       execution::set_error_t(io::io_error)>;
+};
+
+template <class R>
+using socket_token = stop_token_of_t<execution::env_of_t<R const &>>;
+
+template <class R>
+concept socket_stop_receiver =
+    std::is_nothrow_constructible_v<
+        stop_callback_for_t<socket_token<R>, stop_notification>,
+        socket_token<R> const &, stop_notification> &&
+    std::is_nothrow_destructible_v<
+        stop_callback_for_t<socket_token<R>, stop_notification>>;
+
+template <class Result, bool Stoppable, class R> class socket_operation {
+  using token_type =
+      std::conditional_t<Stoppable, socket_token<R>, never_stop_token>;
+  using callback_type = stop_callback_for_t<token_type, stop_notification>;
+
+public:
+  using operation_state_concept = execution::operation_state_t;
+
+  template <class Receiver>
+  socket_operation(Receiver &&receiver, socket_request request)
+      : receiver_(std::forward<Receiver>(receiver)), token_(select_token()),
+        storage_(std::move(request), bind_stop(), complete, this) {}
+
+  void start() noexcept { storage_.start(); }
+
+private:
+  auto select_token() const noexcept -> token_type {
+    if constexpr (Stoppable)
+      return sched_flow::get_stop_token(execution::get_env(receiver_));
+    else
+      return {};
+  }
+
+  auto bind_stop() noexcept -> stop_binding {
+    if (!token_.stop_possible())
+      return {};
+    return {
+        this,
+        +[](void *context, stop_notification signal) noexcept -> void * {
+          auto &self = *static_cast<socket_operation *>(context);
+          self.callback_.emplace(std::as_const(self.token_), signal);
+          return &self.callback_;
+        },
+        +[](void *context) noexcept {
+          static_cast<std::optional<callback_type> *>(context)->reset();
+        },
+    };
+  }
+
+  static void complete(void *context, socket_outcome value) noexcept {
+    auto &receiver = static_cast<socket_operation *>(context)->receiver_;
+    if (auto *error = std::get_if<io::io_error>(&value)) {
+      execution::set_error(std::move(receiver), std::move(*error));
+      return;
+    }
+    if constexpr (Stoppable) {
+      if (std::holds_alternative<stopped>(value)) {
+        execution::set_stopped(std::move(receiver));
+        return;
+      }
+    }
+    if constexpr (std::is_void_v<Result>) {
+      if (std::holds_alternative<std::monostate>(value)) {
+        execution::set_value(std::move(receiver));
+        return;
+      }
+    } else if (auto *result = std::get_if<Result>(&value)) {
+      execution::set_value(std::move(receiver), std::move(*result));
+      return;
+    }
+    std::terminate(); // The provider must match its declared value channel.
+  }
+
+  R receiver_;
+  token_type token_;
+  std::optional<callback_type> callback_;
+  socket_storage storage_;
+};
+
+template <class Result, bool Stoppable = true> class socket_sender {
+public:
+  using sender_concept = execution::sender_t;
+  using completion_signatures =
+      typename socket_signatures<Result, Stoppable>::type;
+
+  template <execution::receiver_of<completion_signatures> R>
+    requires(!Stoppable || socket_stop_receiver<std::remove_cvref_t<R>>)
+  auto connect(R &&receiver) && {
+    return socket_operation<Result, Stoppable, std::remove_cvref_t<R>>{
+        std::forward<R>(receiver), std::move(request_)};
+  }
+
+private:
+  friend struct socket_access;
+  explicit socket_sender(socket_request request) noexcept
+      : request_(std::move(request)) {}
+  socket_request request_;
+};
+} // namespace detail
+
+[[nodiscard]] auto connect(socket_handle const &, endpoint,
+                           socket_options = {}) noexcept
+    -> detail::socket_sender<void>;
+[[nodiscard]] auto accept(socket_handle const &, socket_options = {}) noexcept
+    -> detail::socket_sender<accepted_socket>;
+[[nodiscard]] auto receive_some(socket_handle const &, io::mutable_buffer,
+                                socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto receive_exactly(socket_handle const &, io::mutable_buffer,
+                                   socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto send_some(socket_handle const &, io::const_buffer,
+                             socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto send_all(socket_handle const &, io::const_buffer,
+                            socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto send_owned(socket_handle const &, memory::const_buffer_lease,
+                              socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto receive_from(socket_handle const &, io::mutable_buffer,
+                                socket_options = {}) noexcept
+    -> detail::socket_sender<datagram_result>;
+[[nodiscard]] auto send_to(socket_handle const &, io::const_buffer, endpoint,
+                           socket_options = {}) noexcept
+    -> detail::socket_sender<io::transfer_result>;
+[[nodiscard]] auto shutdown_send(socket_handle const &,
+                                 socket_options = {}) noexcept
+    -> detail::socket_sender<void>;
+[[nodiscard]] auto close(socket_handle const &) noexcept
+    -> detail::socket_sender<void, false>;
+
+} // namespace sched_flow::net
