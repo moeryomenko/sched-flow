@@ -6,6 +6,10 @@
   tuple. Finite batches retire their two fixed slots before reuse and
   return ordinary socket handles with explicit absence of peer metadata.
   One-shot `accept` remains available with peer metadata.
+- Add opt-in whole-table fixed-buffer cloning for Linux FILE on the A3
+  tuple. The new ring gets local tokens and retains the shared backing
+  independently. Application access rules and default startup are unchanged.
+
 - Add explicit fixed-file and fixed-buffer registration for the installed
   Linux FILE provider on the qualified A3 tuple. Registrations use
   ring-local generations, bounded leases, and tagged retirement. Both

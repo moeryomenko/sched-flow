@@ -3,6 +3,7 @@
 #include "native.hpp"
 
 #include <liburing.h>
+#include <sys/types.h>
 #include <sys/utsname.h>
 
 #include <array>
@@ -48,6 +49,7 @@ struct ring_manifest {
   bool zero_copy_send;
   fixed_config fixed;
   bool bundles;
+  bool cloned_buffers;
 };
 
 enum class startup_stage : std::uint8_t {
@@ -120,6 +122,10 @@ public:
 
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start(baseline_pin pin, bool probe_bundles = false) noexcept;
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start_cloned(ring_owner &source) noexcept;
+  [[nodiscard]] std::expected<unsigned, std::error_code>
+  clone_source_count() const noexcept;
 
   // Explicit local probe; never qualifies a host for the pinned baseline.
   [[nodiscard]] std::expected<ring_manifest, startup_error>
@@ -170,7 +176,7 @@ public:
 private:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
-             bool enable_bundles) noexcept;
+             bool enable_bundles, ring_owner *source = nullptr) noexcept;
   void check_owner() const noexcept;
   void release_native() noexcept;
   void signal() noexcept;
@@ -205,6 +211,7 @@ private:
   int notifier_ = -1;
   bool ring_live_ = false;
   bool started_ = false;
+  pid_t qualified_process_{};
   bool commands_sealed_ = false;
   bool closed_ = false;
   bool in_turn_ = false;

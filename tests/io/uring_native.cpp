@@ -462,7 +462,8 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
         static_cast<int>(error.stage), error.native_error, error.opcode);
     return 1;
   }
-  check(started->development == !pin && !started->zero_copy_send,
+  check(started->development == !pin && !started->zero_copy_send &&
+            !started->cloned_buffers,
         "incorrect startup provenance or optional profile enabled");
   check(started->fixed.files == config.files &&
             started->fixed.buffers == config.buffers,

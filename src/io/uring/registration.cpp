@@ -60,7 +60,7 @@ void registration_table::check_owner() const noexcept {
     control_failure("registration outside owner thread");
 }
 
-int registration_table::initialize() noexcept {
+int registration_table::initialize(bool clone_destination) noexcept {
   check_owner();
   // Bound allocation and keep index/retirement tag representations disjoint.
   if (config_.files > (1U << index_bits) || config_.buffers > (1U << 14U) ||
@@ -68,7 +68,8 @@ int registration_table::initialize() noexcept {
     return EINVAL;
   try {
     files_.resize(config_.files);
-    buffers_.resize(config_.buffers);
+    if (!clone_destination)
+      buffers_.resize(config_.buffers);
   } catch (std::bad_alloc const &) {
     return ENOMEM;
   }
@@ -90,6 +91,68 @@ int registration_table::initialize() noexcept {
       return -result;
   }
   return 0;
+}
+
+std::expected<unsigned, std::error_code>
+registration_table::clone_source_count() const noexcept {
+  check_owner();
+  if (sealed_ || incoming_clone_ || buffers_.empty())
+    return failure(EOPNOTSUPP);
+  if (!outgoing_clone_.expired())
+    return failure(EBUSY);
+  return static_cast<unsigned>(buffers_.size());
+}
+
+int registration_table::clone_buffers_from(
+    registration_table &source) noexcept {
+  check_owner();
+  if (sealed_ || !buffers_.empty() || &source == this)
+    return EBUSY;
+  const auto count = source.clone_source_count();
+  if (!count)
+    return count.error().value();
+  if (*count != config_.buffers)
+    return EINVAL;
+
+  std::vector<buffer_slot> snapshot;
+  std::shared_ptr<clone_claim> claim;
+  try {
+    snapshot.resize(*count);
+    claim = std::make_shared<clone_claim>();
+  } catch (std::bad_alloc const &) {
+    return ENOMEM;
+  }
+  for (unsigned index = 0; index != *count; ++index) {
+    const auto &entry = source.buffers_[index];
+    if (entry.live) {
+      snapshot[index].live = entry.live;
+      snapshot[index].generation = generation();
+    }
+  }
+
+  // Use only the whole-table operation, on process-owned rings with ordinary
+  // ring fds. The kernel also checks that both rings share memory accounting.
+  const auto result = io_uring_clone_buffers(&ring_, &source.ring_);
+  if (result < 0)
+    return -result;
+  if (result != 0)
+    control_failure("unexpected buffer clone result", result);
+  buffers_.swap(snapshot);
+  source.outgoing_clone_ = claim;
+  incoming_clone_ = std::move(claim);
+  return 0;
+}
+
+std::expected<fixed_buffer, std::error_code>
+registration_table::cloned_buffer(unsigned index) const noexcept {
+  check_owner();
+  if (!incoming_clone_ || sealed_)
+    return failure(EOPNOTSUPP);
+  if (index >= buffers_.size())
+    return failure(EINVAL);
+  if (!buffers_[index].live)
+    return failure(ENOENT);
+  return fixed_buffer{index, buffers_[index].generation};
 }
 
 void registration_table::abandon_startup() noexcept {
@@ -263,7 +326,7 @@ std::expected<fixed_buffer, std::error_code>
 registration_table::register_buffer(
     unsigned index, memory::buffer_lease const &region) noexcept {
   check_owner();
-  if (sealed_ || buffers_.empty())
+  if (sealed_ || buffers_.empty() || incoming_clone_)
     return failure(EOPNOTSUPP);
   if (index >= buffers_.size())
     return failure(EINVAL);
@@ -276,7 +339,7 @@ std::expected<fixed_buffer, std::error_code>
 registration_table::update_buffer(fixed_buffer old,
                                   memory::buffer_lease const &region) noexcept {
   check_owner();
-  if (sealed_ || buffers_.empty())
+  if (sealed_ || buffers_.empty() || incoming_clone_)
     return failure(EOPNOTSUPP);
   if (!find(old))
     return failure(ESTALE);
@@ -286,7 +349,7 @@ registration_table::update_buffer(fixed_buffer old,
 std::expected<void, std::error_code>
 registration_table::remove_buffer(fixed_buffer buffer) noexcept {
   check_owner();
-  if (buffers_.empty())
+  if (buffers_.empty() || incoming_clone_)
     return failure(EOPNOTSUPP);
   if (!find(buffer))
     return failure(ESTALE);
@@ -367,7 +430,8 @@ registration_shutdown registration_table::shutdown() noexcept {
     return registration_shutdown::draining;
   // Explicitly remove tagged entries before table teardown. This retains
   // backing through release and avoids relying on whole-table tag behavior.
-  for (; shutdown_buffer_ < buffers_.size(); ++shutdown_buffer_) {
+  for (; !incoming_clone_ && shutdown_buffer_ < buffers_.size();
+       ++shutdown_buffer_) {
     if (!buffers_[shutdown_buffer_].live)
       continue;
     if (const auto removed = change_buffer(shutdown_buffer_, nullptr); !removed)
@@ -389,9 +453,12 @@ registration_shutdown registration_table::shutdown() noexcept {
     return registration_shutdown::draining;
   }
   if (!buffers_.empty()) {
+    // The clone has untagged nodes and native service is already quiescent.
+    // Retain every clone lease through successful synchronous unregister.
     if (const int result = io_uring_unregister_buffers(&ring_); result != 0)
       return shutdown_error(-result);
     buffers_.clear();
+    incoming_clone_.reset();
   }
   if (!files_.empty()) {
     if (const int result = io_uring_unregister_files(&ring_); result != 0)

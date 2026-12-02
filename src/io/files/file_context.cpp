@@ -30,11 +30,13 @@ struct file_context::state {
   polling_work work;
 
   static auto start(std::optional<uring::baseline_pin> pin,
-                    fixed_registration_config fixed = {})
+                    fixed_registration_config fixed = {},
+                    uring::ring_owner *source = nullptr)
       -> std::expected<file_context, std::error_code> {
     auto storage = std::make_unique<state>(fixed);
-    auto result = pin ? storage->ring.start(*pin)
-                      : storage->ring.start_development_probe();
+    auto result = source ? storage->ring.start_cloned(*source)
+                  : pin  ? storage->ring.start(*pin)
+                         : storage->ring.start_development_probe();
     if (result)
       return file_context{std::move(storage)};
     if (const auto error = result.error(); error.native_error)
@@ -86,6 +88,18 @@ auto file_context::start(std::string_view kernel_release,
 auto file_context::start_development_probe()
     -> std::expected<file_context, std::error_code> {
   return state::start(std::nullopt);
+}
+
+auto file_context::start_cloned(file_context &source)
+    -> std::expected<file_context, std::error_code> {
+  if (!source.state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  auto &ring = source.state_->ring;
+  auto count = ring.clone_source_count();
+  if (!count)
+    return std::unexpected(count.error());
+  return state::start(std::nullopt, {.buffers = *count}, &ring);
 }
 
 auto file_context::adopt_file(int descriptor)
@@ -152,6 +166,14 @@ auto file_context::remove_buffer(fixed_buffer_registration buffer) noexcept
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
   return state_->ring.fixed().remove_buffer(buffer);
+}
+
+auto file_context::cloned_buffer(unsigned index) const noexcept
+    -> std::expected<fixed_buffer_registration, std::error_code> {
+  if (!state_)
+    return std::unexpected(
+        std::make_error_code(std::errc::bad_file_descriptor));
+  return state_->ring.fixed().cloned_buffer(index);
 }
 
 void file_context::poll() noexcept {

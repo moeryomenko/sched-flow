@@ -79,7 +79,11 @@ if(TARGET sched-flow-linux-uring)
       "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}, "
       "\"direct_accept\": {\"activation\": \"explicit\", "
       "\"supported_opcodes\": [\"FIXED_FD_INSTALL\"], "
-      "\"observed_success_flags\": [\"MORE\", \"SOCK_NONEMPTY\"]}}}]")
+      "\"observed_success_flags\": [\"MORE\", \"SOCK_NONEMPTY\"]}, "
+      "\"clone_buffers\": {\"activation\": \"explicit\", \"mode\": \"whole_table\", "
+      "\"empty_destination\": true, \"shared_address_space\": true, "
+      "\"max_destinations_per_source\": 1, "
+      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}}}]")
   endif()
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"${uring_baseline_name}\", "

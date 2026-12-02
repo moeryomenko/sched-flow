@@ -80,13 +80,23 @@ if(expect_linux_uring)
     string(JSON fixed_tags GET "${tuple}" tested_optional_profiles fixed_buffers resource_tags)
     string(JSON fixed_read GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 0)
     string(JSON fixed_write GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 1)
+    string(JSON clone_activation GET "${tuple}" tested_optional_profiles clone_buffers activation)
+    string(JSON clone_mode GET "${tuple}" tested_optional_profiles clone_buffers mode)
+    string(JSON clone_empty GET "${tuple}" tested_optional_profiles clone_buffers empty_destination)
+    string(JSON clone_shared GET "${tuple}" tested_optional_profiles clone_buffers shared_address_space)
+    string(JSON clone_destinations GET "${tuple}" tested_optional_profiles clone_buffers max_destinations_per_source)
+    string(JSON clone_read GET "${tuple}" tested_optional_profiles clone_buffers supported_opcodes 0)
+    string(JSON clone_write GET "${tuple}" tested_optional_profiles clone_buffers supported_opcodes 1)
     if(NOT release STREQUAL "7.3.6-arch1-2" OR
        NOT build STREQUAL "#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000" OR
        NOT machine STREQUAL "x86_64" OR NOT liburing STREQUAL build_pin OR
        NOT setup_flags STREQUAL "0x13040" OR NOT features STREQUAL "0x3ffff" OR
        NOT opcode_count EQUAL 13 OR optional_count OR
        NOT fixed_file STREQUAL "explicit" OR NOT fixed_tags OR
-       NOT fixed_read STREQUAL "READ_FIXED" OR NOT fixed_write STREQUAL "WRITE_FIXED")
+        NOT fixed_read STREQUAL "READ_FIXED" OR NOT fixed_write STREQUAL "WRITE_FIXED" OR
+        NOT clone_activation STREQUAL "explicit" OR NOT clone_mode STREQUAL "whole_table" OR
+        NOT clone_empty OR NOT clone_shared OR NOT clone_destinations EQUAL 1 OR
+        NOT clone_read STREQUAL "READ_FIXED" OR NOT clone_write STREQUAL "WRITE_FIXED")
       message(FATAL_ERROR "Incorrect installed A3 tuple or observed qualification metadata")
     endif()
   elseif(tested_tuples OR named_uring)
@@ -98,6 +108,7 @@ if(expect_linux_uring)
   if(named_uring)
     add_test(NAME consumer.linux-files-named COMMAND io-linux-files pinned "${release}" "${build}")
     add_test(NAME consumer.linux-fixed-named COMMAND io-linux-files fixed-pinned "${release}" "${build}")
+    add_test(NAME consumer.linux-clone-named COMMAND io-linux-files clone-pinned "${release}" "${build}")
   else()
     add_test(NAME consumer.linux-files COMMAND io-linux-files development)
   endif()

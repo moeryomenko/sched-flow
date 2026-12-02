@@ -161,9 +161,155 @@ void fixed_consumer(char const *release, char const *build) {
   check(second.idle(), "installed owner retained buffer after teardown");
   std::puts("relocated named FIXED consumer passed");
 }
+
+void clone_consumer(char const *release, char const *build, bool source_first) {
+  namespace fixed = io::linux_uring;
+  using namespace sched_flow::memory;
+  auto baseline = context::start(release, build);
+  auto development = context::start_development_probe();
+  check(baseline && development, "could not start baseline fixtures");
+  for (auto *owner : {&*baseline, &*development}) {
+    const auto rejected = context::start_cloned(*owner);
+    check(!rejected && rejected.error() == std::errc::operation_not_supported,
+          "cloning started on an ineligible context");
+  }
+
+  root_account root;
+  unit_slot first{root}, third{root};
+  std::array first_bytes{std::byte{1}, std::byte{2}, std::byte{3}};
+  std::array third_bytes{std::byte{4}, std::byte{5}, std::byte{6}};
+  const std::array requests{
+      reserve_request{&first, first_bytes, first_bytes.size()},
+      reserve_request{&third, third_bytes, third_bytes.size()}};
+  std::array<reservation, 2> reserved;
+  check(root.configure(6, 1, 2) && root.try_reserve(requests, reserved),
+        "could not reserve clone fixtures");
+  auto first_access = reserved[0].materialize();
+  auto third_access = reserved[1].materialize();
+  auto started = context::start(release, build, {.buffers = 3});
+  check(started.has_value(), "named clone source failed startup");
+  std::optional<context> source{std::move(*started)};
+  const auto original_first = source->register_buffer(0, first_access);
+  const auto original_third = source->register_buffer(2, third_access);
+  check(original_first && original_third, "could not populate sparse source");
+
+  auto cloned = context::start_cloned(*source);
+  if (!cloned)
+    std::fprintf(stderr, "named clone startup errno=%d\n",
+                 cloned.error().value());
+  check(cloned.has_value(), "named whole-table clone failed");
+  std::optional<context> destination{std::move(*cloned)};
+  const auto cloned_first = destination->cloned_buffer(0);
+  const auto cloned_third = destination->cloned_buffer(2);
+  const auto hole = destination->cloned_buffer(1);
+  const auto outside = destination->cloned_buffer(3);
+  check(cloned_first && cloned_third && *cloned_first != *original_first &&
+            *cloned_third != *original_third && !hole &&
+            hole.error() == std::errc::no_such_file_or_directory && !outside &&
+            outside.error() == std::errc::invalid_argument &&
+            !source->cloned_buffer(0) &&
+            !destination->remove_buffer(*cloned_first) &&
+            !destination->register_buffer(1, first_access) &&
+            !destination->update_buffer(*cloned_third, first_access),
+        "clone did not preserve holes, local generations or immutable table");
+  const auto over_limit = context::start_cloned(*source);
+  const auto chained = context::start_cloned(*destination);
+  check(!over_limit &&
+            over_limit.error() == std::errc::device_or_resource_busy &&
+            !chained && chained.error() == std::errc::operation_not_supported,
+        "shared registration bound was not enforced");
+
+  auto *tmp = std::tmpfile();
+  check(tmp, "could not create process-owned clone file");
+  const auto first_fd = ::fcntl(::fileno(tmp), F_DUPFD_CLOEXEC, 0);
+  const auto second_fd = ::fcntl(::fileno(tmp), F_DUPFD_CLOEXEC, 0);
+  check(std::fclose(tmp) == 0 && first_fd >= 0 && second_fd >= 0,
+        "could not own clone fixture descriptors");
+  auto first_file = source->adopt_file(first_fd);
+  auto second_file = destination->adopt_file(second_fd);
+  check(first_file && second_file, "clone fixtures could not be adopted");
+
+  {
+    auto read_only =
+        first_access.slice(0, first_bytes.size(), access_mode::read_only);
+    check(read_only.has_value(), "could not slice clone fixture access");
+    const auto reject_read = [&](auto token, auto const &access, auto code) {
+      std::optional<io::transfer_result> success;
+      std::optional<io::io_error> failure;
+      auto rejected = sf::execution::connect(
+          fixed::read_fixed_some_at(*second_file, token, access, 0),
+          receiver{&success, &failure});
+      sf::execution::start(rejected);
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (!failure && !success &&
+             std::chrono::steady_clock::now() < deadline)
+        destination->poll();
+      check(!success && failure && failure->code == code &&
+                failure->effects == io::effect_state::none &&
+                failure->identity.native_id == 0,
+            "clone granted foreign-token or read-only memory access");
+    };
+    reject_read(*cloned_first, *read_only, std::errc::permission_denied);
+    reject_read(*original_first, first_access, std::errc::invalid_argument);
+  }
+
+  // Keep the shared bytes exclusively owned by one transfer at a time.
+  // Each receiver completes before the next conflicting access starts.
+  const auto write = [&](context &owner, auto const &file, auto token,
+                         auto const &access, auto offset) {
+    check(
+        transfer(owner, fixed::write_fixed_some_at(file, token, access, offset))
+                .bytes == 3,
+        "clone fixed write failed");
+  };
+  const auto read = [&](context &owner, auto const &file, auto token,
+                        auto const &access, auto offset) {
+    check(
+        transfer(owner, fixed::read_fixed_some_at(file, token, access, offset))
+                .bytes == 3,
+        "clone fixed read failed");
+  };
+  write(*source, *first_file, *original_first, first_access, 0U);
+  write(*destination, *second_file, *cloned_third, third_access, 3U);
+  read(*destination, *second_file, *cloned_first, first_access, 3U);
+  read(*source, *first_file, *original_third, third_access, 0U);
+  check(first_bytes == std::array{std::byte{4}, std::byte{5}, std::byte{6}} &&
+            third_bytes == std::array{std::byte{1}, std::byte{2}, std::byte{3}},
+        "clone did not preserve shared bytes across fixed SQEs");
+
+  auto &earlier = source_first ? source : destination;
+  auto &later = source_first ? destination : source;
+  if (!earlier || !later)
+    fail("clone fixture context missing before teardown");
+  auto &survivor = *later;
+  auto &earlier_file = source_first ? first_file : second_file;
+  transfer<std::monostate>(*earlier, io::close(*earlier_file));
+  earlier_file = {};
+  earlier.reset();
+  auto &later_file = source_first ? second_file : first_file;
+  read(survivor, *later_file, source_first ? *cloned_first : *original_first,
+       first_access, 0U);
+  check(first_bytes == third_bytes, "first teardown invalidated surviving I/O");
+
+  first_access.reset();
+  third_access.reset();
+  check(!first.idle() && !third.idle(),
+        "first teardown released shared backing");
+  transfer<std::monostate>(survivor, io::close(*later_file));
+  later_file = {};
+  later.reset();
+  check(first.idle() && third.idle(), "last teardown did not release backing");
+  std::printf("named CLONE passed (%s closed first)\n",
+              source_first ? "source" : "destination");
+}
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 4 && std::string_view{argv[1]} == "clone-pinned") {
+    clone_consumer(argv[2], argv[3], true);
+    clone_consumer(argv[2], argv[3], false);
+    return 0;
+  }
   if (argc == 4 && std::string_view{argv[1]} == "fixed-pinned") {
     fixed_consumer(argv[2], argv[3]);
     return 0;

@@ -40,6 +40,13 @@ public:
                                   fixed_registration_config fixed)
       -> std::expected<file_context, std::error_code>;
 
+  // Start a new owner with a whole-table snapshot of a named FIXED source.
+  // Call between polls on the source's owner thread in the same process.
+  // One live destination per source; the two contexts can close in either
+  // order. Registers no fixed files and grants no access to the bytes.
+  [[nodiscard]] static auto start_cloned(file_context &source)
+      -> std::expected<file_context, std::error_code>;
+
   // Omits only the exact kernel identity check. Never certifies a host.
   [[nodiscard]] static auto start_development_probe()
       -> std::expected<file_context, std::error_code>;
@@ -66,6 +73,9 @@ public:
       -> std::expected<fixed_buffer_registration, std::error_code>;
   [[nodiscard]] auto remove_buffer(fixed_buffer_registration buffer) noexcept
       -> std::expected<void, std::error_code>;
+  // Look up a destination-local token. The cloned table is immutable.
+  [[nodiscard]] auto cloned_buffer(unsigned index) const noexcept
+      -> std::expected<fixed_buffer_registration, std::error_code>;
 
   // Process one bounded owner turn without waiting for events.
   void poll() noexcept;

@@ -173,7 +173,7 @@ the `sched_flow.file` category without allocating. The category's
 
 ## Fixed registrations
 
-The installed `sched-flow/linux_uring.hpp` exposes two optional regular-file
+The installed `sched-flow/linux_uring.hpp` exposes optional regular-file
 profiles. Start a caller-driven `file_context` with the exact A3 kernel
 release and build and a `fixed_registration_config`. A nonzero `files` or
 `buffers` count requests that table; the two-argument `start` and the
@@ -213,3 +213,33 @@ errors. Poll until the previous release event before repeating an update
 that returns busy. Buffer backing remains leased after update or removal
 until the kernel's release event and remains valid through context teardown.
 No transfer switches provider after native commitment.
+
+### Whole-table buffer cloning
+
+`file_context::start_cloned(source)` starts a new context and clones the
+source's entire fixed-buffer table, including sparse holes, into the new
+ring's initially unregistered table. Call it between polls on the source's
+owner thread, in the same process. The source must have started with the
+qualified A3 tuple and a nonzero fixed-buffer count. Startup rechecks the
+tuple and fixed-I/O capabilities, then requires the native whole-table clone
+operation to succeed under the kernel's shared address-space and accounting
+checks. Startup can allocate and enter the kernel. Any failure leaves the
+source usable and returns no destination; there is no fallback.
+
+The destination has no fixed-file table. Its buffer snapshot is immutable
+and has the same capacity and indices as the source. It holds its own lease
+on each registered region. `destination.cloned_buffer(index)` obtains a
+destination-local token; an out-of-range index returns `invalid_argument`,
+a hole returns `no_such_file_or_directory`, and a context without a cloned
+table returns `operation_not_supported`. Tokens cannot be used across rings.
+The source can update or remove its own entries without changing the
+snapshot. A source may have one live destination (`device_or_resource_busy`
+while that claim is held), and a destination cannot be cloned again.
+
+Either context can close first. Source leases follow tagged retirement;
+destination leases survive until its native requests finish and the cloned
+table unregisters. The same bytes back both registrations. Each transfer
+still requires its own access lease, and the application must serialize
+overlapping access whenever either operation writes the bytes, including
+access by application code. A read from a file into shared memory is a
+write to those bytes. Ordinary and development startup do not clone.

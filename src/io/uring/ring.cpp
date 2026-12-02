@@ -65,6 +65,27 @@ ring_owner::start(baseline_pin pin, bool probe_bundles) noexcept {
   return start_impl(pin, false, probe_bundles);
 }
 
+std::expected<unsigned, std::error_code>
+ring_owner::clone_source_count() const noexcept {
+  check_owner();
+  if (qualified_process_ != ::getpid() || commands_sealed_)
+    return std::unexpected(
+        std::make_error_code(std::errc::operation_not_supported));
+  if (in_turn_)
+    return std::unexpected(
+        std::make_error_code(std::errc::device_or_resource_busy));
+  return registrations_.clone_source_count();
+}
+
+std::expected<ring_manifest, startup_error>
+ring_owner::start_cloned(ring_owner &source) noexcept {
+  if (const auto count = source.clone_source_count(); !count)
+    return std::unexpected(startup_error{startup_stage::fixed_registration,
+                                         count.error().value()});
+  return start_impl(baseline_pin{baseline_release, baseline_build}, false,
+                    false, &source);
+}
+
 std::expected<ring_manifest, startup_error>
 ring_owner::start_development_probe(bool enable_zero_copy_send,
                                     bool enable_bundles) noexcept {
@@ -73,8 +94,8 @@ ring_owner::start_development_probe(bool enable_zero_copy_send,
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start_impl(std::optional<baseline_pin> pin,
-                       bool enable_zero_copy_send,
-                       bool enable_bundles) noexcept {
+                       bool enable_zero_copy_send, bool enable_bundles,
+                       ring_owner *source) noexcept {
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
@@ -171,7 +192,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   if ((config_.fixed.files || config_.fixed.buffers) &&
       !(params.features & IORING_FEAT_RSRC_TAGS))
     return fail(startup_stage::features, EOPNOTSUPP);
-  if (const auto error = registrations_.initialize())
+  if (const auto error = registrations_.initialize(source != nullptr))
     return fail(startup_stage::fixed_registration, error);
   manifest.fixed = config_.fixed;
   const auto notifications =
@@ -216,10 +237,20 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     return fail(startup_stage::wake_poll,
                 count == 1 && entry->res < 0 ? -entry->res : EIO);
   }
+  // No fallible stage follows a successful clone: both native and userspace
+  // registration claims are installed before the destination is published.
+  if (source) {
+    if (const auto error =
+            registrations_.clone_buffers_from(source->registrations_))
+      return fail(startup_stage::fixed_registration, error);
+    manifest.cloned_buffers = true;
+  }
   zero_copy_send_ = manifest.zero_copy_send;
 #if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
   send_bundle_capacity_ = manifest.bundles ? bundle_capacity : 0U;
 #endif
+  if (pin)
+    qualified_process_ = ::getpid();
   started_ = true;
   online_.store(true, std::memory_order_release);
   return manifest;

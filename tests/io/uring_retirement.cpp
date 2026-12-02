@@ -588,8 +588,11 @@ struct registration_script {
   int insertion_error{};
   int removal_error{};
   int buffer_error{};
+  int unregister_error{};
+  bool cloned{};
 };
 std::array<registration_script, 2> registrations;
+int clone_error{};
 
 void fixed_generations_and_retirement() {
   using namespace sched_flow::memory;
@@ -764,6 +767,53 @@ void fixed_generations_and_retirement() {
   std::puts("scripted FIXED retirement: ring isolation, delayed tags and "
             "cancel, failed updates, and teardown retry passed");
 }
+
+void clone_failure_and_delayed_release() {
+  using namespace sched_flow::memory;
+  root_account root;
+  unit_slot slot{root};
+  std::array<std::byte, 8> bytes{};
+  const std::array requests{reserve_request{&slot, bytes, bytes.size()}};
+  std::array<reservation, 1> reserved;
+  check(root.configure(8, 1, 1) && root.try_reserve(requests, reserved),
+        "could not allocate model clone fixture");
+  auto lease = reserved[0].materialize();
+  io_uring ring_a{}, ring_b{};
+  ring_b.ring_fd = 1;
+  const fixed_config config{.buffers = 1};
+  registration_table source{ring_a, config}, destination{ring_b, config};
+  check(source.initialize() == 0 && destination.initialize(true) == 0,
+        "model clone table initialization failed");
+  const auto original = source.register_buffer(0, lease);
+  check(original.has_value(), "model clone source registration failed");
+
+  for (const int error : {EOPNOTSUPP, ENOMEM}) {
+    clone_error = -error;
+    check(destination.clone_buffers_from(source) == error &&
+              !destination.cloned_buffer(0) && !registrations[1].cloned,
+          "failed native clone published a table or token");
+  }
+  check(destination.clone_buffers_from(source) == 0, "could not retry clone");
+  const auto copied = destination.cloned_buffer(0);
+  check(copied && *copied != *original, "retry published no local generation");
+  lease.reset();
+
+  check(source.remove_buffer(*original).has_value() &&
+            source.shutdown() == registration_shutdown::draining,
+        "source did not wait for delayed release tag");
+  registrations[1].unregister_error = -EINTR;
+  check(destination.shutdown() == registration_shutdown::draining &&
+            registrations[1].cloned && !slot.idle(),
+        "interrupted clone unregistration released a live table");
+  check(destination.shutdown() == registration_shutdown::complete &&
+            !registrations[1].cloned && !slot.idle(),
+        "destination release discharged a source tag obligation");
+  source.complete(std::exchange(registrations[0].retired_buffer, 0), 0, 0);
+  check(source.shutdown() == registration_shutdown::complete && slot.idle(),
+        "source tag and clone unregistration did not jointly release backing");
+  std::puts(
+      "scripted CLONE: injected ENOMEM/EOPNOTSUPP and EINTR, delayed tag");
+}
 } // namespace
 
 // Link wraps model registration syscalls and delay the old-resource CQEs.
@@ -828,8 +878,26 @@ __wrap_io_uring_unregister_files(io_uring *ring) noexcept {
 extern "C" int
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
 __wrap_io_uring_unregister_buffers(io_uring *ring) noexcept {
-  const auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
-  return state.live_buffer || state.retired_buffer ? -EBUSY : 0;
+  auto &state = registrations[static_cast<std::size_t>(ring->ring_fd)];
+  if (state.unregister_error)
+    return std::exchange(state.unregister_error, 0);
+  if (state.live_buffer || state.retired_buffer)
+    return -EBUSY;
+  state.cloned = false;
+  return 0;
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_clone_buffers(io_uring *dst, io_uring *src) noexcept {
+  check(dst->ring_fd == 1 && src->ring_fd == 0 &&
+            registrations[0].live_buffer && !registrations[1].live_buffer &&
+            !registrations[1].cloned,
+        "clone did not use an empty destination and live source");
+  if (clone_error)
+    return std::exchange(clone_error, 0);
+  registrations[1].cloned = true;
+  return 0;
 }
 
 int main() {
@@ -840,4 +908,5 @@ int main() {
   durability_fences();
   sticky_write_failure();
   fixed_generations_and_retirement();
+  clone_failure_and_delayed_release();
 }

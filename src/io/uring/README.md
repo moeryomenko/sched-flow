@@ -182,3 +182,10 @@ replacement and teardown on the exact tuple. The installed consumer runs
 `consumer.linux-fixed-named` from a relocated prefix. Deterministic
 retirement tests inject delayed tags, failed replacements and cancellation
 ordering; those cases complement native observations.
+
+`sched-flow.uring-clone-named` and relocated `consumer.linux-clone-named`
+exercise native whole-table cloning of a sparse FIXED source, fixed reads
+and writes on both rings, and both destruction orders. The clone has no
+resource tags of its own. Its backing leases retire after service quiescence
+and successful synchronous unregistration. The retirement model separately
+injects clone failures, interrupted unregistration and delayed source tags.

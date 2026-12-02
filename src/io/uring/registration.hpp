@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -47,9 +48,14 @@ public:
   update_buffer(fixed_buffer old, memory::buffer_lease const &region) noexcept;
   [[nodiscard]] std::expected<void, std::error_code>
   remove_buffer(fixed_buffer buffer) noexcept;
+  [[nodiscard]] std::expected<fixed_buffer, std::error_code>
+  cloned_buffer(unsigned index) const noexcept;
 
   // Owner port lifecycle. Shutdown starts only after native services quiesce.
-  [[nodiscard]] int initialize() noexcept;
+  [[nodiscard]] int initialize(bool clone_destination = false) noexcept;
+  [[nodiscard]] std::expected<unsigned, std::error_code>
+  clone_source_count() const noexcept;
+  [[nodiscard]] int clone_buffers_from(registration_table &source) noexcept;
   void seal() noexcept { sealed_ = true; }
   [[nodiscard]] bool draining() const noexcept { return pending_ != 0; }
   [[nodiscard]] registration_shutdown shutdown() noexcept;
@@ -96,6 +102,9 @@ private:
   const std::thread::id thread_;
   std::vector<file_slot> files_;
   std::vector<buffer_slot> buffers_;
+  struct clone_claim {};
+  std::weak_ptr<clone_claim> outgoing_clone_;
+  std::shared_ptr<clone_claim> incoming_clone_;
   unsigned pending_{};
   unsigned shutdown_file_{};
   unsigned shutdown_buffer_{};
