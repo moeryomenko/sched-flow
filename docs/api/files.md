@@ -1,0 +1,98 @@
+# Positional file transfers
+
+The opt-in Linux provider exposes `<sched-flow/files.hpp>` through the
+build-tree `sched-flow-linux-files` target. Enable it with
+`-DSCHED_FLOW_BUILD_URING=ON` and set `SCHED_FLOW_LIBURING_VERSION` to the exact
+installed liburing version. See [ring setup](../../src/io/uring/README.md).
+The FILE provider is a build-tree component; the installed portable
+`sched_flow::io` target provides I/O value types and FILE error codes.
+
+## Handles and operations
+
+`file_handle` is move-only. A default-constructed or moved-from handle is
+empty. Its Boolean conversion tests whether it names a control; it does not
+test whether that control is still open. The provider creates the handle.
+The current setup entry point, `files::attach` in the private
+`src/io/files/file_provider.hpp`, runs on the owner and validates a regular
+file descriptor. Success takes exclusive descriptor ownership; failure
+leaves ownership with the caller. Setup can allocate, block in a syscall, or
+throw on allocation failure. Writable append descriptors are rejected.
+
+All senders are lazy. Connect an rvalue sender to obtain an immovable
+operation state. Factories neither allocate nor perform I/O; `connect` may
+allocate operation state or throw while storing the receiver. `start` is
+nonthrowing and does not wait for capacity or I/O. It may immediately
+deliver `io_error` for a closed or empty handle, unsupported access, an
+invalid lease, or exhausted publication capacity. An accepted transfer's
+value is delivered on the owning I/O agent. The sender does not advertise an
+unconditional completion scheduler.
+
+| Factory | Value completion |
+|---|---|
+| `read_some_at(file, mutable_buffer, offset, options)` | `transfer_result` |
+| `write_some_at(file, const_buffer, offset, options)` | `transfer_result` |
+| `read_exactly_at(file, mutable_buffer, offset, options)` | `transfer_result` |
+| `write_all_at(file, const_buffer, offset, options)` | `transfer_result` |
+| `read_owned_at(file, buffer_lease, offset, options)` | `owned_read_result` |
+| `close(file)` | Empty success |
+
+`file_options` carries an optional steady-clock deadline, an unsigned
+within-class priority, and an ordering key (zero adds no key constraint).
+`get_stop_token(get_env(receiver))` supplies the transfer's stop token;
+the token must provide a callback constructible and destructible without
+throwing. Precommit user stop can complete with `set_stopped`. An
+interruption after a confirmed prefix reports `io_error` with the aggregate
+count and reason. A fully successful committed transfer can complete
+successfully despite a racing stop.
+
+Borrowed buffers must remain live and free of conflicting access until
+completion. An owning read consumes a writable lease, offers its authorized
+span, and returns it in the result with a buffer-relative offset of zero.
+Its read behavior is read-some. The lease is released on error or stopped
+completion. A retained lease does not arbitrate conflicting payload access.
+Keep the provider alive through handles, connected states, and initiation
+calls. Operation states must remain alive through completion. Concurrent
+factories may inspect the same handle; synchronize handle move, replacement
+and destruction with any accesses to that handle.
+
+`close` reserves its independent waiter during connection. Started close
+seals new transfers, asks accepted operations to stop before the next
+commitment, and joins the descriptor's existing cleanup. Committed target
+and cancellation events retire before the descriptor closes. Success does
+not imply durability. Close has no stopped channel; close on an already
+retired handle may complete inline. Destroying or replacing the owning
+handle requests the same cleanup without a waiter. The owner must continue
+driving until cleanup finishes.
+
+## Counts, ordering and direct I/O
+
+- Offsets are explicit nonnegative byte positions. The range must fit the
+  signed native offset limit; the current-position sentinel is rejected.
+  An empty transfer succeeds on the owner without submitting a transfer
+  after precommit arbitration. A positive short `some` result does not
+  imply EOF. Zero from a nonempty read-some sets `end_of_stream`. Zero from
+  a nonempty write reports `file_errc::no_progress`.
+- `exactly` and `all` retain one logical identity until completion. Each
+  suffix observes the native length limit and device capacity. An exact
+  read that hits EOF reports `file_errc::unexpected_eof`. Incomplete errors
+  include the confirmed prefix; failed native requests can report
+  `effect_state::unknown` for effects beyond that prefix.
+- The owner orders overlapping write/write and read/write ranges by
+  acceptance order. It retains the full logical range through every
+  suffix. Read/read or disjoint ranges may proceed concurrently, subject
+  to native capacity and explicit equal ordering keys. This policy applies
+  only to operations sharing a library file control. Independent opens,
+  descriptor aliases, mapping access and other processes require
+  application coordination.
+- The file control uses one descriptor mode throughout its lifetime.
+  Direct mode requires a usable `STATX_DIOALIGN` result. Every nonempty
+  direct request validates the address, offset and length using the reported
+  requirements. `file_errc::unaligned_direct_suffix` reports a confirmed
+  short transfer whose remaining range cannot be sent directly. No
+  buffered retry or read-modify-write is used. Even an aligned lease must
+  cover the offered span. Do not fork with outstanding direct I/O to
+  private mappings.
+
+`make_error_code(file_errc)` maps the three FILE-specific conditions to
+the `sched_flow.file` category without allocating. The category's
+`message()` follows the standard library's string allocation behavior.

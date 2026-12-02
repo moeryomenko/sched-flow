@@ -1,8 +1,35 @@
 #include <sched-flow/io.hpp>
 
+#include <string>
 #include <utility>
 
 namespace sched_flow::io {
+namespace {
+class file_error_category final : public std::error_category {
+public:
+  auto name() const noexcept -> char const * override {
+    return "sched_flow.file";
+  }
+
+  auto message(int error) const -> std::string override {
+    switch (static_cast<file_errc>(error)) {
+    case file_errc::unexpected_eof:
+      return "unexpected end of file";
+    case file_errc::no_progress:
+      return "nonempty write made no progress";
+    case file_errc::unaligned_direct_suffix:
+      return "incomplete direct transfer has an unaligned suffix";
+    }
+    return "unknown file transfer error";
+  }
+};
+
+constinit const file_error_category file_category;
+} // namespace
+
+auto make_error_code(file_errc error) noexcept -> std::error_code {
+  return {static_cast<int>(error), file_category};
+}
 
 auto slice_buffer(memory::buffer_lease const &buffer, std::uint64_t offset,
                   std::uint64_t bytes, memory::access_mode mode) noexcept

@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace sched_flow::io::uring {
@@ -16,7 +17,13 @@ constexpr unsigned turn_shift = byte_bits + 8;
 constexpr std::uint64_t usage_mask = (std::uint64_t{1} << turn_shift) - 1;
 constexpr unsigned committed = 1U << 8U;
 constexpr unsigned reason_mask = committed - 1U;
+constexpr auto max_offset =
+    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+effect_state prefix_effects(std::uint64_t confirmed) noexcept {
+  return confirmed ? effect_state::confirmed_prefix : effect_state::none;
+}
 
 unsigned used_operations(std::uint64_t state) noexcept {
   return static_cast<unsigned>(state >> byte_bits) & operation_mask;
@@ -220,15 +227,23 @@ void native_service::check_owner() const noexcept {
 }
 
 bool native_service::attach(native_resource &resource,
-                            native_descriptor descriptor) noexcept {
+                            native_descriptor descriptor,
+                            std::optional<positional_file> file,
+                            std::shared_ptr<void> attachment) noexcept {
   check_owner();
   if (resource.service_ || descriptor.number < 0)
     control_failure("invalid resource attachment");
+  if (file && (!file->max_request ||
+               file->max_request > std::numeric_limits<int>::max() ||
+               !file->memory_alignment || !file->offset_alignment))
+    control_failure("invalid file transfer limits");
   const auto slot = std::find(resources_.begin(), resources_.end(), nullptr);
   if (slot == resources_.end())
     return false;
   resource.service_ = this;
   resource.descriptor_ = descriptor;
+  resource.file_ = file;
+  resource.attachment_ = std::move(attachment);
   *slot = &resource;
   return true;
 }
@@ -258,7 +273,8 @@ start_result native_service::post(native_transfer &op) noexcept {
       break;
   }
   if (acquired == quotas.end()) {
-    const bool stop_possible = op.options_.stop_token.stop_possible();
+    const bool stop_possible =
+        op.options_.stop.construct || op.options_.stop_token.stop_possible();
     if (stop_possible) {
       if (auto reservation = callbacks_.try_reserve())
         op.callback_.emplace(std::move(*reservation));
@@ -336,8 +352,15 @@ void native_service::adopt(native_transfer &op) noexcept {
   slot->logical = next_logical();
   slot->entered = device_.admissions_.load(std::memory_order_relaxed);
   if (op.callback_) {
-    op.callback_->register_callback(op.options_.stop_token,
-                                    {&op, native_transfer::notify_stop});
+    const auto stop = op.options_.stop;
+    if (stop.construct) {
+      op.callback_->register_external(
+          stop.construct(stop.context, native_transfer::notify_stop, &op),
+          stop.destroy);
+    } else {
+      op.callback_->register_callback(op.options_.stop_token,
+                                      {&op, native_transfer::notify_stop});
+    }
   }
 }
 
@@ -353,16 +376,16 @@ std::uint64_t native_service::identity() noexcept {
   return native_id_bit | ++sequence_;
 }
 
-io_error native_service::error(record const &r, std::errc code,
+io_error native_service::error(record const &r, std::error_code code,
                                effect_state effects,
                                stop_reason reason) const noexcept {
-  return {
-      std::make_error_code(code),
-      r.op->kind_,
-      {limits_.context_generation, limits_.owner_index, r.logical, r.target},
-      0,
-      effects,
-      reason};
+  return {code,
+          r.op->kind_,
+          {limits_.context_generation, limits_.owner_index, r.logical,
+           r.target ? r.target : r.last_target},
+          r.confirmed,
+          effects,
+          reason};
 }
 
 bool native_service::control() noexcept {
@@ -400,15 +423,16 @@ bool native_service::control() noexcept {
     if (!r.target) {
       drop_turn(r);
       if (reason == stop_reason::deadline)
-        r.outcome = error(r, std::errc::timed_out, effect_state::none, reason);
-      else if (reason == stop_reason::shutdown)
         r.outcome =
-            error(r, std::errc::operation_canceled, effect_state::none, reason);
+            error(r, std::errc::timed_out, prefix_effects(r.confirmed), reason);
+      else if (reason == stop_reason::shutdown || r.confirmed)
+        r.outcome = error(r, std::errc::operation_canceled,
+                          prefix_effects(r.confirmed), reason);
       else
         r.outcome = stopped{};
       return true;
     }
-    if (r.cancel || !port_.published(r.target_ticket))
+    if (r.target_retired || r.cancel || !port_.published(r.target_ticket))
       continue;
     io_uring_sqe sqe{};
     io_uring_prep_cancel64(&sqe, r.target, 0);
@@ -450,14 +474,58 @@ std::optional<clock::time_point> native_service::deadline() const noexcept {
   return nearest;
 }
 
-bool native_service::blocked_by_key(record const &r) const noexcept {
+bool native_service::blocked_by_order(record const &r) const noexcept {
   const auto key = r.op->options_.ordering_key;
-  return key &&
-         std::any_of(records_.begin(), records_.end(), [&](auto const &older) {
-           return older.op && !older.outcome && older.logical < r.logical &&
-                  &older.op->resource_ == &r.op->resource_ &&
-                  older.op->options_.ordering_key == key;
-         });
+  auto const &op = *r.op;
+  if (!key && (!op.resource_.file_ || op.buffer_.empty()))
+    return false;
+  return std::any_of(records_.begin(), records_.end(), [&](auto const &older) {
+    if (!older.op || older.outcome || older.logical >= r.logical ||
+        &older.op->resource_ != &op.resource_)
+      return false;
+    auto const &first = *older.op;
+    if (key && first.options_.ordering_key == key)
+      return true;
+    if (!op.resource_.file_ || op.buffer_.empty() || first.buffer_.empty() ||
+        (op.kind_ == operation_kind::read &&
+         first.kind_ == operation_kind::read))
+      return false;
+    return first.offset_ <= op.offset_
+               ? op.offset_ - first.offset_ < first.buffer_.size()
+               : first.offset_ - op.offset_ < op.buffer_.size();
+  });
+}
+
+bool native_service::valid_range(native_transfer const &op) const noexcept {
+  auto const size = op.buffer_.size();
+  return op.offset_ <= max_offset && size <= max_offset - op.offset_ &&
+         (op.resource_.file_.has_value() ||
+          (size <= device_.limit_.bytes &&
+           size <= std::numeric_limits<int>::max()));
+}
+
+std::uint64_t native_service::request_size(record const &r) const noexcept {
+  auto const &op = *r.op;
+  const auto remaining = op.buffer_.size() - r.confirmed;
+  if (!op.resource_.file_)
+    return remaining;
+  const auto file = *op.resource_.file_;
+  const auto offset = op.offset_ + r.confirmed;
+  const auto address =
+      reinterpret_cast<std::uintptr_t>(op.buffer_.data() + r.confirmed);
+  if (address % file.memory_alignment || offset % file.offset_alignment ||
+      remaining % file.offset_alignment)
+    return 0;
+  const auto cap = std::min(device_.limit_.bytes, file.max_request);
+  if (remaining <= cap)
+    return remaining;
+  // Splitting at a common multiple preserves both the next address alignment
+  // and the next file offset/length alignment.
+  const auto step = op.options_.exact
+                        ? std::lcm<std::uint64_t>(file.memory_alignment,
+                                                  file.offset_alignment)
+                        : file.offset_alignment;
+  return cap - cap % step;
 }
 
 bool native_service::admit() noexcept {
@@ -477,14 +545,11 @@ bool native_service::admit() noexcept {
       more_control_ = true;
       continue;
     }
-    if (blocked_by_key(r))
+    if (blocked_by_order(r))
       continue;
-    const auto size = op.buffer_.size();
-    constexpr auto max_offset = std::numeric_limits<std::int64_t>::max();
-    const bool invalid =
-        size > device_.limit_.bytes || size > std::numeric_limits<int>::max() ||
-        op.offset_ > max_offset || size > max_offset - op.offset_;
-    if (!size || invalid) {
+    const bool valid = valid_range(op);
+    r.request_size = valid && !op.buffer_.empty() ? request_size(r) : 0;
+    if (!r.request_size) {
       if (!op.resource_.transfers_.authorize()) {
         op.record_stop(stop_reason::shutdown);
         more_control_ = true;
@@ -493,10 +558,17 @@ bool native_service::admit() noexcept {
       unsigned expected = 0;
       if (op.control_.compare_exchange_strong(expected, committed,
                                               std::memory_order_acq_rel)) {
-        if (invalid)
-          r.outcome = error(r, std::errc::value_too_large, effect_state::none);
-        else
+        if (!valid)
+          r.outcome =
+              error(r, std::errc::value_too_large, prefix_effects(r.confirmed));
+        else if (op.buffer_.empty())
           r.outcome = transfer_result{};
+        else {
+          const auto code =
+              r.confirmed ? make_error_code(file_errc::unaligned_direct_suffix)
+                          : std::make_error_code(std::errc::invalid_argument);
+          r.outcome = error(r, code, prefix_effects(r.confirmed));
+        }
         return true;
       }
       more_control_ = true;
@@ -505,7 +577,7 @@ bool native_service::admit() noexcept {
     if (admissions - r.entered >= limits_.bypass_limit &&
         (!aged || r.logical < aged->logical))
       aged = &r;
-    if (!device_.fits(size, owner_slot_))
+    if (!device_.fits(r.request_size, owner_slot_))
       continue;
     const auto traffic = static_cast<unsigned>(op.options_.traffic);
     if (traffic >= candidates.size())
@@ -541,18 +613,19 @@ bool native_service::admit() noexcept {
 
 bool native_service::try_admit(record &r) noexcept {
   auto &op = *r.op;
-  const auto size = op.buffer_.size();
+  const auto size = r.request_size;
   if (op.reason() != stop_reason::none ||
       !device_.try_acquire(size, owner_slot_))
     return false;
   io_uring_sqe sqe{};
   const auto descriptor = op.resource_.descriptor_;
   if (op.kind_ == operation_kind::read)
-    io_uring_prep_read(&sqe, descriptor.number, op.read_address_,
-                       static_cast<unsigned>(size), op.offset_);
+    io_uring_prep_read(&sqe, descriptor.number, op.read_address_ + r.confirmed,
+                       static_cast<unsigned>(size), op.offset_ + r.confirmed);
   else
-    io_uring_prep_write(&sqe, descriptor.number, op.buffer_.data(),
-                        static_cast<unsigned>(size), op.offset_);
+    io_uring_prep_write(&sqe, descriptor.number,
+                        op.buffer_.data() + r.confirmed,
+                        static_cast<unsigned>(size), op.offset_ + r.confirmed);
   if (descriptor.kind == descriptor_kind::direct)
     sqe.flags |= IOSQE_FIXED_FILE;
   if (!op.resource_.transfers_.authorize())
@@ -589,16 +662,31 @@ void native_service::drop_turn(record &r) noexcept {
 }
 
 void native_service::retire_target(record &r, int result) noexcept {
-  const auto size = r.op->buffer_.size();
+  const auto size = r.request_size;
   if (result > 0 && static_cast<unsigned>(result) > size)
     control_failure("target result exceeds transfer length", result);
   r.target_retired = true;
   device_.release(size);
   const bool read = r.op->kind_ == operation_kind::read;
-  if (result > 0 || (read && result == 0)) {
-    r.outcome = transfer_result{static_cast<std::uint64_t>(result),
-                                result == 0 ? end_condition::end_of_stream
-                                            : end_condition::none};
+  if (result > 0) {
+    r.confirmed += static_cast<unsigned>(result);
+    if (!r.op->options_.exact || r.confirmed == r.op->buffer_.size())
+      r.outcome = transfer_result{r.confirmed};
+    else if (!r.cancel_ticket)
+      advance_suffix(r);
+    return;
+  }
+  if (!result && read) {
+    if (r.op->options_.exact)
+      r.outcome = error(r, make_error_code(file_errc::unexpected_eof),
+                        prefix_effects(r.confirmed), r.op->reason());
+    else
+      r.outcome = transfer_result{0, end_condition::end_of_stream};
+    return;
+  }
+  if (!result && r.op->resource_.file_) {
+    r.outcome = error(r, make_error_code(file_errc::no_progress),
+                      prefix_effects(r.confirmed), r.op->reason());
     return;
   }
   const auto reason = r.op->reason();
@@ -610,6 +698,17 @@ void native_service::retire_target(record &r, int result) noexcept {
   if (result < 0)
     failure.code = std::error_code{-result, std::generic_category()};
   r.outcome = failure;
+}
+
+void native_service::advance_suffix(record &r) noexcept {
+  // Both events capable of naming this target have retired. Keep the
+  // logical payload and range, and arbitrate stop again for the next SQE.
+  --active_;
+  r.last_target = r.target;
+  r.target = r.target_ticket = r.cancel = 0;
+  r.target_retired = false;
+  r.entered = device_.admissions_.load(std::memory_order_relaxed);
+  r.op->control_.fetch_and(reason_mask, std::memory_order_release);
 }
 
 void native_service::complete(std::uint64_t id, unsigned flags,
@@ -630,6 +729,8 @@ void native_service::complete(std::uint64_t id, unsigned flags,
           (result != 0 && result != -ENOENT && result != -EALREADY))
         control_failure("unexpected cancel completion", result);
       r.cancel_ticket = 0;
+      if (r.target_retired && !r.outcome)
+        advance_suffix(r);
       return;
     }
   }
@@ -646,6 +747,7 @@ void native_service::complete(std::uint64_t id, unsigned flags,
 
 void native_service::finish_close(native_resource &resource,
                                   int result) noexcept {
+  auto attachment = std::move(resource.attachment_);
   if (result) {
     resource.close_error_ =
         io_error{std::error_code{-result, std::generic_category()},
@@ -661,6 +763,8 @@ void native_service::finish_close(native_resource &resource,
   resource.recovery_ = result == -ECANCELED ||
                        (resource.descriptor_.kind == descriptor_kind::direct &&
                         result < 0 && result != -EBADF);
+  if (attachment && resource.recovery_)
+    control_failure("owned file close did not retire descriptor", result);
   if (!resource.recovery_)
     resource.descriptor_.number = -1;
   auto *waiter =
@@ -745,7 +849,7 @@ bool native_service::pending() const noexcept {
   return more_control_ || more_deadlines_ || more_admission_ ||
          more_delivery_ ||
          std::any_of(records_.begin(), records_.end(), [&](auto const &r) {
-           return r.target && !r.outcome && !r.cancel &&
+           return r.target && !r.target_retired && !r.outcome && !r.cancel &&
                   port_.published(r.target_ticket) &&
                   (r.op->reason() != stop_reason::none ||
                    r.op->resource_.transfers_.is_sealed());

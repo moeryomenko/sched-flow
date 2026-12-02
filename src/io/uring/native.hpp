@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <variant>
@@ -83,6 +84,12 @@ struct native_descriptor {
   descriptor_kind kind;
 };
 
+struct positional_file {
+  std::uint64_t max_request;
+  std::uint32_t memory_alignment = 1;
+  std::uint32_t offset_alignment = 1;
+};
+
 class native_close;
 
 // Stable private control storage. The creator keeps it alive through teardown,
@@ -100,6 +107,9 @@ private:
   friend class native_transfer;
   native_service *service_{};
   native_descriptor descriptor_{-1, descriptor_kind::ordinary};
+  std::optional<positional_file> file_;
+  // Optional managed storage remains alive until the descriptor retires.
+  std::shared_ptr<void> attachment_;
   publication_gate transfers_{publication_gate::max_capacity};
   std::atomic<native_close *> waiters_{};
   std::atomic<bool> cleanup_{};
@@ -112,12 +122,20 @@ private:
 
 enum class start_result : std::uint8_t { accepted, capacity, closing };
 enum class traffic_class : std::uint8_t { foreground, background };
+struct stop_binding {
+  void *context{};
+  void *(*construct)(void *, void (*)(void *) noexcept, void *) noexcept {};
+  void (*destroy)(void *) noexcept {};
+};
+
 struct transfer_options {
   std::optional<clock::time_point> deadline{};
   traffic_class traffic = traffic_class::foreground;
   std::uint8_t priority = 0;
   std::uint64_t ordering_key = 0; // Zero means unordered.
   inplace_stop_token stop_token{};
+  bool exact = false;
+  stop_binding stop{};
 };
 
 struct stopped {};
@@ -214,7 +232,9 @@ public:
   native_service &operator=(native_service const &) = delete;
 
   // Owner-only setup. Failure does not transfer the descriptor.
-  [[nodiscard]] bool attach(native_resource &, native_descriptor) noexcept;
+  [[nodiscard]] bool attach(native_resource &, native_descriptor,
+                            std::optional<positional_file> = {},
+                            std::shared_ptr<void> attachment = {}) noexcept;
   // Pre-start reservation: a started waiter has no capacity failure path.
   [[nodiscard]] bool reserve(native_close &) noexcept;
   [[nodiscard]] start_result post(native_transfer &) noexcept;
@@ -242,8 +262,11 @@ private:
     std::uint64_t entered{};
     std::uint64_t target{};
     std::uint64_t target_ticket{};
+    std::uint64_t last_target{};
     std::uint64_t cancel{};
     std::uint64_t cancel_ticket{};
+    std::uint64_t confirmed{};
+    std::uint64_t request_size{};
     std::optional<transfer_outcome> outcome;
     bool target_retired = false;
   };
@@ -254,15 +277,23 @@ private:
   [[nodiscard]] bool expire() noexcept;
   [[nodiscard]] bool admit() noexcept;
   [[nodiscard]] bool deliver() noexcept;
-  [[nodiscard]] bool blocked_by_key(record const &) const noexcept;
+  [[nodiscard]] bool blocked_by_order(record const &) const noexcept;
+  [[nodiscard]] bool valid_range(native_transfer const &) const noexcept;
+  [[nodiscard]] std::uint64_t request_size(record const &) const noexcept;
   [[nodiscard]] bool try_admit(record &) noexcept;
   void retire_target(record &, int result) noexcept;
+  void advance_suffix(record &) noexcept;
   void drop_turn(record &) noexcept;
   void finish_close(native_resource &, int result) noexcept;
   [[nodiscard]] std::uint64_t next_logical() noexcept;
   [[nodiscard]] std::uint64_t identity() noexcept;
-  [[nodiscard]] io_error error(record const &, std::errc, effect_state,
+  [[nodiscard]] io_error error(record const &, std::error_code, effect_state,
                                stop_reason = {}) const noexcept;
+  [[nodiscard]] io_error error(record const &r, std::errc code,
+                               effect_state effects,
+                               stop_reason reason = {}) const noexcept {
+    return error(r, std::make_error_code(code), effects, reason);
+  }
   static void deliver_close(native_close &) noexcept;
 
   native_port &port_;

@@ -17,6 +17,14 @@ enum class effect_state : std::uint8_t { none, confirmed_prefix, unknown };
 enum class stop_reason : std::uint8_t { none, requested, deadline, shutdown };
 enum class end_condition : std::uint8_t { none, end_of_stream };
 
+enum class file_errc : std::uint8_t {
+  unexpected_eof = 1,
+  no_progress,
+  unaligned_direct_suffix,
+};
+
+[[nodiscard]] auto make_error_code(file_errc error) noexcept -> std::error_code;
+
 struct request_identity {
   std::uint64_t context_generation{};
   std::uint32_t owner_index{};

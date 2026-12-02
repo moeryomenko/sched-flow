@@ -50,6 +50,17 @@ public:
         : service_(other.service_), slot_(std::exchange(other.slot_, nullptr)) {
     }
 
+    // The operation provides stable typed storage up to acknowledgement.
+    // The lane still owns destruction and the same reserved drain handshake.
+    void register_external(void *callback,
+                           void (*destroy)(void *) noexcept) noexcept {
+      if (slot_ == nullptr || slot_->destroy != nullptr || !callback ||
+          !destroy)
+        std::terminate();
+      slot_->callback = callback;
+      slot_->destroy = destroy;
+    }
+
     ~reservation() {
       if (slot_ == nullptr)
         return;

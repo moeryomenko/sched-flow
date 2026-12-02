@@ -1,0 +1,418 @@
+#include "file_provider.hpp"
+#include "ring.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+constexpr auto chunk = std::size_t{64} * 1024;
+unsigned writes = 0;
+unsigned reads = 0;
+unsigned zero_write = 0;
+unsigned short_write = 0;
+unsigned failed_write = 0;
+} // namespace
+
+// Rewrite selected SQEs at real submission to get kernel zero/error CQEs
+// without exhausting a host device or forging completion records.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_io_uring_submit(io_uring *ring) noexcept;
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_io_uring_submit(io_uring *ring) noexcept {
+  for (auto index = ring->sq.sqe_head; index != ring->sq.sqe_tail; ++index) {
+    auto &sqe = ring->sq.sqes[index & ring->sq.ring_mask];
+    if (sqe.opcode == IORING_OP_READ)
+      ++reads;
+    if (sqe.opcode == IORING_OP_WRITE) {
+      ++writes;
+      if (writes == zero_write)
+        sqe.len = 0;
+      if (writes == short_write)
+        sqe.len = 1;
+      if (writes == failed_write)
+        sqe.fd = -1;
+    }
+  }
+  return __real_io_uring_submit(ring);
+}
+
+namespace {
+using namespace sched_flow;
+using namespace sched_flow::io;
+using namespace sched_flow::io::uring;
+using namespace std::chrono_literals;
+
+void check(bool value, char const *message) {
+  if (!value) {
+    std::fprintf(stderr, "%s\n", message);
+    std::abort();
+  }
+}
+
+template <typename T> struct observation {
+  std::variant<std::monostate, T, io_error, stopped> result{};
+  unsigned *sequence{};
+  unsigned delivered{};
+};
+
+template <typename T> struct receiver {
+  using receiver_concept = execution::receiver_t;
+  observation<T> *status;
+  struct environment {
+    inplace_stop_token token;
+    auto query(get_stop_token_t) const noexcept { return token; }
+  };
+  inplace_stop_token token{};
+  auto get_env() const noexcept { return environment{token}; }
+
+  void set_value(T value) && noexcept { finish(std::move(value)); }
+  void set_value() && noexcept { finish(T{}); }
+  void set_error(io_error error) && noexcept { finish(error); }
+  void set_stopped() && noexcept { finish(stopped{}); }
+
+private:
+  void finish(auto value) noexcept {
+    check(status->result.index() == 0, "delivered twice");
+    status->result = std::move(value);
+    if (status->sequence)
+      status->delivered = ++*status->sequence;
+  }
+};
+
+class polling_work final : public owner_work {
+public:
+  bool service_one(phase) noexcept override { return false; }
+  bool pending() noexcept override { return true; }
+  std::optional<io::uring::clock::time_point> deadline() noexcept override {
+    return std::nullopt;
+  }
+};
+
+void drive(ring_owner &ring, auto settled) {
+  polling_work work;
+  const auto until = io::uring::clock::now() + 2s;
+  while (!settled() && io::uring::clock::now() < until)
+    static_cast<void>(ring.run_one(work));
+  check(settled(), "file operation did not settle");
+}
+
+template <typename T = transfer_result>
+auto run(ring_owner &ring, auto sender) {
+  observation<T> status;
+  auto operation = execution::connect(std::move(sender), receiver<T>{&status});
+  execution::start(operation);
+  drive(ring, [&] { return status.result.index() != 0; });
+  return status.result;
+}
+
+int make_file() {
+  auto *file = std::tmpfile();
+  check(file != nullptr, "could not create process-owned temporary file");
+  const int fd = ::fcntl(::fileno(file), F_DUPFD_CLOEXEC, 0);
+  check(std::fclose(file) == 0 && fd >= 0,
+        "could not own temporary descriptor");
+  return fd;
+}
+
+void positional(ring_owner &ring, native_service &service) {
+  const auto fd = make_file();
+  auto attached = files::attach(service, fd);
+  check(attached.has_value(), "regular file attachment failed");
+  auto file = std::move(*attached);
+  const std::array input{std::byte{1}, std::byte{2}, std::byte{3}};
+  std::array<std::byte, 4> bytes{};
+  short_write = writes + 1;
+  check(std::get<transfer_result>(run(ring, write_some_at(file, input, 0)))
+                    .bytes == 1 &&
+            writes == short_write,
+        "positive short write-some did not complete as one request");
+  short_write = writes + 1;
+  check(std::get<transfer_result>(run(ring, write_all_at(file, input, 0)))
+                    .bytes == input.size() &&
+            writes == short_write + 1,
+        "write-all did not complete");
+  auto short_read =
+      std::get<transfer_result>(run(ring, read_some_at(file, bytes, 0)));
+  check(short_read.bytes == 3 && short_read.end == end_condition::none &&
+            std::equal(input.begin(), input.end(), bytes.begin()),
+        "positive short read was treated as EOF");
+  check(
+      std::get<transfer_result>(run(ring, read_some_at(file, bytes, 3))).end ==
+          end_condition::end_of_stream,
+      "nonempty zero read was not EOF");
+  const auto before_empty = reads;
+  check(std::get<transfer_result>(run(ring, read_some_at(file, {}, 3))).end ==
+                end_condition::none &&
+            reads == before_empty,
+        "empty read claimed EOF");
+  auto eof = std::get<io_error>(run(ring, read_exactly_at(file, bytes, 0)));
+  check(eof.code == make_error_code(file_errc::unexpected_eof) &&
+            eof.confirmed_bytes == 3 &&
+            eof.effects == effect_state::confirmed_prefix &&
+            eof.identity.valid(),
+        "incomplete exact read lost confirmed progress");
+  auto const before_reads = reads;
+  auto overflow = std::get<io_error>(
+      run(ring, write_some_at(file, input,
+                              std::numeric_limits<std::int64_t>::max())));
+  check(overflow.code == std::errc::value_too_large &&
+            overflow.effects == effect_state::none &&
+            overflow.identity.native_id == 0,
+        "unrepresentable file range reached native I/O");
+
+  auto sentinel = std::get<io_error>(run(
+      ring, read_some_at(file, {}, std::numeric_limits<std::uint64_t>::max())));
+  check(sentinel.code == std::errc::value_too_large && reads == before_reads,
+        "current-position sentinel was accepted");
+
+  zero_write = writes + 1;
+  const auto zero =
+      std::get<io_error>(run(ring, write_some_at(file, input, 0)));
+  check(writes == zero_write &&
+            zero.code == make_error_code(file_errc::no_progress) &&
+            zero.effects == effect_state::none && zero.confirmed_bytes == 0,
+        "nonempty zero write did not report no progress");
+  short_write = writes + 1;
+  zero_write = writes + 2;
+  const auto no_more =
+      std::get<io_error>(run(ring, write_all_at(file, input, 0)));
+  check(writes == zero_write &&
+            no_more.code == make_error_code(file_errc::no_progress) &&
+            no_more.confirmed_bytes == 1 &&
+            no_more.effects == effect_state::confirmed_prefix,
+        "zero write-all suffix lost its initial short write");
+
+  const auto expired = std::get<io_error>(
+      run(ring, read_some_at(file, bytes, 0,
+                             {.deadline = io::uring::clock::now() - 1s})));
+  check(expired.code == std::errc::timed_out &&
+            expired.stop == stop_reason::deadline &&
+            expired.effects == effect_state::none && reads == before_reads,
+        "expired deadline did not prevent native submission");
+
+  inplace_stop_source stop;
+  check(stop.request_stop(), "could not set precommit stop");
+  observation<transfer_result> stopped_read;
+  auto stopped_op = execution::connect(
+      read_some_at(file, {}, 0),
+      receiver<transfer_result>{&stopped_read, stop.get_token()});
+  execution::start(stopped_op);
+  drive(ring, [&] { return stopped_read.result.index() != 0; });
+  check(std::holds_alternative<stopped>(stopped_read.result) &&
+            reads == before_reads,
+        "empty operation bypassed precommit stop");
+
+  memory::root_account root;
+  memory::unit_slot slot{root};
+  std::array reservations{memory::reservation{}};
+  const std::array requests{
+      memory::reserve_request{&slot, bytes, bytes.size()}};
+  check(root.configure(bytes.size(), 1, 1).has_value() &&
+            root.try_reserve(requests, reservations).has_value(),
+        "owned read lease reservation failed");
+  {
+    auto owned = std::get<owned_read_result>(run<owned_read_result>(
+        ring, read_owned_at(file, reservations[0].materialize(), 1)));
+    const auto view = owned.view();
+    check(!slot.idle() && owned.offset == 0 && owned.bytes == 2 && view &&
+              !view->empty() && view->front() == input[1],
+          "owned read lost its lease or reported a file offset as a buffer "
+          "offset");
+  }
+  check(slot.idle(), "owned read retained the lease after result destruction");
+
+  check(std::holds_alternative<bool>(run<bool>(ring, close(file))) &&
+            ::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+        "close completed before the descriptor retired");
+  std::puts("positional short/zero, overflow, stop, lease and close passed");
+}
+
+void ordering_and_close(ring_owner &ring, native_service &service) {
+  const auto fd = make_file();
+  auto file = files::attach(service, fd).value();
+  std::vector<std::byte> older(2 * chunk, std::byte{1});
+  std::vector<std::byte> younger(chunk, std::byte{2});
+  std::vector<std::byte> bytes(chunk);
+  unsigned sequence = 0;
+  observation<transfer_result> first{.sequence = &sequence};
+  observation<transfer_result> second{.sequence = &sequence};
+  observation<transfer_result> readback{.sequence = &sequence};
+  auto a = execution::connect(write_all_at(file, older, 0),
+                              receiver<transfer_result>{&first});
+  const auto first_suffix = writes + 1;
+  execution::start(a);
+  drive(ring, [&] { return writes == first_suffix; });
+  check(first.result.index() == 0, "write-all completed after only one suffix");
+  auto b =
+      execution::connect(write_some_at(file, younger, chunk, {.priority = 255}),
+                         receiver<transfer_result>{&second});
+  auto read =
+      execution::connect(read_exactly_at(file, bytes, chunk, {.priority = 255}),
+                         receiver<transfer_result>{&readback});
+  execution::start(b);
+  execution::start(read);
+  drive(ring, [&] { return readback.delivered != 0; });
+  check(first.delivered < second.delivered &&
+            second.delivered < readback.delivered &&
+            std::get<transfer_result>(first.result).bytes == older.size() &&
+            std::get<transfer_result>(second.result).bytes == younger.size(),
+        "younger overlapping write passed an admitted logical suffix");
+  check(std::get<transfer_result>(readback.result).bytes == chunk &&
+            bytes == younger,
+        "overlapping write/readback did not follow logical ordering");
+
+  // Sealing after submission cannot retire the descriptor or caller's
+  // borrowed payload until the target and any cancellation CQEs retire.
+  sequence = 0;
+  observation<transfer_result> interrupted{.sequence = &sequence};
+  observation<bool> resolved{.sequence = &sequence};
+  auto pending = execution::connect(write_all_at(file, older, 0),
+                                    receiver<transfer_result>{&interrupted});
+  auto closing = execution::connect(close(file), receiver<bool>{&resolved});
+  const auto next_write = writes + 1;
+  execution::start(pending);
+  drive(ring, [&] { return writes == next_write; });
+  execution::start(closing);
+  check(::fcntl(fd, F_GETFD) != -1,
+        "close released the descriptor before driving native retirement");
+  drive(ring, [&] { return resolved.delivered != 0; });
+  const auto &failure = std::get<io_error>(interrupted.result);
+  check(interrupted.delivered && interrupted.delivered < resolved.delivered &&
+            failure.stop == stop_reason::shutdown &&
+            failure.confirmed_bytes <= chunk && writes == next_write &&
+            ::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+        "close let a suffix commit after sealing or retired ahead of the "
+        "transfer");
+  std::puts(
+      "overlap ordering across two native requests and racing close passed");
+}
+
+void direct_io(ring_owner &ring, native_service &service) {
+  char path[] = "./sched-flow-direct-XXXXXX";
+  auto const ordinary = ::mkstemp(path);
+  check(ordinary >= 0, "could not create named temporary file");
+  const auto fd = ::open(path, O_DIRECT | O_RDWR | O_CLOEXEC);
+  check(::unlink(path) == 0 && ::close(ordinary) == 0 && fd >= 0,
+        "temporary filesystem did not permit O_DIRECT");
+  struct statx info{};
+  check(::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 &&
+            (info.stx_mask & STATX_DIOALIGN) && info.stx_dio_offset_align &&
+            std::has_single_bit(info.stx_dio_mem_align),
+        "temporary filesystem did not report direct I/O alignment");
+  const auto alignment = static_cast<std::size_t>(info.stx_dio_offset_align);
+  check(alignment > 1 && chunk % alignment == 0 &&
+            chunk % info.stx_dio_mem_align == 0,
+        "direct test requires a 64 KiB device cap divisible by reported "
+        "alignments");
+  auto backing = std::unique_ptr<void, decltype(&std::free)>{
+      std::aligned_alloc(
+          std::max<std::size_t>(info.stx_dio_mem_align, alignof(void *)),
+          2 * chunk),
+      std::free};
+  check(backing != nullptr, "could not allocate aligned direct I/O buffer");
+  auto bytes =
+      mutable_buffer{static_cast<std::byte *>(backing.get()), 2 * chunk};
+  std::ranges::fill(bytes, std::byte{1});
+  check(::ftruncate(fd, static_cast<off_t>(alignment + 1)) == 0,
+        "failed to create unaligned EOF");
+  auto file = files::attach(service, fd).value();
+  const auto before = reads;
+  const auto unaligned = std::get<io_error>(
+      run(ring, read_exactly_at(file, bytes.first(2 * alignment), 0)));
+  check(
+      unaligned.code == make_error_code(file_errc::unaligned_direct_suffix) &&
+          unaligned.confirmed_bytes == alignment + 1 &&
+          unaligned.effects == effect_state::confirmed_prefix &&
+          unaligned.identity.native_id != 0 && reads == before + 1,
+      "unaligned direct suffix reached the kernel or lost its native progress");
+  const auto bad_start = std::get<io_error>(
+      run(ring, read_some_at(file, bytes.first(alignment), 1)));
+  check(bad_start.code == std::errc::invalid_argument &&
+            bad_start.effects == effect_state::none && reads == before + 1,
+        "invalid direct starting offset reached the kernel");
+
+  failed_write = writes + 2;
+  const auto error =
+      std::get<io_error>(run(ring, write_all_at(file, bytes, 0)));
+  check(writes == failed_write &&
+            error.code == std::errc::bad_file_descriptor &&
+            error.confirmed_bytes == chunk &&
+            error.effects == effect_state::unknown,
+        "failed direct write lost confirmed effects or claimed certainty for "
+        "suffix");
+  check(std::holds_alternative<bool>(run<bool>(ring, close(file))),
+        "direct file did not retire");
+  std::puts("native direct short result, invalid suffix and unknown write "
+            "effects passed");
+}
+
+void attachment_and_last_handle(ring_owner &ring, native_service &service) {
+  const auto fd = make_file();
+  const auto flags = ::fcntl(fd, F_GETFL);
+  check(flags != -1 &&
+            ::fcntl(fd, F_SETFL, static_cast<unsigned>(flags) | O_APPEND) == 0,
+        "could not set append mode");
+  const auto rejected = files::attach(service, fd);
+  check(!rejected && rejected.error().code == std::errc::invalid_argument &&
+            ::fcntl(fd, F_GETFD) != -1,
+        "append descriptor accepted or ownership lost on rejection");
+  check(::fcntl(fd, F_SETFL, flags) == 0, "could not clear append mode");
+  {
+    auto file = files::attach(service, fd).value();
+    check(static_cast<bool>(file), "no file control to clean up");
+  }
+  drive(ring, [&] { return service.quiescent(); });
+  check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+        "last handle did not retire the descriptor");
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+  ring_owner ring{{}};
+  device_group device{{8, chunk}, {&ring}};
+  native_service service{ring, device};
+  const auto started = argc == 4 && std::string_view{argv[1]} == "pinned"
+                           ? ring.start({argv[2], argv[3]})
+                           : ring.start_development_probe();
+  if (!started) {
+    std::fprintf(stderr, "file test startup refused: stage=%d errno=%d\n",
+                 static_cast<int>(started.error().stage),
+                 started.error().native_error);
+    return 1;
+  }
+  positional(ring, service);
+  ordering_and_close(ring, service);
+  direct_io(ring, service);
+  attachment_and_last_handle(ring, service);
+  check(service.quiescent(), "FILE left native obligations after close");
+  ring.seal_commands();
+  while (ring.try_close() != close_result::closed) {
+  }
+  std::printf("%s FILE transfers passed: %s %s, liburing=%d.%d\n",
+              started->development ? "development" : "pinned",
+              started->kernel.release, started->kernel.version,
+              started->liburing_major, started->liburing_minor);
+} catch (std::exception const &error) {
+  std::fprintf(stderr, "FILE test failed: %s\n", error.what());
+  return 1;
+}

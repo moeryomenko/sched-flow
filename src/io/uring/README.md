@@ -91,13 +91,16 @@ Construct a `device_group` over the participating ports, bind one
 descriptors after successful startup. Participants and the ring outlive
 services, remote publisher calls and control notification tails.
 
-The private native path supports borrowed, finite positional read/write-some
-requests and numeric/direct close. Service-family callers validate descriptor
-capabilities and flags before attachment (for example, positional write
-requires a non-append descriptor). They retain stable resource controls
-through remote calls and attached operation/waiter lifetimes. Native resource
-registration, exact/all composition, sockets, persistent receive, and
-zero-copy event grammars are separate service-family work.
+The private native path supports finite positional transfers and
+numeric/direct close. The [FILE provider](../../../docs/api/files.md)
+configures regular-file range ordering and exact/all suffix admission.
+An intermediate suffix releases native credits only once its target and
+any cancellation retire; the logical record, payload and range stay live.
+Service-family callers validate descriptor capabilities and flags before
+attachment and retain stable resource controls through remote calls and
+attached operation/waiter lifetimes. Native resource registration, sockets,
+persistent receive, and zero-copy event grammars are separate service-family
+work.
 
 - Posting uses separate accounts for commands, logical operations, retained
   payloads, timers, stop callback records and terminal delivery. A rejected
@@ -148,3 +151,6 @@ the native service using the same submission ledger as the ring port.
 `sched-flow.uring-native` uses a process-owned temporary file and forces a
 short enter through the real development ring. It verifies readback and
 joined close without certifying a host for the pinned profile.
+`sched-flow.files-native` exercises positional and direct transfers with
+process-owned temporary files. Its `pinned RELEASE BUILD` invocation
+requires the test filesystem to report `STATX_DIOALIGN` for a regular file.

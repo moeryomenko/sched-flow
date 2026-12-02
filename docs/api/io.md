@@ -113,5 +113,5 @@ independent cancellation results and descriptor close barriers. A cancellation
 result by itself does not release a borrowed buffer. The implementation is
 an opt-in build target; `sched_flow::io` provides the portable vocabulary
 independently. The installed manifest can report the build-time liburing pin.
-The private provider has no installed sender interface or certified
-`LINUX-URING-6.12` profile.
+The build-tree [FILE senders](files.md) use the same provider. There is no
+installed Linux sender provider or certified `LINUX-URING-6.12` profile.

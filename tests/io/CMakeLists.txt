@@ -40,6 +40,15 @@ if(TARGET sched-flow-linux-uring)
   list(APPEND io_test_targets sched-flow-uring-native-test)
 endif()
 
+if(TARGET sched-flow-linux-files)
+  add_executable(sched-flow-files-test files.cpp)
+  target_link_libraries(sched-flow-files-test PRIVATE sched-flow-linux-files)
+  target_link_options(sched-flow-files-test PRIVATE "LINKER:--wrap=io_uring_submit")
+  add_test(NAME sched-flow.files-native COMMAND sched-flow-files-test local)
+  set_tests_properties(sched-flow.files-native PROPERTIES LABELS integration TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-files-test)
+endif()
+
 foreach(target IN LISTS io_test_targets)
   set_target_properties("${target}" PROPERTIES
     CXX_EXTENSIONS OFF
