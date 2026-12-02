@@ -38,3 +38,4 @@ target_link_libraries(sched-flow-linux-uring
   PRIVATE PkgConfig::SchedFlowLiburing Threads::Threads
           "$<BUILD_LOCAL_INTERFACE:sched-flow-operation-control>"
 )
+add_subdirectory(nic)

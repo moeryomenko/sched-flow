@@ -59,6 +59,11 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
   set(uring_polling_options [=[["SQPOLL", "IOPOLL", "minimum-wait", "io-wq-limits"]]=])
+  get_target_property(zcrx_interface sched-flow-linux-uring SCHED_FLOW_URING_HAS_ZCRX)
+  set(zcrx_interface_json false)
+  if(zcrx_interface)
+    set(zcrx_interface_json true)
+  endif()
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"Linux io_uring\", "
     "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
@@ -82,6 +87,8 @@ if(TARGET sched-flow-linux-uring)
     "\"named_send_segments_per_lease\": 128, \"named_extra_cqes\": 511, "
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\", "
+    "\"hardware_zero_copy_receive\": {\"enabled\": false, "
+    "\"build_interface\": ${zcrx_interface_json}}, "
      "\"polling_options\": ${uring_polling_options}, "
      "\"development_polling_options\": ${uring_polling_options}, "
      "\"separate_file_batch_issuer\": {\"default\": \"disabled\", "

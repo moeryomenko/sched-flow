@@ -3,6 +3,7 @@
 #include <sched-flow/files.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -10,6 +11,31 @@
 #include <system_error>
 
 namespace sched_flow::io::linux_uring {
+
+struct hardware_receive_config {
+  bool enable = false;
+  std::uint32_t interface_index{};
+  std::optional<std::uint32_t> receive_queue{};
+  std::string_view interface_name{};
+  std::string_view nic{};
+  std::string_view driver{};
+  std::string_view firmware{};
+  std::string_view kernel_release{};
+  std::string_view kernel_build{};
+};
+
+enum class hardware_receive_status : std::uint8_t {
+  disabled,
+  invalid_configuration,
+  interface_unavailable,
+  unqualified
+};
+
+// Local, read-only preflight. Does not probe devices, retain config or select
+// another backend. No receive provider is enabled by this call.
+[[nodiscard]] auto
+hardware_receive_support(hardware_receive_config const &) noexcept
+    -> hardware_receive_status;
 
 struct io_worker_limits {
   unsigned bounded = 0;
