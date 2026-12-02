@@ -153,7 +153,9 @@ struct fixture {
     io::uring::clock::time_point limit{};
   };
 
-  io::uring::ring_owner ring{{}};
+  explicit fixture(io::uring::ring_config config = {}) : ring(config) {}
+
+  io::uring::ring_owner ring;
   socket_service service{ring,
                          {.operations = 12,
                           .lane_depth = 3,
@@ -203,6 +205,29 @@ struct fixture {
     result_of<std::monostate>(result);
   }
 };
+
+void bundle_cq_budget() {
+  {
+    // Two wake completions plus two for each of the three active targets.
+    // Fit the ordinary path exactly, leaving no send continuation reserve.
+    fixture f{{.entries = 8, .commands = 128, .budgets = {}, .cq_entries = 8}};
+    const auto ordinary_only = f.ring.start_development_probe(false, true);
+    check(ordinary_only && !ordinary_only->bundles,
+          "bundle selected without reserving continuation CQ credits");
+  }
+  {
+    fixture f{{.entries = 8, .commands = 128, .budgets = {}, .cq_entries = 16}};
+    const auto funded = f.ring.start_development_probe(false, true);
+    check(funded && funded->bundles,
+          "named host rejected a ring with enough bundle completion credits");
+  }
+  {
+    fixture f;
+    const auto incompatible = f.ring.start_development_probe(true, true);
+    check(incompatible && !incompatible->bundles,
+          "bundle selected together with SEND_ZC");
+  }
+}
 
 void tcp_ordering_and_half_close(fixture &f, bool prefer_zero_copy = false) {
   auto listener = f.run<socket_handle>(listen({loopback, 0}, 4));
@@ -525,6 +550,10 @@ void held_metadata_preserves_progress_and_close(fixture &f) {
 } // namespace
 
 int main(int argc, char **argv) try {
+  if (argc == 2 && std::string_view{argv[1]} == "bundle-cq-budget") {
+    bundle_cq_budget();
+    return 0;
+  }
   std::optional<io::uring::baseline_pin> pin;
   const bool zero_copy = argc == 2 && std::string_view{argv[1]} == "zero-copy";
   if (argc != 1 && !zero_copy) {

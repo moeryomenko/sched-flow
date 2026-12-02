@@ -181,6 +181,12 @@ public:
   // available if the optional profile cannot be selected.
   [[nodiscard]] static auto start_development_bundle_probe()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Exact named baseline with bundle probes explicitly enabled. Intended
+  // for qualification; success does not certify the optional profile.
+  [[nodiscard]] static auto
+  start_bundle_qualification_probe(std::string_view kernel_release,
+                                   std::string_view kernel_build)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   [[nodiscard]] bool bundles_enabled() const noexcept;
 
   void run_one(clock::time_point latest_wake) noexcept;
@@ -202,7 +208,8 @@ public:
 private:
   struct state;
   static auto start_named(std::string_view kernel_release,
-                          std::string_view kernel_build, bool direct_accept)
+                          std::string_view kernel_build, bool direct_accept,
+                          bool bundles)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   static auto start_development(bool enable_zero_copy_send,
                                 receive_profile = receive_profile::one_shot,

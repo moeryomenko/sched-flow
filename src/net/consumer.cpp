@@ -544,25 +544,34 @@ linux_uring_context::~linux_uring_context() {
 auto linux_uring_context::start(std::string_view kernel_release,
                                 std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  return start_named(kernel_release, kernel_build, false);
+  return start_named(kernel_release, kernel_build, false, false);
 }
 
 auto linux_uring_context::start_direct_accept(std::string_view kernel_release,
                                               std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  return start_named(kernel_release, kernel_build, true);
+  return start_named(kernel_release, kernel_build, true, false);
+}
+
+auto linux_uring_context::start_bundle_qualification_probe(
+    std::string_view kernel_release, std::string_view kernel_build)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_named(kernel_release, kernel_build, false, true);
 }
 
 auto linux_uring_context::start_named(std::string_view kernel_release,
                                       std::string_view kernel_build,
-                                      bool direct_accept)
+                                      bool direct_accept, bool bundles)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   std::unique_ptr<linux_uring_context> context{
       new linux_uring_context{receive_profile::one_shot, direct_accept}};
-  auto started = context->state_->owner.start({kernel_release, kernel_build});
+  auto started =
+      context->state_->owner.start({kernel_release, kernel_build}, bundles);
   if (!started)
     return std::unexpected(detail::setup_failure(started.error()));
   context->state_->started = true;
+  if (bundles && !started->bundles)
+    return std::unexpected(std::make_error_code(std::errc::not_supported));
   if (auto streams = context->state_->streams.start(); !streams)
     return std::unexpected(
         std::error_code{streams.error(), std::generic_category()});

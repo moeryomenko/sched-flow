@@ -27,6 +27,18 @@ if(TARGET sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-bundle-model COMMAND sched-flow-uring-bundle-test)
   set_tests_properties(sched-flow.uring-bundle-model PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-bundle-test)
+  if(SCHED_FLOW_TEST_NAMED_URING)
+    add_executable(sched-flow-uring-bundle-native-test uring_bundle_native.cpp)
+    target_include_directories(sched-flow-uring-bundle-native-test PRIVATE
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+    target_link_libraries(sched-flow-uring-bundle-native-test PRIVATE
+      sched-flow-linux-uring PkgConfig::SchedFlowLiburing sched-flow-operation-control)
+    add_test(NAME sched-flow.uring-bundle-native
+      COMMAND sched-flow-uring-bundle-native-test)
+    set_tests_properties(sched-flow.uring-bundle-native
+      PROPERTIES LABELS "integration;named-uring" TIMEOUT 12)
+    list(APPEND io_test_targets sched-flow-uring-bundle-native-test)
+  endif()
   add_executable(sched-flow-uring-send-test uring_send.cpp)
   target_link_libraries(sched-flow-uring-send-test PRIVATE sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-send-model COMMAND sched-flow-uring-send-test)

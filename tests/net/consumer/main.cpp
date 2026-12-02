@@ -29,6 +29,7 @@
 #ifdef IORING_RECVSEND_BUNDLE
 namespace {
 bool trace_bundles{};
+bool constrain_next_bundle_send{};
 struct traced_bundle {
   std::uint64_t id{};
   unsigned opcode{};
@@ -59,6 +60,13 @@ __wrap_io_uring_submit(io_uring *ring) {
       if (std::ranges::find(bundles, entry.user_data, &traced_bundle::id) !=
           bundles.end())
         continue;
+      if (entry.opcode == IORING_OP_SEND &&
+          std::exchange(constrain_next_bundle_send, false)) {
+        const int capacity = 4096;
+        if (::setsockopt(entry.fd, SOL_SOCKET, SO_SNDBUF, &capacity,
+                         sizeof(capacity)) != 0)
+          std::abort();
+      }
       auto slot = std::ranges::find(bundles, 0, &traced_bundle::id);
       if (slot == bundles.end())
         std::abort();
@@ -918,6 +926,21 @@ int exercise_bundles(linux_uring_context &context) {
     std::puts("bundles unavailable");
     return 77;
   }
+  check(!context.zero_copy_send_enabled() &&
+            context.receive_stream_profile() == receive_profile::one_shot,
+        "bundle probe composed with an incompatible optional profile");
+  auto udp = run<socket_handle>(context,
+                                context.make_udp_socket(address_family::ipv4));
+  result<receive_stream> invalid_udp;
+  auto opening = execution::connect(open_receive_stream(udp),
+                                    receiver<receive_stream>{&invalid_udp});
+  execution::start(opening);
+  drive(context, invalid_udp);
+  check(invalid_udp.error &&
+            invalid_udp.error->code == std::errc::not_connected &&
+            invalid_udp.error->effects == io::effect_state::none,
+        "bundle probe accepted a UDP receive stream");
+  run(context, close(udp));
   auto listener = run<socket_handle>(context, context.listen(loopback, 4));
   const auto local = run<endpoint>(context, context.local_endpoint(listener));
   {
@@ -954,6 +977,18 @@ int exercise_bundles(linux_uring_context &context) {
       *memory::const_buffer_lease::slice(reservations[1].materialize(), 0,
                                          last.size()),
   };
+  {
+    result<send_bundle_result> rejected;
+    auto invalid = execution::connect(
+        send_bundle(producer, leases, {.prefer_zero_copy_send = true}),
+        receiver<send_bundle_result>{&rejected});
+    execution::start(invalid);
+    drive(context, rejected);
+    check(rejected.error &&
+              rejected.error->code == std::errc::invalid_argument &&
+              rejected.error->effects == io::effect_state::none,
+          "bundle send accepted SEND_ZC");
+  }
   {
     const std::array oversized{leases[0], leases[1], leases[0], leases[1],
                                leases[0]};
@@ -1007,6 +1042,67 @@ int exercise_bundles(linux_uring_context &context) {
         "bundle leases did not survive close and native teardown");
   return 0;
 }
+
+#if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
+void bundle_partial_send(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto [sender, peer] =
+      bundle_tcp(context, listener,
+                 run<endpoint>(context, context.local_endpoint(listener)));
+  constexpr std::size_t extent = 65536;
+  std::array<std::array<std::byte, extent>, 4> inputs;
+  memory::root_account account;
+  check(account.configure(extent * inputs.size(), 1, 1).has_value(),
+        "could not configure short batch account");
+  memory::unit_slot first{account}, second{account}, third{account},
+      fourth{account};
+  const std::array units{&first, &second, &third, &fourth};
+  std::array<memory::const_buffer_lease, inputs.size()> leases;
+  for (std::size_t n = 0; n != inputs.size(); ++n) {
+    inputs[n].fill(static_cast<std::byte>(n + 11));
+    memory::reservation reserved;
+    const memory::reserve_request request{units[n], inputs[n], extent};
+    check(account.try_reserve(std::span{&request, 1}, std::span{&reserved, 1})
+              .has_value(),
+          "could not reserve short batch input");
+    leases[n] =
+        *memory::const_buffer_lease::slice(reserved.materialize(), 0, extent);
+  }
+  auto send = send_bundle(sender, leases);
+  leases = {};
+  constrain_next_bundle_send = true;
+  auto sent = run<send_bundle_result>(context, std::move(send));
+  check(!constrain_next_bundle_send && sent.bytes > 0 && sent.bytes < extent &&
+            sent.unsent_count == inputs.size(),
+        "bounded socket did not produce the expected short final SEND");
+  check(sent.unsent[0].bytes().data() == inputs[0].data() + sent.bytes &&
+            sent.unsent[0].bytes().size() == extent - sent.bytes,
+        "short SEND exposed the wrong partial suffix");
+  for (std::size_t i = 1; i < inputs.size(); ++i)
+    check(sent.unsent[i].bytes().data() == inputs[i].data() &&
+              sent.unsent[i].bytes().size() == extent,
+          "unsent lease disappeared from the frozen batch");
+  run(context, shutdown_send(sender));
+  std::array<std::byte, extent> output{};
+  const auto prefix = std::span{output}.first(sent.bytes);
+  check(
+      run<io::transfer_result>(context, receive_exactly(peer, prefix)).bytes ==
+              sent.bytes &&
+          std::ranges::equal(prefix, std::span{inputs[0]}.first(sent.bytes)),
+      "peer did not receive the confirmed short prefix");
+  check(run<io::transfer_result>(context, receive_some(peer, output)).end ==
+            io::end_condition::end_of_stream,
+        "short send replayed or sent an unconfirmed suffix");
+  run(context, close(sender));
+  run(context, close(peer));
+  run(context, close(listener));
+  for (auto *unit : units)
+    check(!unit->idle(), "suffix ownership did not survive socket close");
+  sent = {};
+  for (auto *unit : units)
+    check(unit->idle(), "releasing suffix did not return a lease");
+}
+#endif
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -1066,16 +1162,19 @@ int main(int argc, char **argv) try {
       argc == 4 && std::string_view(argv[1]) == "pinned-bundle";
   if ((argc == 2 && std::string_view(argv[1]) == "bundle") || pinned_bundle) {
     if (pinned_bundle) {
-      auto baseline = linux_uring_context::start(argv[2], argv[3]);
-      if (!baseline) {
-        std::fprintf(stderr, "bundle baseline: %s\n",
-                     baseline.error().message().c_str());
-        return 1;
-      }
-      check(!(**baseline).bundles_enabled(),
-            "pinned production startup selected experimental bundles");
+      auto mismatch = linux_uring_context::start_bundle_qualification_probe(
+          argv[2], "foreign kernel build");
+      check(!mismatch && mismatch.error() == std::errc::operation_not_supported,
+            "named bundle probe accepted a mismatched kernel build");
+      auto release = linux_uring_context::start_bundle_qualification_probe(
+          "unqualified kernel release", argv[3]);
+      check(!release && release.error() == std::errc::operation_not_supported,
+            "named bundle probe accepted a mismatched kernel release");
     }
-    auto context = linux_uring_context::start_development_bundle_probe();
+    auto context = pinned_bundle
+                       ? linux_uring_context::start_bundle_qualification_probe(
+                             argv[2], argv[3])
+                       : linux_uring_context::start_development_bundle_probe();
     if (!context) {
       std::fprintf(stderr, "bundle probe: %s\n",
                    context.error().message().c_str());
@@ -1083,12 +1182,17 @@ int main(int argc, char **argv) try {
     }
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     trace_bundles = true;
+    if (pinned_bundle)
+      bundle_partial_send(**context);
 #endif
     const auto result = exercise_bundles(**context);
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     if (result == 0) {
-      check(bundle_send_targets == 1 && bundle_send_final == 1,
-            "bundle did not submit and retire exactly one send target");
+      const auto expected_targets = pinned_bundle ? 2U : 1U;
+      check(bundle_send_targets == expected_targets &&
+                bundle_send_final == expected_targets &&
+                bundle_receive_scatter == 1,
+            "bundle did not submit and retire the expected targets");
       std::printf("observed: SEND continuation=%u final=%u, RECV scatter=%u\n",
                   bundle_send_more, bundle_send_final, bundle_receive_scatter);
     }

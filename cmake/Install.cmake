@@ -94,6 +94,12 @@ if(TARGET sched-flow-linux-uring)
     "\"receive_stream_profiles\": {\"default\": \"one_shot\", "
     "\"optional_selection\": \"explicit_development_probe\", "
     "\"certified_optional_profiles\": []}, "
+    "\"bundle_profiles\": {\"default\": \"disabled\", "
+    "\"optional_selection\": [\"explicit_development_probe\", \"named_qualification_probe\"], "
+    "\"receive_groups\": 8, \"receive_entries_per_group\": 2, "
+    "\"send_batches_per_context\": 1, \"send_entries_per_batch\": 4, "
+    "\"extra_cqes\": 3, "
+    "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\"}"
   )
 endif()

@@ -61,8 +61,8 @@ void ring_owner::check_owner() const noexcept {
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start(baseline_pin pin) noexcept {
-  return start_impl(pin, false, false);
+ring_owner::start(baseline_pin pin, bool probe_bundles) noexcept {
+  return start_impl(pin, false, probe_bundles);
 }
 
 std::expected<ring_manifest, startup_error>
@@ -183,11 +183,10 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
   // At most one frozen send group, whose positive continuation events each
   // consume at least one entry. A final error can follow the last continuation.
-  const auto extra =
-      send_bundle_entries - 1 + (manifest.zero_copy_send ? notifications : 0U);
-  manifest.bundles = enable_bundles && manifest.development && client_ &&
+  constexpr auto extra = send_bundle_entries - 1;
+  manifest.bundles = enable_bundles && !enable_zero_copy_send && client_ &&
                      (params.features & IORING_FEAT_RECVSEND_BUNDLE) &&
-                     params.cq_entries >= native_burst + client_burst + extra;
+                     params.cq_entries >= burst + extra;
 #else
   static_cast<void>(enable_bundles);
 #endif

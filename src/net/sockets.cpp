@@ -1282,7 +1282,8 @@ bool socket_service::admit_send_bundle(record &op) noexcept {
     return true;
   }
   io_uring_sqe sqe{};
-  io_uring_prep_send(&sqe, op.op.socket_->fd, nullptr, 0, MSG_NOSIGNAL);
+  io_uring_prep_send(&sqe, op.op.socket_->fd, nullptr, 0,
+                     MSG_DONTWAIT | MSG_NOSIGNAL);
   sqe.ioprio |= IORING_RECVSEND_BUNDLE;
   sqe.flags |= IOSQE_BUFFER_SELECT;
   sqe.buf_group = group;

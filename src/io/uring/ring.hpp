@@ -119,7 +119,7 @@ public:
   ring_owner &operator=(const ring_owner &) = delete;
 
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start(baseline_pin pin) noexcept;
+  start(baseline_pin pin, bool probe_bundles = false) noexcept;
 
   // Explicit local probe; never qualifies a host for the pinned baseline.
   [[nodiscard]] std::expected<ring_manifest, startup_error>

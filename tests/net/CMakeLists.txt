@@ -41,6 +41,12 @@ add_test(NAME sched-flow.net-zero-copy-send COMMAND sched-flow-net-test zero-cop
 set_tests_properties(sched-flow.net-sockets sched-flow.net-zero-copy-send
   PROPERTIES LABELS integration TIMEOUT 20)
 set_tests_properties(sched-flow.net-zero-copy-send PROPERTIES SKIP_RETURN_CODE 77)
+if(SCHED_FLOW_TEST_NAMED_URING)
+  add_test(NAME sched-flow.net-bundle-cq-budget
+    COMMAND sched-flow-net-test bundle-cq-budget)
+  set_tests_properties(sched-flow.net-bundle-cq-budget PROPERTIES
+    LABELS "integration;named-uring" TIMEOUT 20)
+endif()
 
 add_executable(sched-flow-net-public-test consumer/main.cpp)
 target_link_libraries(sched-flow-net-public-test PRIVATE sched-flow-linux-net)

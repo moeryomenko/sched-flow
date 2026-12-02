@@ -316,7 +316,11 @@ loopback are not substitutes for that evidence.
 
 `linux_uring_context::start_development_bundle_probe()` requests bundles
 for an ordinary Linux ring. It follows the ownership, threading, allocation
-and error contract of `start_development_probe()`. The experiment requires
+and error contract of `start_development_probe()`.
+`start_bundle_qualification_probe(release, build)` requests the same
+experiment with the strict A3 kernel and liburing matching of `start`.
+It reports an error if the tuple or optional profile is unavailable.
+The experiment requires
 build-time bundle interfaces, the SEND and RECV opcodes, the kernel bundle
 feature bit, and extra CQ capacity for send continuations. Check selection
 with `bundles_enabled()` on the owner thread. The production startup and
@@ -346,7 +350,8 @@ successful development run do not qualify a named kernel/liburing pairing.
   kernel buffer group calls can allocate or take kernel locks. No entries
   are appended after publication or retried on another backend. An
   unexpected CQE or loss of the retirement path is a provider integrity
-  failure.
+  failure. SEND uses `MSG_DONTWAIT | MSG_NOSIGNAL` and can complete with a
+  short prefix or report would-block without a userspace retry.
 - `send_bundle_result::bytes` is the confirmed prefix of the concatenation
   in bytes. Its first `unsent_count` `unsent` leases own the remaining ranges
   in order, starting at the first unsent byte of a partial entry. A complete
@@ -362,9 +367,10 @@ The development loopback test records actual target flags and results.
 The model additionally exercises continuation/final validation and suffix
 ownership using deterministic short-send events. Production enablement
 requires exact-version evidence for the selected event and retirement
-grammar. `sched-flow-net-public-test pinned-bundle RELEASE BUILD` first
-checks the provisioned baseline and then runs the experimental loopback
-test on that host; the trace identifies which events that run exercised.
+grammar. `sched-flow-net-public-test pinned-bundle RELEASE BUILD` drives the
+named qualification probe; it also runs as a relocated installed consumer.
+The separate exact-tuple raw test uses a wider group than the provider to
+exercise native SEND continuation and records its results separately.
 
 ## Cancellation and close
 

@@ -156,6 +156,8 @@ public:
                 std::shared_ptr<stream_buffers> const &keep) noexcept
       -> std::array<std::optional<received_chunk>,
                     ring::receive_bundle_entries> {
+    if (buffer.group >= slots_.size())
+      ring::control_failure("invalid receive bundle group");
     auto &slot = slots_[buffer.group];
     auto &group = slot.bundle;
     if (!slot.assigned || &slot.native != &buffer ||
