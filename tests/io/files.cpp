@@ -245,8 +245,7 @@ void polling_configuration() {
         "unqualified minimum wait enabled for pinned startup");
 }
 
-bool polling_live(std::string_view mode, std::string_view release = {},
-                  std::string_view build = {}) {
+bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
   using namespace sched_flow::io::linux_uring;
   const bool storage = mode.starts_with("poll-iopoll");
   const bool sqpoll = mode.starts_with("poll-sqpoll");
@@ -266,11 +265,12 @@ bool polling_live(std::string_view mode, std::string_view release = {},
           batch ? minimum_wait_batch{4, 100us} : minimum_wait_batch{},
       .workers =
           workers ? std::optional{io_worker_limits{2, 1}} : std::nullopt};
-  auto opened =
-      release.empty() ? file_context::start_polling_development_probe(options)
-      : batch || storage ? file_context::start_polling_development_probe(
-                               release, build, options)
-                         : file_context::start_polling(release, build, options);
+  auto opened = !pin ? file_context::start_polling_development_probe(options)
+                : batch || storage
+                    ? file_context::start_polling_development_probe(
+                          pin->kernel_release, pin->kernel_build, options)
+                    : file_context::start_polling(pin->kernel_release,
+                                                  pin->kernel_build, options);
   if (!opened) {
     std::fprintf(stderr, "%.*s%.*s setup refused: errno=%d (%s)\n",
                  static_cast<int>(family.size()), family.data(),
@@ -793,7 +793,7 @@ int main(int argc, char **argv) try {
     const std::string_view mode{argv[1]};
     if (mode.starts_with("poll-normal") || mode.starts_with("poll-sqpoll") ||
         mode.starts_with("poll-iopoll")) {
-      return (argc == 4 ? polling_live(mode, argv[2], argv[3])
+      return (argc == 4 ? polling_live(mode, baseline_pin{argv[2], argv[3]})
                         : polling_live(mode))
                  ? 0
                  : 1;
