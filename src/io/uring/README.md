@@ -194,3 +194,25 @@ embedded in the bounded native request records. Conflicting fixed ranges
 return a busy error before SQE commitment and retire their claims at
 application delivery. The consumer counts fixed SQEs while each owner is
 polled independently.
+
+## Device commands (§28.2)
+
+The private `device/commands.hpp` lane defaults to disabled. A trusted
+provisioner must bind an exclusive provider and a grant naming a command, a
+stable target generation, an aligned byte window, and its required
+alignment. The lane recognizes discard only. A request outside the grant
+cannot reach the provider. There is no generic ioctl, raw command or path
+interface.
+
+The owner polls one event at a time. A committed request retains its slot
+and exact byte charge until the provider reports both a correlated terminal
+result and actual access release. Neither event alone permits delivery,
+reuse or teardown. A provider may refuse before commitment with no effect;
+a committed error preserves the reported effect certainty without retry or
+fallback.
+
+Ring startup supplies no device-command provider. The recording-provider
+test checks authorization and accounting in userspace. Enabling a native
+provider requires the exact tested kernel/liburing/device configuration
+and release and effect evidence on an explicitly authorized disposable
+target. Native conformance remains unresolved.

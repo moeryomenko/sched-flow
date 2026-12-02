@@ -44,6 +44,12 @@ if(TARGET sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-send-model COMMAND sched-flow-uring-send-test)
   set_tests_properties(sched-flow.uring-send-model PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-send-test)
+  add_executable(sched-flow-uring-device-test uring_device.cpp)
+  target_link_libraries(sched-flow-uring-device-test PRIVATE sched-flow-linux-uring)
+  add_test(NAME sched-flow.uring-device COMMAND sched-flow-uring-device-test)
+  set_tests_properties(sched-flow.uring-device PROPERTIES LABELS unit TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-uring-device-test)
+
   add_executable(sched-flow-uring-retirement-test uring_retirement.cpp)
   target_link_libraries(sched-flow-uring-retirement-test PRIVATE sched-flow-linux-uring)
   target_link_options(sched-flow-uring-retirement-test PRIVATE
