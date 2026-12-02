@@ -74,6 +74,8 @@ struct detail::socket_state {
   unsigned pending{};
   bool shutdown_pending{};
   bool stream_receive{};
+  bool stream_failed{};
+  bool preserve_stream_tail{};
   socket_service::lane_retirement stream_retired{};
   void *stream_context{};
   bool ip = true;
@@ -479,10 +481,24 @@ auto socket_service::claim_stream_lane(socket_handle const &socket,
 
 bool socket_service::lane_open(receive_lane const &lane) const noexcept {
   check_owner();
-  return lane.socket_ && !shutting_down_ &&
+  return lane.socket_ && !shutting_down_ && !lane.socket_->stream_failed &&
          lane.socket_->phase != socket_phase::closing &&
          lane.socket_->phase != socket_phase::closed &&
          lane.socket_->waiters.load(std::memory_order_acquire) == nullptr;
+}
+
+bool socket_service::lane_discard(receive_lane const &lane) const noexcept {
+  check_owner();
+  const auto &state = *lane.socket_;
+  if (state.phase == socket_phase::closed)
+    return !state.preserve_stream_tail;
+  return shutting_down_ || !state.stream_failed ||
+         state.waiters.load(std::memory_order_acquire) != nullptr;
+}
+
+void socket_service::fail_stream(receive_lane const &lane) noexcept {
+  check_owner();
+  lane.socket_->stream_failed = true;
 }
 
 bool socket_service::has_public_operations() const noexcept {
@@ -573,7 +589,8 @@ auto socket_service::post(operation op, completion done, void *context,
       state->phase == socket_phase::closing ||
       state->phase == socket_phase::closed)
     return reject(EBADF);
-  if (state->waiters.load(std::memory_order_acquire) != nullptr)
+  if (state->stream_failed ||
+      state->waiters.load(std::memory_order_acquire) != nullptr)
     return reject(ECANCELED);
 
   const auto dir = direction(op.kind_);
@@ -686,11 +703,20 @@ void socket_service::seal(detail::socket_state &state) noexcept {
     state.close_error = system_error(errno, io::operation_kind::close);
     state.close_error->effects = io::effect_state::unknown;
   }
-  if (state.stream_retired)
-    std::exchange(state.stream_retired, nullptr)(state.stream_context);
-  // Publish the cached result only after the actual close has returned.
+  const bool automatic_stream_close =
+      state.stream_failed && !shutting_down_ &&
+      state.waiters.load(std::memory_order_acquire) == nullptr;
+  if (state.stream_retired && !automatic_stream_close)
+    std::exchange(state.stream_retired, nullptr)(state.stream_context, true);
+  // Publish the cached result after actual close and ordinary stream discard.
+  // An automatic failure may retain slices unless a close waiter joined it.
   auto *waiter = state.waiters.exchange(&close_waiter::retired_,
                                         std::memory_order_acq_rel);
+  if (state.stream_retired) {
+    state.preserve_stream_tail = !waiter;
+    std::exchange(state.stream_retired, nullptr)(state.stream_context,
+                                                 !state.preserve_stream_tail);
+  }
   while (waiter) {
     auto *next = waiter->next_;
     waiter->next_ = std::exchange(ready_close_, waiter);
@@ -708,7 +734,7 @@ void socket_service::request_shutdown() noexcept {
 bool socket_service::requires_close(
     detail::socket_state const &state) const noexcept {
   return state.fd >= 0 && state.phase != socket_phase::closing &&
-         (shutting_down_ ||
+         (shutting_down_ || state.stream_failed ||
           state.waiters.load(std::memory_order_acquire) != nullptr);
 }
 
@@ -956,7 +982,7 @@ bool socket_service::admit_one() noexcept {
   auto &op = *next;
   observe_stop(op);
   if (op.stop == io::stop_reason::none &&
-      (shutting_down_ ||
+      (shutting_down_ || op.op.socket_->stream_failed ||
        op.op.socket_->waiters.load(std::memory_order_acquire) != nullptr))
     op.stop = io::stop_reason::shutdown;
   if (op.stop != io::stop_reason::none) {
@@ -1015,9 +1041,15 @@ bool socket_service::admit_one() noexcept {
     case action::receive_exactly:
       if (auto *provided = request.provided_) {
         op.offered = static_cast<unsigned>(provided->bytes.size());
-        io_uring_prep_recv(&sqe, fd, nullptr, op.offered, 0);
-        sqe.flags |= IOSQE_BUFFER_SELECT;
-        sqe.buf_group = provided->group;
+        if (provided->on_event) {
+          io::uring::receive::prepare_multishot(sqe, fd, {provided->group});
+          if (!io::uring::receive::valid_multishot(sqe))
+            control_failure("invalid multishot receive SQE");
+        } else {
+          io_uring_prep_recv(&sqe, fd, nullptr, op.offered, 0);
+          sqe.flags |= IOSQE_BUFFER_SELECT;
+          sqe.buf_group = provided->group;
+        }
         break;
       }
       op.offered = static_cast<unsigned>(std::min<std::size_t>(
@@ -1101,7 +1133,7 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   if (result < 0) {
     if (op.step == native_step::transfer &&
         (result == -EAGAIN || result == -EWOULDBLOCK) &&
-        (!op.op.provided_ || !op.op.provided_->selected) &&
+        (!op.op.provided_ || !op.op.provided_->publication.selected) &&
         type != action::connect && type != action::shutdown_send) {
       op.step = native_step::readiness;
     } else if (type == action::connect &&
@@ -1225,7 +1257,17 @@ void socket_service::complete(io::uring::client_event event) noexcept {
         if (send_requests_.observe(event) != io::uring::send_event::transfer)
           control_failure("untracked zero-copy send result");
       } else if (op.step == native_step::transfer && op.op.provided_) {
-        op.op.provided_->observe(flags, result);
+        auto &buffer = *op.op.provided_;
+        const auto observed = buffer.observe(event);
+        if (buffer.on_event) {
+          auto identity = op.id;
+          identity.native_id = id;
+          if (buffer.on_event(op.context, observed, result, identity))
+            op.op.socket_->stream_failed = true;
+          if (observed.request_more)
+            return;
+          op.result = std::monostate{};
+        }
       } else if (flags & ~receive_hints) {
         control_failure("unexpected socket target flags",
                         static_cast<int>(flags));
@@ -1234,7 +1276,8 @@ void socket_service::complete(io::uring::client_event event) noexcept {
       if (!op.cancel)
         release_credit();
       op.last_target = id;
-      finish_native(op, id, result);
+      if (!op.result)
+        finish_native(op, id, result);
       return;
     }
     if (op.cancel == id) {
@@ -1284,10 +1327,16 @@ bool socket_service::deliver_one() noexcept {
         state->phase = socket_phase::send_half_closed;
     }
 
+    const bool drain_before_close =
+        op.op.provided_ && op.op.provided_->on_event;
     slot.reset();
-    if (--state->pending == 0 && state->phase == socket_phase::closing)
+    const bool closing =
+        --state->pending == 0 && state->phase == socket_phase::closing;
+    if (closing && !drain_before_close)
       seal(*state);
     done(context, std::move(result));
+    if (closing && drain_before_close)
+      seal(*state);
     return true;
   }
   return false;

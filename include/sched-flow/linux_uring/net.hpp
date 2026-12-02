@@ -114,6 +114,13 @@ private:
   std::shared_ptr<detail::stream_state> state_;
 };
 
+// Backend for new TCP receive streams in a Linux owner context.
+enum class receive_profile : std::uint8_t {
+  one_shot,
+  multishot,
+  incremental_multishot
+};
+
 // Manual owner context for ordinary Linux socket operations. Creation, local
 // setup, driving and teardown use one owner thread. Startup never falls back
 // to a different provider. See docs/api/net.md for the lifecycle contract.
@@ -136,6 +143,12 @@ public:
   // Owner-thread only. Reports selection, not kernel qualification or that a
   // specific send avoided copying.
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
+  // Requests a development-only receive profile. An unsupported profile
+  // selects one-shot before any application receive can commit.
+  [[nodiscard]] static auto start_development_receive_probe(receive_profile)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Owner-thread only. Reports the selected backend, not qualification.
+  [[nodiscard]] auto receive_stream_profile() const noexcept -> receive_profile;
 
   void run_one(clock::time_point latest_wake) noexcept;
   [[nodiscard]] bool try_close() noexcept;
@@ -155,9 +168,10 @@ public:
 
 private:
   struct state;
-  static auto start_development(bool enable_zero_copy_send)
+  static auto start_development(bool enable_zero_copy_send,
+                                receive_profile = receive_profile::one_shot)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
-  linux_uring_context();
+  explicit linux_uring_context(receive_profile = receive_profile::one_shot);
   std::unique_ptr<state> state_;
 };
 

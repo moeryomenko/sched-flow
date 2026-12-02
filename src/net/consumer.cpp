@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <limits>
 #include <thread>
 
@@ -62,6 +63,18 @@ using retirement_service =
 
 constexpr native::socket_limits limits{};
 
+constexpr auto receive_cq_entries(receive_profile profile) noexcept
+    -> unsigned {
+  if (profile == receive_profile::one_shot)
+    return 0;
+  const auto groups = static_cast<unsigned>(ring::ring_owner::provided_groups);
+  const auto burst = profile == receive_profile::incremental_multishot
+                         ? groups * ring::receive::incremental_bytes
+                         : groups;
+  // Target finals, cancel acknowledgements and wake traffic are additional.
+  return std::bit_ceil(burst + 2U * limits.native_requests + 2U);
+}
+
 auto new_limits() noexcept -> native::socket_limits {
   static std::atomic<std::uint64_t> last{};
   auto generation = last.load(std::memory_order_relaxed);
@@ -80,7 +93,11 @@ auto new_limits() noexcept -> native::socket_limits {
 
 class provider_context : public ring::owner_work {
 public:
-  provider_context() { link->owner.store(this, std::memory_order_release); }
+  explicit provider_context(receive_profile profile)
+      : owner{ring::ring_config{.budgets = {},
+                                .cq_entries = receive_cq_entries(profile)}} {
+    link->owner.store(this, std::memory_order_release);
+  }
 
   ~provider_context() override {
     link->owner.store(nullptr, std::memory_order_release);
@@ -118,7 +135,7 @@ public:
 
   const std::shared_ptr<provider_link> link = std::make_shared<provider_link>();
   const std::thread::id owner_thread = std::this_thread::get_id();
-  ring::ring_owner owner{{}};
+  ring::ring_owner owner;
   native::socket_service sockets{owner, new_limits()};
   stream_service streams{owner, sockets};
   retirement_service retirement{limits.operations};
@@ -263,6 +280,14 @@ struct socket_storage::state {
 
   void start() noexcept {
     if (closing) {
+      if (stream) {
+        stream->close_requested.store(true, std::memory_order_release);
+        // A failed stream can have a cached socket close but still own
+        // queued results. Wake the owner even when close finishes inline.
+        if (auto *context =
+                resource->link->owner.load(std::memory_order_acquire))
+          static_cast<void>(context->owner.notify());
+      }
       closing->start();
       return;
     }
@@ -443,10 +468,12 @@ socket_storage::~socket_storage() = default;
 void socket_storage::start() noexcept { state_->start(); }
 } // namespace detail
 
-struct linux_uring_context::state : detail::provider_context {};
+struct linux_uring_context::state : detail::provider_context {
+  using provider_context::provider_context;
+};
 
-linux_uring_context::linux_uring_context()
-    : state_(std::make_unique<state>()) {}
+linux_uring_context::linux_uring_context(receive_profile profile)
+    : state_(std::make_unique<state>(profile)) {}
 
 linux_uring_context::~linux_uring_context() {
   if (!state_->started || state_->closed)
@@ -508,18 +535,47 @@ bool linux_uring_context::zero_copy_send_enabled() const noexcept {
   return state_->owner.zero_copy_send_enabled();
 }
 
-auto linux_uring_context::start_development(bool enable_zero_copy_send)
+auto linux_uring_context::start_development_receive_probe(
+    receive_profile profile)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  std::unique_ptr<linux_uring_context> context{new linux_uring_context};
-  auto started =
-      context->state_->owner.start_development_probe(enable_zero_copy_send);
-  if (!started)
-    return std::unexpected(detail::setup_failure(started.error()));
-  context->state_->started = true;
-  if (auto streams = context->state_->streams.start(); !streams)
-    return std::unexpected(
-        std::error_code{streams.error(), std::generic_category()});
-  return context;
+  return start_development(false, profile);
+}
+
+auto linux_uring_context::receive_stream_profile() const noexcept
+    -> receive_profile {
+  if (!state_->on_owner())
+    std::terminate();
+  return state_->streams.profile();
+}
+
+auto linux_uring_context::start_development(bool enable_zero_copy_send,
+                                            receive_profile profile)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  using result =
+      std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  const bool incremental = profile == receive_profile::incremental_multishot;
+  if ((!incremental && profile != receive_profile::multishot) ||
+      !ring::receive::probe(incremental))
+    profile = receive_profile::one_shot;
+
+  const auto start = [&](receive_profile selected) -> result {
+    std::unique_ptr<linux_uring_context> context{
+        new linux_uring_context{selected}};
+    auto started =
+        context->state_->owner.start_development_probe(enable_zero_copy_send);
+    if (!started)
+      return std::unexpected(detail::setup_failure(started.error()));
+    context->state_->started = true;
+    if (auto streams = context->state_->streams.start(selected); !streams)
+      return std::unexpected(
+          std::error_code{streams.error(), std::generic_category()});
+    return context;
+  };
+  if (profile != receive_profile::one_shot) {
+    if (auto selected = start(profile))
+      return selected;
+  }
+  return start(receive_profile::one_shot);
 }
 
 void linux_uring_context::run_one(clock::time_point latest_wake) noexcept {

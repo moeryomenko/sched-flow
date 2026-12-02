@@ -39,13 +39,16 @@ set(runtime_details "")
 if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
-  set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp"]=])
+  set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"Linux 6.12\", "
     "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
     "\"tested_exact_baseline_tuples\": [], "
     "\"installed_provider\": true, "
-    "\"facilities\": [\"FILE\"], "
+    "\"facilities\": [\"FILE\", \"NET\", \"STREAM\"], "
+    "\"receive_stream_profiles\": {\"default\": \"one_shot\", "
+    "\"optional_selection\": \"explicit_development_probe\", "
+    "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\"}"
   )
 endif()

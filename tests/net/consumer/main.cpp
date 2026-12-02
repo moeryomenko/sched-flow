@@ -399,6 +399,113 @@ void stream_leases_bound_buffer_reuse(linux_uring_context &context) {
   run(context, close(listener));
 }
 
+void incremental_fragments(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
+  run(context, connect(client, run<endpoint>(
+                                   context, context.local_endpoint(listener))));
+  auto server = run<accepted_socket>(context, accept(listener));
+  auto stream =
+      run<receive_stream>(context, open_receive_stream(server.socket));
+  std::array<std::optional<received_chunk>, 4> fragments;
+  for (std::size_t i = 0; i != fragments.size(); ++i) {
+    const std::array data{static_cast<std::byte>(i + 1)};
+    run<io::transfer_result>(context, send_all(client, data));
+    fragments[i] = run<std::optional<received_chunk>>(context, next(stream));
+    check(fragments[i] && fragments[i]->bytes().size() == 1 &&
+              fragments[i]->bytes().front() == data.front(),
+          "native incremental receive did not deliver an exact slice");
+    if (i)
+      check(fragments[i]->bytes().data() ==
+                fragments.front()->bytes().data() + i,
+            "incremental receives did not share the publication cursor");
+  }
+
+  const std::array excess{std::byte{0xf0}};
+  run<io::transfer_result>(context, send_all(client, excess));
+  for (unsigned attempt = 0; attempt != 2; ++attempt) {
+    result<std::optional<received_chunk>> terminal;
+    auto reading = execution::connect(
+        next(stream), receiver<std::optional<received_chunk>>{&terminal});
+    execution::start(reading);
+    drive(context, terminal);
+    check(terminal.error &&
+              terminal.error->code == std::errc::no_buffer_space &&
+              terminal.error->effects == io::effect_state::unknown,
+          "fragment exhaustion did not give a sticky error");
+  }
+  // The provider must close even though the application did not call close.
+  std::array<std::byte, 1> input{};
+  const auto eof = run<io::transfer_result>(
+      context,
+      receive_some(client, input,
+                   {.deadline = linux_uring_context::clock::now() + 1s}));
+  check(eof.end == io::end_condition::end_of_stream,
+        "exhaustion did not close the socket");
+  for (std::size_t i = 0; i != fragments.size(); ++i)
+    check(fragments[i]->bytes().front() == static_cast<std::byte>(i + 1),
+          "fragment exhaustion invalidated a previously delivered slice");
+  run(context, close(stream));
+  check(!run<std::optional<received_chunk>>(context, next(stream)),
+        "explicit close after failure did not discard the terminal condition");
+  run(context, close(client));
+  run(context, close(listener));
+}
+
+void incremental_reuse_after_cancel(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  const auto endpoint =
+      run<net::endpoint>(context, context.local_endpoint(listener));
+  const auto connect_stream = [&] {
+    auto peer = run<socket_handle>(
+        context, context.make_tcp_socket(address_family::ipv4));
+    run(context, connect(peer, endpoint));
+    auto server = run<accepted_socket>(context, accept(listener));
+    return std::pair{
+        std::move(peer),
+        run<receive_stream>(context, open_receive_stream(server.socket))};
+  };
+  std::array<std::optional<received_chunk>, 8> retained;
+  for (std::size_t i = 0; i != retained.size(); ++i) {
+    auto [peer, stream] = connect_stream();
+    const std::array data{static_cast<std::byte>(i)};
+    run<io::transfer_result>(context, send_all(peer, data));
+    retained[i] = run<std::optional<received_chunk>>(context, next(stream));
+    check(retained[i] && retained[i]->bytes().size() == 1 &&
+              retained[i]->bytes().front() == data.front(),
+          "receive before cancellation lost the slice");
+    // Close with BUF_MORE outstanding and no peer EOF. The old ID must
+    // survive cancellation and group drain while any slice remains.
+    run(context, close(stream));
+    run(context, close(peer));
+  }
+
+  auto [peer, stream] = connect_stream();
+  const std::array data{std::byte{0xfa}};
+  run<io::transfer_result>(context, send_all(peer, data));
+  result<std::optional<received_chunk>> waiting;
+  auto reading = execution::connect(
+      next(stream), receiver<std::optional<received_chunk>>{&waiting});
+  execution::start(reading);
+  auto copy = retained.front();
+  retained.front().reset();
+  context.run_one(linux_uring_context::clock::now());
+  check(!waiting.ready() && copy->bytes().front() == std::byte{0},
+        "group drain or dropping a nonfinal lease made an ID reusable");
+  copy.reset();
+  drive(context, waiting);
+  check(waiting.value && *waiting.value &&
+            (*waiting.value)->bytes().front() == data.front(),
+        "last lease release did not resume the paused receive");
+  for (std::size_t i = 1; i < retained.size(); ++i)
+    check(retained[i]->bytes().front() == static_cast<std::byte>(i),
+          "rearmed receive overwrote a held slice");
+  run(context, close(stream));
+  run(context, close(peer));
+  run(context, close(listener));
+}
+
 void udp_and_stop(linux_uring_context &context) {
   auto sender = run<socket_handle>(
       context, context.make_udp_socket(address_family::ipv4));
@@ -566,6 +673,42 @@ void close_quota_is_reserved_at_connection(linux_uring_context &context) {
 } // namespace
 
 int main(int argc, char **argv) try {
+  const bool multishot = argc == 2 && std::string_view(argv[1]) == "multishot";
+  const bool incremental =
+      argc == 2 && std::string_view(argv[1]) == "incremental";
+  if (multishot || incremental) {
+    const auto requested = incremental ? receive_profile::incremental_multishot
+                                       : receive_profile::multishot;
+    auto opened =
+        linux_uring_context::start_development_receive_probe(requested);
+    check(opened.has_value(), "optional receive probe prevented NET startup");
+    const auto selected = (**opened).receive_stream_profile();
+    if (selected == receive_profile::one_shot)
+      return 77;
+    check(selected == requested, "NET selected a different receive profile");
+    auto udp = run<socket_handle>(
+        **opened, (**opened).make_udp_socket(address_family::ipv4));
+    result<receive_stream> invalid;
+    auto opening = execution::connect(open_receive_stream(udp),
+                                      receiver<receive_stream>{&invalid});
+    execution::start(opening);
+    drive(**opened, invalid);
+    check(invalid.error && invalid.error->code == std::errc::not_connected,
+          "the experimental profile accepted a UDP socket");
+    run(**opened, close(udp));
+    if (incremental) {
+      incremental_fragments(**opened);
+      incremental_reuse_after_cancel(**opened);
+    } else {
+      stream_leases_bound_buffer_reuse(**opened);
+    }
+    auto retained = tcp_streams(**opened);
+    opened->reset();
+    check(retained.bytes().size() == 1 &&
+              retained.bytes().front() == std::byte{1},
+          "context retirement invalidated a multishot slice");
+    return 0;
+  }
   const bool pinned = argc == 4 && std::string_view(argv[1]) == "pinned";
   if (argc != 1 && !pinned) {
     std::fputs("usage: net-consumer [pinned RELEASE BUILD]\n", stderr);
@@ -581,6 +724,8 @@ int main(int argc, char **argv) try {
   }
   check(!(**opened).zero_copy_send_enabled(),
         "default development probe enabled experimental SEND_ZC");
+  check((**opened).receive_stream_profile() == receive_profile::one_shot,
+        "default startup enabled experimental multishot receive");
   tcp(**opened, true); // A preference falls back when the context is disabled.
   stream_queued_data_precedes_reset(**opened);
   stream_leases_bound_buffer_reuse(**opened);

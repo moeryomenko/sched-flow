@@ -72,21 +72,25 @@ struct stream_state {
 
   const std::shared_ptr<socket_control> source;
   const bool accepting;
+  std::atomic<bool> close_requested{};
 
 private:
   friend class stream_service;
   static void native_done(void *, linux_native::outcome) noexcept;
-  static void lane_retired(void *) noexcept;
+  static bool receive_event(void *, io::uring::receive::event, int,
+                            io::request_identity) noexcept;
+  static void lane_retired(void *, bool discard) noexcept;
   void discard() noexcept;
   void enqueue(socket_outcome) noexcept;
   [[nodiscard]] auto dequeue() noexcept -> socket_outcome;
   [[nodiscard]] auto operation_kind() const noexcept -> io::operation_kind;
   [[nodiscard]] auto consumer_ready() const noexcept -> bool;
+  [[nodiscard]] auto consume(stream_waiter const &) noexcept -> socket_outcome;
   void deliver() noexcept;
 
   linux_native::receive_lane lane;
   std::shared_ptr<stream_buffers> buffers;
-  std::array<socket_outcome, 2> queue;
+  std::array<socket_outcome, io::uring::receive::fragment_limit> queue;
   std::size_t head{};
   std::size_t size{};
   std::optional<io::io_error> terminal;
@@ -104,7 +108,9 @@ private:
 class stream_service {
 public:
   stream_service(io::uring::ring_owner &, linux_native::socket_service &);
-  [[nodiscard]] auto start() noexcept -> std::expected<void, int>;
+  [[nodiscard]] auto start(receive_profile = receive_profile::one_shot) noexcept
+      -> std::expected<void, int>;
+  [[nodiscard]] auto profile() const noexcept -> receive_profile;
   [[nodiscard]] auto open(std::shared_ptr<stream_state>) noexcept
       -> socket_outcome;
   [[nodiscard]] auto attach(stream_state &, stream_waiter &,
@@ -120,6 +126,7 @@ public:
 
 private:
   [[nodiscard]] bool can_admit(stream_state const &) const noexcept;
+  [[nodiscard]] bool should_discard(stream_state const &) const noexcept;
   void admit(stream_state &) noexcept;
 
   linux_native::socket_service &sockets_;

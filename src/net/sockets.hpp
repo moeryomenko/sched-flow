@@ -1,5 +1,6 @@
 #pragma once
 
+#include "receive/requests.hpp"
 #include "ring.hpp"
 #include "send/requests.hpp"
 
@@ -62,10 +63,14 @@ struct provided_buffer {
   const std::uint16_t id;
   io::mutable_buffer bytes{};
   memory::unit_identity allocation{};
-  bool selected{};
+  io::uring::receive::publication publication{};
+  bool incremental{};
+  using event_callback = bool (*)(void *, io::uring::receive::event, int,
+                                  io::request_identity) noexcept;
+  event_callback on_event{}; // Non-null only for multishot.
 
-  // Called on the socket owner while the publication and target are live.
-  void observe(unsigned flags, int result) noexcept;
+  [[nodiscard]] auto observe(io::uring::client_event) noexcept
+      -> io::uring::receive::event;
 };
 
 class accept_reservation {
@@ -266,11 +271,13 @@ public:
   // socket close; destroying a claim cannot silently discard stream state.
   [[nodiscard]] auto claim_receive_lane(socket_handle const &) noexcept
       -> std::expected<receive_lane, io::io_error>;
-  using lane_retirement = void (*)(void *) noexcept;
+  using lane_retirement = void (*)(void *, bool discard) noexcept;
   [[nodiscard]] auto claim_stream_lane(socket_handle const &, bool accepting,
                                        lane_retirement, void *) noexcept
       -> std::expected<receive_lane, io::io_error>;
   [[nodiscard]] bool lane_open(receive_lane const &) const noexcept;
+  [[nodiscard]] bool lane_discard(receive_lane const &) const noexcept;
+  void fail_stream(receive_lane const &) noexcept;
   [[nodiscard]] bool has_public_operations() const noexcept;
 
   [[nodiscard]] auto post(operation, completion, void *,

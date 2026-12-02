@@ -114,6 +114,10 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   };
   io_uring_params params{};
   params.flags = requested_setup_flags;
+  if (config_.cq_entries) {
+    params.flags |= IORING_SETUP_CQSIZE;
+    params.cq_entries = config_.cq_entries;
+  }
   const int setup =
       io_uring_queue_init_params(config_.entries, &ring_, &params);
   if (setup < 0) {
@@ -124,7 +128,8 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   manifest.features = params.features;
   const auto native_burst = service_ ? service_->completion_burst() : 2;
   const auto client_burst = client_ ? client_->completion_burst() : 0;
-  if (params.cq_entries < native_burst + client_burst) {
+  if (params.cq_entries < native_burst + client_burst ||
+      params.cq_entries < config_.cq_entries) {
     return fail(startup_stage::configuration, ENOSPC);
   }
   if ((params.features & required_features) != required_features) {
@@ -190,12 +195,8 @@ bool ring_owner::zero_copy_send_enabled() const noexcept {
 void ring_owner::release_native() noexcept {
   if (ring_live_) {
     for (std::size_t i = 0; i != buffer_groups_.size(); ++i) {
-      if (auto *group = std::exchange(buffer_groups_[i], nullptr)) {
-        const auto result =
-            io_uring_free_buf_ring(&ring_, group, 1, static_cast<int>(i));
-        if (result < 0)
-          control_failure("retiring socket buffer group", -result);
-      }
+      if (buffer_groups_[i])
+        close_buffer_group(static_cast<std::uint16_t>(i));
     }
     io_uring_queue_exit(&ring_);
     ring_live_ = false;
@@ -208,18 +209,28 @@ void ring_owner::release_native() noexcept {
   }
 }
 
-auto ring_owner::open_buffer_group(std::uint16_t group) noexcept
+auto ring_owner::open_buffer_group(std::uint16_t group, unsigned flags) noexcept
     -> std::expected<io_uring_buf_ring *, int> {
   check_owner();
   if (!client_accepting() || group >= buffer_groups_.size() ||
       buffer_groups_[group])
     control_failure("invalid socket buffer group registration");
   int error{};
-  auto *buffer = io_uring_setup_buf_ring(&ring_, 1, group, 0, &error);
+  auto *buffer = io_uring_setup_buf_ring(&ring_, 1, group, flags, &error);
   if (!buffer)
     return std::unexpected(-error);
   buffer_groups_[group] = buffer;
   return buffer;
+}
+
+void ring_owner::close_buffer_group(std::uint16_t group) noexcept {
+  check_owner();
+  if (!ring_live_ || group >= buffer_groups_.size() || !buffer_groups_[group])
+    control_failure("invalid socket buffer group unregistration");
+  auto *buffer = std::exchange(buffer_groups_[group], nullptr);
+  const auto result = io_uring_free_buf_ring(&ring_, buffer, 1, group);
+  if (result < 0)
+    control_failure("retiring socket buffer group", -result);
 }
 
 bool ring_owner::post(command &record) noexcept {

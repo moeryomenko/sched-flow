@@ -75,7 +75,7 @@ to that handle; each connected operation retains the resource independently.
   Stopping or timing out a consumer before delivery detaches it. The stream
   continues to own its request and queued results. Deadline expiry reports
   `std::errc::timed_out` with `stop_reason::deadline`.
-- `received_chunk` owns one immutable slice in the ordinary one-shot backend.
+- `received_chunk` owns one immutable slice in each receive backend.
   `bytes()` borrows the exact completed range while a chunk copy is alive.
   Copies retain the same slice and can be dropped on any thread, including
   after context teardown. Synchronize modification and access to the same
@@ -94,7 +94,7 @@ the context and handle lifetime rules above. Streams stay owned by the context
 until explicit close or teardown; dropping a stream handle does not reopen a
 raw lane.
 
-The provider caps live streams at eight per context and queues at most two
+The provider caps live streams at eight per context. The default queues at most two
 completed results per stream. Receive streams share eight 4 KiB
 provided-buffer entries; an exhausted pool pauses receives until a chunk
 lease returns. Each one-shot accept has an event slot and a preallocated
@@ -103,6 +103,58 @@ an attached `next` can supply a subsequent credit when the stream has room.
 The receive path validates selected-buffer CQE metadata even on EOF and
 error, and reuses an ID only after the target, any cancellation acknowledgement,
 and all leases of the previous publication retire.
+
+### Experimental TCP multishot receive
+
+`linux_uring_context::start_development_receive_probe(profile)` accepts a
+`receive_profile` of `one_shot`, `multishot`, or `incremental_multishot`.
+It has the same lifetime and threading rules as `start_development_probe()`.
+On the owner thread, `receive_stream_profile()` reports the selected backend
+for all new TCP receive streams in that context. Pinned startup, default
+development startup, and zero-copy-send startup select `one_shot`.
+
+The optional startup runs real TCP loopback receives on a temporary ring.
+It checks selected-buffer flags and `ENOBUFS` as well as payload delivery.
+Incremental mode also requires installed liburing headers that define
+`IOU_PBUF_RING_INC` and `IORING_CQE_F_BUF_MORE`, successful registration,
+and native continuation on the same buffer. If the probe fails or the
+requested main ring or its buffer groups cannot be provisioned, startup
+selects one-shot before accepting any application operation. No possibly
+effectful receive is replayed through another backend.
+
+Multishot uses ordinary TCP `IORING_OP_RECV` with null address, zero length,
+`IOSQE_BUFFER_SELECT`, and `IORING_RECV_MULTISHOT`. It excludes `MSG_WAITALL`,
+`IOSQE_ASYNC`, receive bundles, UDP, and multishot `recvmsg`. Each request
+can select only its singleton group's publication. `F_MORE` governs the
+request, including a positive final CQE that still delivers bytes. `-ENOBUFS`
+after consuming the group's offer retires the request and waits for
+another available publication. No rearm precedes target retirement and
+any cancellation acknowledgement.
+
+Ordinary multishot uses the default eight 4 KiB entries and at most two
+queued results per stream. Incremental multishot offers a 64-byte range per
+entry and permits four positive fragments per publication, including queued
+and delivered fragments. The allowance is not replenished by returning a
+chunk. The ring sizes its CQ for the byte-granularity burst and separate
+final, cancel and wake CQEs. On the fifth positive CQE the provider records
+`std::errc::no_buffer_space` with unknown effects, retires the request and
+closes the socket. Previously queued slices precede the sticky error and
+delivered slices remain valid. The provider continues advancing the private
+cursor until retirement without creating slices beyond the reservation.
+
+`F_BUF_MORE` independently retains kernel access to the still-offered remainder
+of a selected buffer. A slice grants access only to its exact returned range;
+vector reads must respect that bound. After target and cancel retirement, a
+still-offered incremental group is unregistered to establish native release.
+No new publication reuses its ID until all old slice leases also retire.
+
+Development tests exercise positive final and exhaustion CQEs on ordinary
+process-owned TCP loopback, and the installed API exercises fragment
+exhaustion, cancellation, and retained leases. These checks do not qualify
+the production Linux 6.12 profile. On an authorized exact host with the
+intended installed liburing, run `sched-flow-net-receive-test pinned RELEASE
+BUILD PROFILE` with `multishot` and `incremental`, and run both modes of the
+installed NET consumer there as well.
 
 ### Provider implementation
 
@@ -178,8 +230,8 @@ ownership, threading, allocation and startup error contract as
 completion-capacity check. Call `zero_copy_send_enabled()` on the owner
 thread to see whether that context enabled the experiment. A true result
 reports startup selection only: it neither qualifies the kernel profile
-nor proves that the kernel avoided copying. Both other startup entries
-leave zero-copy send disabled.
+nor proves that the kernel avoided copying. The other startup entries leave
+zero-copy send disabled.
 
 Use `socket_options::prefer_zero_copy_send` to opt in on `send_some`,
 `send_all`, or `send_owned` for nonempty payloads on TCP sockets created

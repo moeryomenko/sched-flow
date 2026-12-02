@@ -7,17 +7,14 @@
 
 namespace sched_flow::net::linux_native {
 
-void provided_buffer::observe(unsigned flags, int result) noexcept {
-  const bool has_buffer = (flags & IORING_CQE_F_BUFFER) != 0;
-  constexpr auto low_flags = IORING_CQE_F_BUFFER | IORING_CQE_F_SOCK_NONEMPTY;
-  const auto metadata = flags >> IORING_CQE_BUFFER_SHIFT;
-  if ((flags & ((1U << IORING_CQE_BUFFER_SHIFT) - 1) & ~low_flags) ||
-      selected || !allocation.owner || bytes.empty() ||
-      (has_buffer ? metadata != id : metadata) ||
-      (result > 0 &&
-       (!has_buffer || static_cast<std::size_t>(result) > bytes.size())))
-    io::uring::control_failure("invalid selected receive buffer", result);
-  selected = has_buffer;
+auto provided_buffer::observe(io::uring::client_event cqe) noexcept
+    -> io::uring::receive::event {
+  const auto event =
+      publication.observe({cqe.flags, cqe.result}, id, bytes.size(),
+                          on_event != nullptr, incremental);
+  if (!allocation.owner || !event)
+    io::uring::control_failure("invalid selected receive buffer", cqe.result);
+  return *event;
 }
 
 } // namespace sched_flow::net::linux_native
@@ -34,8 +31,8 @@ auto stream_error(int code, io::operation_kind kind,
 }
 } // namespace
 
-// Each slot has a singleton ordinary buffer ring, ensuring that an armed
-// receive can select only the buffer whose event and lease credits it owns.
+// Each slot has a singleton buffer ring. An armed request can select only the
+// publication whose event and slice credits it reserves.
 class stream_buffers {
 public:
   explicit stream_buffers(ring::ring_owner &owner) noexcept
@@ -43,80 +40,116 @@ public:
             owner,
             std::make_index_sequence<ring::ring_owner::provided_groups>{}) {}
 
-  auto start() noexcept -> std::expected<void, int> {
+  auto start(receive_profile requested) noexcept -> std::expected<void, int> {
+    profile_ = requested;
     for (auto &entry : slots_) {
-      auto opened = owner_.open_buffer_group(entry.native.group);
-      if (!opened)
-        return std::unexpected(opened.error());
-      entry.published_ring = *opened;
+      if (const auto status = open(entry); !status) {
+        for (auto &opened : slots_) {
+          if (std::exchange(opened.published_ring, nullptr))
+            owner_.close_buffer_group(opened.native.group);
+        }
+        return status;
+      }
     }
     return {};
   }
+
+  [[nodiscard]] auto profile() const noexcept { return profile_; }
 
   [[nodiscard]] bool available() const noexcept {
     return std::ranges::any_of(
         slots_, [](auto const &slot) { return slot.available(); });
   }
 
-  [[nodiscard]] auto acquire() noexcept -> native::provided_buffer & {
+  [[nodiscard]] auto
+  acquire(native::provided_buffer::event_callback callback) noexcept
+      -> std::expected<native::provided_buffer *, int> {
     const auto entry = std::ranges::find_if(
         slots_, [](auto const &slot) { return slot.available(); });
     if (entry == slots_.end())
       ring::control_failure("receive publication without capacity");
     auto &slot = *entry;
+    if (!slot.published_ring) {
+      if (const auto status = open(slot); !status)
+        return std::unexpected(status.error());
+    }
     slot.assigned = true;
+    slot.native.on_event =
+        profile_ == receive_profile::one_shot ? nullptr : callback;
     if (!slot.backing) {
       // The old target and any cancel ACK retired before assigned was cleared.
       // The account's idle check above requires every old slice to have
       // retired.
       memory::reservation reserved;
-      const memory::reserve_request request{&slot.unit, slot.storage, capacity};
+      const auto length =
+          slot.native.incremental ? ring::receive::incremental_bytes : capacity;
+      const memory::reserve_request request{&slot.unit, slot.storage, length};
       if (!account_.try_reserve(std::span{&request, 1},
                                 std::span{&reserved, 1}))
         ring::control_failure("stream buffer credit lost");
       slot.backing = reserved.materialize();
       const auto bytes = slot.backing.writable_bytes();
-      if (!bytes || bytes->size() != capacity)
+      if (!bytes || bytes->size() != length)
         ring::control_failure("invalid receive buffer capacity");
       slot.native.bytes = *bytes;
       slot.native.allocation = slot.backing.identity();
-      io_uring_buf_ring_add(slot.published_ring, bytes->data(), capacity,
+      io_uring_buf_ring_add(slot.published_ring, bytes->data(), length,
                             slot.native.id, 0, 0);
       io_uring_buf_ring_advance(slot.published_ring, 1);
     }
-    return slot.native;
+    return &slot.native;
   }
 
-  [[nodiscard]] auto
-  finish(native::provided_buffer &buffer, std::size_t length,
-         std::shared_ptr<stream_buffers> const &keep) noexcept
-      -> std::optional<received_chunk> {
+  [[nodiscard]] auto slice(native::provided_buffer &buffer, std::size_t offset,
+                           std::size_t length,
+                           std::shared_ptr<stream_buffers> const &keep) noexcept
+      -> received_chunk {
+    auto &slot = checked_slot(buffer);
+    if (!length || offset > buffer.publication.cursor ||
+        length > buffer.publication.cursor - offset)
+      ring::control_failure("invalid completed receive range");
+    auto lease =
+        memory::const_buffer_lease::slice(slot.backing, offset, length);
+    if (!lease)
+      ring::control_failure("invalid receive slice");
+    return received_chunk{keep, std::move(*lease)};
+  }
+
+  void finish(native::provided_buffer &buffer) noexcept {
+    auto &slot = checked_slot(buffer);
+    if (buffer.publication.selected || buffer.incremental) {
+      if (!buffer.publication.released) {
+        // The target and its cancellation have retired, but a partly
+        // consumed entry can remain offered. Unregister to acquire the
+        // separate native-release barrier before retiring this publication.
+        owner_.close_buffer_group(buffer.group);
+        slot.published_ring = nullptr;
+      }
+      slot.backing.reset();
+      buffer.bytes = {};
+      buffer.allocation = {};
+      buffer.publication = {};
+    }
+    // An unselected ordinary entry remains published without an ID or
+    // generation change.
+    buffer.on_event = nullptr;
+    slot.assigned = false;
+  }
+
+private:
+  struct slot;
+  [[nodiscard]] auto checked_slot(native::provided_buffer &buffer) noexcept
+      -> slot & {
     if (buffer.group >= slots_.size())
       ring::control_failure("invalid receive buffer group");
     auto &slot = slots_[buffer.group];
     if (!slot.assigned || &slot.native != &buffer || !slot.backing ||
-        slot.backing.identity() != buffer.allocation ||
-        (length && !buffer.selected))
+        slot.backing.identity() != buffer.allocation)
       ring::control_failure("unowned receive publication");
-    std::optional<received_chunk> result;
-    if (length) {
-      auto slice = memory::const_buffer_lease::slice(slot.backing, 0, length);
-      if (!slice)
-        ring::control_failure("invalid receive slice");
-      result = received_chunk{keep, std::move(*slice)};
-    }
-    if (buffer.selected) {
-      slot.backing.reset();
-      buffer.bytes = {};
-      buffer.allocation = {};
-      buffer.selected = false;
-    }
-    // If the target did not select the entry, it is still published. A later
-    // receive can consume that same publication without a new generation.
-    slot.assigned = false;
-    return result;
+    return slot;
   }
 
+public:
   void returned() noexcept {
     // The backing may outlive the context. Shutdown seals and drains this gate
     // before allowing the ring owner to disappear.
@@ -162,6 +195,19 @@ private:
     bool assigned{};
   };
 
+  auto open(slot &entry) noexcept -> std::expected<void, int> {
+    entry.native.incremental =
+        profile_ == receive_profile::incremental_multishot;
+    auto opened = owner_.open_buffer_group(
+        entry.native.group, entry.native.incremental
+                                ? ring::receive::incremental_registration
+                                : 0U);
+    if (!opened)
+      return std::unexpected(opened.error());
+    entry.published_ring = *opened;
+    return {};
+  }
+
   template <std::size_t... Indices>
   stream_buffers(ring::ring_owner &owner,
                  std::index_sequence<Indices...>) noexcept
@@ -175,6 +221,7 @@ private:
   ring::publication_gate returns_{ring::publication_gate::max_capacity};
   memory::root_account account_;
   std::array<slot, ring::ring_owner::provided_groups> slots_;
+  receive_profile profile_{};
 };
 
 stream_state::stream_state(std::shared_ptr<socket_control> socket, bool accept)
@@ -222,23 +269,49 @@ void stream_state::discard() noexcept {
   spare_accept.reset();
 }
 
-void stream_state::lane_retired(void *context) noexcept {
+void stream_state::lane_retired(void *context, bool discard_tail) noexcept {
   auto &self = *static_cast<stream_state *>(context);
-  self.discard();
+  if (discard_tail)
+    self.discard();
   self.retired = true;
+}
+
+bool stream_state::receive_event(void *context, ring::receive::event event,
+                                 int result, io::request_identity id) noexcept {
+  auto &self = *static_cast<stream_state *>(context);
+  if (self.closing || self.terminal)
+    return false;
+  auto &buffer = *self.inflight_buffer;
+  if (event.fragment_exhausted) {
+    self.terminal = stream_error(ENOBUFS, self.operation_kind());
+    self.terminal->effects = io::effect_state::unknown;
+    self.terminal->identity = id;
+    return true;
+  }
+  if (event.length) {
+    self.enqueue(std::optional{
+        self.buffers->slice(buffer, event.offset, event.length, self.buffers)});
+  } else if (result == 0) {
+    self.eof = true;
+  } else if (result != -ENOBUFS || !buffer.publication.selected) {
+    self.terminal = stream_error(-result, self.operation_kind());
+    self.terminal->identity = id;
+  }
+  return event.request_more && !event.length;
 }
 
 void stream_state::native_done(void *context, native::outcome result) noexcept {
   auto &self = *static_cast<stream_state *>(context);
   auto const *transfer = std::get_if<io::transfer_result>(&result);
   if (auto *buffer = std::exchange(self.inflight_buffer, nullptr)) {
-    auto chunk = self.buffers->finish(
-        *buffer, transfer && !self.closing ? transfer->bytes : 0, self.buffers);
-    if (chunk)
-      self.enqueue(std::move(chunk));
+    if (transfer && transfer->bytes && !self.closing)
+      self.enqueue(std::optional{
+          self.buffers->slice(*buffer, 0, transfer->bytes, self.buffers)});
+    self.buffers->finish(*buffer);
   }
   auto accepted_control = std::move(self.inflight_accept);
-  if (self.closing)
+  if (self.closing || self.terminal ||
+      std::holds_alternative<std::monostate>(result))
     return;
   if (auto *accepted = std::get_if<native::accepted_socket>(&result)) {
     accepted_control->socket = std::move(accepted->socket);
@@ -263,32 +336,40 @@ bool stream_state::consumer_ready() const noexcept {
           (consumer->deadline && *consumer->deadline <= ring::clock::now()));
 }
 
-void stream_state::deliver() noexcept {
-  auto *waiter = std::exchange(consumer, nullptr);
+auto stream_state::consume(stream_waiter const &waiter) noexcept
+    -> socket_outcome {
+  if (!closing && close_requested.load(std::memory_order_acquire))
+    discard();
   // The stop observation is the delivery decision. Before it wins the event
   // belongs to the stream; once committed the result survives callback
   // teardown.
-  auto result = [&]() noexcept -> socket_outcome {
-    if (waiter->stop.load(std::memory_order_acquire))
-      return stopped{};
-    if (waiter->deadline && *waiter->deadline <= ring::clock::now())
-      return stream_error(ETIMEDOUT, operation_kind(),
-                          io::stop_reason::deadline);
-    if (size)
-      return dequeue();
-    if (!closing && terminal)
-      return *terminal;
-    return end();
-  }();
-  waiter->done(waiter->context, std::move(result));
+  if (waiter.stop.load(std::memory_order_acquire))
+    return stopped{};
+  if (waiter.deadline && *waiter.deadline <= ring::clock::now())
+    return stream_error(ETIMEDOUT, operation_kind(), io::stop_reason::deadline);
+  if (size)
+    return dequeue();
+  if (!closing && terminal)
+    return *terminal;
+  return end();
+}
+
+void stream_state::deliver() noexcept {
+  auto *waiter = std::exchange(consumer, nullptr);
+  waiter->done(waiter->context, consume(*waiter));
 }
 
 stream_service::stream_service(ring::ring_owner &owner,
                                native::socket_service &sockets)
     : sockets_(sockets), buffers_(std::make_shared<stream_buffers>(owner)) {}
 
-auto stream_service::start() noexcept -> std::expected<void, int> {
-  return buffers_->start();
+auto stream_service::start(receive_profile profile) noexcept
+    -> std::expected<void, int> {
+  return buffers_->start(profile);
+}
+
+auto stream_service::profile() const noexcept -> receive_profile {
+  return buffers_->profile();
 }
 
 auto stream_service::open(std::shared_ptr<stream_state> stream) noexcept
@@ -315,7 +396,7 @@ auto stream_service::attach(stream_state &stream, stream_waiter &waiter,
   if (stream.consumer)
     return stream_error(EBUSY, stream.operation_kind());
   if (stream.retired)
-    return stream.end();
+    return stream.closing ? stream.end() : stream.consume(waiter);
   stream.consumer = &waiter;
   if (credit && !stream.spare_accept && !stream.closing && !stream.terminal)
     stream.spare_accept = std::move(credit);
@@ -324,29 +405,43 @@ auto stream_service::attach(stream_state &stream, stream_waiter &waiter,
 
 bool stream_service::can_admit(stream_state const &stream) const noexcept {
   return !stream.closing && sockets_.lane_open(stream.lane) &&
-         !stream.terminal && !stream.eof && stream.size < stream.queue.size() &&
+         !stream.terminal && !stream.eof &&
+         (profile() == receive_profile::incremental_multishot &&
+                  !stream.accepting
+              ? stream.size == 0
+              : stream.size < 2) &&
          (stream.accepting
               ? !stream.inflight_accept && stream.spare_accept.has_value()
               : !stream.inflight_buffer && buffers_->available());
 }
 
+bool stream_service::should_discard(stream_state const &stream) const noexcept {
+  return !stream.closing && !sockets_.lane_open(stream.lane) &&
+         (stream.close_requested.load(std::memory_order_acquire) ||
+          sockets_.lane_discard(stream.lane));
+}
+
 void stream_service::admit(stream_state &stream) noexcept {
-  auto request = [&] {
-    if (stream.accepting) {
-      auto &credit = *stream.spare_accept;
-      stream.inflight_accept = std::move(credit.result);
-      auto op = native::accept(stream.lane, std::move(credit.native));
-      stream.spare_accept.reset();
-      return op;
-    }
-    auto &buffer = buffers_->acquire();
-    stream.inflight_buffer = &buffer;
-    return native::receive_some(stream.lane, buffer);
-  }();
-  const auto posted =
-      sockets_.post(std::move(request), stream_state::native_done, &stream);
-  if (!posted)
-    stream_state::native_done(&stream, posted.error());
+  const auto post = [&](native::operation request) {
+    const auto posted =
+        sockets_.post(std::move(request), stream_state::native_done, &stream);
+    if (!posted)
+      stream_state::native_done(&stream, posted.error());
+  };
+  if (stream.accepting) {
+    if (!stream.spare_accept)
+      ring::control_failure("accept stream admission without credit");
+    auto credit = std::move(*stream.spare_accept);
+    stream.spare_accept.reset();
+    stream.inflight_accept = std::move(credit.result);
+    post(native::accept(stream.lane, std::move(credit.native)));
+  } else if (auto buffer = buffers_->acquire(stream_state::receive_event)) {
+    stream.inflight_buffer = *buffer;
+    post(native::receive_some(stream.lane, **buffer));
+  } else {
+    stream.terminal = stream_error(buffer.error(), stream.operation_kind());
+    sockets_.fail_stream(stream.lane);
+  }
 }
 
 bool stream_service::service_one(ring::phase phase) noexcept {
@@ -364,9 +459,9 @@ bool stream_service::service_one(ring::phase phase) noexcept {
       auto stream = slot;
       if (!stream)
         continue;
-      if (!stream->closing && !sockets_.lane_open(stream->lane))
+      if (should_discard(*stream))
         stream->discard();
-      if (stream->retired && !stream->inflight_accept &&
+      if (stream->retired && !stream->size && !stream->inflight_accept &&
           !stream->inflight_buffer) {
         slot.reset();
         stream->buffers.reset();
@@ -386,9 +481,9 @@ bool stream_service::service_one(ring::phase phase) noexcept {
 bool stream_service::pending() const noexcept {
   return std::ranges::any_of(streams_, [&](auto const &stream) {
     return stream && (stream->consumer_ready() || can_admit(*stream) ||
-                      (!stream->closing && !sockets_.lane_open(stream->lane)) ||
-                      (stream->retired && !stream->inflight_accept &&
-                       !stream->inflight_buffer));
+                      should_discard(*stream) ||
+                      (stream->retired && !stream->size &&
+                       !stream->inflight_accept && !stream->inflight_buffer));
   });
 }
 
@@ -419,8 +514,11 @@ bool stream_service::seal_returns() noexcept {
 void stream_service::retire_buffers() noexcept {
   buffers_->retire();
   for (auto &stream : streams_) {
-    if (stream)
+    if (stream) {
+      stream->discard();
       stream->buffers.reset();
+      stream.reset();
+    }
   }
 }
 } // namespace sched_flow::net::detail

@@ -25,6 +25,7 @@ struct ring_config {
   unsigned entries = 32;
   std::uint32_t commands = 128;
   phase_budgets budgets;
+  unsigned cq_entries{};
 };
 
 inline constexpr std::array mandatory_opcodes{
@@ -137,10 +138,12 @@ public:
   commit_client(io_uring_sqe const &, bool management) noexcept;
   [[nodiscard]] bool client_published(std::uint64_t ticket) const noexcept;
 
-  // Owner-only ordinary provided-buffer registrations for the socket client.
+  // Owner-only provided-buffer registrations for the socket client.
   static constexpr std::size_t provided_groups = 8;
-  [[nodiscard]] auto open_buffer_group(std::uint16_t group) noexcept
+  [[nodiscard]] auto open_buffer_group(std::uint16_t group,
+                                       unsigned flags = 0) noexcept
       -> std::expected<io_uring_buf_ring *, int>;
+  void close_buffer_group(std::uint16_t group) noexcept;
 
   void seal_commands() noexcept;
   // After external lanes quiesce, call until closed. Drive run_one() only

@@ -36,8 +36,31 @@ set_target_properties(sched-flow-net-public-test PROPERTIES
 target_compile_options(sched-flow-net-public-test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME sched-flow.net-public COMMAND sched-flow-net-public-test)
 set_tests_properties(sched-flow.net-public PROPERTIES LABELS integration TIMEOUT 20)
+foreach(profile IN ITEMS multishot incremental)
+  add_test(NAME sched-flow.net-public-${profile}
+    COMMAND sched-flow-net-public-test ${profile})
+  set_tests_properties(sched-flow.net-public-${profile}
+    PROPERTIES LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
+endforeach()
 
 if(TARGET sched_flow::linux_uring)
+  add_executable(sched-flow-net-receive-test receive_native.cpp)
+  target_include_directories(sched-flow-net-receive-test PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/io/uring")
+  target_link_libraries(sched-flow-net-receive-test PRIVATE
+    sched_flow::linux_uring PkgConfig::SchedFlowLiburing)
+  set_target_properties(sched-flow-net-receive-test PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-net-receive-test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME sched-flow.net-receive-model COMMAND sched-flow-net-receive-test model)
+  set_tests_properties(sched-flow.net-receive-model PROPERTIES LABELS unit TIMEOUT 5)
+  foreach(profile IN ITEMS multishot incremental)
+    add_test(NAME sched-flow.net-receive-native-${profile}
+      COMMAND sched-flow-net-receive-test ${profile})
+    set_tests_properties(sched-flow.net-receive-native-${profile}
+      PROPERTIES LABELS integration TIMEOUT 12 SKIP_RETURN_CODE 77)
+  endforeach()
+
   get_property(net_consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
   add_test(NAME sched-flow.net-installed-consumer
     COMMAND "${CMAKE_COMMAND}"
