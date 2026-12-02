@@ -138,12 +138,16 @@ public:
   ring_owner &operator=(const ring_owner &) = delete;
 
   [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start(bool probe_bundles = false) noexcept;
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
   start(baseline_pin pin, bool probe_bundles = false) noexcept;
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_cloned(ring_owner &source) noexcept;
-  // Explicit private A4 fixture startup. Never accepts a caller's path or fd.
+  // The trusted caller grants a command and range on this exclusively opened
+  // target. The owner retains its own reference to the same open description.
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_device(baseline_pin pin, resource_identity target) noexcept;
+  start_device(std::optional<baseline_pin> pin, exclusive_block_target const &,
+               device_authorization grant) noexcept;
   [[nodiscard]] std::error_code submit_device(device_request const &) noexcept;
   [[nodiscard]] std::optional<device_result> poll_device() noexcept;
   [[nodiscard]] std::uint64_t device_active_bytes() const noexcept;
@@ -155,7 +159,7 @@ public:
   start_development_probe(bool enable_zero_copy_send = false,
                           bool enable_bundles = false) noexcept;
   [[nodiscard]] std::expected<ring_manifest, startup_error>
-  start_polling_probe(baseline_pin pin) noexcept;
+  start_polling_probe(std::optional<baseline_pin> pin = {}) noexcept;
   [[nodiscard]] registration_table &fixed() noexcept { return registrations_; }
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
   [[nodiscard]] bool direct_accept_enabled() const noexcept;
@@ -203,8 +207,9 @@ private:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
              bool enable_bundles, ring_owner *source = nullptr,
-             bool polling_probe = false,
-             std::optional<resource_identity> device = {}) noexcept;
+             bool development = false,
+             exclusive_block_target const *device = nullptr,
+             device_authorization grant = {}) noexcept;
   [[nodiscard]] std::expected<void, startup_error>
   start_storage(ring_manifest &) noexcept;
   [[nodiscard]] int probe_sqpoll_wake() noexcept;
@@ -253,7 +258,7 @@ private:
   bool storage_live_ = false;
   bool prefer_storage_ = false;
   bool started_ = false;
-  pid_t qualified_process_{};
+  pid_t started_process_{};
   bool commands_sealed_ = false;
   bool closed_ = false;
   bool in_turn_ = false;

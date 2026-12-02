@@ -2,15 +2,22 @@
 #include "ring.hpp"
 
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -18,7 +25,11 @@ namespace {
 using namespace sched_flow::io;
 using namespace sched_flow::io::uring;
 using namespace std::chrono_literals;
-namespace fixture = discard_fixture;
+namespace fixture {
+constexpr char node[] = "/dev/nvme0n1";
+constexpr std::uint64_t alignment = 4096;
+device_range window;
+} // namespace fixture
 
 unsigned submitted{};
 unsigned completed{};
@@ -39,10 +50,54 @@ public:
   }
 };
 
-struct fixture_reader {
-  int fd = ::open(fixture::node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
-  ~fixture_reader() { static_cast<void>(::close(fd)); }
-};
+#ifdef BLKGETDISKSEQ
+std::string attribute(std::string const &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  check(fd >= 0, "could not read disposable DEVICE attribute");
+  std::array<char, 128> text{};
+  const auto size = ::read(fd, text.data(), text.size());
+  static_cast<void>(::close(fd));
+  check(size > 0 && static_cast<std::size_t>(size) < text.size(),
+        "invalid disposable DEVICE attribute");
+  std::string value(text.data(), static_cast<std::size_t>(size));
+  value.erase(value.find_last_not_of(" \n") + 1);
+  return value;
+}
+#endif
+
+void verify_fixture(int fd, bool alternate) {
+#ifndef BLKGETDISKSEQ
+  static_cast<void>(fd);
+  static_cast<void>(alternate);
+  check(false, "DEVICE fixture test requires Linux disk sequence support");
+#else
+  struct stat status{};
+  std::uint64_t bytes{};
+  std::uint64_t sequence{};
+  check(::fstat(fd, &status) == 0 && S_ISBLK(status.st_mode) &&
+            ::ioctl(fd, BLKGETSIZE64, &bytes) == 0 &&
+            bytes == (alternate ? 96ULL : 128ULL) * 1024 * 1024 &&
+            ::ioctl(fd, BLKGETDISKSEQ, &sequence) == 0,
+        "opened DEVICE does not have the expected type or capacity");
+  const auto base = "/sys/dev/block/" + std::to_string(major(status.st_rdev)) +
+                    ":" + std::to_string(minor(status.st_rdev));
+  const auto disk_sequence = std::to_string(sequence);
+  std::array<char, 256> driver{};
+  const auto driver_path = base + "/device/device/driver";
+  const auto driver_size =
+      ::readlink(driver_path.c_str(), driver.data(), driver.size());
+  check(
+      attribute(base + "/diskseq") == disk_sequence &&
+          attribute(base + "/device/serial") ==
+              (alternate ? "SCHEDFLOW-DEVICE-ALT" : "SCHEDFLOW-DEVICE-A4") &&
+          attribute(base + "/device/model") == "QEMU NVMe Ctrl" &&
+          driver_size > 0 &&
+          std::string_view(driver.data(), static_cast<std::size_t>(driver_size))
+              .ends_with("/nvme") &&
+          attribute(base + "/diskseq") == disk_sequence,
+      "opened DEVICE is not the selected disposable QEMU fixture");
+#endif
+}
 
 enum class fixture_byte : unsigned char {
   before = 0x5a,
@@ -118,15 +173,26 @@ __wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
   return found;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  const bool alternate = argc == 2 && std::string_view(argv[1]) == "alternate";
+  check(argc == 1 || alternate, "unknown DEVICE fixture");
+  fixture::window = {(alternate ? 6ULL : 4ULL) * 1024 * 1024,
+                     fixture::alignment};
   constexpr baseline_pin pin{baseline_release, baseline_build};
-  constexpr resource_identity target{1, 0, 1, 1};
-  constexpr device_request request{target, device_command::discard,
-                                   fixture::window};
+  utsname identity{};
+  check(::uname(&identity) == 0 && baseline_machine == identity.machine &&
+            baseline_release == identity.release &&
+            baseline_build == identity.version &&
+            baseline_liburing_major == io_uring_major_version() &&
+            baseline_liburing_minor == io_uring_minor_version(),
+        "DEVICE guest does not match the named kernel/liburing tuple");
+  const resource_identity target{1, 0, 1, alternate ? 2U : 1U};
+  const device_request request{target, device_command::discard,
+                               fixture::window};
   {
     ring_owner owner({});
-    const auto manifest = owner.start(pin);
-    check(manifest && !manifest->block_discard,
+    const auto manifest = owner.start();
+    check(manifest && !manifest->development && !manifest->block_discard,
           "ordinary startup enabled DEVICE");
     check(owner.submit_device(request) == std::errc::operation_not_supported,
           "ordinary startup committed DEVICE");
@@ -143,8 +209,29 @@ int main() {
   }
   std::puts("DEVICE disabled at ordinary and development startup");
 
+  const auto selected = exclusive_block_target::open(fixture::node);
+  check(selected.has_value(), "cannot exclusively open the DEVICE fixture");
+  const int fd = selected->descriptor();
+  verify_fixture(fd, alternate);
+  const auto before = fixture::window.offset - fixture::alignment;
+  const auto after = fixture::window.offset + fixture::window.bytes;
+  check_pattern(fd, before, fixture_byte::before);
+  check_pattern(fd, fixture::window.offset, fixture_byte::initial);
+  check_pattern(fd, after, fixture_byte::after);
+
   ring_owner owner({});
-  const auto manifest = owner.start_device(pin, target);
+  device_authorization grant{target, request.command, fixture::window,
+                             fixture::alignment};
+  auto invalid_grant = grant;
+  invalid_grant.window = {UINT64_MAX - fixture::alignment + 1,
+                          fixture::alignment};
+  auto invalid = owner.start_device(pin, *selected, invalid_grant);
+  check(!invalid &&
+            invalid.error().stage == startup_stage::device_provisioning &&
+            invalid.error().native_error == EINVAL && submitted == 0,
+        "DEVICE accepted an overflowing authorization");
+  const auto manifest = owner.start_device(
+      alternate ? std::nullopt : std::optional{pin}, *selected, grant);
   if (!manifest) {
     std::fprintf(stderr, "DEVICE startup: stage=%u errno=%d opcode=%d\n",
                  static_cast<unsigned>(manifest.error().stage),
@@ -157,14 +244,6 @@ int main() {
               manifest->kernel.release, manifest->kernel.version,
               manifest->liburing_major, manifest->liburing_minor,
               manifest->setup_flags, manifest->features);
-
-  const fixture_reader reader;
-  check(reader.fd >= 0, "open verified DEVICE fixture for readback");
-  constexpr auto before = fixture::window.offset - fixture::alignment;
-  constexpr auto after = fixture::window.offset + fixture::window.bytes;
-  check_pattern(reader.fd, before, fixture_byte::before);
-  check_pattern(reader.fd, fixture::window.offset, fixture_byte::initial);
-  check_pattern(reader.fd, after, fixture_byte::after);
 
   auto denied = request;
   ++denied.target.resource_generation;
@@ -228,9 +307,9 @@ int main() {
         "DEVICE charge or events remained after release");
   close_ring(owner);
 
-  check_pattern(reader.fd, before, fixture_byte::before);
-  check_pattern(reader.fd, fixture::window.offset, fixture_byte::zero);
-  check_pattern(reader.fd, after, fixture_byte::after);
+  check_pattern(fd, before, fixture_byte::before);
+  check_pattern(fd, fixture::window.offset, fixture_byte::zero);
+  check_pattern(fd, after, fixture_byte::after);
   std::puts("DEVICE readback: 4096 bytes a5 -> 00; 4096-byte sentinels 5a and "
             "3c unchanged");
   std::puts("DEVICE released: terminal + access-release retired 4096 bytes; "

@@ -21,7 +21,7 @@ set(sched-flow_linux_uring_FOUND FALSE)
 set(sched-flow_runtime_FOUND FALSE)
 if(@linux_uring_available@ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # Resolve the producer's exact liburing dependency pin. The installed manifest
-  # describes named kernel qualification; native startup checks the host.
+  # fixes the dependency version; native startup checks live capabilities.
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(SchedFlowLiburing QUIET IMPORTED_TARGET

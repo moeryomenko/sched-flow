@@ -1,7 +1,6 @@
 #include "ring.hpp"
 
 #include "accept/batch.hpp"
-#include "baseline.hpp"
 #include "bundle/batch.hpp"
 #include "poll/batch_issuer.hpp"
 
@@ -75,13 +74,20 @@ void ring_owner::check_owner() const noexcept {
 }
 
 std::expected<ring_manifest, startup_error>
+ring_owner::start(bool probe_bundles) noexcept {
+  return start_impl(std::nullopt, false, probe_bundles);
+}
+
+std::expected<ring_manifest, startup_error>
 ring_owner::start(baseline_pin pin, bool probe_bundles) noexcept {
   return start_impl(pin, false, probe_bundles);
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start_device(baseline_pin pin, resource_identity target) noexcept {
-  return start_impl(pin, false, false, nullptr, false, target);
+ring_owner::start_device(std::optional<baseline_pin> pin,
+                         exclusive_block_target const &device,
+                         device_authorization grant) noexcept {
+  return start_impl(pin, false, false, nullptr, false, &device, grant);
 }
 
 std::error_code
@@ -107,7 +113,7 @@ std::uint64_t ring_owner::device_active_bytes() const noexcept {
 std::expected<unsigned, std::error_code>
 ring_owner::clone_source_count() const noexcept {
   check_owner();
-  if (qualified_process_ != ::getpid() || commands_sealed_)
+  if (started_process_ != ::getpid() || commands_sealed_)
     return std::unexpected(
         std::make_error_code(std::errc::operation_not_supported));
   if (in_turn_)
@@ -121,32 +127,33 @@ ring_owner::start_cloned(ring_owner &source) noexcept {
   if (const auto count = source.clone_source_count(); !count)
     return std::unexpected(startup_error{startup_stage::fixed_registration,
                                          count.error().value()});
-  return start_impl(baseline_pin{baseline_release, baseline_build}, false,
-                    false, &source);
+  return start_impl(std::nullopt, false, false, &source);
 }
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start_development_probe(bool enable_zero_copy_send,
                                     bool enable_bundles) noexcept {
-  return start_impl(std::nullopt, enable_zero_copy_send, enable_bundles);
+  return start_impl(std::nullopt, enable_zero_copy_send, enable_bundles,
+                    nullptr, true);
 }
 
 std::expected<ring_manifest, startup_error>
-ring_owner::start_polling_probe(baseline_pin pin) noexcept {
+ring_owner::start_polling_probe(std::optional<baseline_pin> pin) noexcept {
   return start_impl(pin, false, false, nullptr, true);
 }
 
-std::expected<ring_manifest, startup_error>
-ring_owner::start_impl(std::optional<baseline_pin> pin,
-                       bool enable_zero_copy_send, bool enable_bundles,
-                       ring_owner *source, bool polling_probe,
-                       std::optional<resource_identity> device) noexcept {
+std::expected<ring_manifest, startup_error> ring_owner::start_impl(
+    std::optional<baseline_pin> pin, bool enable_zero_copy_send,
+    bool enable_bundles, ring_owner *source, bool development,
+    exclusive_block_target const *device, device_authorization grant) noexcept {
+#ifndef BLOCK_URING_CMD_DISCARD
+  static_cast<void>(grant);
+#endif
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
       !config_.budgets.valid() ||
-      (config_.direct_files &&
-       (!pin || config_.direct_files != direct_accept::slots)) ||
+      (config_.direct_files && config_.direct_files != direct_accept::slots) ||
       !poll::valid(config_.polling, std::numeric_limits<unsigned>::max())) {
     return std::unexpected(startup_error{startup_stage::configuration, EINVAL});
   }
@@ -155,31 +162,22 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
        client_ || enable_zero_copy_send))
     return std::unexpected(
         startup_error{startup_stage::polling_profile, EOPNOTSUPP});
-  if (pin && !polling_probe && !poll::qualified(config_.polling))
-    return std::unexpected(
-        startup_error{startup_stage::polling_profile, EOPNOTSUPP});
-
   ring_manifest manifest{};
   if (::uname(&manifest.kernel) < 0) {
     return std::unexpected(
         startup_error{startup_stage::kernel_identity, errno});
   }
-  if (pin && (pin->kernel_release != baseline_release ||
-              pin->kernel_build != baseline_build ||
-              baseline_machine != manifest.kernel.machine ||
-              baseline_release != manifest.kernel.release ||
-              baseline_build != manifest.kernel.version)) {
+  if (pin && (pin->kernel_release != manifest.kernel.release ||
+              pin->kernel_build != manifest.kernel.version)) {
     return std::unexpected(startup_error{startup_stage::baseline_provisioning});
   }
-  manifest.development = !pin || polling_probe;
+  manifest.development = development;
   manifest.liburing_major = io_uring_major_version();
   manifest.liburing_minor = io_uring_minor_version();
   if (IO_URING_VERSION_MAJOR != SCHED_FLOW_URING_MAJOR ||
       IO_URING_VERSION_MINOR != SCHED_FLOW_URING_MINOR ||
       manifest.liburing_major != SCHED_FLOW_URING_MAJOR ||
-      manifest.liburing_minor != SCHED_FLOW_URING_MINOR ||
-      (pin && (manifest.liburing_major != baseline_liburing_major ||
-               manifest.liburing_minor != baseline_liburing_minor))) {
+      manifest.liburing_minor != SCHED_FLOW_URING_MINOR) {
     return std::unexpected(startup_error{startup_stage::liburing_identity});
   }
 
@@ -223,7 +221,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
     return fail(startup_stage::polling_profile, EOPNOTSUPP);
   const auto client_burst = client_ ? client_->completion_burst() : 0;
   const auto burst = native_burst + client_burst + config_.fixed.files +
-                     config_.fixed.buffers + device.has_value();
+                     config_.fixed.buffers + (device != nullptr);
   if (params.cq_entries < burst || params.cq_entries < config_.cq_entries)
     return fail(startup_stage::configuration, ENOSPC);
   if ((params.features & required_features) != required_features) {
@@ -264,12 +262,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #ifdef BLOCK_URING_CMD_DISCARD
     if (!io_uring_opcode_supported(probe, IORING_OP_URING_CMD))
       return fail(startup_stage::missing_opcode, 0, IORING_OP_URING_CMD);
-    if (const auto error = discard_provider_.open(*device))
+    if (const auto error = discard_provider_.bind(*device, grant))
       return fail(startup_stage::device_provisioning, error);
-    device_.emplace(discard_provider_,
-                    device_authorization{*device, device_command::discard,
-                                         discard_fixture::window,
-                                         discard_fixture::alignment});
+    device_.emplace(discard_provider_, grant);
     manifest.block_discard = true;
 #else
     return fail(startup_stage::device_provisioning, EOPNOTSUPP);
@@ -290,7 +285,8 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
   // At most one frozen send group, whose positive continuation events each
   // consume at least one entry. A final error can follow the last continuation.
-  const auto bundle_capacity = pin ? send_bundle_segments : send_bundle_leases;
+  const auto bundle_capacity =
+      development ? send_bundle_leases : send_bundle_segments;
   const auto extra = bundle_capacity - 1;
   manifest.bundles = enable_bundles && !enable_zero_copy_send && client_ &&
                      (params.features & IORING_FEAT_RECVSEND_BUNDLE) &&
@@ -376,8 +372,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 #if defined(IORING_FEAT_RECVSEND_BUNDLE) && defined(IORING_RECVSEND_BUNDLE)
   send_bundle_capacity_ = manifest.bundles ? bundle_capacity : 0U;
 #endif
-  if (pin)
-    qualified_process_ = ::getpid();
+  started_process_ = ::getpid();
   started_ = true;
   online_.store(true, std::memory_order_release);
   return manifest;

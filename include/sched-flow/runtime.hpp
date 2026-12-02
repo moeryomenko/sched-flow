@@ -596,8 +596,11 @@ struct runtime_config {
   runtime_agent_mode agent_mode{};
   int cpu{-1};
   std::size_t authorized_threads{};
+  // Leave both empty for capability-only startup. Supply both to require
+  // the running kernel's exact release and build.
   std::string_view kernel_release{};
   std::string_view kernel_build{};
+  // Legacy explicit development entry point; requires both pins empty.
   bool development_probe{};
   runtime_storage storage{};
   runtime_control *control{};

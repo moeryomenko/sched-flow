@@ -149,14 +149,17 @@ void fixed_consumer(char const *release, char const *build) {
   auto slice = region.slice(2, 3, access_mode::read_write);
   auto registration = region.slice(1, 5, access_mode::read_write);
   check(slice && registration, "could not constrain installed fixed slices");
-  auto ordinary = context::start(release, build);
-  auto active = context::start(release, build, {.files = 1, .buffers = 1});
-  check(ordinary && active, "exact installed fixed startup failed");
+  auto ordinary = release ? context::start(release, build) : context::start();
+  const fixed::fixed_registration_config slots{.files = 1, .buffers = 1};
+  auto active =
+      release ? context::start(release, build, slots) : context::start(slots);
+  check(ordinary && active, "installed fixed startup failed");
   auto &owner = *active;
   const auto disabled = ordinary->register_buffer(0, *registration);
   check(!disabled && disabled.error() == std::errc::operation_not_supported,
         "version matching enabled registrations without opt-in");
-  const auto excessive = context::start(release, build, {.files = 1000});
+  const auto excessive =
+      context::start(fixed::fixed_registration_config{.files = 1000});
   check(!excessive && excessive.error() == std::errc::no_space_on_device,
         "installed startup ignored fixed retirement CQ accounting");
 
@@ -231,7 +234,7 @@ void fixed_consumer(char const *release, char const *build) {
 void clone_consumer(char const *release, char const *build, bool source_first) {
   namespace fixed = io::linux_uring;
   using namespace sched_flow::memory;
-  auto baseline = context::start(release, build);
+  auto baseline = release ? context::start(release, build) : context::start();
   auto development = context::start_development_probe();
   check(baseline && development, "could not start baseline fixtures");
   for (auto *owner : {&*baseline, &*development}) {
@@ -252,7 +255,9 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
         "could not reserve clone fixtures");
   auto first_access = reserved[0].materialize();
   auto third_access = reserved[1].materialize();
-  auto started = context::start(release, build, {.buffers = 3});
+  const fixed::fixed_registration_config slots{.buffers = 3};
+  auto started =
+      release ? context::start(release, build, slots) : context::start(slots);
   check(started.has_value(), "named clone source failed startup");
   std::optional<context> source{std::move(*started)};
   const auto original_first = source->register_buffer(0, first_access);
@@ -436,6 +441,15 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view{argv[1]} == "clone") {
+    clone_consumer(nullptr, nullptr, true);
+    clone_consumer(nullptr, nullptr, false);
+    return 0;
+  }
+  if (argc == 2 && std::string_view{argv[1]} == "fixed") {
+    fixed_consumer(nullptr, nullptr);
+    return 0;
+  }
   if (argc == 4 && std::string_view{argv[1]} == "clone-pinned") {
     clone_consumer(argv[2], argv[3], true);
     clone_consumer(argv[2], argv[3], false);
@@ -445,22 +459,21 @@ int main(int argc, char **argv) {
     fixed_consumer(argv[2], argv[3]);
     return 0;
   }
-  auto refused = context::start("7.3.6-arch1-3", "#unknown");
+  auto refused = context::start("incorrect-release", "#unknown");
   check(!refused && refused.error() == std::errc::operation_not_supported,
-        "unpinned kernel passed production startup");
+        "incorrect kernel pin passed production startup");
   const bool pinned = argc == 4 && std::string_view{argv[1]} == "pinned";
-  if (!pinned && (argc != 2 || std::string_view{argv[1]} != "development"))
+  if (!pinned && (argc != 2 || std::string_view{argv[1]} != "capabilities"))
     return 2;
-  const auto incompatible = context::start_polling_development_probe(
-      {.sqpoll_idle = 1ms, .iopoll = true});
+  const auto incompatible =
+      context::start_polling({.sqpoll_idle = 1ms, .iopoll = true});
   check(!incompatible && incompatible.error() == std::errc::invalid_argument,
         "installed provider accepted conflicting polling modes");
   std::optional<context> active;
-  auto started = pinned ? context::start(argv[2], argv[3])
-                        : context::start_development_probe();
+  auto started = pinned ? context::start(argv[2], argv[3]) : context::start();
   if (!started) {
     std::fprintf(stderr, "%s FILE startup failed: %d\n",
-                 pinned ? "named" : "development", started.error().value());
+                 pinned ? "named" : "capability-only", started.error().value());
     return 1;
   }
   active.emplace(std::move(*started));
@@ -518,5 +531,5 @@ int main(int argc, char **argv) {
         "owner destruction did not drain last-handle cleanup");
   std::printf(
       "relocated FILE consumer round-trip, sync and close passed (%s)\n",
-      pinned ? "named" : "development");
+      pinned ? "named" : "capability-only");
 }

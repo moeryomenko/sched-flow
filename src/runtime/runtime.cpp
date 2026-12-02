@@ -146,8 +146,9 @@ auto state::check_storage(runtime_config const &config,
 auto state::init_provider() noexcept -> std::optional<initialization_error> {
   io.emplace(callback_lane, generation, device_account);
   auto const result =
-      config.development_probe
-          ? io->ring.start_development_probe()
+      config.development_probe ? io->ring.start_development_probe()
+      : config.kernel_release.empty()
+          ? io->ring.start()
           : io->ring.start({config.kernel_release, config.kernel_build});
   if (result)
     return {};
@@ -653,9 +654,8 @@ auto runtime_requirements(runtime_config const &config) noexcept
   if (config.cpu < 0 || config.cpu >= CPU_SETSIZE)
     return std::unexpected(
         initialization_error{fail::invalid_configuration, runtime_field::cpu});
-  if (config.development_probe !=
-          (config.kernel_release.empty() && config.kernel_build.empty()) ||
-      (config.kernel_release.empty() != config.kernel_build.empty()))
+  if ((config.development_probe && !config.kernel_release.empty()) ||
+      config.kernel_release.empty() != config.kernel_build.empty())
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::provider});
   if (config.adaptive_prefetch &&

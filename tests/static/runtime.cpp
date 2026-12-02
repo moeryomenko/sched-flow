@@ -77,14 +77,14 @@ struct fixture {
   std::unique_ptr<void, decltype(&std::free)> bytes{nullptr, &std::free};
 
   fixture(sf::runtime_agent_mode mode, std::string_view release,
-          std::string_view build)
+          std::string_view build, bool development = false)
       : config{.agent_mode = mode,
                .cpu = ::sched_getcpu(),
                .authorized_threads =
                    mode == sf::runtime_agent_mode::runtime_owned ? 3U : 0U,
                .kernel_release = release,
                .kernel_build = build,
-               .development_probe = release.empty(),
+               .development_probe = development,
                .storage = {.account = &root, .reclamation = &reclamation},
                .control = &control} {
     check(config.cpu >= 0);
@@ -837,27 +837,21 @@ bool run(fixture &test, work exercise = nullptr) {
 } // namespace
 
 int main(int argc, char **argv) {
-  check(argc == 3);
+  check(argc == 3 || argc == 5);
   const std::string_view mode = argv[1];
   const std::string_view phase = argv[2];
   check(mode == "caller" || mode == "owned");
-  check(phase == "unwind" || phase == "development" || phase == "named");
+  check(phase == "unwind" || phase == "capabilities" ||
+        phase == "development" || phase == "named");
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
-    const char *release_var = std::getenv("SCHED_FLOW_STATIC_KERNEL_RELEASE");
-    const char *build_var = std::getenv("SCHED_FLOW_STATIC_KERNEL_BUILD");
-    if (!release_var && !build_var) {
+    if (argc == 3) {
       std::puts("Named Linux io_uring tuple not provisioned");
       return 77;
     }
-    if (!release_var || !*release_var || !build_var || !*build_var) {
-      std::fputs("Named run requires nonempty kernel release and build\n",
-                 stderr);
-      return 1;
-    }
-    release = release_var;
-    build = build_var;
+    release = argv[3];
+    build = argv[4];
     utsname actual{};
     if (::uname(&actual) != 0 || release != actual.release ||
         build != actual.version) {
@@ -871,7 +865,7 @@ int main(int argc, char **argv) {
   static_test::verify_native_instrumentation();
   fixture test(mode == "caller" ? sf::runtime_agent_mode::caller_driven
                                 : sf::runtime_agent_mode::runtime_owned,
-               release, build);
+               release, build, phase == "development");
   if (phase == "unwind") {
     const auto all_checkpoints = unwind(test);
     return all_checkpoints && run(test) ? 0 : 1;

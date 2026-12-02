@@ -2,25 +2,26 @@
 
 ## Unreleased
 
-- Add opt-in direct multishot TCP accept on the named Linux io_uring
-  tuple. Finite batches retire their two fixed slots before reuse and
+- Add capability-only Linux io_uring startup for FILE, fixed registration,
+  polling, NET, direct accept, segmented bundles, and the managed runtime.
+  Existing pinned forms compare both strings against the running kernel.
+  Installed metadata describes options and the liburing dependency;
+  [qualification evidence](docs/platforms/lab-inventory.md) stays with the
+  tested configuration.
+- Add opt-in direct multishot TCP accept. Finite batches retire their two
+  fixed slots before reuse and
   return ordinary socket handles with explicit absence of peer metadata.
   One-shot `accept` remains available with peer metadata.
-- Add opt-in whole-table fixed-buffer cloning for Linux FILE on the A3
-  tuple. The new ring gets local tokens and retains the shared backing
+- Add opt-in whole-table fixed-buffer cloning for Linux FILE.
+  The new ring gets local tokens and retains the shared backing
   independently. The paired rings reject overlapping fixed transfers when
   either writes to the shared bytes. Default startup is unchanged.
 
 - Add explicit fixed-file and fixed-buffer registration for the installed
-  Linux FILE provider on the qualified A3 tuple. Registrations use
+  Linux FILE provider. Registrations use
   ring-local generations, bounded leases, and tagged retirement. Both
   profiles remain disabled by default.
 
-- Replace the `LINUX-URING-6.12` qualification target with
-  `LINUX-URING-7.3`: x86-64 Linux `7.3.6-arch1-2` at the A3 build identity,
-  with liburing `2.15`. Named FILE, NET and managed runtime startup now
-  reject other tuples. The startup signatures and explicit development
-  probes are unchanged.
 - Add opt-in adaptive prefetch for managed CPU probes, with separate
   queue/service windows that expire across owner gaps, an eligible
   deadline miss rate, bounded dwell and rollback, and reasoned status

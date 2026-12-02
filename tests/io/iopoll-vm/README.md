@@ -54,9 +54,10 @@ tests/io/iopoll-vm/run.sh /path/to/poll-checkout/build/gcc/tests/io/sched-flow-f
 ```
 
 After the standalone smoke check, the guest runs IOPOLL with minimum-wait
-batching off/on and io-wq ceilings unset/set. Each row passes the guest's
-kernel release and build to the candidate, checks its exit status, and
-requires its storage-ring report. An older binary without polling modes is
+batching off/on and io-wq ceilings unset/set. The harness verifies the
+guest's named kernel identity and exercises the capability-only FILE API.
+Each row checks its exit status and requires its storage-ring report.
+An older binary without polling modes is
 not a substitute. The guest fixture covers FILE functionality on the
 named kernel and liburing tuple. Its timing samples are functional
 diagnostics.
@@ -74,9 +75,14 @@ tests/io/iopoll-vm/run.sh --device build/gcc/tests/io/sched-flow-uring-device-gu
 DEVICE mode boots the guest from the initramfs and attaches only a newly
 created, unmounted 128 MiB regular-file-backed QEMU NVMe namespace with
 `discard=unmap` and serial `SCHEDFLOW-DEVICE-A4`. The guest verifies the
-serial, capacity, and `nvme` driver before invoking the test. The DEVICE
-profile's explicit ring startup independently checks the target before
-granting access.
+serial, capacity, and `nvme` driver before invoking the test. The test
+verifies the actual exclusively opened descriptor's model, serial, driver,
+capacity and disk sequence before granting the command and range. The
+provider retains that open description for this ring.
+
+`--device-alt` runs the same test with a 96 MiB image, serial
+`SCHEDFLOW-DEVICE-ALT`, a different resource identity, and a grant at
+6 MiB. It uses capability-only DEVICE startup.
 
 The test checks ordinary and development startup are disabled, then checks
 rejection of a wrong generation, unknown command, out-of-window range and

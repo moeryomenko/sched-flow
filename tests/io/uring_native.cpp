@@ -20,6 +20,7 @@ bool request_short_enter = false;
 bool saw_short_enter = false;
 bool wrong_liburing_version = false;
 bool hide_resource_tags = false;
+bool fail_setup = false;
 bool observe_fixed = false;
 unsigned fixed_file_writes = 0;
 unsigned fixed_buffer_reads = 0;
@@ -59,6 +60,8 @@ extern "C" int
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
 __wrap_io_uring_queue_init_params(unsigned entries, io_uring *ring,
                                   io_uring_params *params) noexcept {
+  if (fail_setup)
+    return -ENOSYS;
   const int result = __real_io_uring_queue_init_params(entries, ring, params);
   // Capture the output of the real call made by ring_owner, not another ring.
   effective_setup_flags =
@@ -361,44 +364,37 @@ void live_transfers(ring_owner &ring, native_service &service) {
       "native temporary-file short submit, readback and joined close passed");
 }
 
-int provisioning(baseline_pin pin) {
+int provisioning() {
   ring_owner invalid{ring_config{.entries = 1, .commands = 1, .budgets = {}}};
   const auto bad_config = invalid.start_development_probe();
   check(!bad_config && bad_config.error().stage == startup_stage::configuration,
         "invalid configuration reached native startup");
   ring_owner ring{{}};
   check(!ring.notify(), "notifier exposed before startup");
-  const auto wrong_release = ring.start({"7.3.6-arch1-3", pin.kernel_build});
-  check(!wrong_release &&
-            wrong_release.error().stage == startup_stage::baseline_provisioning,
-        "unprovisioned release accepted");
-  const auto wrong_build = ring.start({pin.kernel_release, "#unknown"});
-  check(!wrong_build &&
-            wrong_build.error().stage == startup_stage::baseline_provisioning,
-        "unprovisioned build accepted");
   simulated_kernel.emplace();
   std::snprintf(simulated_kernel->machine, sizeof(simulated_kernel->machine),
-                "x86_64");
+                "synthetic");
   std::snprintf(simulated_kernel->release, sizeof(simulated_kernel->release),
-                "7.3.6-arch1-3");
+                "8.0-portable-test");
   std::snprintf(simulated_kernel->version, sizeof(simulated_kernel->version),
-                "%.*s", static_cast<int>(pin.kernel_build.size()),
-                pin.kernel_build.data());
-  const auto matching_wrong_release =
-      ring.start({simulated_kernel->release, simulated_kernel->version});
-  check(!matching_wrong_release && matching_wrong_release.error().stage ==
-                                       startup_stage::baseline_provisioning,
-        "caller matching an unqualified host release passed");
-  std::snprintf(simulated_kernel->release, sizeof(simulated_kernel->release),
-                "%.*s", static_cast<int>(pin.kernel_release.size()),
-                pin.kernel_release.data());
-  std::snprintf(simulated_kernel->version, sizeof(simulated_kernel->version),
-                "#different build of the named release");
-  const auto matching_wrong_build =
-      ring.start({simulated_kernel->release, simulated_kernel->version});
-  check(!matching_wrong_build && matching_wrong_build.error().stage ==
-                                     startup_stage::baseline_provisioning,
-        "caller matching an unqualified host build passed");
+                "#synthetic-build");
+  const baseline_pin actual{simulated_kernel->release,
+                            simulated_kernel->version};
+  for (const auto mismatched :
+       {baseline_pin{"wrong release", actual.kernel_build},
+        baseline_pin{actual.kernel_release, "wrong build"}, baseline_pin{}}) {
+    const auto rejected = ring.start(mismatched);
+    check(!rejected &&
+              rejected.error().stage == startup_stage::baseline_provisioning,
+          "mismatched caller pin reached native setup");
+  }
+  fail_setup = true;
+  for (auto result : {ring.start(actual), ring.start()}) {
+    check(!result && result.error().stage == startup_stage::setup &&
+              result.error().native_error == ENOSYS,
+          "matching or omitted caller pin did not reach native setup");
+  }
+  fail_setup = false;
   simulated_kernel.reset();
   check(!ring.notify(), "notifier exposed after startup failure");
   check(ring.try_close() == close_result::closed,
@@ -563,8 +559,8 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc == 4 && std::string_view{argv[1]} == "provisioning") {
-    return provisioning({argv[2], argv[3]});
+  if (argc == 2 && std::string_view{argv[1]} == "provisioning") {
+    return provisioning();
   }
   if (argc == 2 && std::string_view{argv[1]} == "local") {
     return native(std::nullopt);

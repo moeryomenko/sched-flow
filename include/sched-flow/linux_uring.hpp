@@ -66,18 +66,23 @@ public:
   file_context &operator=(file_context &&) = delete;
   ~file_context();
 
-  // Both strings must match the provisioned LINUX-URING-7.3 uname identity.
+  // Start after checking live capabilities. The pinned forms additionally
+  // require both strings to match the running kernel's uname identity.
+  [[nodiscard]] static auto start()
+      -> std::expected<file_context, std::error_code>;
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<file_context, std::error_code>;
-  // Explicit optional profiles. Requires the qualified tuple and runtime
-  // capabilities. Zero counts preserve baseline startup.
+  // Explicit fixed registration requires live support. Zero counts
+  // preserve baseline startup.
+  [[nodiscard]] static auto start(fixed_registration_config fixed)
+      -> std::expected<file_context, std::error_code>;
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build,
                                   fixed_registration_config fixed)
       -> std::expected<file_context, std::error_code>;
 
-  // Start a new owner with a whole-table snapshot of a named FIXED source.
+  // Start a new owner with a whole-table snapshot of a live FIXED source.
   // Call between polls on the source's owner thread in the same process.
   // One live destination per source; the two contexts can close in either
   // order. Registers no fixed files and grants no access to the bytes.
@@ -92,13 +97,15 @@ public:
   start_polling_development_probe(polling_options options)
       -> std::expected<file_context, std::error_code>;
 
-  // Exact-tuple probe for optional profiles, including unqualified ones.
+  // Explicit polling probe with an exact pin against the running kernel.
   [[nodiscard]] static auto start_polling_development_probe(
       std::string_view kernel_release, std::string_view kernel_build,
       polling_options options) -> std::expected<file_context, std::error_code>;
 
-  // Explicit FILE polling on the exact named tuple. Minimum wait here
-  // requires the separate issuer; release performance is not implied.
+  // Explicit FILE polling after checking live capabilities. The overload
+  // with a pin also checks the running kernel's identity.
+  [[nodiscard]] static auto start_polling(polling_options options)
+      -> std::expected<file_context, std::error_code>;
   [[nodiscard]] static auto start_polling(std::string_view kernel_release,
                                           std::string_view kernel_build,
                                           polling_options options)

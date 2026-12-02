@@ -18,7 +18,6 @@ int main() {
   using namespace std::chrono_literals;
   sf::runtime_config config{.agent_mode = sf::runtime_agent_mode::caller_driven,
                             .cpu = 0,
-                            .development_probe = true,
                             .adaptive_prefetch = sf::runtime_prefetch_config{
                                 2ms, 4ms, 5ms, 1us, 1us, 1us, 3}};
   const auto invalid_policy = sf::runtime_requirements(config);
@@ -27,5 +26,16 @@ int main() {
     std::abort();
   config.adaptive_prefetch->trial_limit = 6ms;
   if (!sf::runtime_requirements(config))
+    std::abort();
+  config.kernel_release = "example release";
+  auto mismatch = sf::runtime_requirements(config);
+  if (mismatch || mismatch.error().field != sf::runtime_field::provider)
+    std::abort();
+  config.kernel_build = "example build";
+  if (!sf::runtime_requirements(config))
+    std::abort();
+  config.development_probe = true;
+  mismatch = sf::runtime_requirements(config);
+  if (mismatch || mismatch.error().field != sf::runtime_field::provider)
     std::abort();
 }

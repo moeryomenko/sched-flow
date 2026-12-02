@@ -13,11 +13,11 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 
 ### Consumer entry
 
-`sched_flow::net::linux_uring_context::start(release, build)` checks the
-provisioned [exact kernel and liburing tuple](files.md#starting-and-driving-the-provider)
-and mandatory ring capabilities, including ordinary provided-buffer
-registration. `start_development_probe()` uses the package's liburing pin
-without imposing the named host tuple. Startup
+`sched_flow::net::linux_uring_context::start()` checks the linked liburing
+version and mandatory ring capabilities, including ordinary provided-buffer
+registration. `start(release, build)` additionally checks both strings
+against the running kernel. `start_development_probe()` remains an explicit
+probe entry point. Startup
 returns an owning context or `std::error_code` and can allocate and start
 the socket management and stop-callback retirement threads. Startup never
 selects another backend.
@@ -107,9 +107,10 @@ and all leases of the previous publication retire.
 
 ### Direct multishot TCP accept
 
-`linux_uring_context::start_direct_accept(release, build)` opts in on the
-named LINUX-URING-7.3 A3 tuple. It checks the kernel and liburing identities,
-the fixed-file setup and required opcodes, and runs an accept, cancellation,
+`linux_uring_context::start_direct_accept()` opts in. The overload
+`start_direct_accept(release, build)` additionally checks the running kernel's
+identity. Both check liburing, the fixed-file setup and required opcodes,
+and run an accept, cancellation,
 promotion and direct-close probe on the actual ring using process-owned
 loopback peers. Startup returns an error if those checks fail. Ordinary and
 development startup leave this profile disabled.
@@ -192,9 +193,8 @@ No new publication reuses its ID until all old slice leases also retire.
 
 Development tests exercise positive final and exhaustion CQEs on ordinary
 process-owned TCP loopback, and the installed API exercises fragment
-exhaustion, cancellation, and retained leases. Named startup uses the
-[exact `LINUX-URING-7.3` tuple](files.md#starting-and-driving-the-provider)
-and one-shot receive. The experimental receive and SEND_ZC profiles require
+exhaustion, cancellation, and retained leases. Ordinary startup uses one-shot
+receive. The experimental receive and SEND_ZC profiles require
 separate qualification and explicit development probes.
 
 ### Provider implementation
@@ -317,15 +317,17 @@ loopback are not substitutes for that evidence.
 `linux_uring_context::start_development_bundle_probe()` requests bundles
 for an ordinary Linux ring. It follows the ownership, threading, allocation
 and error contract of `start_development_probe()`.
-`start_bundle_qualification_probe(release, build)` requests the same
-experiment with the strict A3 kernel and liburing matching of `start`.
-It reports an error if the tuple or optional profile is unavailable.
+`start_bundle()` explicitly requests segmented bundles and reports an error
+when the profile is unavailable. The existing
+`start_bundle_qualification_probe(release, build)` additionally checks the
+running kernel against the caller's pin. Both follow the same ownership,
+threading and allocation rules as `start()`.
 The experiment requires
 build-time bundle interfaces, the SEND and RECV opcodes, the kernel bundle
 feature bit, and extra CQ capacity for send continuations. Check selection
-with `bundles_enabled()` on the owner thread. The production startup and
-other development startups leave bundles disabled. The feature bit and a
-successful development run do not qualify a named kernel/liburing pairing.
+with `bundles_enabled()` on the owner thread. Ordinary startup and other
+development startups leave bundles disabled. Qualification requires
+separate evidence.
 
 - `open_receive_stream` on an enabled context uses bounded one-shot TCP
   receive bundles. Each of the eight shared groups has two 4 KiB ordinary
@@ -352,7 +354,7 @@ successful development run do not qualify a named kernel/liburing pairing.
   unexpected CQE or loss of the retirement path is a provider integrity
   failure. SEND uses `MSG_DONTWAIT | MSG_NOSIGNAL` and can complete with a
   short prefix or report would-block without a userspace retry.
-- The named probe exposes the same logical send contract over a bounded
+- The segmented profile exposes the same logical send contract over a bounded
   segmented publication. It publishes views into the original leases:
   no more than 128 physical entries per lease or 512 per batch. For a lease
   of length `n`, each segment other than the last has length

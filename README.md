@@ -52,8 +52,8 @@ component and link `sched_flow::flow`. For [portable I/O values], request the
 For native [Linux file transfers](docs/api/files.md), build with
 `-DSCHED_FLOW_BUILD_URING=ON` and an exact `SCHED_FLOW_LIBURING_VERSION`,
 then request the `linux_uring` component and link `sched_flow::linux_uring`.
-Named startup uses the exact x86-64 kernel and liburing 2.15 tuple listed in
-the [FILE reference](docs/api/files.md#starting-and-driving-the-provider).
+Startup checks the running system's capabilities. An application can
+optionally pin its running kernel's release and build.
 The [local IOPOLL VM harness](tests/io/iopoll-vm/README.md) checks polled
 direct reads and writes on an emulated NVMe disk.
 On Linux x86-64, the same provider build includes the

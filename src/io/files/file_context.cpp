@@ -44,9 +44,9 @@ struct file_context::state {
       -> std::expected<file_context, std::error_code> {
     auto storage = std::make_unique<state>(fixed, options);
     auto result = source  ? storage->ring.start_cloned(*source)
-                  : !pin  ? storage->ring.start_development_probe()
-                  : probe ? storage->ring.start_polling_probe(*pin)
-                          : storage->ring.start(*pin);
+                  : probe ? storage->ring.start_polling_probe(pin)
+                  : pin   ? storage->ring.start(*pin)
+                          : storage->ring.start();
     if (result) {
       storage->capabilities = result->polling;
       return file_context{std::move(storage)};
@@ -84,6 +84,15 @@ file_context::~file_context() {
   }
 }
 
+auto file_context::start() -> std::expected<file_context, std::error_code> {
+  return state::start(std::nullopt);
+}
+
+auto file_context::start(fixed_registration_config fixed)
+    -> std::expected<file_context, std::error_code> {
+  return state::start(std::nullopt, fixed);
+}
+
 auto file_context::start(std::string_view kernel_release,
                          std::string_view kernel_build)
     -> std::expected<file_context, std::error_code> {
@@ -99,7 +108,7 @@ auto file_context::start(std::string_view kernel_release,
 
 auto file_context::start_development_probe()
     -> std::expected<file_context, std::error_code> {
-  return state::start(std::nullopt);
+  return state::start(std::nullopt, {}, {}, true);
 }
 
 auto file_context::start_cloned(file_context &source)
@@ -116,7 +125,7 @@ auto file_context::start_cloned(file_context &source)
 
 auto file_context::start_polling_development_probe(polling_options options)
     -> std::expected<file_context, std::error_code> {
-  return state::start(std::nullopt, {}, options);
+  return state::start(std::nullopt, {}, options, true);
 }
 
 auto file_context::start_polling_development_probe(
@@ -124,6 +133,11 @@ auto file_context::start_polling_development_probe(
     polling_options options) -> std::expected<file_context, std::error_code> {
   return state::start(uring::baseline_pin{kernel_release, kernel_build}, {},
                       options, true);
+}
+
+auto file_context::start_polling(polling_options options)
+    -> std::expected<file_context, std::error_code> {
+  return state::start(std::nullopt, {}, options);
 }
 
 auto file_context::start_polling(std::string_view kernel_release,

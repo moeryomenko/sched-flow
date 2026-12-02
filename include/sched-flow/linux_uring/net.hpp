@@ -154,11 +154,16 @@ public:
   auto operator=(linux_uring_context const &) -> linux_uring_context & = delete;
   ~linux_uring_context();
 
-  // Both strings must match the provisioned LINUX-URING-7.3 uname identity.
+  // Start after checking live capabilities. Pinned forms also require both
+  // strings to match the running kernel's uname identity.
+  [[nodiscard]] static auto start()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
-  // Explicit opt-in; fails startup if the exact tuple or live probe fails.
+  // Explicit opt-in; startup fails if the live probe fails.
+  [[nodiscard]] static auto start_direct_accept()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   [[nodiscard]] static auto start_direct_accept(std::string_view kernel_release,
                                                 std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
@@ -181,8 +186,10 @@ public:
   // available if the optional profile cannot be selected.
   [[nodiscard]] static auto start_development_bundle_probe()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
-  // Exact named baseline with bundle probes explicitly enabled. Intended
-  // for qualification; success does not certify the optional profile.
+  // Explicit segmented bundles. Startup fails if live support is unavailable.
+  [[nodiscard]] static auto start_bundle()
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // The equivalent pinned form, also intended for named qualification.
   [[nodiscard]] static auto
   start_bundle_qualification_probe(std::string_view kernel_release,
                                    std::string_view kernel_build)
@@ -207,9 +214,9 @@ public:
 
 private:
   struct state;
-  static auto start_named(std::string_view kernel_release,
-                          std::string_view kernel_build, bool direct_accept,
-                          bool bundles)
+  static auto start_configured(std::string_view kernel_release,
+                               std::string_view kernel_build,
+                               bool direct_accept, bool bundles, bool pinned)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   static auto start_development(bool enable_zero_copy_send,
                                 receive_profile = receive_profile::one_shot,

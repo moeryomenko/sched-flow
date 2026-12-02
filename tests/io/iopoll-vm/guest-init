@@ -31,15 +31,21 @@ for _ in 1 2 3 4 5; do
     /bin/busybox sleep 1
 done
 if [ "$marker" = DEVICE_VM_EXIT ]; then
+    read -r variant expected_serial expected_sectors </device-fixture
     disk=/sys/class/block/nvme0n1
     read -r serial <"$disk/device/serial"
     capacity=$(/bin/busybox cat "$disk/size")
-    [ "$serial" = SCHEDFLOW-DEVICE-A4 ]
-    [ "$capacity" = 262144 ]
+    [ "$serial" = "$expected_serial" ]
+    [ "$capacity" = "$expected_sectors" ]
     driver=$(/bin/busybox readlink /sys/class/nvme/nvme0/device/driver)
     [ "${driver##*/}" = nvme ]
-    echo "DEVICE fixture: serial=$serial sectors512=$capacity capacity_bytes=134217728 driver=${driver##*/}"
-    /bin/device-test
+    echo "DEVICE fixture: serial=$serial sectors512=$capacity capacity_bytes=$((capacity * 512)) driver=${driver##*/}"
+    if [ "$variant" = alternate ]; then
+        /bin/device-test alternate
+    else
+        [ "$variant" = original ]
+        /bin/device-test
+    fi
     exit 0
 fi
 /bin/mount -t ext4 /dev/nvme0n1 /scratch
@@ -48,10 +54,13 @@ echo "NVMe poll_queues=$(/bin/busybox cat /sys/module/nvme/parameters/poll_queue
 /bin/probe
 
 if [ -x /bin/files-test ]; then
+    [ "$(/bin/busybox uname -m)" = x86_64 ]
+    [ "$(/bin/busybox uname -r)" = 7.3.6-arch1-2 ]
+    [ "$(/bin/busybox uname -v)" = '#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000' ]
     for mode in poll-iopoll poll-iopoll-batch poll-iopoll-workers poll-iopoll-batch-workers; do
         echo "Running $mode"
         rc=0
-        /bin/files-test "$mode" "$(/bin/busybox uname -r)" "$(/bin/busybox uname -v)" > /case.log 2>&1 || rc=$?
+        /bin/files-test "$mode" > /case.log 2>&1 || rc=$?
         /bin/busybox cat /case.log
         [ "$rc" = 0 ] || exit "$rc"
         # Older files-test binaries don't implement these rows. Exit 0 alone

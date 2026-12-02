@@ -230,19 +230,13 @@ void polling_configuration() {
         "excessive minimum wait was accepted");
   ring_owner ring{{.polling = {.iopoll = true}}};
   const auto pinned = ring.start({"6.12", "unqualified"});
-  check(!pinned && pinned.error().stage == startup_stage::polling_profile,
-        "optional polling profile was accepted for pinned startup");
+  check(!pinned && pinned.error().stage == startup_stage::baseline_provisioning,
+        "pinned polling startup accepted the wrong live identity");
   const auto wrong_identity = file_context::start_polling(
       "7.3.6-arch1-2", "#wrong", {.sqpoll_idle = 1ms});
   check(!wrong_identity &&
             wrong_identity.error() == std::errc::operation_not_supported,
         "qualified SQPOLL accepted the wrong kernel build");
-  const auto unqualified_batch = file_context::start_polling(
-      "7.3.6-arch1-2", "#wrong",
-      {.minimum_wait = {.completions = 4, .delay = 100us}});
-  check(!unqualified_batch &&
-            unqualified_batch.error() == std::errc::operation_not_supported,
-        "unqualified minimum wait enabled for pinned startup");
   const auto missing_wait = file_context::start_polling_development_probe(
       {.separate_batch_issuer = true});
   check(!missing_wait && missing_wait.error() == std::errc::invalid_argument,
@@ -275,12 +269,9 @@ bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
           batch ? minimum_wait_batch{4, 100us} : minimum_wait_batch{},
       .workers =
           workers ? std::optional{io_worker_limits{2, 1}} : std::nullopt};
-  auto opened = !pin ? file_context::start_polling_development_probe(options)
-                : batch || storage
-                    ? file_context::start_polling_development_probe(
-                          pin->kernel_release, pin->kernel_build, options)
-                    : file_context::start_polling(pin->kernel_release,
-                                                  pin->kernel_build, options);
+  auto opened = pin ? file_context::start_polling(pin->kernel_release,
+                                                  pin->kernel_build, options)
+                    : file_context::start_polling(options);
   if (!opened) {
     std::fprintf(stderr, "%.*s%.*s setup refused: errno=%d (%s)\n",
                  static_cast<int>(family.size()), family.data(),
@@ -371,7 +362,7 @@ bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
   producer.join();
   check(std::holds_alternative<bool>(initial_sync.result) && normal_syncs == 1,
         "initial durability operation did not use the normal service");
-  std::printf("development single remote sync offer-to-delivery: %lld ns\n",
+  std::printf("single remote sync offer-to-delivery: %lld ns\n",
               static_cast<long long>(
                   std::chrono::duration_cast<std::chrono::nanoseconds>(
                       observed - offered)

@@ -544,32 +544,49 @@ linux_uring_context::~linux_uring_context() {
   }
 }
 
+auto linux_uring_context::start()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_configured({}, {}, false, false, false);
+}
+
 auto linux_uring_context::start(std::string_view kernel_release,
                                 std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  return start_named(kernel_release, kernel_build, false, false);
+  return start_configured(kernel_release, kernel_build, false, false, true);
+}
+
+auto linux_uring_context::start_direct_accept()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_configured({}, {}, true, false, false);
 }
 
 auto linux_uring_context::start_direct_accept(std::string_view kernel_release,
                                               std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  return start_named(kernel_release, kernel_build, true, false);
+  return start_configured(kernel_release, kernel_build, true, false, true);
+}
+
+auto linux_uring_context::start_bundle()
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_configured({}, {}, false, true, false);
 }
 
 auto linux_uring_context::start_bundle_qualification_probe(
     std::string_view kernel_release, std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  return start_named(kernel_release, kernel_build, false, true);
+  return start_configured(kernel_release, kernel_build, false, true, true);
 }
 
-auto linux_uring_context::start_named(std::string_view kernel_release,
-                                      std::string_view kernel_build,
-                                      bool direct_accept, bool bundles)
+auto linux_uring_context::start_configured(std::string_view kernel_release,
+                                           std::string_view kernel_build,
+                                           bool direct_accept, bool bundles,
+                                           bool pinned)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   std::unique_ptr<linux_uring_context> context{new linux_uring_context{
       receive_profile::one_shot, direct_accept, bundles}};
-  auto started =
-      context->state_->owner.start({kernel_release, kernel_build}, bundles);
+  auto &owner = context->state_->owner;
+  auto started = pinned ? owner.start({kernel_release, kernel_build}, bundles)
+                        : owner.start(bundles);
   if (!started)
     return std::unexpected(detail::setup_failure(started.error()));
   context->state_->started = true;

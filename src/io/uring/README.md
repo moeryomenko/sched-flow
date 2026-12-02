@@ -13,10 +13,9 @@ ctest --preset gcc -R 'sched-flow.uring-' -V
 The default portable build does not look for liburing or install
 the optional `sched_flow::linux_uring` target. Its supported consumer
 interface is documented in the [FILE reference](../../../docs/api/files.md).
-The feature manifest lists the build pin and, for the matching provider
-build, the tested exact `LINUX-URING-7.3` tuple and observed capabilities.
-The [lab inventory](../../../docs/platforms/lab-inventory.md) describes the
-remaining fixture and performance requirements.
+The installed feature manifest lists the liburing dependency and provider
+options. The [lab inventory](../../../docs/platforms/lab-inventory.md)
+records the tested tuples, observations, and remaining qualification work.
 On the provisioned A3 host, run the named ring, relocated FILE and NET
 consumers, and both installed STATIC modes together:
 
@@ -24,8 +23,6 @@ consumers, and both installed STATIC modes together:
 cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15 \
   -DSCHED_FLOW_TEST_NAMED_URING=ON
 cmake --build --preset gcc --parallel 2
-export SCHED_FLOW_STATIC_KERNEL_RELEASE='7.3.6-arch1-2'
-export SCHED_FLOW_STATIC_KERNEL_BUILD='#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000'
 CMAKE_BUILD_PARALLEL_LEVEL=2 ctest --preset gcc -j1 -L '^named-uring$' -V
 ```
 
@@ -33,12 +30,12 @@ CMAKE_BUILD_PARALLEL_LEVEL=2 ctest --preset gcc -j1 -L '^named-uring$' -V
 
 Construct, start, drive and close each ring on one thread. Keep that
 thread and the object alive until all remote callers have returned.
-`start` requires the approved A3 x86-64 kernel release and build, the same
-values from the caller's provisioned configuration, and liburing `2.15`.
-Both startup paths require the liburing header and linked runtime versions
-to match the CMake pin. The explicit `start_development_probe` path omits
-the named host tuple restriction and marks its report as development.
-Neither path attempts a fallback. A successful report includes observed
+`start()` checks capabilities. The overload taking a pin compares its two
+strings with the running kernel's release and build. Both require the
+liburing header and linked runtime versions to match the CMake pin.
+`start_development_probe()` explicitly marks its report as development
+and can request experimental modes. Startup does not attempt a fallback.
+A successful report includes observed
 kernel identity, liburing
 version, effective setup and feature bits returned by liburing, and the
 mandatory opcode results. The [FILE polling API](../../../docs/api/files.md#polling-profiles)
@@ -202,14 +199,20 @@ polled independently.
 ## Device commands (§28.2)
 
 The private `device/commands.hpp` lane defaults to disabled. Explicit
-`ring_owner::start_device` requires the exact A3 kernel build and liburing
-version and reserves one extra CQ entry. It checks `IORING_OP_URING_CMD`
-and binds an exclusive descriptor for the A4 guest's QEMU NVMe namespace.
-Startup verifies the model, serial, capacity, discard capability and that
-the opened block descriptor matches the kernel namespace. The grant
-names the target generation and authorizes `BLOCK_URING_CMD_DISCARD` only:
-4,096 bytes at byte offset 4,194,304. There is no generic ioctl, raw
-command, descriptor or path interface.
+`exclusive_block_target::open(path)` opens only the caller-selected block
+node with a Linux exclusive claim. The caller must validate the opened
+target and coordinate access to it before granting a command and byte range.
+`ring_owner::start_device` takes that handle, a grant naming the resource
+generation, and an optional kernel pin. It retains a close-on-exec duplicate
+of the same open file description, with no second open by device path.
+Ordinary startup does not look for block devices.
+
+Startup reserves one extra CQ entry, checks `IORING_OP_URING_CMD`, and
+requires a writable whole block device with a matching sysfs disk
+sequence, known size, sector and discard alignment, and a nonzero discard
+limit. Only `BLOCK_URING_CMD_DISCARD` is available. Requests must stay
+within the grant and fit the block queue's alignment and size limits.
+There is no generic ioctl or raw command interface.
 
 The owner polls one event at a time. A committed request retains its slot
 and exact byte charge until the provider reports both a correlated terminal
@@ -232,7 +235,7 @@ authorized range during the command.
 
 ## Optional profile probes
 
-`sched-flow.uring-poll-config` checks invalid and production-gated requests
+`sched-flow.uring-poll-config` checks invalid options and incorrect pins
 without opening a ring. With `SCHED_FLOW_TEST_NAMED_URING=ON`, the normal
 and SQPOLL cases run against the exact named release/build. Invoke
 `sched-flow-files-test` separately with
@@ -297,4 +300,5 @@ request arrives during the wait. The minimum window is not a hard
 dispatch bound. When stopping, the caller seals publication and drains
 native obligations before the helper retires its own wake poll and
 joins. No application callback or registration moves to the helper.
-The legacy shared wait remains available as a development diagnostic.
+The explicit shared wait runs on the control ring and can delay control
+notifications by the batch window.

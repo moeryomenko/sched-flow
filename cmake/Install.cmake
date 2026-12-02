@@ -58,81 +58,31 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
-  set(tested_uring_tuples "[]")
-  set(qualified_polling_profiles "[]")
-  set(tested_polling_fixtures "[]")
-  if(SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing AND
-     CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    string(CONCAT qualified_polling_profiles
-      "[{\"ring\": \"normal\", \"wait_completions\": 1}, "
-      "{\"ring\": \"SQPOLL\", \"requested_idle_ms\": 1, \"wait_completions\": 1}, "
-      "{\"io_wq\": {\"bounded\": 2, \"unbounded\": 1}, "
-      "\"rings\": [\"normal\", \"SQPOLL\"]}]")
-    # A4 functional evidence applies to this guest storage path.
-    string(CONCAT tested_polling_fixtures
-      "[{\"ring\": \"IOPOLL\", \"companion\": \"normal\", "
-      "\"activation\": \"explicit_exact_tuple_development_probe\", "
-      "\"architecture\": \"${uring_baseline_machine}\", "
-      "\"kernel_release\": \"${uring_baseline_release}\", "
-      "\"kernel_build\": \"${uring_baseline_build}\", "
-      "\"liburing_version\": \"${uring_baseline_liburing}\", "
-      "\"vm\": {\"qemu_version\": \"11.1.4\", \"machine\": \"q35\", "
-      "\"acceleration\": \"KVM\", \"cpu\": \"host\", \"vcpus\": 2, "
-      "\"memory_mib\": 512}, "
-      "\"storage\": {\"device\": \"QEMU NVMe\", \"driver\": \"nvme\", "
-      "\"max_ioqpairs\": 8, \"poll_queues\": 1, \"filesystem\": \"ext4\", "
-      "\"image_mib\": 128}, "
-      "\"minimum_wait_completions\": [1, 4], \"batched_wait_us\": 100, "
-      "\"optional_io_wq\": {\"bounded\": 2, \"unbounded\": 1}}]")
-    # Observed by the named native ring test on the A3 tuple. These are
-    # qualification results, not a substitute for runtime probing.
-    string(CONCAT tested_uring_tuples
-      "[{\"architecture\": \"${uring_baseline_machine}\", "
-      "\"kernel_release\": \"${uring_baseline_release}\", "
-      "\"kernel_build\": \"${uring_baseline_build}\", "
-      "\"liburing_version\": \"${uring_baseline_liburing}\", "
-      "\"setup_flags\": \"0x13040\", \"features\": \"0x3ffff\", "
-      "\"supported_opcodes\": [\"READ\", \"WRITE\", \"CLOSE\", \"FSYNC\", "
-      "\"SEND\", \"RECV\", \"CONNECT\", \"ACCEPT\", \"POLL_ADD\", "
-      "\"ASYNC_CANCEL\", \"SENDMSG\", \"RECVMSG\", \"SHUTDOWN\"], "
-      "\"enabled_optional_profiles\": [], "
-      "\"tested_optional_profiles\": {"
-      "\"fixed_files\": {\"activation\": \"explicit\", \"resource_tags\": true}, "
-      "\"fixed_buffers\": {\"activation\": \"explicit\", \"resource_tags\": true, "
-      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}, "
-      "\"direct_accept\": {\"activation\": \"explicit\", "
-      "\"supported_opcodes\": [\"FIXED_FD_INSTALL\"], "
-      "\"observed_success_flags\": [\"MORE\", \"SOCK_NONEMPTY\"]}, "
-      "\"clone_buffers\": {\"activation\": \"explicit\", \"mode\": \"whole_table\", "
-      "\"empty_destination\": true, \"shared_address_space\": true, "
-      "\"max_destinations_per_source\": 1, "
-      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}}}]")
-  endif()
   string(CONCAT linux_liburing_manifest
-    "{\"interface_baseline\": \"${uring_baseline_name}\", "
+    "{\"interface_baseline\": \"Linux io_uring\", "
     "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
-    "\"tested_exact_baseline_tuples\": ${tested_uring_tuples}, "
+    "\"runtime_validation\": \"live_capabilities_with_optional_kernel_pin\", "
     "\"installed_provider\": true, "
     "\"facilities\": [\"FILE\", \"NET\", \"STREAM\"], "
     "\"direct_accept\": {\"default\": \"disabled\", "
-    "\"activation\": \"explicit_exact_tuple_with_live_probe\", "
+    "\"activation\": \"explicit_with_live_probe\", "
     "\"slots\": 2, \"peer_metadata\": \"absent\", "
     "\"required_additional_opcodes\": [\"FIXED_FD_INSTALL\"]}, "
     "\"receive_stream_profiles\": {\"default\": \"one_shot\", "
     "\"optional_selection\": \"explicit_development_probe\", "
     "\"certified_optional_profiles\": []}, "
     "\"bundle_profiles\": {\"default\": \"disabled\", "
-    "\"optional_selection\": [\"explicit_development_probe\", \"named_qualification_probe\"], "
+    "\"optional_selection\": [\"explicit_development_probe\", \"explicit_segmented_with_live_probe\"], "
     "\"receive_groups\": 8, \"receive_entries_per_group\": 2, "
     "\"send_batches_per_context\": 1, \"send_entries_per_batch\": 4, "
-    "\"extra_cqes\": 3, \"named_send_physical_entries\": 512, "
-    "\"named_send_segments_per_lease\": 128, \"named_extra_cqes\": 511, "
+    "\"extra_cqes\": 3, \"segmented_send_physical_entries\": 512, "
+    "\"segments_per_lease\": 128, \"segmented_extra_cqes\": 511, "
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\", "
-     "\"development_polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
+     "\"polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
      "\"separate_file_batch_issuer\": {\"default\": \"disabled\", "
      "\"activation\": \"explicit_with_minimum_wait\", "
-     "\"entry_points\": [\"exact_tuple_start_polling\", \"development_probe\"], "
+     "\"entry_points\": [\"start_polling\", \"start_polling_development_probe\"], "
      "\"setup\": \"normal\", \"completion_count_range\": [2, 8], "
      "\"max_minimum_wait_us\": 1000, "
      "\"helper_threads\": 1, \"extra_rings\": 1, \"extra_eventfds\": 1, "
@@ -140,9 +90,7 @@ if(TARGET sched-flow-linux-uring)
      "\"bridge_entries_per_direction\": 64, "
      "\"compatible_with_sqpoll_iopoll_or_io_wq_overrides\": false, "
      "\"cancellation_dispatch\": \"next_data_turn\", "
-     "\"release_performance_qualified\": false}, "
-    "\"qualified_polling_profiles\": ${qualified_polling_profiles}, "
-    "\"tested_polling_fixtures\": ${tested_polling_fixtures}}"
+     "\"release_performance_qualified\": false}}"
   )
 endif()
 if(TARGET sched-flow-runtime)

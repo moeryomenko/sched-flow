@@ -15,23 +15,14 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 
 ## Starting and driving the provider
 
-`sched_flow::io::linux_uring::file_context::start(release, build)` takes
-the exact `uname -r` and `uname -v` values from the deployment's provisioned
-`LINUX-URING-7.3` configuration:
-
-| Requirement | Exact value |
-|---|---|
-| Architecture | `x86_64` |
-| `uname -r` | `7.3.6-arch1-2` |
-| `uname -v` | `#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000` |
-| liburing | `2.15` |
-
-It checks the provisioned strings and running kernel against this tuple,
-the compile-time and linked liburing versions, and the required native
-features and opcodes before returning a context. `start_development_probe()`
-uses the package's exact liburing pin without imposing the named host tuple;
-a successful probe is development evidence. No automatic
-fallback is attempted. Startup errors return native errors in the generic
+`sched_flow::io::linux_uring::file_context::start()` checks the compile-time
+and linked liburing versions, the active ring's required features and opcodes,
+and wakeup progress before returning a context. The overload
+`start(release, build)` additionally requires exact matches to the running
+kernel's `uname -r` and `uname -v`. `start_development_probe()` remains an
+explicit probe entry point. A successful startup reports availability for
+that context. Qualification is recorded separately in the
+[lab inventory](../platforms/lab-inventory.md). Startup errors return native errors in the generic
 category when available, or `std::errc::operation_not_supported` for an
 unsupported identity or capability. Startup may allocate and throw.
 
@@ -47,24 +38,18 @@ destructor may block on native retirement.
 
 ### Polling profiles
 
-`file_context::start_polling(release, build, polling_options)` selects FILE
-polling on the exact named A3 tuple. It accepts a normal ring or SQPOLL
-with a requested 1 ms idle window, with the default one-CQE wait in either
-case. Independently request bounded/unbounded io-wq ceilings `{2, 1}`.
-On the same named tuple, explicitly request `separate_batch_issuer` with
-`minimum_wait` to use the deferred-dispatch FILE batching mode (§28.6).
+`file_context::start_polling(options)` explicitly selects FILE polling.
+`start_polling(release, build, options)` additionally checks the live
+kernel release and build. Request `separate_batch_issuer` with
+`minimum_wait` to use deferred-dispatch FILE batching (§28.6).
 This mode is functionally probed and has no release performance claim.
 The regular `start` and `start_development_probe()` entry points leave
 optional polling and explicit worker limits disabled.
 
-`start_polling_development_probe` allows experiments with other settings.
-Its three-argument form first checks the same exact A3 tuple; its
-one-argument form omits that kernel check. Minimum-wait and IOPOLL are
-available through these probes. Minimum wait without `separate_batch_issuer`
-is a shared-ring diagnostic accepted only through a development probe.
-A4 verified IOPOLL functionality on
-the documented QEMU NVMe guest; the kernel tuple alone cannot identify
-a working filesystem and device.
+`start_polling_development_probe` remains available with or without a caller
+pin. Minimum wait without `separate_batch_issuer` batches on the shared ring.
+IOPOLL also requires polled direct I/O support from the adopted file's
+filesystem and storage path.
 These FILE contexts do not compose polling with fixed registration,
 direct accept or NET profiles.
 
@@ -80,8 +65,8 @@ silent retry with fewer options. Startup may allocate and throw.
 | `workers` | Optional `io_worker_limits{bounded, unbounded}`; both counts must be between 1 and `INT_MAX`. The kernel may clamp them. The provider queries the effective maxima separately after applying the request. |
 | `separate_batch_issuer` | Default `false`. Requires `minimum_wait`. Starts one library-owned FILE issuer thread, one additional normal ring and eventfd, and two fixed 64-entry bridges. Does not compose with SQPOLL, IOPOLL, explicit io-wq limits, fixed registration, or STATIC/caller-backed runtime modes. |
 
-The shared-ring diagnostic can combine batching and worker limits as
-described in the fixture matrix. `polling()` returns the active ring modes,
+The shared-ring mode can combine batching and worker limits.
+`polling()` returns the active ring modes,
 batch policy and the observed `control_workers` and `storage_workers`
 ceilings, if configured. `batch_issuer_threads`, `batch_sq_entries`,
 `batch_cq_entries`, and `batch_bridge_entries` report the provisioned
@@ -103,7 +88,7 @@ then park until a CQE, an interrupt, or the earlier of the supplied and
 nearest operation deadlines. Call it again or call `poll()` to process
 completions received during the wait. `poll()` does not park or grant a
 new batch.
-The shared-ring development diagnostic can delay a control notification
+The shared-ring mode can delay a control notification
 by its batch window. In the separate mode the caller's control ring
 always waits for the first CQE. The caller adopts commands, stop intent
 and deadlines in its ordinary bounded turns, independently of the
@@ -270,15 +255,15 @@ the `sched_flow.file` category without allocating. The category's
 ## Fixed registrations
 
 The installed `sched-flow/linux_uring.hpp` exposes optional regular-file
-profiles. Start a caller-driven `file_context` with the exact A3 kernel
-release and build and a `fixed_registration_config`. A nonzero `files` or
-`buffers` count requests that table; the two-argument `start` and the
-development startup keep both off. Startup checks the exact linked liburing
+profiles. Start a caller-driven `file_context` with `start(fixed)`, where
+`fixed` is a `fixed_registration_config`. The overload
+`start(release, build, fixed)` additionally checks the caller pin. A nonzero
+`files` or `buffers` count requests that table; start forms without a table
+configuration keep both off. Startup checks the exact linked liburing
 version, the effective CQ capacity, resource-tag support, sparse table
 registration, and (for buffers) both fixed transfer opcodes. Any failure
 rejects startup before publication. Select a baseline context explicitly to
-operate without the profiles. The installed manifest lists tested optional
-profiles separately from the baseline's default-enabled set, which is empty.
+operate without the profiles.
 
 On the owner thread between `poll()` calls, use `register_file(index, file)`
 with a file adopted by that context. `update_file(token, replacement)` assigns
@@ -315,9 +300,9 @@ No transfer switches provider after native commitment.
 `file_context::start_cloned(source)` starts a new context and clones the
 source's entire fixed-buffer table, including sparse holes, into the new
 ring's initially unregistered table. Call it between polls on the source's
-owner thread, in the same process. The source must have started with the
-qualified A3 tuple and a nonzero fixed-buffer count. Startup rechecks the
-tuple and fixed-I/O capabilities, then requires the native whole-table clone
+owner thread, in the same process. The source must be live with a nonzero
+fixed-buffer count. The destination checks its own fixed-I/O capabilities,
+then requires the native whole-table clone
 operation to succeed under the kernel's shared address-space and accounting
 checks. Startup can allocate and enter the kernel. Any failure leaves the
 source usable and returns no destination; there is no fallback.

@@ -1,7 +1,15 @@
 option(SCHED_FLOW_TEST_NAMED_URING "Require the A3 named Linux io_uring tests" OFF)
+include(UringBaseline.cmake)
+if(TARGET sched-flow-linux-uring)
+  configure_file(io/baseline.hpp.in "${PROJECT_BINARY_DIR}/tests/uring-fixture/baseline.hpp" @ONLY)
+endif()
 if(SCHED_FLOW_TEST_NAMED_URING AND
-   (NOT TARGET sched-flow-runtime OR NOT SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing))
+   (NOT TARGET sched-flow-runtime OR NOT SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing OR
+    NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
   message(FATAL_ERROR "The named io_uring tests require the Linux x86-64 runtime and liburing ${uring_baseline_liburing}.")
+endif()
+if(SCHED_FLOW_TEST_NAMED_URING)
+  require_named_uring("${SCHED_FLOW_LIBURING_VERSION}")
 endif()
 
 add_subdirectory(stop)

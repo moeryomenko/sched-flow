@@ -101,8 +101,8 @@ two vCPUs and 512 MiB RAM. Its emulated QEMU NVMe controller exposes up
 to eight I/O queue pairs and uses the Linux `nvme` driver with
 `poll_queues=1`. The only disk is a disposable 128 MiB raw image mounted
 as ext4 on `/scratch`. This qualifies FILE functionality
-on that guest fixture. `tested_polling_fixtures` in the package manifest
-records it separately from the settings accepted by `start_polling`.
+on that guest fixture. This inventory records those results separately
+from the capabilities checked by `start_polling` at runtime.
 
 For another IOPOLL fixture, use an authorized, preallocated regular scratch
 file (`O_DIRECT`, `STATX_DIOALIGN`) on a filesystem and storage path with

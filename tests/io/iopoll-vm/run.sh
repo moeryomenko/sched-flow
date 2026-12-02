@@ -3,14 +3,16 @@ set -euo pipefail
 
 usage() {
 	echo "Usage: $0 [path/to/sched-flow-files-test]"
-	echo "       $0 --device path/to/sched-flow-uring-device-guest"
+	echo "       $0 --device|--device-alt path/to/sched-flow-uring-device-guest"
 }
 if [[ ${1:-} == --help ]]; then
 	usage
 	exit 0
 fi
 mode=poll
-if [[ ${1:-} == --device ]]; then
+variant=original
+if [[ ${1:-} == --device || ${1:-} == --device-alt ]]; then
+	if [[ $1 == --device-alt ]]; then variant=alternate; fi
 	mode=device
 	shift
 fi
@@ -57,10 +59,18 @@ serial=SCHEDFLOWVM
 boot_args='nvme.poll_queues=1'
 disk_options=
 marker=IOPOLL_VM_EXIT
+disk_mib=128
+discard_block=1024
 if [[ $mode == device ]]; then
 	copy_program "$1" /bin/device-test
 	drivers=(nvme)
 	serial=SCHEDFLOW-DEVICE-A4
+	if [[ $variant == alternate ]]; then
+		serial=SCHEDFLOW-DEVICE-ALT
+		disk_mib=96
+		discard_block=1536
+	fi
+	printf '%s %s %s\n' "$variant" "$serial" "$((disk_mib * 2048))" >"$root/device-fixture"
 	boot_args='nvme_core.multipath=N'
 	disk_options=',discard=unmap'
 	marker=DEVICE_VM_EXIT
@@ -95,7 +105,7 @@ done
 ) >"$work/initrd.gz"
 
 # Work only on our newly created regular file. QEMU receives no host disks.
-truncate -s 128M "$work/nvme.raw"
+truncate -s "${disk_mib}M" "$work/nvme.raw"
 if [[ $mode == device ]]; then
 	# Write three adjacent 4 KiB blocks into the new private regular file.
 	# The middle block is the sole discard grant; the others are sentinels.
@@ -103,7 +113,7 @@ if [[ $mode == device ]]; then
 	dd if=/dev/zero bs=4096 count=1 status=none | tr '\000' '\245' >"$work/window"
 	dd if=/dev/zero bs=4096 count=1 status=none | tr '\000' '\074' >"$work/after"
 	cat "$work/before" "$work/window" "$work/after" |
-		dd of="$work/nvme.raw" bs=4096 seek=1023 iflag=fullblock conv=notrunc status=none
+		dd of="$work/nvme.raw" bs=4096 seek="$((discard_block - 1))" iflag=fullblock conv=notrunc status=none
 else
 	mkfs.ext4 -q -F "$work/nvme.raw"
 fi

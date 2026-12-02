@@ -79,7 +79,7 @@ set_tests_properties(sched-flow.net-bundle
 if(TARGET sched_flow::linux_uring)
   add_executable(sched-flow-net-receive-test receive_native.cpp)
   target_include_directories(sched-flow-net-receive-test PRIVATE
-    "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+    "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/tests/uring-fixture")
   target_link_libraries(sched-flow-net-receive-test PRIVATE
     sched_flow::linux_uring PkgConfig::SchedFlowLiburing)
   set_target_properties(sched-flow-net-receive-test PROPERTIES

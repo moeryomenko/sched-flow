@@ -30,7 +30,7 @@ if(TARGET sched-flow-linux-uring)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_executable(sched-flow-uring-bundle-native-test uring_bundle_native.cpp)
     target_include_directories(sched-flow-uring-bundle-native-test PRIVATE
-      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/tests/uring-fixture")
     target_link_libraries(sched-flow-uring-bundle-native-test PRIVATE
       sched-flow-linux-uring PkgConfig::SchedFlowLiburing sched-flow-operation-control)
     add_test(NAME sched-flow.uring-bundle-native
@@ -55,7 +55,7 @@ if(TARGET sched-flow-linux-uring)
     # Built here; run only inside the private guest with its disposable disk.
     add_executable(sched-flow-uring-device-guest iopoll-vm/device.cpp)
     target_include_directories(sched-flow-uring-device-guest PRIVATE
-      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/tests/uring-fixture")
     target_link_libraries(sched-flow-uring-device-guest PRIVATE
       sched-flow-linux-uring PkgConfig::SchedFlowLiburing
       sched-flow-operation-control Threads::Threads)
@@ -87,7 +87,7 @@ if(TARGET sched-flow-linux-uring)
     "LINKER:--wrap=uname"
   )
   add_test(NAME sched-flow.uring-provisioning
-    COMMAND sched-flow-uring-native-test provisioning "${uring_baseline_release}" "${uring_baseline_build}")
+    COMMAND sched-flow-uring-native-test provisioning)
   add_test(NAME sched-flow.uring-native COMMAND sched-flow-uring-native-test local)
   add_test(NAME sched-flow.uring-fixed COMMAND sched-flow-uring-native-test fixed-local)
   set_tests_properties(sched-flow.uring-provisioning sched-flow.uring-native sched-flow.uring-fixed
@@ -132,7 +132,7 @@ if(TARGET sched-flow-linux-uring)
       "SCHED_FLOW_URING_MAJOR=${uring_baseline_major}"
       "SCHED_FLOW_URING_MINOR=${uring_baseline_minor}")
     target_include_directories(sched-flow-uring-batch-test PRIVATE
-      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/private/uring")
+      "${PROJECT_SOURCE_DIR}/src/io/uring" "${PROJECT_BINARY_DIR}/tests/uring-fixture")
     target_link_libraries(sched-flow-uring-batch-test PRIVATE
       sched-flow-linux-uring PkgConfig::SchedFlowLiburing
       sched-flow-operation-control Threads::Threads)

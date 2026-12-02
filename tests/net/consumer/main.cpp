@@ -1242,12 +1242,16 @@ int main(int argc, char **argv) try {
           "context retirement invalidated a multishot slice");
     return 0;
   }
-  if (argc == 4 && std::string_view(argv[1]) == "direct") {
-    check(!linux_uring_context::start_direct_accept("incorrect", argv[3]),
-          "direct accept admitted a mismatched release");
-    check(!linux_uring_context::start_direct_accept(argv[2], "incorrect"),
-          "direct accept admitted a mismatched build");
-    auto context = linux_uring_context::start_direct_accept(argv[2], argv[3]);
+  if ((argc == 2 || argc == 4) && std::string_view(argv[1]) == "direct") {
+    if (argc == 4) {
+      check(!linux_uring_context::start_direct_accept("incorrect", argv[3]),
+            "direct accept admitted a mismatched release");
+      check(!linux_uring_context::start_direct_accept(argv[2], "incorrect"),
+            "direct accept admitted a mismatched build");
+    }
+    auto context =
+        argc == 4 ? linux_uring_context::start_direct_accept(argv[2], argv[3])
+                  : linux_uring_context::start_direct_accept();
     if (!context) {
       std::fprintf(stderr, "DIRECT startup: %s (%d)\n",
                    context.error().message().c_str(), context.error().value());
@@ -1260,7 +1264,10 @@ int main(int argc, char **argv) try {
   }
   const bool pinned_bundle =
       argc == 4 && std::string_view(argv[1]) == "pinned-bundle";
-  if ((argc == 2 && std::string_view(argv[1]) == "bundle") || pinned_bundle) {
+  const bool capability_bundle =
+      argc == 2 && std::string_view(argv[1]) == "segmented-bundle";
+  const bool segmented = pinned_bundle || capability_bundle;
+  if ((argc == 2 && std::string_view(argv[1]) == "bundle") || segmented) {
     if (pinned_bundle) {
       auto mismatch = linux_uring_context::start_bundle_qualification_probe(
           argv[2], "foreign kernel build");
@@ -1274,6 +1281,8 @@ int main(int argc, char **argv) try {
     auto context = pinned_bundle
                        ? linux_uring_context::start_bundle_qualification_probe(
                              argv[2], argv[3])
+                   : capability_bundle
+                       ? linux_uring_context::start_bundle()
                        : linux_uring_context::start_development_bundle_probe();
     if (!context) {
       std::fprintf(stderr, "bundle probe: %s\n",
@@ -1282,7 +1291,7 @@ int main(int argc, char **argv) try {
     }
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     trace_bundles = true;
-    if (pinned_bundle) {
+    if (segmented) {
       bundle_continuing_send(**context);
       bundle_partial_send(**context);
     }
@@ -1290,7 +1299,7 @@ int main(int argc, char **argv) try {
     const auto result = exercise_bundles(**context);
 #if defined(SCHED_FLOW_TEST_BUNDLE_EVENTS) && defined(IORING_RECVSEND_BUNDLE)
     if (result == 0) {
-      const auto expected_targets = pinned_bundle ? 3U : 1U;
+      const auto expected_targets = segmented ? 3U : 1U;
       check(bundle_send_targets == expected_targets &&
                 bundle_send_final == expected_targets &&
                 bundle_receive_scatter == 1,
@@ -1299,7 +1308,7 @@ int main(int argc, char **argv) try {
                   bundle_send_more, bundle_send_final, bundle_receive_scatter);
     }
 #endif
-    return pinned_bundle && result == 77 ? 1 : result;
+    return segmented && result == 77 ? 1 : result;
   }
   const bool pinned = argc == 4 && std::string_view(argv[1]) == "pinned";
   if (argc != 1 && !pinned) {
@@ -1309,10 +1318,10 @@ int main(int argc, char **argv) try {
     return 2;
   }
   auto opened = pinned ? linux_uring_context::start(argv[2], argv[3])
-                       : linux_uring_context::start_development_probe();
+                       : linux_uring_context::start();
   if (!opened) {
     std::fprintf(stderr, "%s ring startup: %s\n",
-                 pinned ? "pinned" : "development",
+                 pinned ? "pinned" : "capability-only",
                  opened.error().message().c_str());
     return 1;
   }

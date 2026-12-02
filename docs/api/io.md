@@ -116,5 +116,5 @@ result by itself does not release a borrowed buffer. The implementation is
 an opt-in installation; `sched_flow::io` provides the portable vocabulary
 independently. The optional `sched_flow::linux_uring` target provides
 [FILE senders](files.md) and a caller-driven file context. Its installed
-manifest reports the build-time liburing pin, and lists the tested
-`LINUX-URING-7.3` tuple for a matching x86-64/liburing provider build.
+manifest reports the build-time liburing dependency and provider options.
+Startup checks live capabilities and any explicit caller kernel pin.

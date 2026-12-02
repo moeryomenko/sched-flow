@@ -54,68 +54,20 @@ if(expect_linux_uring)
     message(FATAL_ERROR "Unexpected installed Linux provider usage requirements: ${ring_libraries}")
   endif()
   string(JSON installed_provider GET "${manifest}" linux_liburing installed_provider)
-  string(JSON tested_tuples LENGTH "${manifest}" linux_liburing tested_exact_baseline_tuples)
   string(JSON baseline GET "${manifest}" linux_liburing interface_baseline)
   string(JSON build_pin GET "${manifest}" linux_liburing build_version_pin)
-  string(JSON development_polling LENGTH "${manifest}" linux_liburing development_polling_options)
-  string(JSON qualified_polling LENGTH "${manifest}" linux_liburing qualified_polling_profiles)
-  string(JSON polling_fixtures LENGTH "${manifest}" linux_liburing tested_polling_fixtures)
-  if(NOT installed_provider OR NOT baseline STREQUAL "LINUX-URING-7.3" OR
-     NOT development_polling EQUAL 4 OR
+  string(JSON polling LENGTH "${manifest}" linux_liburing polling_options)
+  string(JSON validation GET "${manifest}" linux_liburing runtime_validation)
+  if(NOT installed_provider OR NOT baseline STREQUAL "Linux io_uring" OR
+     NOT polling EQUAL 4 OR NOT validation STREQUAL "live_capabilities_with_optional_kernel_pin" OR
+     NOT build_pin VERSION_EQUAL SchedFlowLiburing_VERSION OR
      NOT installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
      NOT public_headers MATCHES "\"sched-flow/files.hpp\"" OR
      NOT public_headers MATCHES "\"sched-flow/linux_uring.hpp\"")
     message(FATAL_ERROR "Installed FILE manifest omits provider metadata")
   endif()
-  if(build_pin STREQUAL "2.15" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    if(NOT tested_tuples EQUAL 1 OR NOT qualified_polling EQUAL 3 OR
-       NOT polling_fixtures EQUAL 1)
-      message(FATAL_ERROR "Expected one tested A3 tuple and its FILE polling profiles")
-    endif()
-    string(JSON fixture GET "${manifest}" linux_liburing tested_polling_fixtures 0)
-    string(JSON fixture_ring GET "${fixture}" ring)
-    string(JSON fixture_activation GET "${fixture}" activation)
-    string(JSON fixture_driver GET "${fixture}" storage driver)
-    string(JSON fixture_poll_queues GET "${fixture}" storage poll_queues)
-    if(NOT fixture_ring STREQUAL "IOPOLL" OR
-       NOT fixture_activation STREQUAL "explicit_exact_tuple_development_probe" OR
-       NOT fixture_driver STREQUAL "nvme" OR NOT fixture_poll_queues EQUAL 1)
-      message(FATAL_ERROR "Incorrect installed A4 IOPOLL fixture")
-    endif()
-    string(JSON tuple GET "${manifest}" linux_liburing tested_exact_baseline_tuples 0)
-    string(JSON release GET "${tuple}" kernel_release)
-    string(JSON build GET "${tuple}" kernel_build)
-    string(JSON machine GET "${tuple}" architecture)
-    string(JSON liburing GET "${tuple}" liburing_version)
-    string(JSON setup_flags GET "${tuple}" setup_flags)
-    string(JSON features GET "${tuple}" features)
-    string(JSON opcode_count LENGTH "${tuple}" supported_opcodes)
-    string(JSON optional_count LENGTH "${tuple}" enabled_optional_profiles)
-    string(JSON fixed_file GET "${tuple}" tested_optional_profiles fixed_files activation)
-    string(JSON fixed_tags GET "${tuple}" tested_optional_profiles fixed_buffers resource_tags)
-    string(JSON fixed_read GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 0)
-    string(JSON fixed_write GET "${tuple}" tested_optional_profiles fixed_buffers supported_opcodes 1)
-    string(JSON clone_activation GET "${tuple}" tested_optional_profiles clone_buffers activation)
-    string(JSON clone_mode GET "${tuple}" tested_optional_profiles clone_buffers mode)
-    string(JSON clone_empty GET "${tuple}" tested_optional_profiles clone_buffers empty_destination)
-    string(JSON clone_shared GET "${tuple}" tested_optional_profiles clone_buffers shared_address_space)
-    string(JSON clone_destinations GET "${tuple}" tested_optional_profiles clone_buffers max_destinations_per_source)
-    string(JSON clone_read GET "${tuple}" tested_optional_profiles clone_buffers supported_opcodes 0)
-    string(JSON clone_write GET "${tuple}" tested_optional_profiles clone_buffers supported_opcodes 1)
-    if(NOT release STREQUAL "7.3.6-arch1-2" OR
-       NOT build STREQUAL "#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000" OR
-       NOT machine STREQUAL "x86_64" OR NOT liburing STREQUAL build_pin OR
-       NOT setup_flags STREQUAL "0x13040" OR NOT features STREQUAL "0x3ffff" OR
-       NOT opcode_count EQUAL 13 OR optional_count OR
-       NOT fixed_file STREQUAL "explicit" OR NOT fixed_tags OR
-        NOT fixed_read STREQUAL "READ_FIXED" OR NOT fixed_write STREQUAL "WRITE_FIXED" OR
-        NOT clone_activation STREQUAL "explicit" OR NOT clone_mode STREQUAL "whole_table" OR
-        NOT clone_empty OR NOT clone_shared OR NOT clone_destinations EQUAL 1 OR
-        NOT clone_read STREQUAL "READ_FIXED" OR NOT clone_write STREQUAL "WRITE_FIXED")
-      message(FATAL_ERROR "Incorrect installed A3 tuple or observed qualification metadata")
-    endif()
-  elseif(tested_tuples OR qualified_polling OR polling_fixtures OR named_uring)
-    message(FATAL_ERROR "This package has no matching named io_uring tuple")
+  if(manifest MATCHES "\"(tested_exact_baseline_tuples|qualified_polling_profiles|tested_polling_fixtures|kernel_release|kernel_build|qemu_version)\"")
+    message(FATAL_ERROR "Installed FILE manifest contains qualification data")
   endif()
   add_executable(io-linux-files files.cpp)
   target_link_libraries(io-linux-files PRIVATE sched_flow::linux_uring)
@@ -125,12 +77,17 @@ if(expect_linux_uring)
     "$<TARGET_PROPERTY:PkgConfig::SchedFlowLiburing,INTERFACE_INCLUDE_DIRECTORIES>")
   target_link_options(io-linux-files PRIVATE "LINKER:--wrap=io_uring_submit")
   set_target_properties(io-linux-files PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+  add_test(NAME consumer.linux-files COMMAND io-linux-files capabilities)
   if(named_uring)
+    include("${named_uring_fixture}")
+    require_named_uring("${build_pin}")
+    set(release "${uring_baseline_release}")
+    set(build "${uring_baseline_build}")
     add_test(NAME consumer.linux-files-named COMMAND io-linux-files pinned "${release}" "${build}")
     add_test(NAME consumer.linux-fixed-named COMMAND io-linux-files fixed-pinned "${release}" "${build}")
     add_test(NAME consumer.linux-clone-named COMMAND io-linux-files clone-pinned "${release}" "${build}")
-  else()
-    add_test(NAME consumer.linux-files COMMAND io-linux-files development)
+    add_test(NAME consumer.linux-fixed COMMAND io-linux-files fixed)
+    add_test(NAME consumer.linux-clone COMMAND io-linux-files clone)
   endif()
 else()
   if(TARGET sched_flow::linux_uring OR NOT ring_manifest_type STREQUAL "NULL" OR
