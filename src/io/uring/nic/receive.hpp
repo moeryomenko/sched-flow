@@ -9,6 +9,10 @@
 #include <span>
 #include <vector>
 
+namespace sched_flow::net {
+class hardware_receive_service;
+}
+
 namespace sched_flow::io::uring::nic {
 
 enum class receive_error : std::uint8_t {
@@ -45,6 +49,7 @@ public:
 
 private:
   friend class receive_area;
+  friend class sched_flow::net::hardware_receive_service;
   receive_lease(std::atomic<bool> &held,
                 std::span<std::byte const> bytes) noexcept;
   void reset() noexcept;
@@ -85,10 +90,17 @@ public:
                                 std::span<io_uring_zcrx_rqe> entries) noexcept;
 
   void seal() noexcept { sealed_ = true; }
+  [[nodiscard]] bool sealed() const noexcept { return sealed_; }
   [[nodiscard]] bool requests_retired() const noexcept {
     return !target_ && !cancel_;
   }
   [[nodiscard]] bool can_detach() const noexcept;
+  // Ring exit ends CQ access, but does not establish device release. The
+  // dedicated owner must still protect the backing, even on malformed CQEs.
+  void ring_closed() noexcept {
+    seal();
+    ring_closed_ = true;
+  }
   // Call only after an independently established device/registration release
   // that also scrubs outstanding RQ references, never based on a CQE or RQ
   // head.
@@ -111,6 +123,7 @@ private:
   std::uint64_t cancel_{};
   std::uint32_t remaining_{};
   bool sealed_{};
+  bool ring_closed_{};
   bool detached_{};
 };
 

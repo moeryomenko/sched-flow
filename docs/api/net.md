@@ -155,8 +155,8 @@ It has the same lifetime and threading rules as `start_development_probe()`.
 On the owner thread, `receive_stream_profile()` reports the selected backend
 for all new TCP receive streams in that context. Pinned startup, default
 development startup, and zero-copy-send startup select `one_shot`.
-Hardware zero-copy receive has a separate [readiness query](hardware-receive.md)
-and remains unavailable through this context.
+Hardware zero-copy TCP receive uses a separate
+[opt-in service and readiness query](hardware-receive.md).
 
 The optional startup runs real TCP loopback receives on a temporary ring.
 It checks selected-buffer flags and `ENOBUFS` as well as payload delivery.

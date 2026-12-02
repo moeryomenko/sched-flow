@@ -40,7 +40,7 @@ receive_area::receive_area(std::span<std::byte> backing, area_geometry geometry)
       fragments_(geometry.fragment_budget) {}
 
 receive_area::~receive_area() {
-  if (last_id_ && !detached_)
+  if (last_id_ && !detached_ && !ring_closed_)
     std::terminate();
 }
 
@@ -66,7 +66,7 @@ bool receive_area::arm(io_uring_sqe &sqe, receive_request request) noexcept {
 }
 
 bool receive_area::cancel(io_uring_sqe &sqe, std::uint64_t id) noexcept {
-  if (!target_ || last_id_ != target_ || id <= last_id_)
+  if (ring_closed_ || !target_ || last_id_ != target_ || id <= last_id_)
     return false;
   seal();
   sqe = {};
@@ -79,7 +79,7 @@ bool receive_area::cancel(io_uring_sqe &sqe, std::uint64_t id) noexcept {
 auto receive_area::complete(std::uint64_t id, unsigned flags, int result,
                             io_uring_zcrx_cqe extra) noexcept
     -> std::expected<receive_lease, receive_error> {
-  if (!id || (id != target_ && id != cancel_))
+  if (ring_closed_ || !id || (id != target_ && id != cancel_))
     return std::unexpected(receive_error::unexpected_identity);
 
   if (id == cancel_ && !flags && result <= 0) {
@@ -101,7 +101,16 @@ auto receive_area::complete(std::uint64_t id, unsigned flags, int result,
     auto const size = static_cast<std::uint32_t>(result);
     if (!extra.__pad && (extra.off & IORING_ZCRX_AREA_MASK) == token_ &&
         offset < backing_.size() && size <= chunk_ - (offset % chunk_) &&
-        size <= remaining_) {
+        size <= remaining_ &&
+        std::ranges::none_of(
+            fragments_,
+            [&](auto const &value) {
+              auto const outstanding =
+                  value.refill.off & ~IORING_ZCRX_AREA_MASK;
+              return value.refill.len &&
+                     offset < outstanding + value.refill.len &&
+                     outstanding < offset + size;
+            })) {
       auto const slot = std::ranges::find_if(
           fragments_, [](auto const &value) { return !value.refill.len; });
       if (slot != fragments_.end()) {
@@ -132,7 +141,7 @@ auto receive_area::complete_cqe32(io_uring_cqe const &cqe) noexcept
 
 bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
                               std::span<io_uring_zcrx_rqe> entries) noexcept {
-  if (detached_ || !std::has_single_bit(entries.size()))
+  if (detached_ || ring_closed_ || !std::has_single_bit(entries.size()))
     return false;
   auto const write = IO_URING_READ_ONCE(tail);
   if (write - io_uring_smp_load_acquire(&head) >= entries.size())
@@ -152,7 +161,7 @@ bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
 }
 
 bool receive_area::can_detach() const noexcept {
-  return sealed_ && requests_retired() &&
+  return sealed_ && (requests_retired() || ring_closed_) &&
          std::ranges::none_of(fragments_, [](auto const &value) {
            return value.held.load(std::memory_order_acquire);
          });

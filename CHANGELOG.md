@@ -9,8 +9,10 @@
   `start_direct_accept_with_capabilities()` for NET. Existing pinned forms
   retain their signatures and compare both strings against the running kernel.
 - Add a [hardware zero-copy receive readiness query](docs/api/hardware-receive.md)
-  to the optional Linux io_uring target. The manifest distinguishes build
-  interface availability from hardware receive, which remains disabled.
+  and a dedicated opt-in TCP receive service to the optional Linux io_uring
+  target. Activation requires a live interface and queue plus deployment
+  authorization and an independent device-release callback. Ordinary NET
+  receive remains the default.
 - The installed `features.json` no longer publishes
   `tested_exact_baseline_tuples`, `qualified_polling_profiles`, or
   `tested_polling_fixtures`. `interface_baseline` now identifies the Linux

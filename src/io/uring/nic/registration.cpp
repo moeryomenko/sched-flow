@@ -52,6 +52,8 @@ auto register_receive_queue(io_uring &ring, std::uint32_t interface_index,
   auto const rc = io_uring_register_ifq(&ring, &registration);
   if (rc < 0)
     return std::unexpected(-rc);
+  if (rc != 0)
+    return std::unexpected(EPROTO);
 
   auto const head = registration.offsets.head;
   auto const tail = registration.offsets.tail;

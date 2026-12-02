@@ -2,9 +2,11 @@
 
 #include <sched-flow/execution.hpp>
 #include <sched-flow/io.hpp>
+#include <sched-flow/linux_uring.hpp>
 #include <sched-flow/net.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -142,6 +144,88 @@ enum class receive_profile : std::uint8_t {
   one_shot,
   multishot,
   incremental_multishot
+};
+
+// Live observations passed to the deployment for this registration attempt.
+// The string views are valid only during the callback.
+struct hardware_receive_identity {
+  io::linux_uring::hardware_receive_config configuration;
+  std::uint64_t network_namespace;
+  std::uint64_t socket_cookie;
+};
+
+// Use a separate deployment object per attempted registration. Calls are
+// synchronous on the service owner thread; callbacks must not reenter it.
+class hardware_receive_deployment {
+public:
+  virtual ~hardware_receive_deployment() = default;
+  // Authorize this live interface, queue and socket. Attest stable steering,
+  // queue exclusivity and the finite CQE32 receive contract for this kernel.
+  [[nodiscard]] virtual bool
+  authorize(hardware_receive_identity const &) noexcept = 0;
+  // Called after the ring closes, including failed registration attempts.
+  // Return true only on independent evidence that this attempt has no old
+  // device, pool, DMA or refill references to either mapping.
+  [[nodiscard]] virtual bool
+  device_released(hardware_receive_identity const &) noexcept = 0;
+};
+
+// Dedicated, manually driven Linux CQE32 service. One connected TCP socket,
+// one queue and one attach attempt. All calls except lease use are confined
+// to the constructing thread. See docs/api/hardware-receive.md.
+class hardware_receive_service {
+  struct state;
+
+public:
+  // Move-only immutable slice. It can outlive the service and may be moved
+  // to another thread. Synchronize access to the same lease object.
+  class lease {
+  public:
+    lease() noexcept = default;
+    lease(lease &&) noexcept;
+    auto operator=(lease &&) noexcept -> lease &;
+    ~lease();
+
+    [[nodiscard]] auto bytes() const noexcept -> std::span<std::byte const> {
+      return bytes_;
+    }
+
+  private:
+    friend class hardware_receive_service;
+    lease(std::shared_ptr<state>, std::atomic<bool> *,
+          std::span<std::byte const>) noexcept;
+    void reset() noexcept;
+    std::shared_ptr<state> state_;
+    std::atomic<bool> *held_{};
+    std::span<std::byte const> bytes_{};
+  };
+
+  struct event {
+    lease chunk{};
+    bool eof{}; // Empty with eof=false means pending.
+  };
+
+  hardware_receive_service();
+  hardware_receive_service(hardware_receive_service const &) = delete;
+  auto operator=(hardware_receive_service const &)
+      -> hardware_receive_service & = delete;
+  ~hardware_receive_service();
+
+  // Takes ownership of descriptor only on success. Supply an exclusively
+  // owned connected TCP descriptor bound to the configured interface.
+  [[nodiscard]] auto
+  attach(int descriptor, io::linux_uring::hardware_receive_config const &,
+         std::shared_ptr<hardware_receive_deployment>) noexcept
+      -> std::expected<void, std::error_code>;
+  // Drives refills and receives; does not wait for a packet. Terminal errors
+  // seal receive, and EOF can be observed again. Nothing is replayed.
+  [[nodiscard]] auto poll() noexcept -> std::expected<event, std::error_code>;
+  // Seals receive, attempts cancel/drain, then closes the socket and ring.
+  // Retry until leases are gone and independent release has been observed.
+  [[nodiscard]] bool try_close() noexcept;
+
+private:
+  std::shared_ptr<state> state_;
 };
 
 // Manual owner context for ordinary Linux socket operations. Creation, local

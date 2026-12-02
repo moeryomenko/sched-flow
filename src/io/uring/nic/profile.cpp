@@ -15,8 +15,7 @@ auto hardware_receive_support(hardware_receive_config const &config) noexcept
       config.kernel_release.empty() != config.kernel_build.empty())
     return hardware_receive_status::invalid_configuration;
 
-  // The installed NET context has no hardware receive service. A build check
-  // says nothing about the live queue, DMA or the backing-area release.
+  // Build availability says nothing about the live queue, DMA or release.
 #if SCHED_FLOW_URING_HAS_ZCRX
   return hardware_receive_status::unqualified;
 #else

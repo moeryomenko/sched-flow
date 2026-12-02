@@ -5,6 +5,22 @@ target_link_options(sched-flow-net-test PRIVATE
   "LINKER:--wrap=io_uring_peek_batch_cqe"
 )
 if(TARGET sched_flow::linux_uring)
+  get_target_property(net_zcrx_interface sched-flow-linux-uring SCHED_FLOW_URING_HAS_ZCRX)
+  if(net_zcrx_interface)
+    add_executable(sched-flow-net-hardware-receive-test hardware_receive.cpp)
+    target_link_libraries(sched-flow-net-hardware-receive-test PRIVATE
+      sched_flow::linux_uring PkgConfig::SchedFlowLiburing)
+    set_target_properties(sched-flow-net-hardware-receive-test PROPERTIES
+      CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+    target_compile_options(sched-flow-net-hardware-receive-test PRIVATE -Wall -Wextra -Wpedantic)
+    foreach(call IN ITEMS uname getsockopt getpeername ioctl close munmap
+        io_uring_queue_init_params io_uring_queue_exit io_uring_register_probe
+        io_uring_register_ifq io_uring_submit io_uring_get_events)
+      target_link_options(sched-flow-net-hardware-receive-test PRIVATE "LINKER:--wrap=${call}")
+    endforeach()
+    add_test(NAME sched-flow.net-hardware-receive-model COMMAND sched-flow-net-hardware-receive-test)
+    set_tests_properties(sched-flow.net-hardware-receive-model PROPERTIES LABELS unit TIMEOUT 20)
+  endif()
   add_executable(sched-flow-net-direct-test direct_accept.cpp)
   target_include_directories(sched-flow-net-direct-test PRIVATE
     "${PROJECT_SOURCE_DIR}/src/io/uring")

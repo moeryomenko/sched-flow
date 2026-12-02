@@ -2,7 +2,7 @@ if(TARGET sched_flow::linux_uring)
   # FILE owns the common optional target and export. NET contributes its
   # sources and public header without exporting another native library.
   target_sources(sched-flow-linux-uring
-    PRIVATE sockets.cpp consumer.cpp streams/streams.cpp
+    PRIVATE sockets.cpp consumer.cpp streams/streams.cpp hardware_receive.cpp
     PUBLIC
       FILE_SET HEADERS
       BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
