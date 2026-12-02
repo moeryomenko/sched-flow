@@ -1,5 +1,6 @@
 #include "native.hpp"
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
@@ -600,8 +601,11 @@ int clone_error{};
 void fixed_generations_and_retirement() {
   using namespace sched_flow::memory;
   auto owned_file = [] {
+    char path[] = "./sched-flow-retirement-XXXXXX";
+    const int fd = ::mkostemp(path, O_CLOEXEC);
+    check(fd >= 0 && ::unlink(path) == 0, "could not own temporary descriptor");
     auto close = [](std::FILE *file) { std::fclose(file); };
-    std::unique_ptr<std::FILE, decltype(close)> file{std::tmpfile(), close};
+    std::unique_ptr<std::FILE, decltype(close)> file{::fdopen(fd, "r+"), close};
     check(file != nullptr, "could not create process-owned fixture");
     return file;
   };

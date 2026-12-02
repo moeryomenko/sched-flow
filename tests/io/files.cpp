@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -41,6 +42,11 @@ unsigned polled_reads = 0;
 unsigned normal_syncs = 0;
 unsigned normal_closes = 0;
 unsigned native_cancels = 0;
+unsigned control_setup_flags = 0;
+unsigned storage_setup_flags = 0;
+unsigned control_features = 0;
+unsigned storage_features = 0;
+int sqpoll_fd = -1;
 unsigned minimum_wait_calls = 0;
 std::latch *park_entered = nullptr;
 } // namespace
@@ -53,6 +59,15 @@ __real_io_uring_submit(io_uring *ring) noexcept;
 extern "C" int
 // NOLINTNEXTLINE(bugprone-reserved-identifier)
 __wrap_io_uring_submit(io_uring *ring) noexcept {
+  if (ring->flags & IORING_SETUP_IOPOLL) {
+    storage_setup_flags = ring->flags;
+    storage_features = ring->features;
+  } else {
+    control_setup_flags = ring->flags;
+    control_features = ring->features;
+    if (ring->flags & IORING_SETUP_SQPOLL)
+      sqpoll_fd = ring->ring_fd;
+  }
   for (auto index = ring->sq.sqe_head; index != ring->sq.sqe_tail; ++index) {
     auto &sqe = ring->sq.sqes[index & ring->sq.ring_mask];
     if (sqe.opcode == IORING_OP_READ) {
@@ -189,11 +204,9 @@ auto run(ring_owner &ring, auto sender) {
 }
 
 int make_file() {
-  auto *file = std::tmpfile();
-  check(file != nullptr, "could not create process-owned temporary file");
-  const int fd = ::fcntl(::fileno(file), F_DUPFD_CLOEXEC, 0);
-  check(std::fclose(file) == 0 && fd >= 0,
-        "could not own temporary descriptor");
+  char path[] = "./sched-flow-file-XXXXXX";
+  const int fd = ::mkostemp(path, O_CLOEXEC);
+  check(fd >= 0 && ::unlink(path) == 0, "could not own temporary descriptor");
   return fd;
 }
 
@@ -219,9 +232,21 @@ void polling_configuration() {
   const auto pinned = ring.start({"6.12", "unqualified"});
   check(!pinned && pinned.error().stage == startup_stage::polling_profile,
         "optional polling profile was accepted for pinned startup");
+  const auto wrong_identity = file_context::start_polling(
+      "7.3.6-arch1-2", "#wrong", {.sqpoll_idle = 1ms});
+  check(!wrong_identity &&
+            wrong_identity.error() == std::errc::operation_not_supported,
+        "qualified SQPOLL accepted the wrong kernel build");
+  const auto unqualified_batch = file_context::start_polling(
+      "7.3.6-arch1-2", "#wrong",
+      {.minimum_wait = {.completions = 4, .delay = 100us}});
+  check(!unqualified_batch &&
+            unqualified_batch.error() == std::errc::operation_not_supported,
+        "unqualified minimum wait enabled for pinned startup");
 }
 
-bool polling_live(std::string_view mode) {
+bool polling_live(std::string_view mode, std::string_view release = {},
+                  std::string_view build = {}) {
   using namespace sched_flow::io::linux_uring;
   const bool storage = mode.starts_with("poll-iopoll");
   const bool sqpoll = mode.starts_with("poll-sqpoll");
@@ -241,7 +266,11 @@ bool polling_live(std::string_view mode) {
           batch ? minimum_wait_batch{4, 100us} : minimum_wait_batch{},
       .workers =
           workers ? std::optional{io_worker_limits{2, 1}} : std::nullopt};
-  auto opened = file_context::start_polling_development_probe(options);
+  auto opened =
+      release.empty() ? file_context::start_polling_development_probe(options)
+      : batch || storage ? file_context::start_polling_development_probe(
+                               release, build, options)
+                         : file_context::start_polling(release, build, options);
   if (!opened) {
     std::fprintf(stderr, "%.*s%.*s setup refused: errno=%d (%s)\n",
                  static_cast<int>(family.size()), family.data(),
@@ -277,6 +306,8 @@ bool polling_live(std::string_view mode) {
       context.wait_until(io::uring::clock::now() + 1ms);
     check(minimum_wait_calls == 2, "idle wait did not use configured batching");
   }
+  if (sqpoll)
+    std::this_thread::sleep_for(20ms); // Exercise a wake after the idle window.
 
   int fd = make_file();
   if (storage) {
@@ -397,11 +428,48 @@ bool polling_live(std::string_view mode) {
   const auto *failure = std::get_if<io_error>(&interrupted.result);
   check(failure && failure->stop == stop_reason::requested &&
             failure->confirmed_bytes <= chunk && writes == 2 &&
-            (!storage || !native_cancels) &&
+            native_cancels == (storage ? 0U : 1U) &&
             std::holds_alternative<bool>(closed.result) && normal_closes == 1 &&
             ::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
         "stop or companion close failed to drain native obligations");
-  std::puts("development polling profile: write, fence, stop and close passed");
+  if (!storage) {
+    const int second_fd = make_file();
+    auto second = context.adopt_file(second_fd).value();
+    observation<transfer_result> interrupted_by_close;
+    auto active =
+        execution::connect(write_all_at(second, bytes, 0),
+                           receiver<transfer_result>{&interrupted_by_close});
+    execution::start(active);
+    drive_context([&] { return writes == 3; });
+    second = {};
+    drive_context([&] {
+      return interrupted_by_close.result.index() &&
+             ::fcntl(second_fd, F_GETFD) == -1;
+    });
+    const auto *shutdown_error =
+        std::get_if<io_error>(&interrupted_by_close.result);
+    check(shutdown_error && shutdown_error->stop == stop_reason::shutdown &&
+              shutdown_error->confirmed_bytes <= chunk && writes == 3 &&
+              native_cancels == 2 && normal_closes == 2,
+          "last-handle shutdown did not retire the committed target");
+  }
+  std::puts("FILE polling profile: write, fence, stop and close passed");
+  std::printf(
+      "control: flags=%#x features=%#x; storage: flags=%#x features=%#x\n",
+      control_setup_flags, control_features, storage_setup_flags,
+      storage_features);
+  if (sqpoll) {
+    const auto path = "/proc/self/fdinfo/" + std::to_string(sqpoll_fd);
+    const auto close_info = [](std::FILE *stream) { std::fclose(stream); };
+    auto info = std::unique_ptr<std::FILE, decltype(close_info)>{
+        std::fopen(path.c_str(), "r"), close_info};
+    if (info) {
+      std::array<char, 256> line{};
+      while (std::fgets(line.data(), line.size(), info.get()))
+        if (std::string_view{line.data()}.starts_with("Sq"))
+          std::fputs(line.data(), stdout);
+    }
+  }
   return received != nullptr;
 }
 
@@ -721,11 +789,14 @@ int main(int argc, char **argv) try {
     polling_configuration();
     return 0;
   }
-  if (argc == 2) {
+  if (argc == 2 || argc == 4) {
     const std::string_view mode{argv[1]};
     if (mode.starts_with("poll-normal") || mode.starts_with("poll-sqpoll") ||
         mode.starts_with("poll-iopoll")) {
-      return polling_live(mode) ? 0 : 1;
+      return (argc == 4 ? polling_live(mode, argv[2], argv[3])
+                        : polling_live(mode))
+                 ? 0
+                 : 1;
     }
   }
   ring_owner ring{{}};

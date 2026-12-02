@@ -148,6 +148,8 @@ public:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_development_probe(bool enable_zero_copy_send = false,
                           bool enable_bundles = false) noexcept;
+  [[nodiscard]] std::expected<ring_manifest, startup_error>
+  start_polling_probe(baseline_pin pin) noexcept;
   [[nodiscard]] registration_table &fixed() noexcept { return registrations_; }
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
   [[nodiscard]] bool direct_accept_enabled() const noexcept;
@@ -195,6 +197,7 @@ private:
   [[nodiscard]] std::expected<ring_manifest, startup_error>
   start_impl(std::optional<baseline_pin> pin, bool enable_zero_copy_send,
              bool enable_bundles, ring_owner *source = nullptr,
+             bool polling_probe = false,
              std::optional<resource_identity> device = {}) noexcept;
   [[nodiscard]] std::expected<void, startup_error>
   start_storage(ring_manifest &) noexcept;

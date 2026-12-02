@@ -59,8 +59,14 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
   set(tested_uring_tuples "[]")
+  set(qualified_polling_profiles "[]")
   if(SCHED_FLOW_LIBURING_VERSION STREQUAL uring_baseline_liburing AND
      CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    string(CONCAT qualified_polling_profiles
+      "[{\"ring\": \"normal\", \"wait_completions\": 1}, "
+      "{\"ring\": \"SQPOLL\", \"requested_idle_ms\": 1, \"wait_completions\": 1}, "
+      "{\"io_wq\": {\"bounded\": 2, \"unbounded\": 1}, "
+      "\"rings\": [\"normal\", \"SQPOLL\"]}]")
     # Observed by the named native ring test on the A3 tuple. These are
     # qualification results, not a substitute for runtime probing.
     string(CONCAT tested_uring_tuples
@@ -107,7 +113,7 @@ if(TARGET sched-flow-linux-uring)
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\", "
     "\"development_polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
-    "\"qualified_polling_profiles\": []}"
+    "\"qualified_polling_profiles\": ${qualified_polling_profiles}}"
   )
 endif()
 if(TARGET sched-flow-runtime)

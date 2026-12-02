@@ -70,34 +70,34 @@ documented no-effects failure and complete retirement.
 | Zero-copy send | Transfer order versus memory reuse, `F_MORE` even on error, notification decode/capacity and full cancellation drain. |
 | Direct multishot accept | Bounded installation/cleanup generations, finite batches and stable peer metadata only after adoption. |
 | Buffer-table cloning | Selected 6.12 whole-table clone into an empty destination, shared registration obligations and separate application ownership. |
-| Minimum-wait batching | Supported interface and measured latency/throughput against the normal one-completion wait. |
-| SQPOLL | Separate ring ownership, CPU-use and shutdown validation; no inherited normal-ring approval. |
+| Minimum-wait batching | Functional probe on A3 only; no qualified latency/throughput comparison. |
+| SQPOLL | Explicit FILE opt-in, requested idle 1 ms and one-CQE wait on A3. See the matrix below. |
 | IOPOLL | Dedicated authorized storage fixture unavailable; enumerate supported combinations and validate the companion normal service for control/durability. |
 | Hardware zero-copy receive | Compatible NIC, kernel, driver/firmware and configured queues with an authorized traffic fixture unavailable as a validated combination. The RTL8125 identity alone does not establish support. |
 | Discard/device commands | The [A4 DEVICE guest test](../../tests/io/iopoll-vm/README.md#device-a4) uses a private disposable 128 MiB regular-file-backed QEMU NVMe namespace. The private provider allows only the typed `BLOCK_URING_CMD_DISCARD` command for the authorized target generation, at byte offset 4,194,304 for 4,096 bytes. The initial VM run read back zeros in that block and unchanged adjacent sentinels. This is VM functional evidence only; the independent guest rerun is pending. No physical-device qualification or public API is claimed. |
 
 ### Polling profile qualification
 
-The development configuration matrix is a normal ring, SQPOLL, or a normal
-ring plus IOPOLL storage ring, each with batching and io-wq limits independently
-off or on. SQPOLL plus IOPOLL is rejected. The configuration matrix in
-[the ring-owner test reference](../../src/io/uring/README.md#optional-profile-probes)
-exercises process-owned regular files. An observed
-transfer on a development filesystem is not a qualified hardware pairing.
-In the local Linux 7.3.6/liburing 2.15 development probe, the XFS scratch
-fixture accepted IOPOLL writes but returned `EOPNOTSUPP` for IOPOLL
-reads. The companion handled durability and close, including after stop.
-These profiles remain disabled for production startup.
+The tested A3 tuple is x86-64 `7.3.6-arch1-2`,
+`#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000`, liburing `2.15`.
+The [named FILE probes](../../src/io/uring/README.md#optional-profile-probes)
+use process-owned regular files on the workspace filesystem. SQPOLL plus
+IOPOLL is rejected. These configurations cover FILE without FIXED, DIRECT
+accept, or NET.
 
-To qualify an exact pairing, record the Linux 6.12 `uname -r` and `uname -v`,
-the pinned compatible liburing build and the effective setup flags, feature
-bits and worker settings for each ring. For SQPOLL, use an authorized CPU
-placement and scheduling envelope and record the poll-thread identity,
-CPU use and idle wake, including cancellation and shutdown under load. For
-IOPOLL, use an authorized, preallocated regular scratch file (`O_DIRECT`,
-`STATX_DIOALIGN`) on a filesystem and storage path with polled direct I/O
-support, and record the actual mount, block driver, device/firmware and
-poll-queue configuration. Test read/write, cancellation drain, close and
+| FILE configuration | A3 disposition |
+|---|---|
+| Normal, one CQE | Baseline; flags `0x13040`, features `0x3ffff`. Tests transfer, durability, cancel and close. |
+| SQPOLL, one CQE | Explicit opt-in; requested idle 1 ms, flags `0x10042`, features `0x3ffff`. Tests remote wake after idle, transfer, cancel, durability and close. Kernel fdinfo reported the submission thread and CPU counters separately from application CPU. |
+| io-wq on normal or SQPOLL | Independent opt-in for requested `{2, 1}` (bounded, unbounded); ceilings read back from the kernel. This does not certify performance or a worker count under non-file loads. |
+| Minimum wait `{4, 100 µs}` on normal or SQPOLL, with or without io-wq settings | Named functional tests exercise idle batching, near-deadline bypass and native progress. The normal-ring comparison retained 4/5, 5/5, and 3/5 usable pairs at 6k, 24k, and 96k offers/s. Producer lag invalidated three pairs; no performance claim. Probe only. |
+| IOPOLL with normal companion, with/without batching and io-wq settings | XFS accepted writes and companion fence/close/stop drain; IOPOLL reads returned `EOPNOTSUPP`. Probe only. |
+
+For IOPOLL qualification, use an authorized, preallocated regular scratch
+file (`O_DIRECT`, `STATX_DIOALIGN`) on a filesystem and storage path with
+polled direct I/O support for **both reads and writes**. Record the mount,
+block driver, device/firmware and poll-queue configuration. Test read/write,
+cancellation drain, close and
 durability while the storage ring has requests outstanding. A setup flag or
 opcode probe alone proves none of the storage behavior. Test effective io-wq
 ceilings separately for bounded and unbounded work on the provisioned issuer

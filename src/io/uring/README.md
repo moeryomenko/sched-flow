@@ -41,10 +41,8 @@ the named host tuple restriction and marks its report as development.
 Neither path attempts a fallback. A successful report includes observed
 kernel identity, liburing
 version, effective setup and feature bits returned by liburing, and the
-mandatory opcode results. The regular start paths do not enable optional
-profiles. The [polling development API](../../../docs/api/files.md#development-polling-profiles)
-can explicitly request the optional profiles; their private setup lives in
-`poll/`.
+mandatory opcode results. The [FILE polling API](../../../docs/api/files.md#polling-profiles)
+selects optional profiles explicitly; their private setup lives in `poll/`.
 
 Startup opens a nonblocking, close-on-exec eventfd and creates a private
 `SINGLE_ISSUER | DEFER_TASKRUN | R_DISABLED` ring. It checks `NODROP`,
@@ -235,9 +233,12 @@ authorized range during the command.
 ## Optional profile probes
 
 `sched-flow.uring-poll-config` checks invalid and production-gated requests
-without opening a ring. Invoke `sched-flow-files-test` separately with
+without opening a ring. With `SCHED_FLOW_TEST_NAMED_URING=ON`, the normal
+and SQPOLL cases run against the exact named release/build. Invoke
+`sched-flow-files-test` separately with
 `poll-normal`, `poll-sqpoll`, or `poll-iopoll`, and with no suffix, `-batch`,
-`-workers`, or `-batch-workers`. Each invocation uses a fresh process and
+`-workers`, or `-batch-workers`, followed by `RELEASE BUILD` for a named
+run. Each invocation uses a fresh process and
 checks the selected settings, FILE transfers, a durability fence, stop and
 cleanup. Run in a directory on the authorized scratch filesystem for the
 IOPOLL cases; failed requirements produce a nonzero exit. The single remote

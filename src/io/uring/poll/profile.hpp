@@ -8,6 +8,7 @@ namespace sched_flow::io::uring::poll {
 
 bool valid(linux_uring::polling_options const &, unsigned cq_entries) noexcept;
 bool enabled(linux_uring::polling_options const &) noexcept;
+bool qualified(linux_uring::polling_options const &) noexcept;
 bool supports_minimum_wait(unsigned features) noexcept;
 int wait(io_uring &, unsigned completions, unsigned microseconds,
          __kernel_timespec &) noexcept;

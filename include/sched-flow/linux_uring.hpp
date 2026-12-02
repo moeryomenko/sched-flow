@@ -83,6 +83,17 @@ public:
   start_polling_development_probe(polling_options options)
       -> std::expected<file_context, std::error_code>;
 
+  // Exact-tuple probe for optional profiles, including unqualified ones.
+  [[nodiscard]] static auto start_polling_development_probe(
+      std::string_view kernel_release, std::string_view kernel_build,
+      polling_options options) -> std::expected<file_context, std::error_code>;
+
+  // Explicit qualified FILE polling settings on the exact named tuple.
+  [[nodiscard]] static auto start_polling(std::string_view kernel_release,
+                                          std::string_view kernel_build,
+                                          polling_options options)
+      -> std::expected<file_context, std::error_code>;
+
   // Effective modes and observed io-wq ceilings at startup, if requested.
   [[nodiscard]] auto polling() const noexcept -> polling_capabilities;
 

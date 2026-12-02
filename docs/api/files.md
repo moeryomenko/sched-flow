@@ -45,15 +45,25 @@ senders and operation states before destroying the context; its destructor
 drains any resulting last-handle cleanup before retiring the ring. The
 destructor may block on native retirement.
 
-### Development polling profiles
+### Polling profiles
 
-`file_context::start_polling_development_probe(polling_options)` explicitly
-requests optional native modes. The regular `start` and
-`start_development_probe()` entry points leave all these modes disabled.
+`file_context::start_polling(release, build, polling_options)` selects FILE
+polling on the exact named A3 tuple. It accepts a normal ring or SQPOLL
+with a requested 1 ms idle window, with the default one-CQE wait in either
+case. Independently request bounded/unbounded io-wq ceilings `{2, 1}`.
+The regular `start` and `start_development_probe()` entry points leave
+optional polling and explicit worker limits disabled.
+
+`start_polling_development_probe` allows experiments with other settings.
+Its three-argument form first checks the same exact A3 tuple; its
+one-argument form omits that kernel check. The probes do not qualify a
+mode. Minimum-wait and IOPOLL are available only through these probes.
+These FILE contexts do not compose polling with fixed registration,
+direct accept or NET profiles.
+
 Options are requirements: an invalid combination returns `invalid_argument`;
 an unsupported or denied native capability fails startup. There is no
-silent retry with fewer options. These modes have no certified production
-configuration.
+silent retry with fewer options. Startup may allocate and throw.
 
 | `polling_options` member | Development behavior |
 |---|---|
@@ -87,9 +97,9 @@ receivers on the owner thread; the same lifetime and reentrancy rules apply.
 
 With IOPOLL, positional transfers use the storage ring. Durability fences,
 close, wakeups and stop arbitration use the companion service. A committed
-storage request drains to its own target completion: Linux 6.12 does not
-accept an `ASYNC_CANCEL` SQE on that ring, and a companion-ring cancel cannot
-name its requests. Stop or shutdown prevents further suffix commitment but
+storage request drains to its own target completion. The selected storage
+profile does not submit `ASYNC_CANCEL`; a companion-ring cancel cannot name
+its requests. Stop or shutdown prevents further suffix commitment but
 cannot promise to abort a device operation; the owner keeps driving both
 rings and retains the payload until retirement. A full success already
 committed can still win the race. Storage-ring setup does not establish

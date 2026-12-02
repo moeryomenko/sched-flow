@@ -165,19 +165,18 @@ void close_done(void *context,
   ++*static_cast<unsigned *>(context);
 }
 
+int owned_file() {
+  char path[] = "./sched-flow-native-XXXXXX";
+  const int fd = ::mkostemp(path, O_CLOEXEC);
+  check(fd >= 0 && ::unlink(path) == 0, "could not own temporary descriptor");
+  return fd;
+}
+
 void live_fixed(ring_owner &ring, native_service &service) {
   using namespace sched_flow::io;
   using namespace sched_flow::memory;
-  auto owned_fd = [] {
-    auto *file = std::tmpfile();
-    check(file != nullptr, "could not create fixed-file fixture");
-    const int fd = ::fcntl(::fileno(file), F_DUPFD_CLOEXEC, 0);
-    check(std::fclose(file) == 0 && fd >= 0,
-          "could not own fixed-file fixture");
-    return fd;
-  };
-  const int a_fd = owned_fd();
-  const int b_fd = owned_fd();
+  const int a_fd = owned_file();
+  const int b_fd = owned_file();
   native_resource a, b;
   check(service.attach(a, {a_fd, descriptor_kind::ordinary}) &&
             service.attach(b, {b_fd, descriptor_kind::ordinary}),
@@ -295,11 +294,7 @@ void live_fixed(ring_owner &ring, native_service &service) {
 
 void live_transfers(ring_owner &ring, native_service &service) {
   using namespace sched_flow::io;
-  auto *file = std::tmpfile();
-  check(file != nullptr, "could not create process-owned temporary file");
-  const int fd = ::fcntl(::fileno(file), F_DUPFD_CLOEXEC, 0);
-  check(std::fclose(file) == 0 && fd >= 0,
-        "could not own temporary descriptor");
+  const int fd = owned_file();
   native_resource resource;
   check(service.attach(resource, {fd, descriptor_kind::ordinary}),
         "could not attach temporary descriptor");

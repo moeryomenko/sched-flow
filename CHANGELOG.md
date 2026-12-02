@@ -110,9 +110,8 @@
   Exact/all transfers preserve range ordering and report aggregate progress.
 - Add file-local `sync_data` and `sync_all` durability fences to the Linux
   FILE provider. They cover queued writes and keep covered failures sticky.
-- Add explicit development probes for Linux FILE SQPOLL, IOPOLL with a
-  companion control ring, bounded minimum-wait batching, and io-wq ceilings.
-  Production startup continues to use the normal ring.
+- Add explicit Linux FILE SQPOLL and io-wq ceiling opt-ins for the A3
+  host tuple. Minimum-wait batching and IOPOLL remain available as probes.
 - Add explicit sender, receiver and scheduler erasure in
   `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
   operation storage. Checked caller-backed connections support

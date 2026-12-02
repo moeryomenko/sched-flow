@@ -38,13 +38,14 @@ struct file_context::state {
 
   static auto start(std::optional<uring::baseline_pin> pin,
                     fixed_registration_config fixed = {},
-                    polling_options options = {},
+                    polling_options options = {}, bool probe = false,
                     uring::ring_owner *source = nullptr)
       -> std::expected<file_context, std::error_code> {
     auto storage = std::make_unique<state>(fixed, options);
-    auto result = source ? storage->ring.start_cloned(*source)
-                  : pin  ? storage->ring.start(*pin)
-                         : storage->ring.start_development_probe();
+    auto result = source  ? storage->ring.start_cloned(*source)
+                  : !pin  ? storage->ring.start_development_probe()
+                  : probe ? storage->ring.start_polling_probe(*pin)
+                          : storage->ring.start(*pin);
     if (result) {
       storage->capabilities = result->polling;
       return file_context{std::move(storage)};
@@ -109,12 +110,27 @@ auto file_context::start_cloned(file_context &source)
   auto count = ring.clone_source_count();
   if (!count)
     return std::unexpected(count.error());
-  return state::start(std::nullopt, {.buffers = *count}, {}, &ring);
+  return state::start(std::nullopt, {.buffers = *count}, {}, false, &ring);
 }
 
 auto file_context::start_polling_development_probe(polling_options options)
     -> std::expected<file_context, std::error_code> {
   return state::start(std::nullopt, {}, options);
+}
+
+auto file_context::start_polling_development_probe(
+    std::string_view kernel_release, std::string_view kernel_build,
+    polling_options options) -> std::expected<file_context, std::error_code> {
+  return state::start(uring::baseline_pin{kernel_release, kernel_build}, {},
+                      options, true);
+}
+
+auto file_context::start_polling(std::string_view kernel_release,
+                                 std::string_view kernel_build,
+                                 polling_options options)
+    -> std::expected<file_context, std::error_code> {
+  return state::start(uring::baseline_pin{kernel_release, kernel_build}, {},
+                      options);
 }
 
 auto file_context::polling() const noexcept -> polling_capabilities {

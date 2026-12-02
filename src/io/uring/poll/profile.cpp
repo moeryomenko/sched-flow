@@ -27,6 +27,14 @@ bool enabled(linux_uring::polling_options const &options) noexcept {
          options.minimum_wait.completions || options.workers;
 }
 
+bool qualified(linux_uring::polling_options const &options) noexcept {
+  const auto idle = options.sqpoll_idle;
+  const auto workers = options.workers;
+  return !options.iopoll && !options.minimum_wait.completions &&
+         (idle.count() == 0 || idle == std::chrono::milliseconds{1}) &&
+         (!workers || (workers->bounded == 2 && workers->unbounded == 1));
+}
+
 bool supports_minimum_wait(unsigned features) noexcept {
 #ifdef IORING_FEAT_MIN_TIMEOUT
   return features & IORING_FEAT_MIN_TIMEOUT;

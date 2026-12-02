@@ -60,7 +60,6 @@ if(expect_linux_uring)
   string(JSON development_polling LENGTH "${manifest}" linux_liburing development_polling_options)
   string(JSON qualified_polling LENGTH "${manifest}" linux_liburing qualified_polling_profiles)
   if(NOT installed_provider OR NOT baseline STREQUAL "LINUX-URING-7.3" OR
-     qualified_polling OR
      NOT development_polling EQUAL 4 OR
      NOT installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
      NOT public_headers MATCHES "\"sched-flow/files.hpp\"" OR
@@ -68,8 +67,8 @@ if(expect_linux_uring)
     message(FATAL_ERROR "Installed FILE manifest omits provider metadata")
   endif()
   if(build_pin STREQUAL "2.15" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    if(NOT tested_tuples EQUAL 1)
-      message(FATAL_ERROR "Expected one tested A3 tuple")
+    if(NOT tested_tuples EQUAL 1 OR NOT qualified_polling EQUAL 3)
+      message(FATAL_ERROR "Expected one tested A3 tuple and its FILE polling profiles")
     endif()
     string(JSON tuple GET "${manifest}" linux_liburing tested_exact_baseline_tuples 0)
     string(JSON release GET "${tuple}" kernel_release)
@@ -103,7 +102,7 @@ if(expect_linux_uring)
         NOT clone_read STREQUAL "READ_FIXED" OR NOT clone_write STREQUAL "WRITE_FIXED")
       message(FATAL_ERROR "Incorrect installed A3 tuple or observed qualification metadata")
     endif()
-  elseif(tested_tuples OR named_uring)
+  elseif(tested_tuples OR qualified_polling OR named_uring)
     message(FATAL_ERROR "This package has no matching named io_uring tuple")
   endif()
   add_executable(io-linux-files files.cpp)

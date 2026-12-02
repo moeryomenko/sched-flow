@@ -121,6 +121,17 @@ if(TARGET sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-poll-config COMMAND sched-flow-files-test poll-config)
   set_tests_properties(sched-flow.files-native sched-flow.uring-poll-config
     PROPERTIES LABELS integration TIMEOUT 20)
+  if(SCHED_FLOW_TEST_NAMED_URING)
+    foreach(mode IN ITEMS normal sqpoll normal-workers sqpoll-workers
+                          normal-batch sqpoll-batch normal-batch-workers
+                          sqpoll-batch-workers)
+      add_test(NAME "sched-flow.uring-poll-${mode}-named"
+        COMMAND sched-flow-files-test "poll-${mode}" "${uring_baseline_release}"
+                "${uring_baseline_build}")
+      set_tests_properties("sched-flow.uring-poll-${mode}-named"
+        PROPERTIES LABELS named-uring TIMEOUT 20)
+    endforeach()
+  endif()
   list(APPEND io_test_targets sched-flow-files-test)
 
   foreach(test IN ITEMS sched-flow-uring-retirement-test

@@ -75,7 +75,7 @@ ring_owner::start(baseline_pin pin, bool probe_bundles) noexcept {
 
 std::expected<ring_manifest, startup_error>
 ring_owner::start_device(baseline_pin pin, resource_identity target) noexcept {
-  return start_impl(pin, false, false, nullptr, target);
+  return start_impl(pin, false, false, nullptr, false, target);
 }
 
 std::error_code
@@ -126,9 +126,14 @@ ring_owner::start_development_probe(bool enable_zero_copy_send,
 }
 
 std::expected<ring_manifest, startup_error>
+ring_owner::start_polling_probe(baseline_pin pin) noexcept {
+  return start_impl(pin, false, false, nullptr, true);
+}
+
+std::expected<ring_manifest, startup_error>
 ring_owner::start_impl(std::optional<baseline_pin> pin,
                        bool enable_zero_copy_send, bool enable_bundles,
-                       ring_owner *source,
+                       ring_owner *source, bool polling_probe,
                        std::optional<resource_identity> device) noexcept {
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
@@ -144,7 +149,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
        client_ || enable_zero_copy_send))
     return std::unexpected(
         startup_error{startup_stage::polling_profile, EOPNOTSUPP});
-  if (pin && poll::enabled(config_.polling))
+  if (pin && !polling_probe && !poll::qualified(config_.polling))
     return std::unexpected(
         startup_error{startup_stage::polling_profile, EOPNOTSUPP});
 
@@ -160,7 +165,7 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
               baseline_build != manifest.kernel.version)) {
     return std::unexpected(startup_error{startup_stage::baseline_provisioning});
   }
-  manifest.development = !pin.has_value();
+  manifest.development = !pin || polling_probe;
   manifest.liburing_major = io_uring_major_version();
   manifest.liburing_minor = io_uring_minor_version();
   if (IO_URING_VERSION_MAJOR != SCHED_FLOW_URING_MAJOR ||

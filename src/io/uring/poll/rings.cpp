@@ -58,9 +58,9 @@ int ring_owner::probe_sqpoll_wake() noexcept {
 }
 
 bool ring_owner::can_cancel(std::uint64_t ticket) const noexcept {
-  // Linux 6.12 rejects ASYNC_CANCEL on IOPOLL, and that SQE cannot address
-  // another ring. The companion control path records stop, blocks further
-  // suffixes and drains the already-committed target instead.
+  // The selected IOPOLL interface does not use ASYNC_CANCEL. An SQE on the
+  // companion cannot address another ring. Record stop, block further
+  // suffixes and drain the already-committed target instead.
   return !(ticket & storage_lane_bit);
 }
 
