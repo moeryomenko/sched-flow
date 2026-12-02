@@ -2,7 +2,15 @@ cmake_minimum_required(VERSION 4.4)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(SchedFlowRuntimeConsumer LANGUAGES CXX)
   enable_testing()
-  find_package(sched-flow CONFIG REQUIRED COMPONENTS runtime)
+  if(producer_libdir)
+    find_package(sched-flow CONFIG REQUIRED COMPONENTS runtime
+      PATHS "${CMAKE_PREFIX_PATH}"
+      PATH_SUFFIXES "${producer_libdir}/cmake/sched-flow"
+      NO_DEFAULT_PATH
+    )
+  else()
+    find_package(sched-flow CONFIG REQUIRED COMPONENTS runtime)
+  endif()
 endif()
 
 add_executable(sched-flow-runtime-flight-test flight.cpp)

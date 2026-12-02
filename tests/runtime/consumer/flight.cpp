@@ -1,4 +1,5 @@
 #include <sched-flow/runtime.hpp>
+#include <sched-flow/static-connect.hpp>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -143,6 +144,75 @@ struct schedule_receiver {
   }
   void set_stopped() && noexcept { *result = -1; }
   template <class Error> void set_error(Error) && noexcept { *result = -2; }
+};
+
+struct timer_receiver {
+  using receiver_concept = ex::receiver_t;
+  int *result;
+
+  void set_value() && noexcept {
+    check(*result == 0);
+    *result = 1;
+  }
+  void set_stopped() && noexcept {
+    check(*result == 0);
+    *result = -1;
+  }
+  void set_error(sf::runtime_error) && noexcept { check(false); }
+};
+
+struct rejected_timer_receiver {
+  using receiver_concept = ex::receiver_t;
+  std::optional<sf::runtime_error> *result;
+
+  void set_value() && noexcept { check(false); }
+  void set_stopped() && noexcept { check(false); }
+  void set_error(sf::runtime_error error) && noexcept {
+    check(!*result);
+    result->emplace(error);
+  }
+};
+
+using io_sender = decltype(std::declval<sf::io::scheduler>().schedule());
+
+struct owned_drain {
+  sf::runtime &runtime;
+  int &timer_result;
+  std::atomic<bool> sealed{};
+  bool busy{};
+
+  static constexpr auto timer_layout =
+      *ex::static_connection_requirements<io_sender, timer_receiver>();
+  alignas(timer_layout.alignment)
+      std::array<std::byte, timer_layout.bytes> timer_bytes{};
+  ex::static_operation_storage timer_storage{timer_bytes};
+  std::optional<ex::static_operation> timer{};
+
+  struct receiver {
+    using receiver_concept = ex::receiver_t;
+    owned_drain *self;
+
+    void set_value() && noexcept {
+      // The I/O owner invokes this outside the queue lock. It cannot deliver
+      // the new timer until this callback has sealed roots and returned.
+      auto prepared = ex::try_prepare_static_connection(
+          self->timer_storage, self->runtime.io_scheduler().schedule_after(5ms),
+          timer_receiver{&self->timer_result});
+      check(prepared.has_value());
+      self->timer.emplace(std::move(*prepared));
+      ex::start(*self->timer);
+      self->runtime.request_shutdown(sf::shutdown_mode::drain);
+      self->sealed.store(true, std::memory_order_release);
+      self->sealed.notify_one();
+    }
+
+    void set_error(sf::runtime_error error) && noexcept {
+      check(error == sf::runtime_error::busy);
+      self->busy = true; // Admission errors complete inline.
+    }
+
+    void set_stopped() && noexcept { check(false); }
+  };
 };
 
 struct arenas {
@@ -308,9 +378,10 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   int timer_result = 0;
   int observed = 0;
   auto timer = ex::connect(io.schedule_after(cancel ? 1h : 5ms),
-                           schedule_receiver{&timer_result});
+                           timer_receiver{&timer_result});
   auto observer = ex::connect(late, wait_receiver{&observed});
-  ex::start(timer);
+  if (mode == sf::runtime_agent_mode::caller_driven)
+    ex::start(timer);
   ex::start(observer);
   std::array<int, 7> waiting{};
   auto extra_timers = [&]<std::size_t... Index>(std::index_sequence<Index...>) {
@@ -320,17 +391,24 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   if (cancel) {
     for (auto &pending : extra_timers)
       ex::start(pending);
-    int exhausted = 0;
+    std::optional<sf::runtime_error> exhausted;
     auto overflow =
-        ex::connect(io.schedule_after(1h), schedule_receiver{&exhausted});
+        ex::connect(io.schedule_after(1h), rejected_timer_receiver{&exhausted});
     ex::start(overflow);
-    check(exhausted == -2);
+    check(exhausted == sf::runtime_error::capacity);
   }
-  int invalid_deadline = 0;
+  std::optional<sf::runtime_error> invalid_deadline;
   auto overflow = ex::connect(io.schedule_after(std::chrono::hours::max()),
-                              schedule_receiver{&invalid_deadline});
+                              rejected_timer_receiver{&invalid_deadline});
   ex::start(overflow);
-  check(invalid_deadline == -2);
+  check(invalid_deadline == sf::runtime_error::invalid_deadline);
+  owned_drain drain{.runtime = **runtime, .timer_result = timer_result};
+  constexpr auto kickoff_layout =
+      *ex::static_connection_requirements<io_sender, owned_drain::receiver>();
+  alignas(kickoff_layout.alignment) std::array<std::byte, kickoff_layout.bytes>
+      kickoff_bytes{};
+  ex::static_operation_storage kickoff_storage{kickoff_bytes};
+  std::optional<ex::static_operation> kickoff;
   int cpu_result = 0;
   auto cpu_work = ex::connect(ex::schedule(cpu_scheduler),
                               schedule_receiver{&cpu_result, &**runtime});
@@ -373,8 +451,29 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
     check((*runtime)->drive(sf::runtime_lane::io, 2) ==
           sf::runtime_progress::progress);
   }
-  (*runtime)->request_shutdown(cancel ? sf::shutdown_mode::cancel
-                                      : sf::shutdown_mode::drain);
+  if (mode == sf::runtime_agent_mode::runtime_owned) {
+    constexpr unsigned max_attempts = 128;
+    unsigned busy_attempts = 0;
+    for (; busy_attempts != max_attempts; ++busy_attempts) {
+      auto prepared = ex::try_prepare_static_connection(
+          kickoff_storage, io.schedule(), owned_drain::receiver{&drain});
+      check(prepared.has_value());
+      kickoff.emplace(std::move(*prepared));
+      drain.busy = false;
+      ex::start(*kickoff);
+      if (!drain.busy)
+        break;
+      kickoff.reset();
+      std::this_thread::yield();
+    }
+    check(kickoff.has_value());
+    drain.sealed.wait(false, std::memory_order_acquire);
+    std::printf("runtime-owned timer kickoff busy retries: %u\n",
+                busy_attempts);
+  } else {
+    (*runtime)->request_shutdown(cancel ? sf::shutdown_mode::cancel
+                                        : sf::shutdown_mode::drain);
+  }
   int rejected_cpu = 0;
   auto rejected_work = ex::connect(ex::schedule(cpu_scheduler),
                                    schedule_receiver{&rejected_cpu});
