@@ -61,6 +61,13 @@ private:
 auto cpu_charge(cpu::admission::traffic const &) noexcept -> runtime_cpu_charge;
 
 struct node_observation {
+  struct cpu_timing {
+    std::uint64_t epoch{};
+    metrics_time started{};
+    std::chrono::nanoseconds service{};
+    std::chrono::nanoseconds queue{};
+  };
+
   metrics_engine *metrics{};
   runtime_trace_event identity;
   std::size_t prerequisites{};
@@ -69,6 +76,7 @@ struct node_observation {
   metrics_time retirement{};
   io::stop_reason terminal_stop{};
   std::optional<io::request_identity> terminal_request{};
+  std::optional<cpu_timing> probe_timing{};
 
   void emit(runtime_transition) const noexcept;
   void local_start() const noexcept;

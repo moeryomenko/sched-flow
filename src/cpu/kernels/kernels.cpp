@@ -49,10 +49,15 @@ auto register_kernel(vector_scheduler scheduler,
 auto detail::kernel_access::start(vector_scheduler const &scheduler,
                                   kernel_work &work,
                                   workers::fabric *reserved_fabric,
-                                  workers::work_observer observer) noexcept
+                                  workers::work_observer observer,
+                                  bool demand_only) noexcept
     -> kernel_publication {
   if (work.handle.scheduler_ != scheduler)
     return kernel_publication::wrong_pool;
+  // Both probe variants have the same capabilities and binding requirements.
+  // Set the operation-local certificate before declaring or spending traffic.
+  if (demand_only)
+    work.handle.manifest_.prefetch_next = false;
   auto const manifest = work.handle.manifest_;
   auto const input = work.bindings.input.bytes();
   auto const starts = work.bindings.starts.bytes();

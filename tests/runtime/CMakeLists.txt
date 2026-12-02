@@ -6,6 +6,22 @@ target_compile_options(sched-flow-runtime-test PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions)
 add_test(NAME sched-flow.runtime COMMAND sched-flow-runtime-test)
 set_tests_properties(sched-flow.runtime PROPERTIES LABELS integration TIMEOUT 20)
+
+add_executable(sched-flow-prefetch-test adaptive_prefetch.cpp)
+target_link_libraries(sched-flow-prefetch-test PRIVATE sched_flow::runtime)
+target_include_directories(sched-flow-prefetch-test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime")
+set_target_properties(sched-flow-prefetch-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-prefetch-test PRIVATE
+  -Wall -Wextra -Wpedantic -fno-exceptions)
+foreach(scenario IN ITEMS backlog service inconclusive guard-regression)
+  add_test(NAME "sched-flow.prefetch-${scenario}"
+    COMMAND sched-flow-prefetch-test "${scenario}")
+  set_tests_properties("sched-flow.prefetch-${scenario}" PROPERTIES
+    LABELS unit TIMEOUT 20)
+endforeach()
+
 add_subdirectory(consumer)
 
 get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)

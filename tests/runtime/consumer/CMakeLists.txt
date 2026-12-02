@@ -26,10 +26,13 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join"
   "LINKER:--wrap=pthread_mutex_trylock"
   "LINKER:--wrap=_ZNSt6chrono3_V212steady_clock3nowEv"
+  "LINKER:--wrap=_ZN10sched_flow3cpu7kernels10probe_avx2ESt4spanIKSt4byteLm18446744073709551615EERNS0_6detail11kernel_work11probe_stateEhb"
 )
 foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
                           failure-caller failure-owned expired-caller expired-owned
-                          observation-caller observation-owned)
+                          observation-caller observation-owned
+                          prefetch-backlog-caller prefetch-backlog-owned
+                          prefetch-service-caller prefetch-service-owned)
   add_test(NAME "sched-flow.runtime-${scenario}"
     COMMAND sched-flow-runtime-flight-test "${scenario}")
   set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES

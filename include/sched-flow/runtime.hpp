@@ -55,6 +55,48 @@ enum class runtime_field : std::uint8_t {
   storage,
   retirement,
   native_io,
+  adaptive_prefetch,
+};
+
+// Opt-in controller for managed probe stages that request prefetch. All
+// durations are positive; see docs/api/runtime.md for validation and scope.
+struct runtime_prefetch_config {
+  std::chrono::nanoseconds window{};
+  std::chrono::nanoseconds dwell{};
+  std::chrono::nanoseconds trial_limit{};
+  std::chrono::nanoseconds service_regression{};
+  std::chrono::nanoseconds service_improvement{};
+  std::chrono::nanoseconds queue_growth{};
+  std::size_t minimum_samples{};
+};
+
+enum class runtime_prefetch_reason : std::uint8_t {
+  observing,
+  reference_recorded,
+  insufficient_samples,
+  service_stable,
+  awaiting_confirmation,
+  dwell,
+  service_regressed,
+  service_improved,
+  insufficient_improvement,
+  queue_regressed,
+  unfinished_age_regressed,
+  rejections_increased,
+  expirations_increased,
+  awaiting_recovery,
+};
+
+struct runtime_prefetch_status {
+  bool demand_only{};
+  bool trial{};
+  std::uint64_t changes{};
+  runtime_prefetch_reason last_change{};
+  runtime_prefetch_reason last_decision{};
+  std::size_t samples{};
+  std::optional<std::chrono::nanoseconds> service_median{};
+  std::optional<std::chrono::nanoseconds> queue_median{};
+  std::uint64_t windows{};
 };
 
 enum class runtime_trace_lane : std::uint8_t { submission, io, cpu };
@@ -78,6 +120,7 @@ enum class runtime_transition : std::uint8_t {
   memory_released,
   receiver_delivered,
   skipped,
+  prefetch_changed,
 };
 
 struct runtime_cpu_charge {
@@ -107,6 +150,7 @@ struct runtime_trace_event {
   runtime_cpu_charge cpu_charge{};
   std::size_t bytes{};
   std::optional<std::size_t> queue_depth{};
+  std::optional<runtime_prefetch_status> prefetch{};
 };
 
 // Each count is for (previous upper bound, current upper bound], with a
@@ -225,6 +269,7 @@ struct runtime_metrics {
   runtime_hardware_metrics hardware{};
   std::array<std::uint64_t, 3> trace_losses{}; // Indexed by runtime_trace_lane.
   std::uint64_t submission_producer_losses{};
+  std::optional<runtime_prefetch_status> prefetch{};
 };
 
 enum class initialization_failure : std::uint8_t {
@@ -557,6 +602,7 @@ struct runtime_config {
   void *checkpoint_context{};
   int (*checkpoint)(void *, runtime_startup_step) noexcept {};
   runtime_hardware_sampler const *hardware_sampler{};
+  std::optional<runtime_prefetch_config> adaptive_prefetch{};
 };
 
 // A validated, still caller-owned buffered descriptor. Keep it open and its

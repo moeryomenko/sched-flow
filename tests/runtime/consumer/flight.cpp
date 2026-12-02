@@ -33,6 +33,10 @@ struct observation_pause {
   unsigned mutex_attempts{};
 };
 thread_local observation_pause *pause_snapshot{};
+std::atomic<std::int64_t> prefetch_clock_shift{};
+std::atomic<bool> inject_probe_service{};
+std::atomic<unsigned> prefetch_calls{};
+std::atomic<unsigned> demand_calls{};
 } // namespace
 
 auto actual_steady_now() noexcept -> std::chrono::steady_clock::time_point
@@ -45,7 +49,28 @@ auto wrapped_steady_now() noexcept -> std::chrono::steady_clock::time_point {
     pause_snapshot->entered.notify_one();
     pause_snapshot->resume.wait(false, std::memory_order_acquire);
   }
-  return actual_steady_now();
+  return actual_steady_now() +
+         std::chrono::nanoseconds{prefetch_clock_shift.load()};
+}
+
+// Correctness stimulus: run the real kernel, but extend its measured service
+// interval on demand. These CTest processes are not benchmark results.
+#define PROBE_AVX2_SYMBOL                                                      \
+  "_ZN10sched_flow3cpu7kernels10probe_"                                        \
+  "avx2ESt4spanIKSt4byteLm18446744073709551615EERNS0_6detail11kernel_"         \
+  "work11probe_stateEhb"
+using probe_state = sf::cpu::detail::kernel_work::probe_state;
+bool actual_probe(std::span<std::byte const>, probe_state &, std::uint8_t,
+                  bool) noexcept asm("__real_" PROBE_AVX2_SYMBOL);
+bool wrapped_probe(std::span<std::byte const>, probe_state &, std::uint8_t,
+                   bool) noexcept asm("__wrap_" PROBE_AVX2_SYMBOL);
+#undef PROBE_AVX2_SYMBOL
+bool wrapped_probe(std::span<std::byte const> input, probe_state &state,
+                   std::uint8_t rounds, bool prefetch) noexcept {
+  ++(prefetch ? prefetch_calls : demand_calls);
+  if (inject_probe_service.load())
+    std::this_thread::sleep_for(2ms);
+  return actual_probe(input, state, rounds, prefetch);
 }
 
 int actual_mutex_trylock(pthread_mutex_t *) asm("__real_pthread_mutex_trylock");
@@ -1135,6 +1160,284 @@ void exercise_submit_producers(sf::runtime &runtime) {
         (count - registered) * attempts * 4);
 }
 
+int prefetch_flight(sf::runtime_agent_mode mode, int cpu, bool slow_service) {
+  constexpr auto window_time = 1s;
+  constexpr auto regression = 500us;
+  using reason = sf::runtime_prefetch_reason;
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(192, 64, 3).has_value());
+  check(reclamation.start({0, 1}).has_value());
+  sf::runtime_control control;
+  const bool caller = mode == sf::runtime_agent_mode::caller_driven;
+  sf::runtime_config config{
+      .agent_mode = mode,
+      .cpu = cpu,
+      .authorized_threads = caller ? 0U : 3U,
+      .development_probe = true,
+      .storage = {.account = &root, .reclamation = &reclamation},
+      .control = &control,
+      .adaptive_prefetch = sf::runtime_prefetch_config{
+          window_time, 3s, 5s, regression, 500us, 10ms, 3}};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
+        0);
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  auto owner = verify_startup(config);
+  if (!owner) {
+    std::free(allocation);
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+  auto &runtime = **owner;
+  const auto initial = runtime.metrics().prefetch;
+  check(initial && initial->last_decision == reason::observing &&
+        initial->windows == 0);
+  alignas(64) std::array<std::uint32_t, 16> next{};
+  alignas(64) std::array<std::uint32_t, 16> starts_at{};
+  alignas(64) std::array<std::uint32_t, 16> result{};
+  for (std::size_t i = 0; i != next.size(); ++i) {
+    next[i] = (i + 1) % next.size();
+    starts_at[i] = i;
+  }
+  sf::memory::unit_slot next_unit{root};
+  sf::memory::unit_slot start_unit{root};
+  sf::memory::unit_slot out_unit{root};
+  const std::array requests{
+      sf::memory::reserve_request{
+          &next_unit, std::as_writable_bytes(std::span{next}), 64, 64},
+      sf::memory::reserve_request{
+          &start_unit, std::as_writable_bytes(std::span{starts_at}), 64, 64},
+      sf::memory::reserve_request{
+          &out_unit, std::as_writable_bytes(std::span{result}), 64, 64}};
+  std::array<sf::memory::reservation, requests.size()> reservations{};
+  check(root.try_reserve(requests, reservations).has_value());
+  std::array retained{reservations[0].materialize(),
+                      reservations[1].materialize(),
+                      reservations[2].materialize()};
+  const std::array leases{fl::binding{&retained[0], retained[0].identity()},
+                          fl::binding{&retained[1], retained[1].identity()},
+                          fl::binding{&retained[2], retained[2].identity()}};
+  const std::array accesses{fl::access{0, 0, 64, read_only},
+                            fl::access{1, 0, 32, read_only},
+                            fl::access{2, 0, 32, read_write}};
+  const std::array nodes{fl::node{cpu_route, accesses}};
+  auto kernel = sf::cpu::register_kernel(
+      runtime.vector_scheduler(), {.kind = sf::cpu::kernel_kind::probe_u32,
+                                   .probe_hops = 2,
+                                   .probe_rounds_per_segment = 2,
+                                   .prefetch_next = true});
+  check(kernel.has_value());
+  const std::array<sf::runtime_stage, 1> stages{
+      sf::runtime_vector_stage{*kernel, 0, 2, 1}};
+
+  const auto wait_for = [&](bool cpu_progress, auto condition) {
+    const auto limit = actual_steady_now() + 2s;
+    for (;;) {
+      if (condition())
+        return;
+      check(actual_steady_now() < limit);
+      if (caller) {
+        static_cast<void>(runtime.drive(sf::runtime_lane::io, 4));
+        if (cpu_progress)
+          static_cast<void>(runtime.drive(sf::runtime_lane::cpu, 4));
+        static_cast<void>(runtime.drive(sf::runtime_lane::retirement, 4));
+      }
+      std::this_thread::yield();
+    }
+  };
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+  unsigned deliveries = 0;
+  unsigned changes = 0;
+  unsigned rollback_changes = 0;
+  std::uint64_t windows = 0;
+  const auto drain = [&] {
+    using enum sf::runtime_trace_lane;
+    static_cast<void>(runtime.drain_trace(submission, trace));
+    const auto cpu_count = runtime.drain_trace(cpu, trace);
+    for (auto const &event : std::span{trace}.first(cpu_count)) {
+      check(event.cpu_charge.read_lines == 24 &&
+            event.cpu_charge.irregular_accesses == 16 &&
+            event.cpu_charge.write_work == 2);
+      if (event.transition == sf::runtime_transition::dispatched)
+        check(event.cpu_charge.prefetch_requests ==
+              (runtime.metrics().prefetch->demand_only ? 0U : 16U));
+    }
+    const auto io_count = runtime.drain_trace(io, trace);
+    for (auto const &event : std::span{trace}.first(io_count)) {
+      if (event.transition != sf::runtime_transition::prefetch_changed)
+        continue;
+      check(event.owner_generation == runtime.metrics().owner_generation &&
+            event.prefetch && event.prefetch->changes == ++changes);
+      if (!event.prefetch->demand_only) {
+        ++rollback_changes;
+        check(event.prefetch->last_change == reason::insufficient_improvement);
+      }
+    }
+  };
+
+  struct blocker {
+    std::atomic<bool> entered{};
+    std::atomic<bool> release{};
+    std::atomic<bool> retired{};
+    bool busy{};
+  };
+  struct blocker_receiver {
+    using receiver_concept = ex::receiver_t;
+    blocker *state;
+    void set_value() && noexcept {
+      state->entered.store(true);
+      state->release.wait(false);
+      state->retired.store(true);
+    }
+    void set_error(ex::fixed_pool_error error) && noexcept {
+      check(error == ex::fixed_pool_error::busy);
+      state->busy = true;
+    }
+    void set_stopped() && noexcept { std::abort(); }
+  };
+  const auto run_job = [&](bool backlog, blocker *blocked) {
+    std::atomic<bool> completed{};
+    const auto submitted = runtime.try_submit(
+        {nodes, {}, leases, {}}, stages, {},
+        {&completed,
+         +[](void *context, sf::runtime_flow_result response) noexcept {
+           check(response.nodes.size() == 1 &&
+                 response.nodes[0].outcome == fl::outcome::success);
+           static_cast<std::atomic<bool> *>(context)->store(true);
+         }});
+    check(submitted.has_value());
+    if (backlog) {
+      wait_for(false, [&] {
+        const auto usage = runtime.metrics().cpu;
+        return usage && usage->occupied_slots == 1 &&
+               usage->delivering == (caller ? 0U : 1U) &&
+               usage->active_permits == 0;
+      });
+      std::this_thread::sleep_for(2ms);
+      if (blocked) {
+        blocked->release.store(true);
+        blocked->release.notify_one();
+      }
+    }
+    wait_for(true, [&] {
+      const auto metrics = runtime.metrics();
+      return completed.load() && !metrics.managed_slot_occupied &&
+             metrics.cpu && metrics.cpu->active_permits == 0 &&
+             metrics.cpu->occupied_slots == 0 && metrics.cpu->delivering == 0;
+    });
+    if (blocked)
+      check(blocked->retired.load());
+    for (std::size_t i = 0; i != 8; ++i)
+      check(result[i] == (i + 2) % next.size());
+    ++deliveries;
+    drain();
+  };
+  const auto run_window = [&](bool backlog, bool slow, reason decision) {
+    inject_probe_service.store(slow);
+    for (unsigned i = 0; i != 3; ++i) {
+      if (!backlog || caller) {
+        run_job(backlog, nullptr);
+        continue;
+      }
+      const auto limit = actual_steady_now() + 2s;
+      for (;;) {
+        blocker blocked;
+        auto hold_cpu = ex::connect(ex::schedule(runtime.task_scheduler()),
+                                    blocker_receiver{&blocked});
+        ex::start(hold_cpu);
+        if (!blocked.busy) {
+          wait_for(false, [&] { return blocked.entered.load(); });
+          run_job(true, &blocked);
+          break;
+        }
+        check(actual_steady_now() < limit);
+        std::this_thread::yield();
+      }
+    }
+    prefetch_clock_shift.fetch_add(
+        std::chrono::nanoseconds{window_time + 1ms}.count());
+    ++windows;
+    sf::runtime_prefetch_status sample;
+    wait_for(false, [&] {
+      const auto snapshot = runtime.metrics().prefetch;
+      if (!snapshot || snapshot->windows != windows)
+        return false;
+      sample = *snapshot;
+      check(sample.last_decision == decision && sample.samples == 3);
+      return true;
+    });
+    drain();
+    if (!sample.service_median || !sample.queue_median)
+      std::abort();
+    std::printf("PREFETCH window=%llu decision=%u service=%lldns queue=%lldns "
+                "samples=%zu "
+                "demand_only=%d trial=%d changes=%llu\n",
+                static_cast<unsigned long long>(sample.windows),
+                static_cast<unsigned>(sample.last_decision),
+                static_cast<long long>(sample.service_median->count()),
+                static_cast<long long>(sample.queue_median->count()),
+                sample.samples, static_cast<int>(sample.demand_only),
+                static_cast<int>(sample.trial),
+                static_cast<unsigned long long>(sample.changes));
+    return sample;
+  };
+  run_window(false, false, reason::reference_recorded);
+  if (slow_service) {
+    const auto confirming =
+        run_window(false, true, reason::awaiting_confirmation);
+    check(confirming.service_median &&
+          *confirming.service_median >= regression);
+    const auto trial = run_window(false, true, reason::service_regressed);
+    check(trial.demand_only && trial.trial && trial.changes == 1);
+    run_window(false, true, reason::dwell);
+    run_window(false, true, reason::dwell);
+    const auto rolled_back =
+        run_window(false, true, reason::insufficient_improvement);
+    check(!rolled_back.demand_only && rolled_back.changes == 2);
+    run_window(false, false, reason::service_stable);
+    check(prefetch_calls == 12 && demand_calls == 9 && changes == 2 &&
+          rollback_changes == 1);
+  } else {
+    for (int i = 0; i != 3; ++i) {
+      const auto sample = run_window(true, false, reason::service_stable);
+      check(sample.queue_median && sample.service_median &&
+            *sample.queue_median >= 2ms &&
+            *sample.service_median < regression && !sample.demand_only &&
+            sample.changes == 0);
+    }
+    check(prefetch_calls == 12 && demand_calls == 0 && changes == 0);
+  }
+  const auto metrics = runtime.metrics();
+  check(metrics.offers.offered == deliveries &&
+        metrics.offers.delivered == deliveries && !metrics.offers.unfinished &&
+        !metrics.offers.rejected && !metrics.offers.expired);
+  check(metrics.cpu &&
+        metrics.cpu->modeled_traffic.prefetch_requests ==
+            std::uint64_t{prefetch_calls.load()} * 16 &&
+        metrics.cpu->modeled_traffic.irregular_accesses ==
+            std::uint64_t{deliveries} * 16);
+  check(metrics.retention && metrics.retention->retained == 192 &&
+        metrics.retention->reserved == 0);
+  check(!metrics.hardware.memory_traffic && !metrics.hardware.reclaim_events &&
+        std::ranges::all_of(metrics.trace_losses,
+                            [](auto lost) { return lost == 0; }));
+
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  if (caller)
+    drive_to_retirement(runtime);
+  check(runtime.join() == sf::runtime_join::joined);
+  owner = std::unexpected(sf::initialization_error{});
+  for (auto &lease : retained)
+    lease.reset();
+  check(root.try_usage()->retained == 0 && reclamation.finish().has_value());
+  std::free(allocation);
+  return 0;
+}
+
 int observation_flight(sf::runtime_agent_mode mode, int cpu) {
   const auto page = ::sysconf(_SC_PAGESIZE);
   check(page > 0);
@@ -1305,6 +1608,9 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
+  if (scenario.starts_with("prefetch-"))
+    return prefetch_flight(mode, cpu,
+                           scenario.starts_with("prefetch-service-"));
   if (scenario.starts_with("observation-"))
     return observation_flight(mode, cpu);
   const bool expired = scenario.starts_with("expired-");

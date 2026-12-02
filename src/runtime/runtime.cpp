@@ -235,6 +235,8 @@ auto state::initialize() noexcept -> std::expected<void, initialization_error> {
     return std::unexpected(
         initialization_error{fail::unsupported, runtime_field::cpu});
   affine.emplace(std::move(*certificate));
+  if (config.adaptive_prefetch)
+    prefetch.emplace(*config.adaptive_prefetch, metrics_clock::now());
   launch.store(1, std::memory_order_release);
   launch.notify_all();
   return {};
@@ -382,6 +384,20 @@ auto state::io_turn() noexcept -> runtime_progress {
 
   if (!execution_sealed) {
     auto &provider = active_provider();
+    if (!mode && prefetch) {
+      const auto now = metrics_clock::now();
+      if (prefetch->due(now)) {
+        const auto previous = prefetch->epoch();
+        prefetch->advance(now, observation.sample_offers());
+        if (prefetch->epoch() != previous)
+          observation.record(
+              runtime_trace_lane::io,
+              {.time = now,
+               .transition = runtime_transition::prefetch_changed,
+               .route = {flow::domain::cpu, 0, 0},
+               .prefetch = prefetch->status()});
+      }
+    }
     const bool managed_work = flow_turn(mode) || managed_turn(mode);
     const bool scheduled_work = service_io_queue(mode);
     if (config.agent_mode == runtime_agent_mode::runtime_owned &&
@@ -636,6 +652,10 @@ auto runtime_requirements(runtime_config const &config) noexcept
       (config.kernel_release.empty() != config.kernel_build.empty()))
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::provider});
+  if (config.adaptive_prefetch &&
+      !prefetch_controller::valid(*config.adaptive_prefetch))
+    return std::unexpected(initialization_error{
+        fail::invalid_configuration, runtime_field::adaptive_prefetch});
   return runtime_layout{.bytes = sizeof(state),
                         .alignment = alignof(state),
                         .control_bytes = sizeof(runtime_control),

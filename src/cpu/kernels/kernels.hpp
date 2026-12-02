@@ -15,6 +15,13 @@ struct kernel_access {
                          kernel_handle const &handle) noexcept {
     return scheduler == handle.scheduler_;
   }
+  static auto prefetch_probe(kernel_handle const &handle) noexcept
+      -> std::optional<kernel_manifest> {
+    if (handle.manifest_.kind != kernel_kind::probe_u32 ||
+        !handle.manifest_.prefetch_next)
+      return {};
+    return handle.manifest_;
+  }
   template <bool Vector>
   static auto bind(execution::detail::pool_backend &backend) noexcept {
     return execution::detail::pool_scheduler<Vector>{
@@ -31,8 +38,8 @@ struct kernel_access {
       -> std::expected<kernel_handle, kernel_error>;
   static auto start(vector_scheduler const &scheduler, kernel_work &work,
                     workers::fabric *reserved_fabric = nullptr,
-                    workers::work_observer observer = {}) noexcept
-      -> kernel_publication;
+                    workers::work_observer observer = {},
+                    bool demand_only = false) noexcept -> kernel_publication;
   static bool step(void *context) noexcept;
 };
 

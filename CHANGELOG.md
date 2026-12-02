@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in adaptive prefetch for managed CPU probes, with separate
+  queue/service windows, bounded dwell and rollback, and reasoned status
+  and trace events. `runtime_config`, `runtime_metrics`, and
+  `runtime_trace_event` add trailing fields; structured bindings must
+  account for the added members.
 - Expose managed-runtime offer and latency metrics, live ledger samples
   and bounded per-lane traces with explicit loss counts.
   Ledger readers do not hold scheduling locks. Add bounded per-producer

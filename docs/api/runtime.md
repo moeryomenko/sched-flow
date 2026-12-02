@@ -86,7 +86,8 @@ through joining.
   capabilities. A raw vector schedule does not claim ISA execution.
   The fabric has one active CPU permit, eight ordinary queue slots and a
   ninth slot reserved to the managed handoff. Its ledger observes
-  modeled segment traffic; there is no adaptive cross-domain policy.
+  modeled segment traffic. The optional prefetch controller below operates
+  within these same limits.
 - `io_scheduler(0)` schedules values on the ring owner. `schedule`,
   `schedule_at`, and `schedule_after` share eight ordinary slots. The
   relative forms use `steady_clock`, take nonpositive delays as immediate
@@ -292,6 +293,76 @@ interval is available. Multiplexing cannot recover unsampled short bursts.
 Disabled or unavailable measurements stay empty, and a measured zero
 stays zero. Software retention and admission charges never fill those
 fields.
+
+## Adaptive prefetch for managed probes
+
+Set `runtime_config::adaptive_prefetch` before sizing and startup to
+authorize one control: suppress speculative prefetch on selected managed
+`probe_u32` stages. Leaving it empty uses the registered kernel manifests
+unchanged. Startup reports `invalid_configuration` with
+`runtime_field::adaptive_prefetch` if:
+
+- `window` is nonpositive, `dwell` is shorter than one window, or
+  `trial_limit` does not cover dwell plus one window;
+- `service_regression`, `service_improvement`, or `queue_growth` is
+  nonpositive; or
+- `minimum_samples` is outside `[3, 32]`.
+
+The policy starts in observation with the registered prefetch setting.
+The first successfully published useful managed probe that requests
+prefetch defines its sample group: identical input and output byte sizes,
+hop count and rounds per segment. Keep that group's data and workload
+mix comparable across windows. Other groups, ordinary `cpu::dispatch`,
+affine kernels, and administrative work retain their original settings.
+Every managed probe still uses the checked kernel bindings and the
+fabric's existing placement, capacity, aging and admission predicates.
+The operation-local demand variant uses the same work units and reports
+zero speculative requests, retaining the original demand charges. A
+variant is fixed for the node once published, including across segments.
+
+The I/O owner evaluates windows in both agent modes. A window retains the
+first 32 successful samples in the current policy generation. Each sample
+separates the sum of segment execution intervals from the longest segment
+CPU queue wait in that node. The policy compares the upper median of each
+distribution. If there are too few samples, both medians are unavailable.
+Samples from a prior policy generation cannot end a candidate trial.
+
+1. Record the first sufficient service window as the observation reference.
+   Consider a demand-only trial after two consecutive sufficient windows
+   whose service medians exceed the reference by at least
+   `service_regression`, and after the dwell. Queue growth alone cannot
+   start a trial.
+2. Compare demand-only to the last window before the switch. Starting at
+   the dwell boundary, continue using demand-only only if service improves
+   by at least `service_improvement`, median CPU queue and unfinished-offer
+   age have not grown by `queue_growth` or more, and neither runtime offer
+   rejections nor deadline expirations have increased. The offer guard
+   uses all managed offers the runtime observed; an external producer
+   must still track externally scheduled or unsubmitted offers.
+3. Roll back to the registered variant on a guard failure or if the trial
+   reaches `trial_limit` without enough samples. After rollback, a new
+   trial requires recovery to within half the service-regression threshold
+   of the initial reference, two new high windows, and another dwell.
+   After an accepted trial, later windows still apply the rollback guards.
+   Shutdown stops new decisions and drains or cancels already accepted work
+   under the existing runtime contract.
+
+`runtime_metrics::prefetch` contains a bounded, nonblocking snapshot of
+the current variant, trial state, change count, last change reason, window
+count and last decision, sample count and separate medians. It is empty when
+disabled or if publication overlaps the copy. Variant changes also emit
+an I/O-lane `prefetch_changed` event with the full status, subject to the
+ordinary trace loss accounting. An absent hardware counter stays unknown;
+this controller uses measured service and observed offer outcomes and makes
+no pressure estimate from modeled traffic or missing counters. The
+controller uses fixed caller backing and does not allocate or call outside
+the runtime to take decisions. It adds no new blocking path. Snapshot and
+trace lifetime and synchronization rules are the same as for other runtime
+observations.
+
+These are control-window signals. Claims about a workload or platform
+require the paired independent evaluation and data-quality gates in
+[benchmarks/README.md](../../benchmarks/README.md).
 
 ## Owned file → VES → file convenience sender
 

@@ -294,13 +294,19 @@ bool state::managed_turn(unsigned mode) noexcept {
 
 void state::finish_managed_node(runtime_node_result result) noexcept {
   auto &item = graph;
+  auto &observed = item.observed.nodes[item.active_id];
+  if (prefetch && observed.probe_timing &&
+      result.outcome == flow::outcome::success && !item.stop.stop_requested() &&
+      !item.active_stage().stop_requested()) {
+    auto const &timing = *observed.probe_timing;
+    prefetch->record(timing.epoch, timing.service, timing.queue);
+  }
   item.active_stage().finish(result.outcome);
   item.stage.reset();
   item.dispatched = false;
   item.results[item.active_id] = result;
   item.terminal[item.active_id] = true;
   --item.remaining;
-  auto &observed = item.observed.nodes[item.active_id];
   if (result.outcome == flow::outcome::stopped &&
       observed.terminal_stop == io::stop_reason::none)
     observed.terminal_stop = item.cancel_reason;
@@ -395,13 +401,33 @@ bool state::dispatch_managed_vector(
   auto &kernel = item.kernel.emplace(
       item, binding,
       cpu::kernel_bindings{*input_view, std::move(*output), *starts_view});
+  auto &observed = item.observed.nodes[item.active_id];
+  std::optional<prefetch_controller::probe_shape> shape;
+  bool demand_only = false;
+  if (prefetch && item.useful()) {
+    if (const auto manifest =
+            cpu::detail::kernel_access::prefetch_probe(binding.kernel);
+        manifest) {
+      const prefetch_controller::probe_shape candidate{
+          input_view->bytes().size(), starts_view->bytes().size(),
+          manifest->probe_hops, manifest->probe_rounds_per_segment};
+      if (prefetch->match(candidate)) {
+        shape = candidate;
+        observed.probe_timing.emplace(prefetch->epoch());
+        demand_only = prefetch->demand_only();
+      }
+    }
+  }
   auto const result = cpu::detail::kernel_access::start(
-      facade.vector_scheduler(), kernel, &fabric,
-      item.observed.nodes[item.active_id].cpu_observer());
+      facade.vector_scheduler(), kernel, &fabric, observed.cpu_observer(),
+      demand_only);
   if (result == cpu::detail::kernel_publication::accepted) {
+    if (prefetch && shape)
+      prefetch->bind(*shape);
     item.dispatched = true;
     return true;
   }
+  observed.probe_timing.reset();
   item.kernel.reset();
   if (result == cpu::detail::kernel_publication::busy)
     return false;

@@ -261,6 +261,16 @@ auto node_observation::cpu_observer() noexcept -> cpu::workers::work_observer {
         event.transition = transitions[static_cast<std::size_t>(transition)];
         event.cpu_charge = cpu_charge(charge);
         event.queue_depth = depth;
+        if (self.probe_timing) {
+          auto &timing = *self.probe_timing;
+          if (event.transition == admission_eligible)
+            timing.queue =
+                std::max(timing.queue, std::chrono::nanoseconds{delay});
+          else if (event.transition == execution_started)
+            timing.started = event.time;
+          else if (event.transition == execution_ended)
+            timing.service += event.time - timing.started;
+        }
         if (event.transition == admission_eligible)
           self.metrics->observe(metrics_engine::delay::cpu_queue,
                                 std::chrono::nanoseconds{delay});
@@ -425,6 +435,8 @@ auto runtime::metrics() const noexcept -> runtime_metrics {
                                    ledger.active, ledger.root_balance,
                                    runtime_detail::cpu_charge(ledger.observed)};
   }
+  if (owner.prefetch)
+    sample.prefetch = owner.prefetch->snapshot();
   return sample;
 }
 

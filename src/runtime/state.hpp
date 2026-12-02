@@ -3,6 +3,7 @@
 #include "file_provider.hpp"
 #include "kernels.hpp"
 #include "metrics/metrics.hpp"
+#include "policy/prefetch.hpp"
 #include "ring.hpp"
 
 #include <sched-flow/ext/scope.hpp>
@@ -250,6 +251,7 @@ struct state {
   std::thread::id coordinator{std::this_thread::get_id()};
   std::uint64_t generation;
   metrics_engine observation{control.offers_};
+  std::optional<prefetch_controller> prefetch;
   std::array<workers::slot, queue_capacity + 1> cpu_slots;
   std::array<admission::core_state, 1> cores{admission::core_state{1}};
   std::array<workers::lane, 1> lanes{{{0, true}}};
