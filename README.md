@@ -54,6 +54,8 @@ For native [Linux file transfers](docs/api/files.md), build with
 then request the `linux_uring` component and link `sched_flow::linux_uring`.
 Named startup uses the exact x86-64 kernel and liburing 2.15 tuple listed in
 the [FILE reference](docs/api/files.md#starting-and-driving-the-provider).
+The [local IOPOLL VM harness](tests/io/iopoll-vm/README.md) checks polled
+direct reads and writes on an emulated NVMe disk.
 On Linux x86-64, the same provider build includes the
 [managed runtime](docs/api/runtime.md). Request the `runtime` component
 and link `sched_flow::runtime` for application-declared FLOW plans,

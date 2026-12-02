@@ -1,0 +1,62 @@
+# Local IOPOLL check
+
+From the repository root, run:
+
+```sh
+tests/io/iopoll-vm/run.sh
+```
+
+The standalone probe creates an `IORING_SETUP_IOPOLL` ring, preallocates an
+`O_DIRECT` regular file on guest ext4, checks the write and read completion byte
+counts, and compares the 4 KiB payload. It uses no ordinary-I/O fallback.
+Success prints `IOPOLL direct write and readback: 4096 bytes verified` and
+`IOPOLL_VM_EXIT=0`. A guest error, a QEMU failure, or a 90-second timeout fails
+the host command. Redirect stdout and stderr to keep a log.
+
+The runner boots the running host's kernel image in an x86-64 KVM guest
+with two vCPUs, 512 MiB of RAM, and an emulated NVMe controller with a poll
+queue. It creates a 128 MiB sparse disk image and a minimal initramfs under
+`TMPDIR`, and removes them on exit. It needs no guest image, network, `sudo`,
+host block device, or host mount. This checks guest IOPOLL functionality even
+if polled reads on the host filesystem return `EOPNOTSUPP`. VM timings do
+not qualify physical storage or minimum-wait latency.
+
+## Host requirements
+
+Tested on Arch Linux x86-64 with QEMU 11.1.3, the A3 kernel
+`7.3.6-arch1-2`, and liburing 2.15. Run as a user with access to `/dev/kvm`.
+The runner uses Bash, QEMU (`qemu-system-x86_64`), a C++23 compiler and
+liburing development files, kmod, util-linux `mount`, e2fsprogs `mkfs.ext4`,
+BusyBox with `sh` and `poweroff`, GNU coreutils, `ldd`, awk, grep, find, cpio,
+gzip and zstd. Host executables copied into the guest must be dynamically
+linked. The kernel must support initramfs, ext4 and NVMe; loadable modules
+must be available for the running kernel, uncompressed or zstd-compressed.
+
+`KERNEL_IMAGE` defaults to `/lib/modules/$(uname -r)/vmlinuz`; `BUSYBOX`
+defaults to `/usr/lib/initcpio/busybox`. Override either path for a different
+host layout. Use a kernel image matching the installed modules. `CXX` selects
+the compiler executable.
+
+## Sched-Flow POLL matrix
+
+For task `sched-flow-0o5.49`, also pass a trusted `sched-flow-files-test` built
+from the POLL candidate (`c3d2664`) or a revision implementing its four
+`poll-iopoll*` modes. In that checkout:
+
+```sh
+cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15
+cmake --build --preset gcc --target sched-flow-files-test --parallel 2
+```
+
+From the checkout containing the VM runner:
+
+```sh
+tests/io/iopoll-vm/run.sh /path/to/poll-checkout/build/gcc/tests/io/sched-flow-files-test
+```
+
+After the standalone smoke check, the guest runs IOPOLL with minimum-wait
+batching off/on and io-wq ceilings unset/set. Each row passes the guest's
+kernel release and build to the candidate, checks its exit status, and
+requires its storage-ring report. An older binary without polling modes is
+not a substitute. The harness task is `sched-flow-402`; native qualification
+stays on `sched-flow-0o5.49`.

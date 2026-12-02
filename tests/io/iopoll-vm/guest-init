@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+/bin/mount -t devtmpfs devtmpfs /dev
+exec >/dev/console 2>&1
+trap 'echo "IOPOLL_VM_EXIT=$?"; /bin/busybox poweroff -f' EXIT
+/bin/mount -t proc proc /proc
+/bin/mount -t sysfs sysfs /sys
+/bin/busybox uname -a
+
+while read -r module; do
+    case "$module" in
+        nvme.ko) /bin/insmod "/modules/$module" poll_queues=1 ;;
+        *) /bin/insmod "/modules/$module" ;;
+    esac
+done </modules/order
+for _ in 1 2 3 4 5; do
+    [ ! -b /dev/nvme0n1 ] || break
+    /bin/busybox sleep 1
+done
+/bin/mount -t ext4 /dev/nvme0n1 /scratch
+cd /scratch
+echo "NVMe poll_queues=$(/bin/busybox cat /sys/module/nvme/parameters/poll_queues)"
+/bin/probe
+
+if [ -x /bin/files-test ]; then
+    for mode in poll-iopoll poll-iopoll-batch poll-iopoll-workers poll-iopoll-batch-workers; do
+        echo "Running $mode"
+        rc=0
+        /bin/files-test "$mode" "$(/bin/busybox uname -r)" "$(/bin/busybox uname -v)" > /case.log 2>&1 || rc=$?
+        /bin/busybox cat /case.log
+        [ "$rc" = 0 ] || exit "$rc"
+        # Older files-test binaries don't implement these rows. Exit 0 alone
+        # is insufficient: require the separate storage ring's report.
+        /bin/busybox grep -Eq '^control: flags=0x[[:xdigit:]]+ .*; storage: flags=0x[[:xdigit:]]+' /case.log
+        echo "PASS: $mode"
+    done
+fi
