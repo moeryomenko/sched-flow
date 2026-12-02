@@ -271,7 +271,7 @@ bool polling_live(std::string_view mode, std::optional<baseline_pin> pin = {}) {
           workers ? std::optional{io_worker_limits{2, 1}} : std::nullopt};
   auto opened = pin ? file_context::start_polling(pin->kernel_release,
                                                   pin->kernel_build, options)
-                    : file_context::start_polling(options);
+                    : file_context::start_polling_with_capabilities(options);
   if (!opened) {
     std::fprintf(stderr, "%.*s%.*s setup refused: errno=%d (%s)\n",
                  static_cast<int>(family.size()), family.data(),

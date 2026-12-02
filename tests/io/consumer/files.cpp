@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -441,6 +442,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
 } // namespace
 
 int main(int argc, char **argv) {
+  constexpr auto pinned_polling = std::identity{}(&context::start_polling);
   if (argc == 2 && std::string_view{argv[1]} == "clone") {
     clone_consumer(nullptr, nullptr, true);
     clone_consumer(nullptr, nullptr, false);
@@ -465,8 +467,13 @@ int main(int argc, char **argv) {
   const bool pinned = argc == 4 && std::string_view{argv[1]} == "pinned";
   if (!pinned && (argc != 2 || std::string_view{argv[1]} != "capabilities"))
     return 2;
-  const auto incompatible =
-      context::start_polling({.sqpoll_idle = 1ms, .iopoll = true});
+  const auto rejected_polling =
+      pinned_polling("incorrect-release", "#unknown", {});
+  check(!rejected_polling &&
+            rejected_polling.error() == std::errc::operation_not_supported,
+        "pinned polling accepted an incorrect kernel identity");
+  const auto incompatible = context::start_polling_with_capabilities(
+      {.sqpoll_idle = 1ms, .iopoll = true});
   check(!incompatible && incompatible.error() == std::errc::invalid_argument,
         "installed provider accepted conflicting polling modes");
   std::optional<context> active;

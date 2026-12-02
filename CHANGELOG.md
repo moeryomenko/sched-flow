@@ -4,10 +4,18 @@
 
 - Add capability-only Linux io_uring startup for FILE, fixed registration,
   polling, NET, direct accept, segmented bundles, and the managed runtime.
-  Existing pinned forms compare both strings against the running kernel.
-  Installed metadata describes options and the liburing dependency;
-  [qualification evidence](docs/platforms/lab-inventory.md) stays with the
-  tested configuration.
+  Use `file_context::start_polling_with_capabilities()` for polling and
+  `linux_uring_context::start_with_capabilities()` or
+  `start_direct_accept_with_capabilities()` for NET. Existing pinned forms
+  retain their signatures and compare both strings against the running kernel.
+- The installed `features.json` no longer publishes
+  `tested_exact_baseline_tuples`, `qualified_polling_profiles`, or
+  `tested_polling_fixtures`. `interface_baseline` now identifies the Linux
+  io_uring interface. Use `runtime_validation` and the live startup result
+  for provider availability; use the [lab inventory](docs/platforms/lab-inventory.md)
+  for evidence about a named fixture. `polling_options` and the segmented
+  bundle budget keys are the preferred names; the older
+  `development_polling_options` and `named_*` budget keys remain aliases.
 - Add opt-in direct multishot TCP accept. Finite batches retire their two
   fixed slots before reuse and
   return ordinary socket handles with explicit absence of peer metadata.

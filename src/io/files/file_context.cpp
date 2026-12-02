@@ -135,7 +135,7 @@ auto file_context::start_polling_development_probe(
                       options, true);
 }
 
-auto file_context::start_polling(polling_options options)
+auto file_context::start_polling_with_capabilities(polling_options options)
     -> std::expected<file_context, std::error_code> {
   return state::start(std::nullopt, {}, options);
 }

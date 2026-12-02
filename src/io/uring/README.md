@@ -170,7 +170,8 @@ requires the test filesystem to report `STATX_DIOALIGN` for a regular file.
 ## Fixed registrations
 
 The [installed FILE API](../../../docs/api/files.md#fixed-registrations)
-selects fixed files and buffers explicitly on the A3 tuple. In addition
+selects fixed files and buffers explicitly after checking the running
+system. A3 is the named qualification fixture. In addition
 to the native, client, and wake burst, startup reserves CQ capacity for
 one pending release per table slot. Resource tags use their own identity
 family, disjoint from wake, file and socket requests. Old backing and

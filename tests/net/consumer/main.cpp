@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <optional>
 #include <span>
@@ -1249,9 +1250,12 @@ int main(int argc, char **argv) try {
       check(!linux_uring_context::start_direct_accept(argv[2], "incorrect"),
             "direct accept admitted a mismatched build");
     }
+    constexpr auto pinned_direct =
+        std::identity{}(&linux_uring_context::start_direct_accept);
     auto context =
-        argc == 4 ? linux_uring_context::start_direct_accept(argv[2], argv[3])
-                  : linux_uring_context::start_direct_accept();
+        argc == 4
+            ? pinned_direct(argv[2], argv[3])
+            : linux_uring_context::start_direct_accept_with_capabilities();
     if (!context) {
       std::fprintf(stderr, "DIRECT startup: %s (%d)\n",
                    context.error().message().c_str(), context.error().value());
@@ -1317,8 +1321,9 @@ int main(int argc, char **argv) try {
                stderr);
     return 2;
   }
-  auto opened = pinned ? linux_uring_context::start(argv[2], argv[3])
-                       : linux_uring_context::start();
+  constexpr auto pinned_start = &linux_uring_context::start;
+  auto opened = pinned ? pinned_start(argv[2], argv[3])
+                       : linux_uring_context::start_with_capabilities();
   if (!opened) {
     std::fprintf(stderr, "%s ring startup: %s\n",
                  pinned ? "pinned" : "capability-only",

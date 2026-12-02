@@ -57,9 +57,14 @@ if(expect_linux_uring)
   string(JSON baseline GET "${manifest}" linux_liburing interface_baseline)
   string(JSON build_pin GET "${manifest}" linux_liburing build_version_pin)
   string(JSON polling LENGTH "${manifest}" linux_liburing polling_options)
+  string(JSON polling_options GET "${manifest}" linux_liburing polling_options)
+  string(JSON development_polling_options GET "${manifest}" linux_liburing development_polling_options)
+  string(JSON polling_entry_points GET "${manifest}" linux_liburing separate_file_batch_issuer entry_points)
   string(JSON validation GET "${manifest}" linux_liburing runtime_validation)
   if(NOT installed_provider OR NOT baseline STREQUAL "Linux io_uring" OR
-     NOT polling EQUAL 4 OR NOT validation STREQUAL "live_capabilities_with_optional_kernel_pin" OR
+     NOT polling EQUAL 4 OR NOT polling_options STREQUAL development_polling_options OR
+     NOT polling_entry_points MATCHES "\"start_polling_with_capabilities\"" OR
+     NOT validation STREQUAL "live_capabilities_with_optional_kernel_pin" OR
      NOT build_pin VERSION_EQUAL SchedFlowLiburing_VERSION OR
      NOT installed_targets MATCHES "\"sched_flow::linux_uring\"" OR
      NOT public_headers MATCHES "\"sched-flow/files.hpp\"" OR

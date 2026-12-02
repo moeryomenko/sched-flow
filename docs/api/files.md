@@ -38,9 +38,9 @@ destructor may block on native retirement.
 
 ### Polling profiles
 
-`file_context::start_polling(options)` explicitly selects FILE polling.
-`start_polling(release, build, options)` additionally checks the live
-kernel release and build. Request `separate_batch_issuer` with
+`file_context::start_polling_with_capabilities(options)` explicitly selects
+FILE polling. `start_polling(release, build, options)` additionally checks
+the live kernel release and build. Request `separate_batch_issuer` with
 `minimum_wait` to use deferred-dispatch FILE batching (§28.6).
 This mode is functionally probed and has no release performance claim.
 The regular `start` and `start_development_probe()` entry points leave

@@ -154,16 +154,17 @@ public:
   auto operator=(linux_uring_context const &) -> linux_uring_context & = delete;
   ~linux_uring_context();
 
-  // Start after checking live capabilities. Pinned forms also require both
-  // strings to match the running kernel's uname identity.
-  [[nodiscard]] static auto start()
+  // Start after checking live capabilities.
+  [[nodiscard]] static auto start_with_capabilities()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Also requires both strings to match the running kernel's uname identity.
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   // Explicit opt-in; startup fails if the live probe fails.
-  [[nodiscard]] static auto start_direct_accept()
+  [[nodiscard]] static auto start_direct_accept_with_capabilities()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Also requires both strings to match the running kernel's uname identity.
   [[nodiscard]] static auto start_direct_accept(std::string_view kernel_release,
                                                 std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;

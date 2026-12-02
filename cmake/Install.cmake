@@ -58,6 +58,7 @@ if(TARGET sched-flow-linux-uring)
   set(linux_uring_available TRUE)
   set(linux_uring_target [=[, "sched_flow::linux_uring"]=])
   set(linux_uring_headers [=[, "sched-flow/files.hpp", "sched-flow/linux_uring.hpp", "sched-flow/linux_uring/net.hpp"]=])
+  set(uring_polling_options [=[["SQPOLL", "IOPOLL", "minimum-wait", "io-wq-limits"]]=])
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"Linux io_uring\", "
     "\"build_version_pin\": \"${SCHED_FLOW_LIBURING_VERSION}\", "
@@ -77,12 +78,15 @@ if(TARGET sched-flow-linux-uring)
     "\"send_batches_per_context\": 1, \"send_entries_per_batch\": 4, "
     "\"extra_cqes\": 3, \"segmented_send_physical_entries\": 512, "
     "\"segments_per_lease\": 128, \"segmented_extra_cqes\": 511, "
+    "\"named_send_physical_entries\": 512, "
+    "\"named_send_segments_per_lease\": 128, \"named_extra_cqes\": 511, "
     "\"certified_optional_profiles\": []}, "
     "\"development_probe\": \"explicit\", "
-     "\"polling_options\": [\"SQPOLL\", \"IOPOLL\", \"minimum-wait\", \"io-wq-limits\"], "
+     "\"polling_options\": ${uring_polling_options}, "
+     "\"development_polling_options\": ${uring_polling_options}, "
      "\"separate_file_batch_issuer\": {\"default\": \"disabled\", "
      "\"activation\": \"explicit_with_minimum_wait\", "
-     "\"entry_points\": [\"start_polling\", \"start_polling_development_probe\"], "
+     "\"entry_points\": [\"start_polling\", \"start_polling_with_capabilities\", \"start_polling_development_probe\"], "
      "\"setup\": \"normal\", \"completion_count_range\": [2, 8], "
      "\"max_minimum_wait_us\": 1000, "
      "\"helper_threads\": 1, \"extra_rings\": 1, \"extra_eventfds\": 1, "

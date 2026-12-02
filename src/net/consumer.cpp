@@ -544,7 +544,7 @@ linux_uring_context::~linux_uring_context() {
   }
 }
 
-auto linux_uring_context::start()
+auto linux_uring_context::start_with_capabilities()
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   return start_configured({}, {}, false, false, false);
 }
@@ -555,7 +555,7 @@ auto linux_uring_context::start(std::string_view kernel_release,
   return start_configured(kernel_release, kernel_build, false, false, true);
 }
 
-auto linux_uring_context::start_direct_accept()
+auto linux_uring_context::start_direct_accept_with_capabilities()
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   return start_configured({}, {}, true, false, false);
 }

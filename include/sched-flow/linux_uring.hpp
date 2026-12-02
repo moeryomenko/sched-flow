@@ -102,10 +102,11 @@ public:
       std::string_view kernel_release, std::string_view kernel_build,
       polling_options options) -> std::expected<file_context, std::error_code>;
 
-  // Explicit FILE polling after checking live capabilities. The overload
-  // with a pin also checks the running kernel's identity.
-  [[nodiscard]] static auto start_polling(polling_options options)
+  // Explicit FILE polling after checking live capabilities.
+  [[nodiscard]] static auto
+  start_polling_with_capabilities(polling_options options)
       -> std::expected<file_context, std::error_code>;
+  // Also checks the running kernel's identity against the supplied pin.
   [[nodiscard]] static auto start_polling(std::string_view kernel_release,
                                           std::string_view kernel_build,
                                           polling_options options)

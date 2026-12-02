@@ -13,9 +13,9 @@ target_link_libraries(app PRIVATE sched_flow::linux_uring)
 
 ### Consumer entry
 
-`sched_flow::net::linux_uring_context::start()` checks the linked liburing
-version and mandatory ring capabilities, including ordinary provided-buffer
-registration. `start(release, build)` additionally checks both strings
+`sched_flow::net::linux_uring_context::start_with_capabilities()` checks the
+linked liburing version and mandatory ring capabilities, including ordinary
+provided-buffer registration. `start(release, build)` additionally checks both strings
 against the running kernel. `start_development_probe()` remains an explicit
 probe entry point. Startup
 returns an owning context or `std::error_code` and can allocate and start
@@ -107,7 +107,7 @@ and all leases of the previous publication retire.
 
 ### Direct multishot TCP accept
 
-`linux_uring_context::start_direct_accept()` opts in. The overload
+`linux_uring_context::start_direct_accept_with_capabilities()` opts in.
 `start_direct_accept(release, build)` additionally checks the running kernel's
 identity. Both check liburing, the fixed-file setup and required opcodes,
 and run an accept, cancellation,
@@ -321,7 +321,7 @@ and error contract of `start_development_probe()`.
 when the profile is unavailable. The existing
 `start_bundle_qualification_probe(release, build)` additionally checks the
 running kernel against the caller's pin. Both follow the same ownership,
-threading and allocation rules as `start()`.
+threading and allocation rules as `start_with_capabilities()`.
 The experiment requires
 build-time bundle interfaces, the SEND and RECV opcodes, the kernel bundle
 feature bit, and extra CQ capacity for send continuations. Check selection
