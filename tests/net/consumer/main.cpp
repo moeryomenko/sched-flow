@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <list>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -239,7 +240,28 @@ void close_with_delayed_operation_terminal(linux_uring_context &context) {
       receiver<datagram_result, delayed_token>{&read, {&gate}});
   execution::start(waiting);
   context.run_one(linux_uring_context::clock::now());
-  run(context, close(socket));
+  inplace_stop_source stop;
+  check(stop.request_stop(), "could not prepare pre-stopped close token");
+  result<> first, second;
+  auto a = execution::connect(
+      close(socket), receiver<std::monostate>{&first, stop.get_token()});
+  auto b = execution::connect(
+      close(socket), receiver<std::monostate>{&second, stop.get_token()});
+  std::atomic<bool> start_close{};
+  std::jthread remote([&] {
+    start_close.wait(false, std::memory_order_acquire);
+    execution::start(b);
+  });
+  start_close.store(true, std::memory_order_release);
+  start_close.notify_one();
+  execution::start(a);
+  remote.join();
+  check(!first.ready() && !second.ready(),
+        "started close was rejected or released before pending I/O retired");
+  drive(context, first);
+  drive(context, second);
+  check(first.value && second.value && !first.stopped && !second.stopped,
+        "close waiters did not share the successful cleanup result");
   // Hold the independent read receiver's stop-callback retirement; close
   // only depends on the native operation and buffer access having retired.
   check(!read.ready(), "held stop callback did not delay its own terminal");
@@ -250,6 +272,39 @@ void close_with_delayed_operation_terminal(linux_uring_context &context) {
             (read.stopped ||
              (read.error && read.error->stop == io::stop_reason::shutdown)),
         "socket close did not retire the cancelled operation safely");
+}
+
+void close_quota_is_reserved_at_connection(linux_uring_context &context) {
+  auto socket = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
+  struct connected_close {
+    decltype(execution::connect(close(socket),
+                                receiver<std::monostate>{})) operation;
+    connected_close(socket_handle const &handle, result<> &completion)
+        : operation(execution::connect(close(handle),
+                                       receiver<std::monostate>{&completion})) {
+    }
+  };
+  result<> unused;
+  std::list<connected_close> reservations;
+  for (int count = 0; count < 16; ++count)
+    reservations.emplace_back(socket, unused);
+  bool exhausted = false;
+  try {
+    reservations.emplace_back(socket, unused);
+  } catch (std::system_error const &error) {
+    exhausted = error.code() == std::errc::no_buffer_space;
+  }
+  check(exhausted && !unused.ready(),
+        "close waiter capacity was not reserved before start");
+  check(run<endpoint>(context, context.local_endpoint(socket)).port() == 0,
+        "failed close connection established a cleanup obligation");
+  reservations.pop_back();
+  reservations.emplace_back(socket, unused);
+  execution::start(reservations.back().operation);
+  drive(context, unused);
+  check(unused.value.has_value(), "abandoned reservation did not return quota");
+  run(context, close(socket)); // Delivery returned the started waiter's quota.
 }
 } // namespace
 
@@ -263,9 +318,19 @@ int main() try {
   tcp(**opened);
   udp_and_stop(**opened);
   close_with_delayed_operation_terminal(**opened);
+  close_quota_is_reserved_at_connection(**opened);
+  auto idle = run<socket_handle>(
+      **opened, (**opened).make_tcp_socket(address_family::ipv4));
+  result<> late;
+  auto after_exit =
+      execution::connect(close(idle), receiver<std::monostate>{&late});
   while (!(**opened).try_close()) {
     (**opened).run_one(linux_uring_context::clock::now());
   }
+  opened->reset();
+  execution::start(after_exit);
+  check(late.value.has_value(),
+        "retired close did not resolve after owner exit");
 } catch (std::exception const &error) {
   std::fprintf(stderr, "public NET consumer: %s\n", error.what());
   return 1;

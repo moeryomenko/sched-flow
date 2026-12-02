@@ -39,9 +39,11 @@ operation through a terminal completion. `run_one(latest_wake)` drives the
 owner and uses the given monotonic time to cap its wait for the next event;
 use `clock::now()` for a nonparking turn. An I/O sender can start remotely
 through bounded publication; an unavailable publication completes with
-`io_error` and no effect. Start `close` on the owner: it uses the resource's
-reserved cleanup path. Successful completion is on the owner; an error
-before owner acceptance can complete on the starting thread.
+`io_error` and no effect. `close` can also start remotely, using its reserved
+waiter and the resource's cleanup path instead of ordinary publication.
+Successful I/O completion is on the owner; an error before owner acceptance
+can complete on the starting thread. A close of an already retired handle
+can complete inline on the starting thread, including after owner exit.
 
 Setup and I/O senders report `io_error` and support the receiver environment's stop token,
 except `close`, which only has value and error channels. Successful
@@ -52,10 +54,10 @@ is an absolute steady-clock time. No completion scheduler is advertised.
 
 Use the context's starting thread for driving and teardown. Keep the
 context alive and synchronize its destruction with all remote starts.
-`try_close()` seals new submissions. Stop pending transfers or start close
-on their handles, then keep driving with `run_one` until `try_close()` returns
-true. Idle context destruction retires its own wake
-request. Moving or destroying a handle requires synchronization with accesses
+`try_close()` seals new submissions and requests cleanup of live handles.
+Keep driving with `run_one` until `try_close()` returns true. Idle context
+destruction retires remaining idle handles and its wake request. Moving
+or destroying a handle requires synchronization with accesses
 to that handle; each connected operation retains the resource independently.
 
 ### Provider implementation
@@ -134,15 +136,23 @@ error. After commitment, any cancel CQE and target CQE retire independently
 before delivery or buffer release. A valid final target success still wins;
 an incomplete transfer reports its confirmed prefix and stop reason.
 
-`close` seals the handle to useful work and requests stop on outstanding
-operations. It waits for target, cancel and management records to retire
-before closing the non-lingering descriptor. It never retries a numeric
-descriptor. This is a native resource and buffer-access barrier; independent
-public receiver callbacks can run in either order. For example, an operation
-may still be retiring its stop callback when the close receiver completes.
+`close` reserves one waiter and its delivery at `connect`. The context has
+16 close waiter slots shared across its resources, including connected
+operations that have yet to start. Exhaustion throws `std::system_error`
+with `std::errc::no_buffer_space` at connection and establishes no cleanup.
+Destroying an unstarted operation or delivering a started waiter returns
+the slot.
+
+On `start`, close masks external stop and establishes or joins the
+resource's single irrevocable cleanup. The first request seals useful
+work. The owner retires target, cancel, and management records, then
+closes the non-lingering descriptor once. All waiters observe the same
+result; later waiters observe the cached result. The provider never retries
+a numeric descriptor. This is a native resource and buffer-access barrier;
+it imposes no order on independent public receiver callbacks. For example,
+an operation may still be retiring its stop callback when close completes.
 Keep borrowed buffers and operation states until their own terminal
-completion. One pending close waiter per resource is supported. A handle
-whose last reference is dropped has no observable close error.
+completion. Dropping the last handle has no observable close error.
 
 The focused local test uses process-owned IPv4 loopback endpoints and Unix
 socket pairs. CTest invokes the development ring probe. An exact provisioned

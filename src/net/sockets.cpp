@@ -75,10 +75,66 @@ struct detail::socket_state {
   bool shutdown_pending{};
   bool stream_receive{};
   bool ip = true;
-  completion closed{};
-  void *close_context{};
+  io::uring::ring_owner *ring{};
+  std::shared_ptr<io::uring::publication_gate> close_quota;
+  std::atomic<close_waiter *> waiters{};
   std::optional<io::io_error> close_error;
 };
+
+close_waiter close_waiter::retired_;
+
+close_waiter::close_waiter(socket_handle const &socket, completion done,
+                           void *context)
+    : resource_(socket.state_), done_(done), context_(context) {
+  if (!done_)
+    control_failure("invalid socket close completion");
+  if (resource_) {
+    auto quota = resource_->close_quota;
+    if (!quota->try_acquire())
+      throw std::system_error(std::make_error_code(std::errc::no_buffer_space));
+    quota_ = std::move(quota);
+  }
+}
+
+close_waiter::~close_waiter() {
+  if (quota_ && started_)
+    control_failure("started socket close destroyed before delivery");
+  if (quota_)
+    quota_->release();
+}
+
+void close_waiter::start() noexcept {
+  if (std::exchange(started_, true))
+    control_failure("socket close started twice");
+  auto resource = resource_;
+  if (!resource) {
+    done_(context_, system_error(EBADF, io::operation_kind::close));
+    return;
+  }
+  auto *ring = resource->ring;
+  auto *head = resource->waiters.load(std::memory_order_acquire);
+  do {
+    if (head == &retired_) {
+      deliver();
+      return;
+    }
+    next_ = head;
+  } while (!resource->waiters.compare_exchange_weak(
+      head, this, std::memory_order_acq_rel, std::memory_order_acquire));
+  // The waiter can finish as soon as it is published. Only the caller's
+  // independently-lived ring and the local resource guard remain in use.
+  static_cast<void>(ring->notify());
+}
+
+void close_waiter::deliver() noexcept {
+  const auto error = resource_->close_error;
+  auto *done = done_;
+  auto *context = context_;
+  auto quota = std::move(quota_);
+  resource_.reset();
+  quota->release();
+  done(context, error ? outcome{*error} : outcome{std::monostate{}});
+}
 
 struct socket_service::record {
   record(operation op, io::request_identity id, completion complete,
@@ -300,10 +356,14 @@ socket_service::socket_service(io::uring::ring_owner &ring,
       limits_.native_requests > limits_.operations ||
       !limits_.stream_segment_bytes || limits_.stream_segment_bytes > INT_MAX ||
       !limits_.datagram_bytes || limits_.datagram_bytes > INT_MAX ||
+      !limits_.close_waiters ||
+      limits_.close_waiters > io::uring::publication_gate::max_capacity ||
       !limits_.context_generation)
     throw std::invalid_argument("invalid socket service limits");
   records_.resize(limits_.operations);
   resources_.resize(limits_.resources);
+  close_quota_ =
+      std::make_shared<io::uring::publication_gate>(limits_.close_waiters);
   management_ = std::make_unique<management>(ring_);
   ring_.bind_client(this);
 }
@@ -329,6 +389,8 @@ bool socket_service::reserve(
   if (free == resources_.end())
     return false;
   state->service = this;
+  state->ring = &ring_;
+  state->close_quota = close_quota_;
   state->slot = static_cast<std::size_t>(free - resources_.begin());
   *free = state;
   return true;
@@ -461,6 +523,8 @@ auto socket_service::post(operation op, completion done, void *context,
       state->phase == socket_phase::closing ||
       state->phase == socket_phase::closed)
     return reject(EBADF);
+  if (state->waiters.load(std::memory_order_acquire) != nullptr)
+    return reject(ECANCELED);
 
   const auto dir = direction(op.kind_);
   if (creates) {
@@ -557,8 +621,7 @@ bool socket_service::cancel(io::request_identity id) noexcept {
   return false;
 }
 
-auto socket_service::seal(detail::socket_state &state) noexcept
-    -> std::optional<io::io_error> {
+void socket_service::seal(detail::socket_state &state) noexcept {
   const int fd = std::exchange(state.fd, -1);
   state.phase = socket_phase::closed;
   resources_[state.slot].reset();
@@ -567,43 +630,58 @@ auto socket_service::seal(detail::socket_state &state) noexcept
     state.close_error = system_error(errno, io::operation_kind::close);
     state.close_error->effects = io::effect_state::unknown;
   }
-  return state.close_error;
+  // Publish the cached result only after the actual close has returned.
+  auto *waiter = state.waiters.exchange(&close_waiter::retired_,
+                                        std::memory_order_acq_rel);
+  while (waiter) {
+    auto *next = waiter->next_;
+    waiter->next_ = std::exchange(ready_close_, waiter);
+    waiter = next;
+  }
 }
 
-auto socket_service::close(socket_handle const &socket, completion done,
-                           void *context) noexcept
-    -> std::expected<void, io::io_error> {
+void socket_service::request_shutdown() noexcept {
   check_owner();
-  auto state = socket.state_;
-  if (!owns(state.get()))
-    return std::unexpected(system_error(EBADF, io::operation_kind::close));
-  if (state->phase == socket_phase::closing) {
-    if (done && state->closed)
-      return std::unexpected(system_error(EBUSY, io::operation_kind::close));
-    if (done) {
-      state->closed = done;
-      state->close_context = context;
+  shutting_down_ = true;
+  while (close_one()) {
+  }
+}
+
+bool socket_service::requires_close(
+    detail::socket_state const &state) const noexcept {
+  return state.fd >= 0 && state.phase != socket_phase::closing &&
+         (shutting_down_ ||
+          state.waiters.load(std::memory_order_acquire) != nullptr);
+}
+
+bool socket_service::close_pending() const noexcept {
+  return std::ranges::any_of(resources_, [&](auto const &slot) {
+    const auto state = slot.lock();
+    return state && requires_close(*state);
+  });
+}
+
+bool socket_service::close_one() noexcept {
+  for (auto &resource : resources_) {
+    const auto state = resource.lock();
+    if (!state || !requires_close(*state))
+      continue;
+    state->phase = socket_phase::closing;
+    if (!state->pending) {
+      seal(*state);
+    } else {
+      for (auto &slot : records_) {
+        if (slot && slot->op.socket_ == state && !slot->result &&
+            slot->stop == io::stop_reason::none) {
+          observe_stop(*slot);
+          if (slot->stop == io::stop_reason::none)
+            slot->stop = io::stop_reason::shutdown;
+        }
+      }
     }
-    return {};
+    return true;
   }
-  if (!state->pending) {
-    const auto error = state->phase == socket_phase::closed ? state->close_error
-                                                            : seal(*state);
-    if (done)
-      done(context, error ? outcome{*error} : outcome{std::monostate{}});
-    else if (error)
-      return std::unexpected(*error);
-    return {};
-  }
-  state->phase = socket_phase::closing;
-  state->closed = done;
-  state->close_context = context;
-  for (auto &slot : records_) {
-    if (slot && slot->op.socket_ == state && !slot->result &&
-        slot->stop == io::stop_reason::none)
-      slot->stop = io::stop_reason::shutdown;
-  }
-  return {};
+  return false;
 }
 
 auto socket_service::error(record const &op, int code, io::effect_state effects,
@@ -800,6 +878,10 @@ bool socket_service::admit_one() noexcept {
     return false;
   auto &op = *next;
   observe_stop(op);
+  if (op.stop == io::stop_reason::none &&
+      (shutting_down_ ||
+       op.op.socket_->waiters.load(std::memory_order_acquire) != nullptr))
+    op.stop = io::stop_reason::shutdown;
   if (op.stop != io::stop_reason::none) {
     stop_without_target(op);
     return true;
@@ -960,7 +1042,7 @@ void socket_service::finish_native(record &op, std::uint64_t native,
     accepted->fd = result;
     const auto peer = decode(op.address);
     if (!peer) {
-      static_cast<void>(seal(*accepted));
+      seal(*accepted);
       op.result = error(op, EAFNOSUPPORT, io::effect_state::unknown, native);
       return;
     }
@@ -1065,6 +1147,12 @@ void socket_service::complete(io::uring::client_event event) noexcept {
 }
 
 bool socket_service::deliver_one() noexcept {
+  if (ready_close_) {
+    auto *waiter = ready_close_;
+    ready_close_ = waiter->next_;
+    waiter->deliver();
+    return true;
+  }
   for (auto &slot : records_) {
     if (!slot || !slot->result || slot->target || slot->cancel ||
         (slot->committed && !at_lane_head(*slot)))
@@ -1080,7 +1168,7 @@ bool socket_service::deliver_one() noexcept {
       if (std::holds_alternative<std::monostate>(result))
         state->phase = socket_phase::established;
       else if (op.committed)
-        static_cast<void>(seal(*state));
+        seal(*state);
       else
         state->phase = socket_phase::created;
     }
@@ -1092,16 +1180,9 @@ bool socket_service::deliver_one() noexcept {
     }
 
     slot.reset();
-    completion closed = nullptr;
-    if (--state->pending == 0 && state->phase == socket_phase::closing) {
-      static_cast<void>(seal(*state));
-      closed = std::exchange(state->closed, nullptr);
-    }
+    if (--state->pending == 0 && state->phase == socket_phase::closing)
+      seal(*state);
     done(context, std::move(result));
-    if (closed)
-      closed(state->close_context, state->close_error
-                                       ? outcome{*state->close_error}
-                                       : outcome{std::monostate{}});
     return true;
   }
   return false;
@@ -1110,7 +1191,7 @@ bool socket_service::deliver_one() noexcept {
 bool socket_service::service_one(io::uring::phase current) noexcept {
   switch (current) {
   case io::uring::phase::control:
-    return stop_one();
+    return close_one() || stop_one();
   case io::uring::phase::deadlines: {
     const auto now = clock::now();
     for (auto &slot : records_) {
@@ -1136,7 +1217,7 @@ bool socket_service::service_one(io::uring::phase current) noexcept {
 }
 
 bool socket_service::pending() noexcept {
-  if (management_->ready())
+  if (ready_close_ || management_->ready() || close_pending())
     return true;
   return std::ranges::any_of(records_, [&](auto const &slot) {
     if (!slot || slot->managing)
@@ -1166,7 +1247,7 @@ auto socket_service::deadline() noexcept -> std::optional<clock::time_point> {
 }
 
 bool socket_service::quiescent() const noexcept {
-  return native_active_ == 0 &&
+  return !ready_close_ && !close_pending() && native_active_ == 0 &&
          std::ranges::none_of(
              records_, [](auto const &slot) { return slot.has_value(); });
 }

@@ -249,7 +249,12 @@ struct socket_storage::state {
         void *target)
       : resource(request.control), action(request.action), binding(stop),
         complete(done), target(target) {
-    if (!resource || action == socket_action::close)
+    if (action == socket_action::close) {
+      const native::socket_handle empty;
+      closing.emplace(resource ? resource->socket : empty, native_done, this);
+      return;
+    }
+    if (!resource)
       return;
     if (action == socket_action::accept)
       accepted =
@@ -258,6 +263,10 @@ struct socket_storage::state {
   }
 
   void start() noexcept {
+    if (closing) {
+      closing->start();
+      return;
+    }
     if (!resource) {
       finish(error(std::errc::bad_file_descriptor));
       return;
@@ -268,19 +277,6 @@ struct socket_storage::state {
       return;
     }
     owner = context;
-    if (action == socket_action::close) {
-      // The owner-side close gate uses the existing resource control and
-      // does not compete with ordinary publication or transfer capacity.
-      if (!context->on_owner()) {
-        finish(error(std::errc::operation_not_permitted));
-        return;
-      }
-      const auto closing =
-          context->sockets.close(resource->socket, native_done, this);
-      if (!closing)
-        finish(closing.error());
-      return;
-    }
     if (context->on_owner()) {
       on_adopt();
       return;
@@ -403,6 +399,7 @@ struct socket_storage::state {
   void *target;
   std::shared_ptr<socket_control> accepted;
   std::optional<native::operation> operation;
+  std::optional<native::close_waiter> closing;
   provider_context *owner{};
   std::atomic<bool> requested{};
   ring::command command{adopt, this};
@@ -430,6 +427,8 @@ linux_uring_context::~linux_uring_context() {
   // Outstanding operations require explicit draining by the owner.
   if (!state_->on_owner() || state_->driving || state_->has_waiters())
     std::terminate();
+  state_->owner.seal_commands();
+  state_->sockets.request_shutdown();
   for (;;) {
     switch (state_->owner.try_close()) {
     case ring::close_result::closed:
@@ -486,6 +485,7 @@ bool linux_uring_context::try_close() noexcept {
   if (state_->closed)
     return true;
   state_->owner.seal_commands();
+  state_->sockets.request_shutdown();
   if (state_->has_waiters())
     return false;
   const auto status = state_->owner.try_close();

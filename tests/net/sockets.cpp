@@ -21,6 +21,8 @@ namespace {
 std::atomic<bool> hold_next_metadata{};
 std::atomic<bool> release_metadata{};
 std::atomic<int> held_descriptor{-1};
+std::atomic<int> tracked_close{-1};
+std::atomic<unsigned> close_calls{};
 std::thread::id owner_thread;
 } // namespace
 
@@ -41,6 +43,18 @@ __wrap_getsockname(int fd, sockaddr *address, socklen_t *size) noexcept {
     release_metadata.wait(false, std::memory_order_acquire);
   }
   return __real_getsockname(fd, address, size);
+}
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_close(int) noexcept;
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_close(int fd) noexcept {
+  if (fd == tracked_close.load(std::memory_order_relaxed))
+    close_calls.fetch_add(1, std::memory_order_relaxed);
+  return __real_close(fd);
 }
 
 namespace {
@@ -141,6 +155,14 @@ struct fixture {
     drive([&] { return result.has_value(); });
     return std::move(result_of<T>(result));
   }
+
+  void close_socket(socket_handle const &socket) {
+    std::optional<outcome> result;
+    close_waiter waiter{socket, complete, &result};
+    waiter.start();
+    drive([&] { return result.has_value(); });
+    result_of<std::monostate>(result);
+  }
 };
 
 void tcp_ordering_and_half_close(fixture &f) {
@@ -154,7 +176,7 @@ void tcp_ordering_and_half_close(fixture &f) {
   auto peer = std::move(result_of<accepted_socket>(accepted));
   check(peer.peer == f.run<endpoint>(local_endpoint(client)),
         "accepted peer metadata differed from the client endpoint");
-  check(f.service.close(listener).has_value(), "listener close failed");
+  f.close_socket(listener);
 
   const std::array first{std::byte{1}, std::byte{2}, std::byte{3},
                          std::byte{4}, std::byte{5}, std::byte{6}};
@@ -256,9 +278,9 @@ void sigpipe_and_close(fixture &f) {
   check(::close(descriptors[1]) == 0, "could not close socketpair peer");
   const std::array data{std::byte{1}};
   const auto failure = f.run<io::io_error>(send_some(socket, data));
+  f.close_socket(socket);
   check(failure.code == std::errc::broken_pipe &&
             failure.confirmed_bytes == 0 &&
-            f.service.close(socket).has_value() &&
             ::fcntl(descriptors[0], F_GETFD) == -1 && errno == EBADF,
         "broken send did not report EPIPE or close the descriptor");
 }
@@ -299,8 +321,9 @@ void accept_and_cancel_cleanup(fixture &f) {
   std::optional<outcome> closed;
   f.post(accept(listener), pending);
   f.turn();
-  check(f.service.close(listener, complete, &closed).has_value() && !closed,
-        "listener closed before the accept retired");
+  close_waiter close{listener, complete, &closed};
+  close.start();
+  check(!closed, "listener closed before the accept retired");
   f.drive([&] { return pending && closed; });
   result_of<std::monostate>(closed);
   check(result_of<io::io_error>(pending).stop == io::stop_reason::shutdown,
@@ -400,23 +423,30 @@ void held_metadata_preserves_progress_and_close(fixture &f) {
 
   owner_thread = std::this_thread::get_id();
   hold_next_metadata.store(true, std::memory_order_release);
-  std::optional<outcome> metadata, closed;
+  std::optional<outcome> metadata, first, second;
+  close_waiter close_a{inspected, complete, &first};
+  close_waiter close_b{inspected, complete, &second};
   f.post(local_endpoint(inspected), metadata);
   f.drive([] { return held_descriptor.load(std::memory_order_acquire) >= 0; });
   const auto fd = held_descriptor.load(std::memory_order_acquire);
-  check(f.service.close(inspected, complete, &closed).has_value() && !closed &&
-            ::fcntl(fd, F_GETFD) >= 0,
-        "close retired while management could still access its descriptor");
+  tracked_close.store(fd, std::memory_order_relaxed);
+  close_a.start();
+  close_b.start();
   check(f.run<io::transfer_result>(send_to(sender, {}, target)).bytes == 0 &&
-            !metadata && !closed,
+            !metadata && !first && !second && ::fcntl(fd, F_GETFD) >= 0 &&
+            close_calls.load(std::memory_order_relaxed) == 0,
         "held metadata blocked an unrelated native operation");
   release_metadata.store(true, std::memory_order_release);
   release_metadata.notify_one();
-  f.drive([&] { return closed && metadata; });
+  f.drive([&] { return first && second && metadata; });
   result_of<endpoint>(metadata);
-  result_of<std::monostate>(closed);
-  check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
-        "close did not reclaim the management descriptor");
+  result_of<std::monostate>(first);
+  result_of<std::monostate>(second);
+  f.close_socket(inspected);
+  check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF &&
+            close_calls.load(std::memory_order_relaxed) == 1,
+        "waiters or a late close repeated descriptor reclamation");
+  tracked_close.store(-1, std::memory_order_relaxed);
 }
 } // namespace
 

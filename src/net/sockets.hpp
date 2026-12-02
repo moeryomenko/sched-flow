@@ -31,6 +31,7 @@ public:
 private:
   friend class operation;
   friend class socket_service;
+  friend class close_waiter;
   explicit socket_handle(std::shared_ptr<detail::socket_state> state) noexcept
       : state_(std::move(state)) {}
   std::shared_ptr<detail::socket_state> state_;
@@ -60,6 +61,29 @@ using outcome = std::variant<std::monostate, io::transfer_result,
                              endpoint, io::io_error, stopped>;
 using completion = void (*)(void *, outcome) noexcept;
 using deadline = std::optional<io::uring::clock::time_point>;
+
+// Its constructor reserves both publication and delivery; start only joins
+// the resource's independently reserved cleanup.
+class close_waiter {
+public:
+  close_waiter(socket_handle const &, completion, void *);
+  ~close_waiter();
+  close_waiter(close_waiter const &) = delete;
+  auto operator=(close_waiter const &) -> close_waiter & = delete;
+  void start() noexcept;
+
+private:
+  friend class socket_service;
+  close_waiter() noexcept = default; // Retired list marker.
+  void deliver() noexcept;
+  static close_waiter retired_;
+  std::shared_ptr<detail::socket_state> resource_;
+  std::shared_ptr<io::uring::publication_gate> quota_;
+  completion done_{};
+  void *context_{};
+  close_waiter *next_{};
+  bool started_{};
+};
 
 enum class address_family : std::uint8_t { ipv4, ipv6 };
 
@@ -176,6 +200,7 @@ struct socket_limits {
   unsigned datagram_bytes = 65535;
   unsigned resources = 32;
   unsigned native_requests = 7;
+  unsigned close_waiters = 16;
   std::uint64_t context_generation = 1;
   std::uint32_t owner_index = 0;
 };
@@ -198,11 +223,8 @@ public:
                           std::atomic<bool> const *requested = nullptr) noexcept
       -> std::expected<io::request_identity, io::io_error>;
   [[nodiscard]] bool cancel(io::request_identity) noexcept;
-  // Seals useful acceptance; the optional waiter completes after retirement.
-  // One explicit pending waiter is supported. Last-handle cleanup needs none.
-  [[nodiscard]] auto close(socket_handle const &, completion = nullptr,
-                           void * = nullptr) noexcept
-      -> std::expected<void, io::io_error>;
+  // Owner-only teardown. Retires live resources as their I/O drains.
+  void request_shutdown() noexcept;
 
 private:
   struct record;
@@ -216,8 +238,11 @@ private:
   reserve(std::shared_ptr<detail::socket_state> const &) noexcept;
   [[nodiscard]] bool owns(detail::socket_state const *) const noexcept;
   void check_owner() const noexcept;
-  [[nodiscard]] auto seal(detail::socket_state &) noexcept
-      -> std::optional<io::io_error>;
+  void seal(detail::socket_state &) noexcept;
+  [[nodiscard]] bool
+  requires_close(detail::socket_state const &) const noexcept;
+  [[nodiscard]] bool close_one() noexcept;
+  [[nodiscard]] bool close_pending() const noexcept;
 
   [[nodiscard]] bool service_one(io::uring::phase) noexcept override;
   [[nodiscard]] bool pending() noexcept override;
@@ -259,6 +284,9 @@ private:
   unsigned native_active_{};
   std::array<unsigned, 3> native_by_lane_{};
   std::unique_ptr<management> management_;
+  std::shared_ptr<io::uring::publication_gate> close_quota_;
+  close_waiter *ready_close_{};
+  bool shutting_down_{};
 };
 
 } // namespace sched_flow::net::linux_native
