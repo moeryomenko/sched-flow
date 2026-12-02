@@ -135,14 +135,6 @@ auto setup_failure(ring::startup_error failure) noexcept -> std::error_code {
   return std::make_error_code(std::errc::not_supported);
 }
 
-auto management_error(std::errc code) noexcept -> io::io_error {
-  return {std::make_error_code(code),
-          io::operation_kind::provider_management,
-          {},
-          0,
-          io::effect_state::none};
-}
-
 auto native_family(address_family family) noexcept -> native::address_family {
   return static_cast<native::address_family>(family);
 }
@@ -164,10 +156,15 @@ struct socket_access {
   }
 
   template <class R = io::transfer_result, bool Stoppable = true>
+  static auto sender_with(socket_request request) noexcept {
+    return socket_sender<R, Stoppable>{std::move(request)};
+  }
+
+  template <class R = io::transfer_result, bool Stoppable = true>
   static auto sender_for(socket_handle const &socket,
                          socket_request request) noexcept {
     request.control = socket.control_;
-    return socket_sender<R, Stoppable>{std::move(request)};
+    return sender_with<R, Stoppable>(std::move(request));
   }
 };
 
@@ -175,6 +172,13 @@ namespace {
 auto operation_type(socket_action action) noexcept -> io::operation_kind {
   using enum socket_action;
   switch (action) {
+  case make_tcp:
+  case make_udp:
+    return io::operation_kind::open;
+  case listen:
+  case bind:
+  case local_endpoint:
+    return io::operation_kind::provider_management;
   case connect:
     return io::operation_kind::connect;
   case accept:
@@ -203,6 +207,16 @@ auto prepare(socket_request request) -> native::operation {
   auto const deadline = request.options.deadline;
   using enum socket_action;
   switch (request.action) {
+  case make_tcp:
+    return native::make_tcp_socket(native_family(request.family), deadline);
+  case make_udp:
+    return native::make_udp_socket(native_family(request.family), deadline);
+  case listen:
+    return native::listen(request.peer, request.backlog, deadline);
+  case bind:
+    return native::bind(socket, request.peer, deadline);
+  case local_endpoint:
+    return native::local_endpoint(socket, deadline);
   case connect:
     return native::connect(socket, request.peer, deadline);
   case accept:
@@ -327,6 +341,11 @@ struct socket_storage::state {
       self.accepted->socket = std::move(accepted->socket);
       self.finish(accepted_socket{
           socket_access::handle(std::move(self.accepted)), accepted->peer});
+    } else if (auto *socket = std::get_if<native::socket_handle>(&value)) {
+      self.resource->socket = std::move(*socket);
+      self.finish(socket_access::handle(self.resource));
+    } else if (auto *local = std::get_if<endpoint>(&value)) {
+      self.finish(*local);
     } else if (auto *result = std::get_if<io::transfer_result>(&value)) {
       self.finish(*result);
     } else if (auto *datagram = std::get_if<datagram_result>(&value)) {
@@ -476,46 +495,61 @@ bool linux_uring_context::try_close() noexcept {
 }
 
 namespace {
-auto wrap(provider_context &context,
-          std::expected<native::socket_handle, io::io_error> socket)
-    -> std::expected<socket_handle, io::io_error> {
-  if (!socket)
-    return std::unexpected(socket.error());
-  return detail::socket_access::handle(std::make_shared<detail::socket_control>(
-      detail::socket_control{context.link, std::move(*socket)}));
+auto setup_sender(provider_context &context, detail::socket_request request) {
+  request.control = std::make_shared<detail::socket_control>(
+      detail::socket_control{context.link, {}});
+  return detail::socket_access::sender_with<socket_handle>(std::move(request));
 }
 } // namespace
 
-auto linux_uring_context::make_tcp_socket(address_family family)
-    -> std::expected<socket_handle, io::io_error> {
-  return wrap(*state_, state_->sockets.make_tcp_socket(native_family(family)));
+auto linux_uring_context::make_tcp_socket(address_family family,
+                                          socket_options options)
+    -> detail::socket_sender<socket_handle, true> {
+  return setup_sender(*state_, {.action = detail::socket_action::make_tcp,
+                                .family = family,
+                                .options = options});
 }
 
-auto linux_uring_context::make_udp_socket(address_family family)
-    -> std::expected<socket_handle, io::io_error> {
-  return wrap(*state_, state_->sockets.make_udp_socket(native_family(family)));
+auto linux_uring_context::make_udp_socket(address_family family,
+                                          socket_options options)
+    -> detail::socket_sender<socket_handle, true> {
+  return setup_sender(*state_, {.action = detail::socket_action::make_udp,
+                                .family = family,
+                                .options = options});
 }
 
-auto linux_uring_context::listen(endpoint local, int backlog)
-    -> std::expected<socket_handle, io::io_error> {
-  return wrap(*state_, state_->sockets.listen(local, backlog));
+auto linux_uring_context::listen(endpoint local, int backlog,
+                                 socket_options options)
+    -> detail::socket_sender<socket_handle, true> {
+  return setup_sender(*state_, {.action = detail::socket_action::listen,
+                                .peer = local,
+                                .backlog = backlog,
+                                .options = options});
 }
 
-auto linux_uring_context::bind(socket_handle const &socket,
-                               endpoint local) noexcept
-    -> std::expected<void, io::io_error> {
+auto linux_uring_context::bind(socket_handle const &socket, endpoint local,
+                               socket_options options) noexcept
+    -> detail::socket_sender<void, true> {
   auto resource = detail::socket_access::control(socket);
-  if (!resource || resource->link != state_->link)
-    return std::unexpected(management_error(std::errc::bad_file_descriptor));
-  return state_->sockets.bind(resource->socket, local);
+  if (resource && resource->link != state_->link)
+    resource.reset();
+  return detail::socket_access::sender_with<void>(
+      {.control = std::move(resource),
+       .action = detail::socket_action::bind,
+       .peer = local,
+       .options = options});
 }
 
-auto linux_uring_context::local_endpoint(socket_handle const &socket) noexcept
-    -> std::expected<endpoint, io::io_error> {
+auto linux_uring_context::local_endpoint(socket_handle const &socket,
+                                         socket_options options) noexcept
+    -> detail::socket_sender<endpoint, true> {
   auto resource = detail::socket_access::control(socket);
-  if (!resource || resource->link != state_->link)
-    return std::unexpected(management_error(std::errc::bad_file_descriptor));
-  return state_->sockets.local_endpoint(resource->socket);
+  if (resource && resource->link != state_->link)
+    resource.reset();
+  return detail::socket_access::sender_with<endpoint>(
+      {.control = std::move(resource),
+       .action = detail::socket_action::local_endpoint,
+       .options = options});
 }
 
 auto connect(socket_handle const &socket, endpoint peer,

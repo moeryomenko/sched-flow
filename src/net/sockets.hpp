@@ -55,9 +55,9 @@ private:
 };
 
 struct stopped {};
-using outcome =
-    std::variant<std::monostate, io::transfer_result, datagram_result,
-                 accepted_socket, io::io_error, stopped>;
+using outcome = std::variant<std::monostate, io::transfer_result,
+                             datagram_result, accepted_socket, socket_handle,
+                             endpoint, io::io_error, stopped>;
 using completion = void (*)(void *, outcome) noexcept;
 using deadline = std::optional<io::uring::clock::time_point>;
 
@@ -72,6 +72,12 @@ public:
 
 private:
   enum class action : std::uint8_t {
+    make_tcp,
+    make_udp,
+    listen,
+    bind,
+    local_endpoint,
+    adopt_stream,
     connect,
     accept,
     receive_some,
@@ -83,6 +89,14 @@ private:
     shutdown_send
   };
   friend class socket_service;
+  friend auto make_tcp_socket(address_family, deadline) -> operation;
+  friend auto make_udp_socket(address_family, deadline) -> operation;
+  friend auto listen(endpoint, int, deadline) -> operation;
+  friend auto bind(socket_handle const &, endpoint, deadline) noexcept
+      -> operation;
+  friend auto local_endpoint(socket_handle const &, deadline) noexcept
+      -> operation;
+  friend auto adopt_stream(int, deadline) -> operation;
   friend auto connect(socket_handle const &, endpoint, deadline) noexcept
       -> operation;
   friend auto accept(socket_handle const &, deadline) -> operation;
@@ -107,6 +121,7 @@ private:
 
   operation(action kind, socket_handle const &socket, deadline limit) noexcept
       : kind_(kind), socket_(socket.state_), deadline_(limit) {}
+  operation(action kind, deadline limit);
   explicit operation(receive_lane const &lane, deadline limit) noexcept
       : kind_(action::receive_some), socket_(lane.socket_), deadline_(limit),
         stream_receive_(true) {}
@@ -119,8 +134,19 @@ private:
   std::optional<memory::const_buffer_lease> owned_;
   std::shared_ptr<detail::socket_state> accepted_;
   bool stream_receive_{};
+  address_family family_{};
+  int setup_argument_{};
 };
 
+[[nodiscard]] auto make_tcp_socket(address_family, deadline = {}) -> operation;
+[[nodiscard]] auto make_udp_socket(address_family, deadline = {}) -> operation;
+[[nodiscard]] auto listen(endpoint, int backlog, deadline = {}) -> operation;
+[[nodiscard]] auto bind(socket_handle const &, endpoint, deadline = {}) noexcept
+    -> operation;
+[[nodiscard]] auto local_endpoint(socket_handle const &, deadline = {}) noexcept
+    -> operation;
+// Transfers a checked ordinary stream descriptor only on success.
+[[nodiscard]] auto adopt_stream(int descriptor, deadline = {}) -> operation;
 [[nodiscard]] auto connect(socket_handle const &, endpoint,
                            deadline = {}) noexcept -> operation;
 [[nodiscard]] auto accept(socket_handle const &, deadline = {}) -> operation;
@@ -163,22 +189,6 @@ public:
   socket_service(socket_service const &) = delete;
   auto operator=(socket_service const &) -> socket_service & = delete;
 
-  // Synchronous local setup/metadata for the management caller, outside
-  // ring turns. Descriptors are nonblocking, close-on-exec and non-lingering.
-  [[nodiscard]] auto make_tcp_socket(address_family)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto make_udp_socket(address_family)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto listen(endpoint, int backlog)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto bind(socket_handle const &, endpoint) noexcept
-      -> std::expected<void, io::io_error>;
-  [[nodiscard]] auto local_endpoint(socket_handle const &) noexcept
-      -> std::expected<endpoint, io::io_error>;
-  // Transfers a checked connected ordinary stream descriptor on success.
-  [[nodiscard]] auto adopt_stream(int descriptor)
-      -> std::expected<socket_handle, io::io_error>;
-
   // Switch at a quiescent receive boundary. Raw receive stays sealed through
   // socket close; destroying a claim cannot silently discard stream state.
   [[nodiscard]] auto claim_receive_lane(socket_handle const &) noexcept
@@ -196,13 +206,12 @@ public:
 
 private:
   struct record;
+  class management;
   using action = operation::action;
   enum class lane : std::uint8_t { receive, send, setup };
   enum class role : std::uint8_t { stream, datagram, listener };
   friend struct detail::socket_state;
 
-  [[nodiscard]] auto make(address_family, role)
-      -> std::expected<socket_handle, io::io_error>;
   [[nodiscard]] bool
   reserve(std::shared_ptr<detail::socket_state> const &) noexcept;
   [[nodiscard]] bool owns(detail::socket_state const *) const noexcept;
@@ -220,6 +229,10 @@ private:
 
   [[nodiscard]] static auto direction(action) noexcept -> lane;
   [[nodiscard]] static auto kind(action) noexcept -> io::operation_kind;
+  [[nodiscard]] static bool creates_resource(action) noexcept;
+  [[nodiscard]] static bool uses_management(record const &) noexcept;
+  static auto invoke_management(record &) noexcept -> int;
+  [[nodiscard]] bool collect_management() noexcept;
   [[nodiscard]] bool stop_one() noexcept;
   [[nodiscard]] bool admit_one() noexcept;
   [[nodiscard]] bool deliver_one() noexcept;
@@ -232,6 +245,9 @@ private:
   [[nodiscard]] auto error(record const &, int, io::effect_state,
                            std::uint64_t native = 0) const noexcept
       -> io::io_error;
+  [[nodiscard]] auto error(record const &, std::error_code, io::effect_state,
+                           std::uint64_t native = 0) const noexcept
+      -> io::io_error;
 
   io::uring::ring_owner &ring_;
   const socket_limits limits_;
@@ -242,6 +258,7 @@ private:
   std::uint64_t native_id_{};
   unsigned native_active_{};
   std::array<unsigned, 3> native_by_lane_{};
+  std::unique_ptr<management> management_;
 };
 
 } // namespace sched_flow::net::linux_native

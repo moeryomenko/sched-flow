@@ -21,6 +21,7 @@ namespace sched_flow::net {
 namespace detail {
 struct socket_control;
 struct socket_access;
+template <class Result, bool Stoppable> class socket_sender;
 } // namespace detail
 
 enum class address_family : std::uint8_t { ipv4, ipv6 };
@@ -73,16 +74,18 @@ public:
   void run_one(clock::time_point latest_wake) noexcept;
   [[nodiscard]] bool try_close() noexcept;
 
-  [[nodiscard]] auto make_tcp_socket(address_family)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto make_udp_socket(address_family)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto listen(endpoint local, int backlog)
-      -> std::expected<socket_handle, io::io_error>;
-  [[nodiscard]] auto bind(socket_handle const &, endpoint local) noexcept
-      -> std::expected<void, io::io_error>;
-  [[nodiscard]] auto local_endpoint(socket_handle const &) noexcept
-      -> std::expected<endpoint, io::io_error>;
+  [[nodiscard]] auto make_tcp_socket(address_family, socket_options = {})
+      -> detail::socket_sender<socket_handle, true>;
+  [[nodiscard]] auto make_udp_socket(address_family, socket_options = {})
+      -> detail::socket_sender<socket_handle, true>;
+  [[nodiscard]] auto listen(endpoint local, int backlog, socket_options = {})
+      -> detail::socket_sender<socket_handle, true>;
+  [[nodiscard]] auto bind(socket_handle const &, endpoint local,
+                          socket_options = {}) noexcept
+      -> detail::socket_sender<void, true>;
+  [[nodiscard]] auto local_endpoint(socket_handle const &,
+                                    socket_options = {}) noexcept
+      -> detail::socket_sender<endpoint, true>;
 
 private:
   struct state;
@@ -92,6 +95,11 @@ private:
 
 namespace detail {
 enum class socket_action : std::uint8_t {
+  make_tcp,
+  make_udp,
+  listen,
+  bind,
+  local_endpoint,
   connect,
   accept,
   receive_some,
@@ -109,6 +117,8 @@ struct socket_request {
   std::shared_ptr<socket_control> control{};
   socket_action action;
   endpoint peer{};
+  address_family family{};
+  int backlog{};
   io::mutable_buffer output{};
   io::const_buffer input{};
   memory::const_buffer_lease lease{};
@@ -118,7 +128,8 @@ struct socket_request {
 struct stopped {};
 using socket_outcome =
     std::variant<std::monostate, io::transfer_result, datagram_result,
-                 accepted_socket, io::io_error, stopped>;
+                 accepted_socket, socket_handle, endpoint, io::io_error,
+                 stopped>;
 
 struct stop_notification {
   void (*notify)(void *) noexcept;
@@ -251,6 +262,8 @@ public:
   using sender_concept = execution::sender_t;
   using completion_signatures =
       typename socket_signatures<Result, Stoppable>::type;
+  socket_sender(socket_sender &&) noexcept = default;
+  auto operator=(socket_sender &&) noexcept -> socket_sender & = default;
 
   template <execution::receiver_of<completion_signatures> R>
     requires(!Stoppable || socket_stop_receiver<std::remove_cvref_t<R>>)

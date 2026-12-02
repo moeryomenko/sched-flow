@@ -1,6 +1,7 @@
 #include <sched-flow/linux_uring/net.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -32,18 +33,16 @@ template <class T = std::monostate> struct result {
   }
 };
 
-struct environment {
-  inplace_stop_token token;
-  auto query(get_stop_token_t) const noexcept -> inplace_stop_token {
-    return token;
-  }
+template <class Token> struct environment {
+  Token token;
+  auto query(get_stop_token_t) const noexcept -> Token { return token; }
 };
 
-template <class T> struct receiver {
+template <class T, class Token = inplace_stop_token> struct receiver {
   using receiver_concept = execution::receiver_t;
   result<T> *state;
-  inplace_stop_token token{};
-  auto get_env() const noexcept -> environment { return {token}; }
+  Token token{};
+  auto get_env() const noexcept -> environment<Token> { return {token}; }
   void set_value(T value) && noexcept {
     state->value.emplace(std::move(value));
   }
@@ -81,20 +80,22 @@ auto run(linux_uring_context &context, auto sender) -> T {
 }
 
 void tcp(linux_uring_context &context) {
-  auto listener = context.listen(loopback, 4).value();
-  auto client = context.make_tcp_socket(address_family::ipv4).value();
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  auto client = run<socket_handle>(
+      context, context.make_tcp_socket(address_family::ipv4));
   result<accepted_socket> incoming;
   auto accept_state = execution::connect(accept(listener),
                                          receiver<accepted_socket>{&incoming});
   execution::start(accept_state);
-  run(context, connect(client, context.local_endpoint(listener).value()));
+  run(context, connect(client, run<endpoint>(
+                                   context, context.local_endpoint(listener))));
   drive(context, incoming);
   if (!incoming.value) {
     std::fputs("one-shot accept did not return a socket\n", stderr);
     std::abort();
   }
   auto server = std::move(*incoming.value);
-  check(server.peer == context.local_endpoint(client).value(),
+  check(server.peer == run<endpoint>(context, context.local_endpoint(client)),
         "accepted peer did not match client");
   run(context, close(listener));
 
@@ -115,18 +116,50 @@ void tcp(linux_uring_context &context) {
   check(run<io::transfer_result>(context, send_some(server.socket, input))
                 .bytes == input.size(),
         "half-close prevented reverse traffic");
-  check(run<io::transfer_result>(context, receive_some(client, buffer)).bytes >
-            0,
+  check(run<io::transfer_result>(context, receive_exactly(client, buffer))
+                .bytes == buffer.size(),
         "reverse data did not reach client");
+  std::array prefix{std::byte{0x42}};
+  run<io::transfer_result>(context, send_all(server.socket, prefix));
+  run(context, shutdown_send(server.socket));
+  result<io::transfer_result> incomplete;
+  auto exact = execution::connect(receive_exactly(client, buffer),
+                                  receiver<io::transfer_result>{&incomplete});
+  execution::start(exact);
+  drive(context, incomplete);
+  check(incomplete.error &&
+            incomplete.error->code ==
+                io::make_error_code(io::file_errc::unexpected_eof) &&
+            incomplete.error->operation == io::operation_kind::receive &&
+            incomplete.error->confirmed_bytes == 1 &&
+            incomplete.error->effects == io::effect_state::confirmed_prefix &&
+            incomplete.error->identity.valid() &&
+            incomplete.error->stop == io::stop_reason::none &&
+            buffer.front() == prefix.front(),
+        "premature EOF did not preserve the portable error and byte prefix");
   run(context, close(server.socket));
   run(context, close(client));
 }
 
 void udp_and_stop(linux_uring_context &context) {
-  auto sender = context.make_udp_socket(address_family::ipv4).value();
-  auto receiver_socket = context.make_udp_socket(address_family::ipv4).value();
-  context.bind(receiver_socket, loopback).value();
-  auto target = context.local_endpoint(receiver_socket).value();
+  auto sender = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
+  auto receiver_socket = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
+  inplace_stop_source stop_setup;
+  check(stop_setup.request_stop(), "could not set up a pre-stopped bind");
+  result<> skipped_bind;
+  auto binding = execution::connect(
+      context.bind(receiver_socket, loopback),
+      receiver<std::monostate>{&skipped_bind, stop_setup.get_token()});
+  execution::start(binding);
+  drive(context, skipped_bind);
+  check(skipped_bind.stopped &&
+            run<endpoint>(context, context.local_endpoint(receiver_socket))
+                    .port() == 0,
+        "pre-stopped bind changed the socket address");
+  run(context, context.bind(receiver_socket, loopback));
+  auto target = run<endpoint>(context, context.local_endpoint(receiver_socket));
   check(run<io::transfer_result>(context, send_to(sender, {}, target)).bytes ==
             0,
         "empty datagram was not sent");
@@ -172,6 +205,52 @@ void udp_and_stop(linux_uring_context &context) {
   run(context, close(receiver_socket));
   run(context, close(sender));
 }
+
+struct held_removal {
+  std::atomic<bool> entered{};
+  std::atomic<bool> release{};
+};
+
+struct delayed_token {
+  template <class Callback> struct callback_type {
+    explicit callback_type(delayed_token token, Callback) noexcept
+        : gate(token.gate) {}
+    ~callback_type() {
+      gate->entered.store(true, std::memory_order_release);
+      gate->release.wait(false, std::memory_order_acquire);
+    }
+    held_removal *gate;
+  };
+  held_removal *gate{};
+  bool stop_possible() const noexcept { return true; }
+  bool stop_requested() const noexcept { return false; }
+  bool operator==(delayed_token const &) const noexcept = default;
+};
+
+void close_with_delayed_operation_terminal(linux_uring_context &context) {
+  auto socket = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
+  run(context, context.bind(socket, loopback));
+  std::array<std::byte, 1> buffer{};
+  result<datagram_result> read;
+  held_removal gate;
+  auto waiting = execution::connect(
+      receive_from(socket, buffer),
+      receiver<datagram_result, delayed_token>{&read, {&gate}});
+  execution::start(waiting);
+  context.run_one(linux_uring_context::clock::now());
+  run(context, close(socket));
+  // Hold the independent read receiver's stop-callback retirement; close
+  // only depends on the native operation and buffer access having retired.
+  check(!read.ready(), "held stop callback did not delay its own terminal");
+  gate.release.store(true, std::memory_order_release);
+  gate.release.notify_one();
+  drive(context, read);
+  check(gate.entered.load(std::memory_order_acquire) &&
+            (read.stopped ||
+             (read.error && read.error->stop == io::stop_reason::shutdown)),
+        "socket close did not retire the cancelled operation safely");
+}
 } // namespace
 
 int main() try {
@@ -183,6 +262,7 @@ int main() try {
   }
   tcp(**opened);
   udp_and_stop(**opened);
+  close_with_delayed_operation_terminal(**opened);
   while (!(**opened).try_close()) {
     (**opened).run_one(linux_uring_context::clock::now());
   }

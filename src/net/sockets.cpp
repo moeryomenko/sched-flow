@@ -29,7 +29,12 @@ enum class socket_phase : std::uint8_t {
   closed
 };
 
-enum class native_step : std::uint8_t { transfer, readiness, connect_ready };
+enum class native_step : std::uint8_t {
+  transfer,
+  readiness,
+  connect_ready,
+  connect_status
+};
 
 auto system_error(int code, io::operation_kind kind) noexcept -> io::io_error {
   return {{code, std::generic_category()}, kind, {}, 0, io::effect_state::none};
@@ -100,7 +105,115 @@ struct socket_service::record {
   std::uint64_t cancel{};
   bool cancel_sent{};
   bool committed{};
+  bool managing{};
+  int management_fd = -1;
+  int management_result{};
 };
+
+// A single in-flight management slot. The logical records own all input,
+// output and descriptor lifetimes across worker publication and return.
+class socket_service::management {
+public:
+  explicit management(io::uring::ring_owner &ring)
+      : ring_(ring), worker_([this] { run(); }) {}
+  ~management() {
+    if (busy_)
+      std::terminate();
+    stopping_.store(true, std::memory_order_relaxed);
+    wake();
+    worker_.join();
+  }
+
+  bool available() const noexcept { return !busy_; }
+  bool ready() const noexcept {
+    return returned_.load(std::memory_order_acquire) != nullptr;
+  }
+
+  void post(record &op) noexcept {
+    busy_ = true;
+    work_.store(&op, std::memory_order_release);
+    wake();
+  }
+
+  auto take() noexcept -> record * {
+    auto *op = returned_.exchange(nullptr, std::memory_order_acq_rel);
+    if (op)
+      busy_ = false;
+    return op;
+  }
+
+private:
+  void wake() noexcept {
+    pending_.store(true, std::memory_order_release);
+    pending_.notify_one();
+  }
+
+  void run() noexcept {
+    for (;;) {
+      pending_.wait(false, std::memory_order_acquire);
+      pending_.store(false, std::memory_order_relaxed);
+      if (stopping_.load(std::memory_order_relaxed))
+        return;
+      auto *op = work_.exchange(nullptr, std::memory_order_acquire);
+      if (!op)
+        std::terminate();
+      op->management_result = invoke_management(*op);
+      returned_.store(op, std::memory_order_release);
+      // The owner can free the record as soon as the return is published.
+      static_cast<void>(ring_.notify());
+    }
+  }
+
+  io::uring::ring_owner &ring_;
+  std::atomic<record *> work_{};
+  std::atomic<record *> returned_{};
+  std::atomic<bool> pending_{};
+  std::atomic<bool> stopping_{};
+  bool busy_{};
+  std::jthread worker_;
+};
+
+operation::operation(action kind, deadline limit)
+    : kind_(kind), socket_(std::make_shared<detail::socket_state>()),
+      deadline_(limit) {}
+
+auto make_tcp_socket(address_family family, deadline limit) -> operation {
+  operation op{operation::action::make_tcp, limit};
+  op.family_ = family;
+  return op;
+}
+
+auto make_udp_socket(address_family family, deadline limit) -> operation {
+  operation op{operation::action::make_udp, limit};
+  op.family_ = family;
+  return op;
+}
+
+auto listen(endpoint local, int backlog, deadline limit) -> operation {
+  operation op{operation::action::listen, limit};
+  op.peer_ = local;
+  op.family_ = family(local);
+  op.setup_argument_ = backlog;
+  return op;
+}
+
+auto bind(socket_handle const &socket, endpoint local, deadline limit) noexcept
+    -> operation {
+  operation op{operation::action::bind, socket, limit};
+  op.peer_ = local;
+  return op;
+}
+
+auto local_endpoint(socket_handle const &socket, deadline limit) noexcept
+    -> operation {
+  return {operation::action::local_endpoint, socket, limit};
+}
+
+auto adopt_stream(int descriptor, deadline limit) -> operation {
+  operation op{operation::action::adopt_stream, limit};
+  op.setup_argument_ = descriptor;
+  return op;
+}
 
 auto connect(socket_handle const &socket, endpoint peer,
              deadline limit) noexcept -> operation {
@@ -191,6 +304,7 @@ socket_service::socket_service(io::uring::ring_owner &ring,
     throw std::invalid_argument("invalid socket service limits");
   records_.resize(limits_.operations);
   resources_.resize(limits_.resources);
+  management_ = std::make_unique<management>(ring_);
   ring_.bind_client(this);
 }
 
@@ -220,137 +334,32 @@ bool socket_service::reserve(
   return true;
 }
 
-auto socket_service::make(address_family domain, role kind)
-    -> std::expected<socket_handle, io::io_error> {
-  check_owner();
-  if (!ring_.client_setup_allowed())
-    return std::unexpected(system_error(EBUSY, io::operation_kind::open));
-  if (domain != address_family::ipv4 && domain != address_family::ipv6)
-    return std::unexpected(
-        system_error(EAFNOSUPPORT, io::operation_kind::open));
-  auto state = std::make_shared<detail::socket_state>();
-  if (!reserve(state))
-    return std::unexpected(system_error(ENOBUFS, io::operation_kind::open));
-  const auto type = kind == role::datagram ? SOCK_DGRAM : SOCK_STREAM;
-  constexpr auto flags = static_cast<unsigned>(SOCK_NONBLOCK | SOCK_CLOEXEC);
-  state->fd =
-      ::socket(domain == address_family::ipv4 ? AF_INET : AF_INET6,
-               static_cast<int>(static_cast<unsigned>(type) | flags), 0);
-  if (state->fd < 0)
-    return std::unexpected(system_error(errno, io::operation_kind::open));
-  state->kind = kind;
-  state->family = domain;
-  return socket_handle{std::move(state)};
-}
-
-auto socket_service::make_tcp_socket(address_family domain)
-    -> std::expected<socket_handle, io::io_error> {
-  return make(domain, role::stream);
-}
-
-auto socket_service::make_udp_socket(address_family domain)
-    -> std::expected<socket_handle, io::io_error> {
-  return make(domain, role::datagram);
-}
-
-auto socket_service::listen(endpoint peer, int backlog)
-    -> std::expected<socket_handle, io::io_error> {
-  check_owner();
-  if (backlog <= 0)
-    return std::unexpected(
-        system_error(EINVAL, io::operation_kind::provider_management));
-  auto socket = make(family(peer), role::listener);
-  if (!socket)
-    return std::unexpected(socket.error());
-  if (const auto bound = bind(*socket, peer); !bound)
-    return std::unexpected(bound.error());
-  auto &state = *socket->state_;
-  if (::listen(state.fd, backlog) < 0)
-    return std::unexpected(
-        system_error(errno, io::operation_kind::provider_management));
-  state.phase = socket_phase::established;
-  return socket;
-}
-
-auto socket_service::bind(socket_handle const &socket, endpoint local) noexcept
-    -> std::expected<void, io::io_error> {
-  check_owner();
-  auto const *state = socket.state_.get();
-  constexpr auto operation = io::operation_kind::provider_management;
-  if (!ring_.client_setup_allowed())
-    return std::unexpected(system_error(EBUSY, operation));
-  if (!owns(state) || state->phase != socket_phase::created ||
-      state->pending != 0 || state->family != family(local))
-    return std::unexpected(system_error(EINVAL, operation));
-  auto address = encode_endpoint(local);
-  if (::bind(state->fd, sockaddr_pointer(address), address.size) < 0)
-    return std::unexpected(system_error(errno, operation));
-  return {};
-}
-
-auto socket_service::local_endpoint(socket_handle const &socket) noexcept
-    -> std::expected<endpoint, io::io_error> {
-  check_owner();
-  auto const *state = socket.state_.get();
-  constexpr auto operation = io::operation_kind::provider_management;
-  if (!ring_.client_setup_allowed())
-    return std::unexpected(system_error(EBUSY, operation));
-  if (!owns(state) || state->fd < 0 || !state->ip)
-    return std::unexpected(system_error(EBADF, operation));
-  native_endpoint address{};
-  address.size = sizeof(address.storage);
-  if (::getsockname(state->fd, sockaddr_pointer(address), &address.size) < 0)
-    return std::unexpected(system_error(errno, operation));
-  if (const auto local = decode(address))
-    return *local;
-  return std::unexpected(system_error(EAFNOSUPPORT, operation));
-}
-
-auto socket_service::adopt_stream(int descriptor)
-    -> std::expected<socket_handle, io::io_error> {
-  check_owner();
-  constexpr auto operation = io::operation_kind::provider_management;
-  if (!ring_.client_setup_allowed())
-    return std::unexpected(system_error(EBUSY, operation));
-  if (std::ranges::any_of(resources_, [&](auto const &slot) {
-        const auto state = slot.lock();
-        return state && state->fd == descriptor;
-      }))
-    return std::unexpected(system_error(EBUSY, operation));
+namespace {
+auto inspect_stream(int descriptor, native_endpoint &peer) noexcept -> int {
   int type{};
   socklen_t type_size = sizeof(type);
   if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0)
-    return std::unexpected(system_error(errno, operation));
+    return -errno;
   const auto status = ::fcntl(descriptor, F_GETFL);
   if (status < 0)
-    return std::unexpected(system_error(errno, operation));
+    return -errno;
   const auto flags = ::fcntl(descriptor, F_GETFD);
   if (flags < 0)
-    return std::unexpected(system_error(errno, operation));
+    return -errno;
   linger linger_option{};
   socklen_t linger_size = sizeof(linger_option);
   if (::getsockopt(descriptor, SOL_SOCKET, SO_LINGER, &linger_option,
                    &linger_size) < 0)
-    return std::unexpected(system_error(errno, operation));
+    return -errno;
   if (type != SOCK_STREAM || !(static_cast<unsigned>(status) & O_NONBLOCK) ||
       !(static_cast<unsigned>(flags) & FD_CLOEXEC) || linger_option.l_onoff)
-    return std::unexpected(system_error(EINVAL, operation));
-  native_endpoint peer{};
+    return -EINVAL;
   peer.size = sizeof(peer.storage);
   if (::getpeername(descriptor, sockaddr_pointer(peer), &peer.size) < 0)
-    return std::unexpected(system_error(errno, operation));
-  auto state = std::make_shared<detail::socket_state>();
-  if (!reserve(state))
-    return std::unexpected(system_error(ENOBUFS, operation));
-  const auto address = decode(peer);
-  state->kind = role::stream;
-  state->ip = address.has_value();
-  if (address)
-    state->family = family(*address);
-  state->phase = socket_phase::established;
-  state->fd = descriptor;
-  return socket_handle{std::move(state)};
+    return -errno;
+  return descriptor;
 }
+} // namespace
 
 auto socket_service::claim_receive_lane(socket_handle const &socket) noexcept
     -> std::expected<receive_lane, io::io_error> {
@@ -373,6 +382,12 @@ auto socket_service::claim_receive_lane(socket_handle const &socket) noexcept
 
 auto socket_service::direction(action op) noexcept -> lane {
   switch (op) {
+  case action::make_tcp:
+  case action::make_udp:
+  case action::listen:
+  case action::bind:
+  case action::local_endpoint:
+  case action::adopt_stream:
   case action::connect:
     return lane::setup;
   case action::accept:
@@ -391,6 +406,14 @@ auto socket_service::direction(action op) noexcept -> lane {
 
 auto socket_service::kind(action op) noexcept -> io::operation_kind {
   switch (op) {
+  case action::make_tcp:
+  case action::make_udp:
+    return io::operation_kind::open;
+  case action::listen:
+  case action::bind:
+  case action::local_endpoint:
+  case action::adopt_stream:
+    return io::operation_kind::provider_management;
   case action::connect:
     return io::operation_kind::connect;
   case action::accept:
@@ -411,6 +434,18 @@ auto socket_service::kind(action op) noexcept -> io::operation_kind {
   control_failure("invalid socket action");
 }
 
+bool socket_service::creates_resource(action type) noexcept {
+  return type == action::make_tcp || type == action::make_udp ||
+         type == action::listen || type == action::adopt_stream;
+}
+
+bool socket_service::uses_management(record const &op) noexcept {
+  const auto type = op.op.kind_;
+  return creates_resource(type) || type == action::bind ||
+         type == action::local_endpoint ||
+         op.step == native_step::connect_status;
+}
+
 auto socket_service::post(operation op, completion done, void *context,
                           std::atomic<bool> const *requested) noexcept
     -> std::expected<io::request_identity, io::io_error> {
@@ -421,12 +456,41 @@ auto socket_service::post(operation op, completion done, void *context,
   if (!ring_.client_accepting())
     return reject(ECANCELED);
   auto *state = op.socket_.get();
-  if (!done || !owns(state) || state->phase == socket_phase::closing ||
+  const bool creates = creates_resource(op.kind_);
+  if (!done || !state || (!creates && !owns(state)) ||
+      state->phase == socket_phase::closing ||
       state->phase == socket_phase::closed)
     return reject(EBADF);
 
   const auto dir = direction(op.kind_);
-  if (op.kind_ == action::connect) {
+  if (creates) {
+    if (op.kind_ == action::listen && op.setup_argument_ <= 0)
+      return reject(EINVAL);
+    if (op.kind_ == action::adopt_stream) {
+      if (op.setup_argument_ < 0)
+        return reject(EBADF);
+      if (std::ranges::any_of(resources_,
+                              [&](auto const &slot) {
+                                const auto open = slot.lock();
+                                return open && open->fd == op.setup_argument_;
+                              }) ||
+          std::ranges::any_of(records_, [&](auto const &slot) {
+            return slot && slot->op.kind_ == action::adopt_stream &&
+                   slot->op.setup_argument_ == op.setup_argument_;
+          }))
+        return reject(EBUSY);
+    } else if (op.family_ != address_family::ipv4 &&
+               op.family_ != address_family::ipv6) {
+      return reject(EAFNOSUPPORT);
+    }
+  } else if (op.kind_ == action::local_endpoint) {
+    if (state->fd < 0 || !state->ip)
+      return reject(EBADF);
+  } else if (op.kind_ == action::bind) {
+    if (state->phase != socket_phase::created || state->pending != 0 ||
+        state->family != family(op.peer_))
+      return reject(EINVAL);
+  } else if (op.kind_ == action::connect) {
     if (state->kind != role::stream || state->phase != socket_phase::created ||
         state->family != family(op.peer_))
       return reject(EINVAL);
@@ -465,6 +529,8 @@ auto socket_service::post(operation op, completion done, void *context,
     return reject(EAGAIN);
   if (logical_id_ == io::uring::native_id_bit - 1)
     return reject(EOVERFLOW);
+  if (creates && !reserve(op.socket_))
+    return reject(ENOBUFS);
   if (op.accepted_ && !reserve(op.accepted_))
     return reject(ENOBUFS);
 
@@ -543,21 +609,25 @@ auto socket_service::close(socket_handle const &socket, completion done,
 auto socket_service::error(record const &op, int code, io::effect_state effects,
                            std::uint64_t native) const noexcept
     -> io::io_error {
+  return error(op, std::error_code{code, std::generic_category()}, effects,
+               native);
+}
+
+auto socket_service::error(record const &op, std::error_code code,
+                           io::effect_state effects,
+                           std::uint64_t native) const noexcept
+    -> io::io_error {
   auto id = op.id;
   id.native_id = native;
-  return {{code, std::generic_category()},
-          kind(op.op.kind_),
-          id,
-          op.progress,
-          effects,
-          op.stop};
+  return {code, kind(op.op.kind_), id, op.progress, effects, op.stop};
 }
 
 bool socket_service::at_lane_head(record const &op) const noexcept {
   return std::ranges::none_of(records_, [&](auto const &slot) {
     return slot && slot->id.logical_id < op.id.logical_id &&
            slot->op.socket_ == op.op.socket_ &&
-           direction(slot->op.kind_) == direction(op.op.kind_);
+           (direction(slot->op.kind_) == direction(op.op.kind_) ||
+            slot->op.kind_ == action::bind);
   });
 }
 
@@ -599,6 +669,8 @@ bool socket_service::stop_one() noexcept {
     observe_stop(op);
     if (op.stop == io::stop_reason::none)
       continue;
+    if (op.managing)
+      continue;
     if (!op.target) {
       stop_without_target(op);
       return true;
@@ -624,12 +696,103 @@ void socket_service::observe_stop(record &op) noexcept {
     op.stop = io::stop_reason::requested;
 }
 
+auto socket_service::invoke_management(record &op) noexcept -> int {
+  const auto &request = op.op;
+  const auto type = request.kind_;
+  if (op.step == native_step::connect_status) {
+    int status{};
+    socklen_t size = sizeof(status);
+    if (::getsockopt(op.management_fd, SOL_SOCKET, SO_ERROR, &status, &size) <
+        0)
+      return -errno;
+    return -status;
+  }
+  if (type == action::bind) {
+    auto address = encode_endpoint(request.peer_);
+    return ::bind(op.management_fd, sockaddr_pointer(address), address.size) < 0
+               ? -errno
+               : 0;
+  }
+  if (type == action::local_endpoint) {
+    op.address.size = sizeof(op.address.storage);
+    return ::getsockname(op.management_fd, sockaddr_pointer(op.address),
+                         &op.address.size) < 0
+               ? -errno
+               : 0;
+  }
+  if (type == action::adopt_stream)
+    return inspect_stream(request.setup_argument_, op.address);
+  if (!creates_resource(type))
+    control_failure("invalid socket management operation");
+
+  const auto domain =
+      request.family_ == address_family::ipv4 ? AF_INET : AF_INET6;
+  const auto style = type == action::make_udp ? SOCK_DGRAM : SOCK_STREAM;
+  constexpr auto flags = static_cast<unsigned>(SOCK_NONBLOCK | SOCK_CLOEXEC);
+  const auto fd = ::socket(
+      domain, static_cast<int>(static_cast<unsigned>(style) | flags), 0);
+  if (fd < 0)
+    return -errno;
+  if (type == action::listen) {
+    auto address = encode_endpoint(request.peer_);
+    if (::bind(fd, sockaddr_pointer(address), address.size) < 0 ||
+        ::listen(fd, request.setup_argument_) < 0) {
+      const auto failure = errno;
+      static_cast<void>(::close(fd));
+      return -failure;
+    }
+  }
+  return fd;
+}
+
+bool socket_service::collect_management() noexcept {
+  auto *op = management_->take();
+  if (!op)
+    return false;
+  const auto result = op->management_result;
+  const auto type = op->op.kind_;
+  op->managing = false;
+  if (op->step == native_step::connect_status) {
+    op->step = native_step::transfer;
+    finish_native(*op, op->last_target, result);
+  } else if (result < 0) {
+    op->result = error(*op, -result, io::effect_state::none);
+  } else if (type == action::local_endpoint) {
+    if (const auto local = decode(op->address))
+      op->result = *local;
+    else
+      op->result = error(*op, EAFNOSUPPORT, io::effect_state::none);
+  } else if (type == action::bind) {
+    op->result = std::monostate{};
+  } else {
+    auto &socket = *op->op.socket_;
+    socket.fd = result;
+    socket.family = op->op.family_;
+    socket.kind = type == action::make_udp ? role::datagram : role::stream;
+    if (type == action::listen) {
+      socket.kind = role::listener;
+      socket.phase = socket_phase::established;
+    } else if (type == action::adopt_stream) {
+      socket.phase = socket_phase::established;
+      const auto peer = decode(op->address);
+      socket.ip = peer.has_value();
+      if (peer)
+        socket.family = family(*peer);
+    }
+    op->result = socket_handle{op->op.socket_};
+  }
+  return true;
+}
+
 bool socket_service::admit_one() noexcept {
   record *next = nullptr;
   for (auto &slot : records_) {
     if (slot && !slot->result && !slot->target && !slot->cancel &&
-        slot->stop == io::stop_reason::none &&
-        has_native_credit(direction(slot->op.kind_)) && at_lane_head(*slot) &&
+        !slot->managing && slot->stop == io::stop_reason::none &&
+        (uses_management(*slot)
+             ? management_->available()
+             : has_native_credit(direction(slot->op.kind_))) &&
+        at_lane_head(*slot) &&
         (!next || slot->id.logical_id < next->id.logical_id))
       next = &*slot;
   }
@@ -649,6 +812,13 @@ bool socket_service::admit_one() noexcept {
   const auto &request = op.op;
   const auto type = request.kind_;
   const auto fd = request.socket_->fd;
+  if (uses_management(op)) {
+    op.management_fd = fd;
+    op.managing = true;
+    op.committed = true;
+    management_->post(op);
+    return true;
+  }
   io_uring_sqe sqe{};
   if (op.step != native_step::transfer) {
     const auto events = direction(type) == lane::receive ? POLLIN : POLLOUT;
@@ -663,6 +833,13 @@ bool socket_service::admit_one() noexcept {
       return true;
     }
     switch (type) {
+    case action::make_tcp:
+    case action::make_udp:
+    case action::listen:
+    case action::bind:
+    case action::local_endpoint:
+    case action::adopt_stream:
+      control_failure("socket management submitted as a native transfer");
     case action::connect:
       op.address = encode_endpoint(request.peer_);
       io_uring_prep_connect(&sqe, fd, sockaddr_pointer(op.address),
@@ -737,18 +914,11 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   if (op.step != native_step::transfer && result > 0) {
     if (static_cast<unsigned>(result) & POLLNVAL)
       control_failure("socket poll encountered an invalid owned descriptor");
-    const bool connecting = op.step == native_step::connect_ready;
-    op.step = native_step::transfer;
-    if (!connecting)
-      return;
-    // The target completed with EINPROGRESS. The readiness result now makes
-    // SO_ERROR authoritative, including a refused nonblocking connection.
-    int status{};
-    socklen_t size = sizeof(status);
-    if (::getsockopt(op.op.socket_->fd, SOL_SOCKET, SO_ERROR, &status, &size) <
-        0)
-      status = errno;
-    result = -status;
+    // A nonblocking connect's SO_ERROR lookup runs on the management lane.
+    op.step = op.step == native_step::connect_ready
+                  ? native_step::connect_status
+                  : native_step::transfer;
+    return;
   } else if (op.step != native_step::transfer && result == 0) {
     control_failure("socket poll delivered no readiness events");
   }
@@ -772,6 +942,13 @@ void socket_service::finish_native(record &op, std::uint64_t native,
   }
 
   switch (type) {
+  case action::make_tcp:
+  case action::make_udp:
+  case action::listen:
+  case action::bind:
+  case action::local_endpoint:
+  case action::adopt_stream:
+    control_failure("unexpected native result for socket management");
   case action::connect:
   case action::shutdown_send:
     if (result != 0)
@@ -829,7 +1006,11 @@ void socket_service::finish_native(record &op, std::uint64_t native,
     if (type == action::receive_some)
       op.result = io::transfer_result{0, io::end_condition::end_of_stream};
     else
-      op.result = error(op, receiving ? ENODATA : EIO, prefix, native);
+      op.result =
+          receiving
+              ? error(op, io::make_error_code(io::file_errc::unexpected_eof),
+                      prefix, native)
+              : error(op, EIO, prefix, native);
     return;
   }
   op.progress += static_cast<unsigned>(result);
@@ -937,7 +1118,7 @@ bool socket_service::service_one(io::uring::phase current) noexcept {
           !slot->op.deadline_ || *slot->op.deadline_ > now)
         continue;
       slot->stop = io::stop_reason::deadline;
-      if (!slot->target)
+      if (!slot->target && !slot->managing)
         stop_without_target(*slot);
       return true;
     }
@@ -945,6 +1126,8 @@ bool socket_service::service_one(io::uring::phase current) noexcept {
   }
   case io::uring::phase::admission:
     return admit_one();
+  case io::uring::phase::returns:
+    return collect_management();
   case io::uring::phase::delivery:
     return deliver_one();
   default:
@@ -953,15 +1136,20 @@ bool socket_service::service_one(io::uring::phase current) noexcept {
 }
 
 bool socket_service::pending() noexcept {
+  if (management_->ready())
+    return true;
   return std::ranges::any_of(records_, [&](auto const &slot) {
-    if (!slot)
+    if (!slot || slot->managing)
       return false;
     if (slot->result)
       return !slot->target && !slot->cancel &&
              (at_lane_head(*slot) || !slot->committed);
     if (!slot->target)
       return slot->stop != io::stop_reason::none ||
-             (!slot->cancel && has_native_credit(direction(slot->op.kind_)) &&
+             (!slot->cancel &&
+              (uses_management(*slot)
+                   ? management_->available()
+                   : has_native_credit(direction(slot->op.kind_))) &&
               at_lane_head(*slot));
     return slot->stop != io::stop_reason::none && !slot->cancel_sent;
   });

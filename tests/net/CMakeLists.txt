@@ -1,5 +1,6 @@
 add_executable(sched-flow-net-test sockets.cpp)
 target_link_libraries(sched-flow-net-test PRIVATE sched-flow-linux-net)
+target_link_options(sched-flow-net-test PRIVATE "LINKER:--wrap=getsockname")
 if(TARGET sched_flow::linux_uring)
   target_include_directories(sched-flow-net-test PRIVATE
     "${PROJECT_SOURCE_DIR}/src/net"

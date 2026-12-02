@@ -129,7 +129,6 @@ public:
   // Owner-only binding before startup and unbinding after quiescence.
   void bind_client(ring_client *) noexcept;
   [[nodiscard]] bool client_accepting() const noexcept;
-  [[nodiscard]] bool client_setup_allowed() const noexcept;
   [[nodiscard]] std::optional<std::uint64_t>
   commit_client(io_uring_sqe const &, bool management) noexcept;
   [[nodiscard]] bool client_published(std::uint64_t ticket) const noexcept;

@@ -18,16 +18,18 @@ provisioned exact kernel identity, liburing pairing, and mandatory ring
 capabilities. `start_development_probe()` omits only the exact kernel
 identity check; this development entry does not certify the host. Startup
 returns an owning context or `std::error_code` and can allocate and start
-the stop-callback retirement thread. Startup never selects another backend.
+the socket management and stop-callback retirement threads. Startup never
+selects another backend.
 
-On the context's starting thread, obtain move-only handles using
+Obtain move-only handles by starting the context's
 `make_tcp_socket(address_family)`, `make_udp_socket(address_family)`, or
-`listen(endpoint, backlog)`. These synchronous management methods return
-`std::expected<socket_handle, io_error>`. Use `bind` for an explicit local
+`listen(endpoint, backlog)` senders and driving the context to a
+`socket_handle` completion. Use the `bind` sender for an explicit local
 address, such as a UDP receiver bound to a port selected by the kernel,
-and `local_endpoint` to read that address. Setup can enter the kernel;
-allocation failures during handle creation can throw. Bind and metadata
-lookup are `noexcept`. Run local setup between `run_one` calls.
+and the `local_endpoint` sender to read that address. `bind` has empty
+value completion; `local_endpoint` returns one `endpoint`. Constructing
+handle-creation senders or connecting senders to receivers can allocate.
+Starting a sender never waits for a management syscall.
 
 `connect`, `accept`, `receive_some`, `receive_exactly`, `send_some`, `send_all`,
 `send_owned`, `receive_from`, `send_to`, `shutdown_send`, and `close` are lazy
@@ -41,7 +43,7 @@ through bounded publication; an unavailable publication completes with
 reserved cleanup path. Successful completion is on the owner; an error
 before owner acceptance can complete on the starting thread.
 
-Senders report `io_error` and support the receiver environment's stop token,
+Setup and I/O senders report `io_error` and support the receiver environment's stop token,
 except `close`, which only has value and error channels. Successful
 `connect`, `shutdown_send`, and `close` have no value arguments; `accept`
 has one `accepted_socket`, `receive_from` has one `datagram_result`, and
@@ -64,10 +66,16 @@ to that handle; each connected operation retains the resource independently.
   traffic. The socket account keeps a native credit available for each idle
   receive, send or setup class. Socket calls require the owner thread; a
   runtime can publish through the ring mailbox to that thread.
-- `make_tcp_socket`, `make_udp_socket`, `bind`, `listen`, `local_endpoint`
-  and `adopt_stream` are synchronous management calls outside ring turns.
-  They can enter the kernel; handle creation and accept preparation can
-  allocate. `adopt_stream` accepts a connected ordinary stream descriptor
+- Socket creation (`socket`), endpoint setup (`bind`, `listen`), local
+  metadata (`getsockname`), and the post-readiness connect status query
+  (`getsockopt(SO_ERROR)`) execute on a bounded management worker. These
+  syscalls can allocate or take kernel/protocol locks independently of
+  `SOCK_NONBLOCK`. Descriptor adoption also runs its `getsockopt`,
+  `fcntl(F_GET*)` and `getpeername` validation there. Each pending operation
+  occupies a bounded logical record; at most one management syscall
+  sequence is in flight. Its record and any referenced descriptor remain
+  live until the worker returns; native I/O can continue concurrently.
+  `adopt_stream` accepts a connected ordinary stream descriptor
   with nonblocking and close-on-exec flags set and linger disabled. The
   caller transfers ownership only on success and must exclude external
   aliases and operations. Listener and accepted descriptors are nonblocking
@@ -97,7 +105,8 @@ service. Retain its context until delivery.
   Only zero from a positive-capacity stream receive means EOF. An empty
   stream operation succeeds with zero bytes and no EOF. `receive_exactly`
   and `send_all` advance across confirmed suffixes in one FIFO direction
-  lane. Premature EOF reports `no_message_available` (unexpected EOF);
+  lane. Premature EOF reports `io::file_errc::unexpected_eof` through the
+  shared I/O error category and preserves the aggregate confirmed prefix;
   nonempty zero-progress send reports `io_error` with `std::errc::io_error`.
   Sends use `MSG_NOSIGNAL`. A successful send means bytes were accepted
   locally.
@@ -126,9 +135,13 @@ before delivery or buffer release. A valid final target success still wins;
 an incomplete transfer reports its confirmed prefix and stop reason.
 
 `close` seals the handle to useful work and requests stop on outstanding
-operations. It closes the descriptor only after retirement and never
-retries a numeric descriptor. An optional close waiter observes the final
-result; one pending waiter per resource is supported. A private handle
+operations. It waits for target, cancel and management records to retire
+before closing the non-lingering descriptor. It never retries a numeric
+descriptor. This is a native resource and buffer-access barrier; independent
+public receiver callbacks can run in either order. For example, an operation
+may still be retiring its stop callback when the close receiver completes.
+Keep borrowed buffers and operation states until their own terminal
+completion. One pending close waiter per resource is supported. A handle
 whose last reference is dropped has no observable close error.
 
 The focused local test uses process-owned IPv4 loopback endpoints and Unix

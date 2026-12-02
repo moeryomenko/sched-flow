@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -14,6 +15,33 @@
 #include <filesystem>
 #include <optional>
 #include <string_view>
+#include <thread>
+
+namespace {
+std::atomic<bool> hold_next_metadata{};
+std::atomic<bool> release_metadata{};
+std::atomic<int> held_descriptor{-1};
+std::thread::id owner_thread;
+} // namespace
+
+// GNU-compatible linker wrappers require these exact names.
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__real_getsockname(int, sockaddr *, socklen_t *) noexcept;
+
+extern "C" int
+// NOLINTNEXTLINE(bugprone-reserved-identifier)
+__wrap_getsockname(int fd, sockaddr *address, socklen_t *size) noexcept {
+  if (hold_next_metadata.exchange(false, std::memory_order_acq_rel)) {
+    if (std::this_thread::get_id() == owner_thread) {
+      std::fputs("metadata syscall ran on the I/O owner\n", stderr);
+      std::abort();
+    }
+    held_descriptor.store(fd, std::memory_order_release);
+    release_metadata.wait(false, std::memory_order_acquire);
+  }
+  return __real_getsockname(fd, address, size);
+}
 
 namespace {
 using namespace sched_flow;
@@ -116,15 +144,15 @@ struct fixture {
 };
 
 void tcp_ordering_and_half_close(fixture &f) {
-  auto listener = f.service.listen({loopback, 0}, 4).value();
-  auto server = f.service.local_endpoint(listener).value();
-  auto client = f.service.make_tcp_socket(address_family::ipv4).value();
+  auto listener = f.run<socket_handle>(listen({loopback, 0}, 4));
+  auto server = f.run<endpoint>(local_endpoint(listener));
+  auto client = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
   std::optional<outcome> accepted;
   f.post(accept(listener), accepted);
   f.run<std::monostate>(connect(client, server));
   f.drive([&] { return accepted.has_value(); });
   auto peer = std::move(result_of<accepted_socket>(accepted));
-  check(peer.peer == f.service.local_endpoint(client).value(),
+  check(peer.peer == f.run<endpoint>(local_endpoint(client)),
         "accepted peer metadata differed from the client endpoint");
   check(f.service.close(listener).has_value(), "listener close failed");
 
@@ -166,18 +194,17 @@ void tcp_ordering_and_half_close(fixture &f) {
         "short exact-read test could not write a prefix");
   f.run<std::monostate>(shutdown_send(peer.socket));
   auto incomplete = f.run<io::io_error>(receive_exactly(client, bytes));
-  check(incomplete.code == std::errc::no_message_available &&
+  check(incomplete.code == io::make_error_code(io::file_errc::unexpected_eof) &&
             incomplete.confirmed_bytes == next.size() &&
             incomplete.effects == io::effect_state::confirmed_prefix,
         "receive_exactly dropped the prefix or succeeded on EOF");
 }
 
 void failed_connect(fixture &f) {
-  auto bound = f.service.make_tcp_socket(address_family::ipv4).value();
-  check(f.service.bind(bound, {loopback, 0}).has_value(),
-        "could not reserve an unused TCP endpoint");
-  auto socket = f.service.make_tcp_socket(address_family::ipv4).value();
-  const auto target = f.service.local_endpoint(bound).value();
+  auto bound = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
+  f.run<std::monostate>(bind(bound, {loopback, 0}));
+  auto socket = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
+  const auto target = f.run<endpoint>(local_endpoint(bound));
   const auto error = f.run<io::io_error>(connect(socket, target));
   check(error.code == std::errc::connection_refused,
         "connect did not preserve the refusal");
@@ -187,15 +214,14 @@ void failed_connect(fixture &f) {
 }
 
 void datagrams(fixture &f) {
-  auto sender = f.service.make_udp_socket(address_family::ipv4).value();
-  auto receiver = f.service.make_udp_socket(address_family::ipv4).value();
-  check(f.service.bind(receiver, {loopback, 0}).has_value(),
-        "could not bind UDP receiver");
-  const auto destination = f.service.local_endpoint(receiver).value();
+  auto sender = f.run<socket_handle>(make_udp_socket(address_family::ipv4));
+  auto receiver = f.run<socket_handle>(make_udp_socket(address_family::ipv4));
+  f.run<std::monostate>(bind(receiver, {loopback, 0}));
+  const auto destination = f.run<endpoint>(local_endpoint(receiver));
   std::array<std::byte, 2> bytes{};
   check(f.run<io::transfer_result>(send_to(sender, {}, destination)).bytes == 0,
         "empty UDP datagram did not send");
-  const auto source = f.service.local_endpoint(sender).value();
+  const auto source = f.run<endpoint>(local_endpoint(sender));
   auto empty = f.run<datagram_result>(receive_from(receiver, {}));
   check(empty.copied_bytes == 0 && empty.original_bytes == 0 &&
             !empty.truncated && empty.peer.port() == source.port() &&
@@ -226,7 +252,7 @@ void sigpipe_and_close(fixture &f) {
   check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0,
                      descriptors.data()) == 0,
         "could not create process-owned socketpair");
-  auto socket = f.service.adopt_stream(descriptors[0]).value();
+  auto socket = f.run<socket_handle>(adopt_stream(descriptors[0]));
   check(::close(descriptors[1]) == 0, "could not close socketpair peer");
   const std::array data{std::byte{1}};
   const auto failure = f.run<io::io_error>(send_some(socket, data));
@@ -238,8 +264,8 @@ void sigpipe_and_close(fixture &f) {
 }
 
 void accept_and_cancel_cleanup(fixture &f) {
-  auto listener = f.service.listen({loopback, 0}, 4).value();
-  const auto target = f.service.local_endpoint(listener).value();
+  auto listener = f.run<socket_handle>(listen({loopback, 0}, 4));
+  const auto target = f.run<endpoint>(local_endpoint(listener));
   std::optional<outcome> abandoned;
   const auto id = f.post(accept(listener), abandoned);
   f.turn(); // Submit the one-shot accept.
@@ -248,7 +274,7 @@ void accept_and_cancel_cleanup(fixture &f) {
   check(result_of<io::io_error>(abandoned).stop == io::stop_reason::requested,
         "committed accept did not retire cancellation");
 
-  auto client = f.service.make_tcp_socket(address_family::ipv4).value();
+  auto client = f.run<socket_handle>(make_tcp_socket(address_family::ipv4));
   f.run<std::monostate>(connect(client, target));
   const auto open_descriptors = [] {
     return std::ranges::distance(
@@ -258,7 +284,7 @@ void accept_and_cancel_cleanup(fixture &f) {
   const auto before = open_descriptors();
   {
     auto adopted = f.run<accepted_socket>(accept(listener));
-    check(adopted.peer.port() == f.service.local_endpoint(client)->port(),
+    check(adopted.peer.port() == f.run<endpoint>(local_endpoint(client)).port(),
           "cancelled accept consumed the next connection");
     check(open_descriptors() == before + 1,
           "accept did not adopt exactly one descriptor");
@@ -286,8 +312,8 @@ void receive_lane_and_deadline(fixture &f) {
   check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0,
                      descriptors.data()) == 0,
         "could not create process-owned socketpair");
-  auto receiver = f.service.adopt_stream(descriptors[0]).value();
-  auto sender = f.service.adopt_stream(descriptors[1]).value();
+  auto receiver = f.run<socket_handle>(adopt_stream(descriptors[0]));
+  auto sender = f.run<socket_handle>(adopt_stream(descriptors[1]));
   std::array<std::byte, 2> bytes{};
   std::optional<outcome> pending, extra;
   auto id = f.post(receive_some(receiver, bytes), pending);
@@ -337,8 +363,8 @@ void receive_pressure_preserves_send_credit(fixture &f) {
     check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0,
                        pair.data()) == 0,
           "could not create sockets for receive credit test");
-    receivers[i] = f.service.adopt_stream(pair[0]).value();
-    senders[i] = f.service.adopt_stream(pair[1]).value();
+    receivers[i] = f.run<socket_handle>(adopt_stream(pair[0]));
+    senders[i] = f.run<socket_handle>(adopt_stream(pair[1]));
     ids[i] = f.post(receive_some(receivers[i], bytes[i]), received[i]);
   }
   f.turn();
@@ -364,6 +390,34 @@ void receive_pressure_preserves_send_credit(fixture &f) {
     check(f.service.cancel(ids[i]), "pending receive did not accept stop");
   f.drive([&] { return received[1] && received[2]; });
 }
+
+void held_metadata_preserves_progress_and_close(fixture &f) {
+  auto inspected = f.run<socket_handle>(make_udp_socket(address_family::ipv4));
+  auto sender = f.run<socket_handle>(make_udp_socket(address_family::ipv4));
+  auto recipient = f.run<socket_handle>(make_udp_socket(address_family::ipv4));
+  f.run<std::monostate>(bind(recipient, {loopback, 0}));
+  const auto target = f.run<endpoint>(local_endpoint(recipient));
+
+  owner_thread = std::this_thread::get_id();
+  hold_next_metadata.store(true, std::memory_order_release);
+  std::optional<outcome> metadata, closed;
+  f.post(local_endpoint(inspected), metadata);
+  f.drive([] { return held_descriptor.load(std::memory_order_acquire) >= 0; });
+  const auto fd = held_descriptor.load(std::memory_order_acquire);
+  check(f.service.close(inspected, complete, &closed).has_value() && !closed &&
+            ::fcntl(fd, F_GETFD) >= 0,
+        "close retired while management could still access its descriptor");
+  check(f.run<io::transfer_result>(send_to(sender, {}, target)).bytes == 0 &&
+            !metadata && !closed,
+        "held metadata blocked an unrelated native operation");
+  release_metadata.store(true, std::memory_order_release);
+  release_metadata.notify_one();
+  f.drive([&] { return closed && metadata; });
+  result_of<endpoint>(metadata);
+  result_of<std::monostate>(closed);
+  check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+        "close did not reclaim the management descriptor");
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -385,6 +439,7 @@ int main(int argc, char **argv) try {
   accept_and_cancel_cleanup(f);
   receive_lane_and_deadline(f);
   receive_pressure_preserves_send_credit(f);
+  held_metadata_preserves_progress_and_close(f);
 } catch (std::exception const &error) {
   std::fprintf(stderr, "socket test failed: %s\n", error.what());
   return 1;

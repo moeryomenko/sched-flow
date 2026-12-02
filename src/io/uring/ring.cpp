@@ -226,11 +226,6 @@ bool ring_owner::client_accepting() const noexcept {
   return client_ && started_ && !commands_sealed_;
 }
 
-bool ring_owner::client_setup_allowed() const noexcept {
-  check_owner();
-  return client_ && !in_turn_ && !commands_sealed_ && !closed_;
-}
-
 std::optional<std::uint64_t>
 ring_owner::commit_client(io_uring_sqe const &sqe, bool management) noexcept {
   if (!client_ ||
