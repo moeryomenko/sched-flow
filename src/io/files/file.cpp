@@ -49,7 +49,12 @@ struct file_storage::state {
     const auto action = request.action;
     const bool write =
         action == file_action::write || action == file_action::write_all;
-    if (action != file_action::close)
+    const bool sync =
+        action == file_action::sync_data || action == file_action::sync_all;
+    if (sync)
+      kind = action == file_action::sync_data ? operation_kind::sync_data
+                                              : operation_kind::sync_all;
+    else if (action != file_action::close)
       kind = write ? operation_kind::write : operation_kind::read;
     if (!request.control) {
       failure = early_error(std::errc::bad_file_descriptor);
@@ -62,7 +67,7 @@ struct file_storage::state {
         failure = early_error(std::errc::no_buffer_space);
       return;
     }
-    if (write ? file.access == O_RDONLY : file.access == O_WRONLY) {
+    if (!sync && (write ? file.access == O_RDONLY : file.access == O_WRONLY)) {
       failure = early_error(std::errc::bad_file_descriptor);
       return;
     }
@@ -82,7 +87,9 @@ struct file_storage::state {
         .exact = action == file_action::read_exactly ||
                  action == file_action::write_all,
         .stop = {stop.context, stop.construct, stop.destroy}};
-    if (write)
+    if (sync)
+      transfer.emplace(file.resource, kind, transfer_done, this, options);
+    else if (write)
       transfer.emplace(file.resource, request.write, request.offset,
                        transfer_done, this, options);
     else
@@ -224,6 +231,18 @@ auto read_owned_at(file_handle const &file, memory::buffer_lease buffer,
              .lease = std::move(buffer),
              .offset = offset,
              .options = options});
+}
+
+auto sync_data(file_handle const &file, file_options options) noexcept
+    -> detail::file_sender<detail::file_sync_value> {
+  return detail::file_access::sender<detail::file_sync_value>(
+      file, {.action = detail::file_action::sync_data, .options = options});
+}
+
+auto sync_all(file_handle const &file, file_options options) noexcept
+    -> detail::file_sender<detail::file_sync_value> {
+  return detail::file_access::sender<detail::file_sync_value>(
+      file, {.action = detail::file_action::sync_all, .options = options});
 }
 
 auto close(file_handle const &file) noexcept -> detail::file_sender<void> {

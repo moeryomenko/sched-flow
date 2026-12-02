@@ -107,6 +107,8 @@ int main(int argc, char **argv) {
                   input.size() &&
               buffer == input,
           "installed FILE transfer did not round-trip the payload");
+    transfer<std::monostate>(owner, io::sync_data(file));
+    transfer<std::monostate>(owner, io::sync_all(file));
     transfer<std::monostate>(owner, io::close(file));
     check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
           "FILE close completed before descriptor retirement");
@@ -123,6 +125,6 @@ int main(int argc, char **argv) {
   active.reset();
   check(::fcntl(dropped, F_GETFD) == -1 && errno == EBADF,
         "owner destruction did not drain last-handle cleanup");
-  std::puts(
-      "relocated FILE consumer round-trip and safe close passed (development)");
+  std::puts("relocated FILE consumer round-trip, sync and close passed "
+            "(development)");
 }

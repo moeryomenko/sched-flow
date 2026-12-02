@@ -29,6 +29,9 @@ unsigned reads = 0;
 unsigned zero_write = 0;
 unsigned short_write = 0;
 unsigned failed_write = 0;
+unsigned syncs = 0;
+unsigned last_sync_flags = 0;
+unsigned writes_at_sync = 0;
 } // namespace
 
 // Rewrite selected SQEs at real submission to get kernel zero/error CQEs
@@ -43,6 +46,11 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
     auto &sqe = ring->sq.sqes[index & ring->sq.ring_mask];
     if (sqe.opcode == IORING_OP_READ)
       ++reads;
+    if (sqe.opcode == IORING_OP_FSYNC) {
+      ++syncs;
+      last_sync_flags = sqe.fsync_flags;
+      writes_at_sync = writes;
+    }
     if (sqe.opcode == IORING_OP_WRITE) {
       ++writes;
       if (writes == zero_write)
@@ -385,6 +393,64 @@ void attachment_and_last_handle(ring_owner &ring, native_service &service) {
   check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF,
         "last handle did not retire the descriptor");
 }
+
+void durability(ring_owner &ring, native_service &service) {
+  const auto fd = make_file();
+  auto file = files::attach(service, fd).value();
+  const std::array input{std::byte{1}, std::byte{2}, std::byte{3}};
+  const auto before_sync = syncs;
+  const auto before_write = writes;
+  unsigned sequence = 0;
+  observation<transfer_result> written{.sequence = &sequence};
+  observation<bool> fenced{.sequence = &sequence};
+  observation<transfer_result> later{.sequence = &sequence};
+  auto first = execution::connect(write_some_at(file, input, 0),
+                                  receiver<transfer_result>{&written});
+  auto fence = execution::connect(sync_data(file), receiver<bool>{&fenced});
+  auto second =
+      execution::connect(write_all_at(file, input, 32, {.priority = 255}),
+                         receiver<transfer_result>{&later});
+  short_write = before_write + 1;
+  execution::start(first);
+  execution::start(fence);
+  execution::start(second);
+  drive(ring, [&] {
+    return written.delivered && fenced.delivered && later.delivered;
+  });
+  check(
+      std::get<transfer_result>(written.result).bytes == 1 &&
+          std::holds_alternative<bool>(fenced.result) &&
+          std::get<transfer_result>(later.result).bytes == input.size() &&
+          syncs == before_sync + 1 && writes_at_sync == before_write + 1 &&
+          last_sync_flags == IORING_FSYNC_DATASYNC,
+      "queued short-some write was not covered before the later native write");
+  check(std::holds_alternative<bool>(run<bool>(ring, sync_all(file))) &&
+            syncs == before_sync + 2 && last_sync_flags == 0,
+        "sync_all did not perform native full synchronization");
+
+  inplace_stop_source stop;
+  check(stop.request_stop(), "could not set sync precommit stop");
+  observation<bool> stopped_result;
+  auto canceled = execution::connect(
+      sync_data(file), receiver<bool>{&stopped_result, stop.get_token()});
+  execution::start(canceled);
+  drive(ring, [&] { return stopped_result.result.index() != 0; });
+  check(std::holds_alternative<stopped>(stopped_result.result) &&
+            syncs == before_sync + 2,
+        "pre-stopped synchronization submitted I/O");
+  const auto deadline = std::get<io_error>(run<bool>(
+      ring, sync_all(file, {.deadline = io::uring::clock::now() - 1s})));
+  check(deadline.code == std::errc::timed_out &&
+            deadline.operation == operation_kind::sync_all &&
+            deadline.stop == stop_reason::deadline &&
+            deadline.effects == effect_state::none &&
+            deadline.identity.native_id == 0 && syncs == before_sync + 2,
+        "expired synchronization submitted I/O or lost deadline attribution");
+  check(std::holds_alternative<bool>(run<bool>(ring, close(file))),
+        "synchronized file did not retire");
+  std::puts(
+      "native sync_data and sync_all, short writes and precommit stop passed");
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -404,6 +470,7 @@ int main(int argc, char **argv) try {
   ordering_and_close(ring, service);
   direct_io(ring, service);
   attachment_and_last_handle(ring, service);
+  durability(ring, service);
   check(service.quiescent(), "FILE left native obligations after close");
   ring.seal_commands();
   while (ring.try_close() != close_result::closed) {

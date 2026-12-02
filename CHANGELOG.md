@@ -56,6 +56,8 @@
   [FILE senders](docs/api/files.md) for positional and direct transfers,
   owned reads, and close. A caller-driven context adopts regular files.
   Exact/all transfers preserve range ordering and report aggregate progress.
+- Add file-local `sync_data` and `sync_all` durability fences to the Linux
+  FILE provider. They cover queued writes and keep covered failures sticky.
 - Add explicit sender, receiver and scheduler erasure in
   `<sched-flow/ext/erased.hpp>`, with declared receiver queries and stable
   operation storage. Checked caller-backed connections support

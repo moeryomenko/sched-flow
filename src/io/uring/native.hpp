@@ -91,6 +91,7 @@ struct positional_file {
 };
 
 class native_close;
+struct native_sync_epoch;
 
 // Stable private control storage. The creator keeps it alive through teardown,
 // all remote publication tails and all connected waiters. It is not a public
@@ -108,6 +109,10 @@ private:
   native_service *service_{};
   native_descriptor descriptor_{-1, descriptor_kind::ordinary};
   std::optional<positional_file> file_;
+  native_sync_epoch *sync_head_{};
+  native_sync_epoch *sync_tail_{};
+  std::uint64_t last_write_{};
+  std::optional<io_error> write_failure_;
   // Optional managed storage remains alive until the descriptor retires.
   std::shared_ptr<void> attachment_;
   publication_gate transfers_{publication_gate::max_capacity};
@@ -158,6 +163,9 @@ public:
   native_transfer(native_resource &resource, const_buffer bytes,
                   std::uint64_t offset, completion done, void *context,
                   transfer_options options = {}) noexcept;
+  native_transfer(native_resource &resource, operation_kind sync,
+                  completion done, void *context,
+                  transfer_options options) noexcept;
 
 private:
   friend class native_service;
@@ -259,6 +267,7 @@ private:
   friend class native_transfer;
   struct record {
     native_transfer *op{};
+    native_sync_epoch *sync{};
     std::uint64_t logical{};
     std::uint64_t entered{};
     std::uint64_t target{};
@@ -274,6 +283,11 @@ private:
 
   void check_owner() const noexcept;
   void adopt(native_transfer &) noexcept;
+  void adopt_sync(record &) noexcept;
+  void finish_sync(native_sync_epoch &, transfer_outcome) noexcept;
+  [[nodiscard]] bool try_admit_sync(native_sync_epoch &) noexcept;
+  [[nodiscard]] bool sync_ready(native_sync_epoch const &) const noexcept;
+  void stop_waiting(record &, stop_reason) noexcept;
   [[nodiscard]] bool control() noexcept;
   [[nodiscard]] bool expire() noexcept;
   [[nodiscard]] bool admit() noexcept;
@@ -303,16 +317,19 @@ private:
   const unsigned owner_slot_;
   const std::thread::id thread_;
   publication_gate operations_;
+  publication_gate sync_reservations_;
   publication_gate payloads_;
   publication_gate timers_;
   publication_gate deliveries_;
   publication_gate close_waiters_;
   native_callback_retirement callbacks_;
   std::vector<record> records_;
+  std::vector<native_sync_epoch> sync_epochs_;
   std::vector<native_resource *> resources_;
   static native_close retired_;
   native_close *ready_close_{};
   record *turn_{};
+  native_sync_epoch *sync_turn_{};
   std::uint64_t sequence_{};
   std::uint64_t logical_{};
   unsigned active_{};

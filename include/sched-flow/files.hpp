@@ -52,7 +52,9 @@ enum class file_action : std::uint8_t {
   write,
   write_all,
   read_owned,
-  close
+  close,
+  sync_data,
+  sync_all
 };
 struct file_request {
   std::shared_ptr<file_control> control{};
@@ -106,6 +108,14 @@ template <> struct file_signatures<void> {
   using type =
       execution::completion_signatures<execution::set_value_t(),
                                        execution::set_error_t(io_error)>;
+};
+
+struct file_sync_value {};
+template <> struct file_signatures<file_sync_value> {
+  using type =
+      execution::completion_signatures<execution::set_value_t(),
+                                       execution::set_error_t(io_error),
+                                       execution::set_stopped_t()>;
 };
 
 template <typename Receiver>
@@ -163,10 +173,17 @@ private:
     auto &receiver = static_cast<file_operation *>(context)->receiver_;
     if (auto *error = std::get_if<io_error>(&outcome)) {
       execution::set_error(std::move(receiver), std::move(*error));
-    } else if constexpr (std::is_void_v<Result>) {
+      return;
+    }
+    if constexpr (!std::is_void_v<Result>) {
+      if (std::holds_alternative<file_stopped>(outcome)) {
+        execution::set_stopped(std::move(receiver));
+        return;
+      }
+    }
+    if constexpr (std::is_void_v<Result> ||
+                  std::is_same_v<Result, file_sync_value>) {
       execution::set_value(std::move(receiver));
-    } else if (std::holds_alternative<file_stopped>(outcome)) {
-      execution::set_stopped(std::move(receiver));
     } else if (auto *result = std::get_if<Result>(&outcome)) {
       execution::set_value(std::move(receiver), std::move(*result));
     } else {
@@ -223,6 +240,12 @@ private:
                                  std::uint64_t offset,
                                  file_options = {}) noexcept
     -> detail::file_sender<owned_read_result>;
+// Fence earlier accepted writes on this handle's control. The receiver's stop
+// token and deadline affect only its wait; borrowing rules match transfers.
+[[nodiscard]] auto sync_data(file_handle const &, file_options = {}) noexcept
+    -> detail::file_sender<detail::file_sync_value>;
+[[nodiscard]] auto sync_all(file_handle const &, file_options = {}) noexcept
+    -> detail::file_sender<detail::file_sync_value>;
 [[nodiscard]] auto close(file_handle const &) noexcept
     -> detail::file_sender<void>;
 

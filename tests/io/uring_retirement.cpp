@@ -385,6 +385,194 @@ void precommit_deadline_and_close_recovery() {
             service.quiescent(),
         "failed close was recorded as reclaimed, replayed or lost");
 }
+
+void durability_fences() {
+  scripted_port port;
+  device_group device{{2, 8}, {&port}};
+  native_service service{port, device};
+  native_resource file;
+  check(
+      service.attach(file, {62, descriptor_kind::ordinary}, positional_file{4}),
+      "attach durability test file");
+  auto enqueue = [&](native_transfer &op) {
+    check(service.post(op) == start_result::accepted, "post durability work");
+    adopt(port);
+  };
+  std::array<std::byte, 6> payload{};
+  std::array<std::byte, 2> disjoint{};
+  observations write, abandoned, shared, all, younger, read, orphan, closing;
+  native_transfer exact{file,   const_buffer{payload}, 0, transfer_done,
+                        &write, {.exact = true}};
+  native_transfer data_fence{
+      file, operation_kind::sync_data, transfer_done, &abandoned, {}};
+  native_transfer data_peer{
+      file, operation_kind::sync_data, transfer_done, &shared, {}};
+  native_transfer all_fence{
+      file, operation_kind::sync_all, transfer_done, &all, {}};
+  native_transfer later_write{file,     const_buffer{payload}.first(1),
+                              32,       transfer_done,
+                              &younger, {.priority = 255}};
+  native_transfer independent_read{file, mutable_buffer{disjoint}, 64,
+                                   transfer_done, &read};
+  std::optional<native_transfer> orphan_waiter;
+  orphan_waiter.emplace(file, operation_kind::sync_all, transfer_done, &orphan,
+                        transfer_options{});
+  for (auto *op : {&exact, &data_fence, &data_peer, &all_fence, &later_write,
+                   &independent_read, &*orphan_waiter})
+    enqueue(*op);
+  drain(service, phase::admission);
+  check(
+      port.prepared == 2 && port.entries[0].opcode == IORING_OP_WRITE &&
+          port.entries[0].off == 0 && port.entries[1].opcode == IORING_OP_READ,
+      "fence passed an accepted unsubmitted write or blocked a disjoint read");
+  port.submit(2);
+  port.finish(service, 1, 2);
+  port.finish(service, 0, 2);
+  drain(service, phase::admission);
+  check(port.prepared == 3 && port.entries[2].opcode == IORING_OP_WRITE &&
+            port.entries[2].off == 2 && port.entries[2].len == 4,
+        "fence did not preserve the earlier write's suffix");
+  port.submit(1);
+  port.finish(service, 2, 4);
+  drain(service, phase::delivery);
+  check(outcome<transfer_result>(write.transfer).bytes == payload.size(),
+        "fence lost confirmed write progress");
+  drain(service, phase::admission);
+  check(port.prepared == 4 && port.entries[3].opcode == IORING_OP_FSYNC &&
+            port.entries[3].fsync_flags == IORING_FSYNC_DATASYNC,
+        "data epoch submitted the wrong native operation");
+  port.submit(1);
+  service.stop(data_fence);
+  drain(service, phase::control);
+  drain(service, phase::delivery);
+  drain(service, phase::admission);
+  check(port.prepared == 4 && !shared.transfer && !younger.transfer,
+        "canceling one waiter submitted a cancel or released its fence");
+  const auto stopped_waiter = outcome<io_error>(abandoned.transfer);
+  check(stopped_waiter.stop == stop_reason::requested &&
+            stopped_waiter.code == std::errc::operation_canceled &&
+            stopped_waiter.effects == effect_state::unknown &&
+            stopped_waiter.identity.native_id == port.entries[3].user_data,
+        "committed waiter stop lost synchronization identity or effects");
+  port.finish(service, 3, 0);
+  drain(service, phase::delivery);
+  static_cast<void>(outcome<transfer_result>(shared.transfer));
+  drain(service, phase::admission);
+  check(port.prepared == 5 && port.entries[4].opcode == IORING_OP_FSYNC &&
+            port.entries[4].fsync_flags == 0,
+        "sync_all did not select full metadata synchronization");
+  port.submit(1);
+  port.finish(service, 4, -EIO);
+  drain(service, phase::delivery);
+  const auto error = outcome<io_error>(all.transfer);
+  check(error.code == std::errc::io_error &&
+            error.operation == operation_kind::sync_all &&
+            error.confirmed_bytes == 0 &&
+            error.effects == effect_state::unknown &&
+            error.identity.native_id == port.entries[4].user_data,
+        "native synchronization error lost epoch metadata");
+  drain(service, phase::admission);
+  check(port.prepared == 6 && port.entries[5].opcode == IORING_OP_WRITE &&
+            port.entries[5].off == 32,
+        "failed native synchronization did not release younger writes");
+  port.submit(1);
+  port.finish(service, 5, 1);
+  drain(service, phase::delivery);
+
+  drain(service, phase::admission);
+  check(port.prepared == 7 && port.entries[6].opcode == IORING_OP_FSYNC,
+        "same-mode fences merged across a write or sync failure became sticky");
+  port.submit(1);
+  service.stop(*orphan_waiter);
+  drain(service, phase::control);
+  drain(service, phase::delivery);
+  check(outcome<io_error>(orphan.transfer).stop == stop_reason::requested,
+        "last committed waiter did not detach");
+  orphan_waiter.reset();
+  native_transfer uncommitted{
+      file, operation_kind::sync_data, transfer_done, &closing, {}};
+  enqueue(uncommitted);
+  service.request_cleanup(file);
+  drain(service, phase::control);
+  check(port.prepared == 7, "close passed a submitted orphaned epoch");
+  port.finish(service, 6, 0);
+  drain(service, phase::admission);
+  drain(service, phase::delivery);
+  check(outcome<io_error>(closing.transfer).stop == stop_reason::shutdown &&
+            port.prepared == 7,
+        "close did not retire an uncommitted fence without a native request");
+  drain(service, phase::control);
+  check(port.prepared == 8 && port.entries[7].opcode == IORING_OP_CLOSE,
+        "close did not resume after orphaned epoch retirement");
+  port.submit(1);
+  port.finish(service, 7, 0);
+  check(service.quiescent(), "durability test left native obligations");
+}
+
+void sticky_write_failure() {
+  scripted_port port;
+  device_group device{{2, 8}, {&port}};
+  native_service service{port, device};
+  native_resource file;
+  check(
+      service.attach(file, {63, descriptor_kind::ordinary}, positional_file{4}),
+      "attach sticky failure test file");
+  auto enqueue = [&](native_transfer &op) {
+    check(service.post(op) == start_result::accepted, "post sticky test work");
+    adopt(port);
+  };
+  const std::array<std::byte, 6> payload{};
+  observations write, pending_sync, later_sync, younger;
+  native_transfer fence{
+      file, operation_kind::sync_data, transfer_done, &pending_sync, {}};
+  native_transfer after{file, const_buffer{payload}.first(1), 32, transfer_done,
+                        &younger};
+  {
+    native_transfer exact{file,   const_buffer{payload}, 0, transfer_done,
+                          &write, {.exact = true}};
+    enqueue(exact);
+    enqueue(fence);
+    enqueue(after);
+    drain(service, phase::admission);
+    port.submit(1);
+    port.finish(service, 0, 4);
+    drain(service, phase::admission);
+    port.submit(1);
+    port.finish(service, 1, -ENOSPC);
+    drain(service, phase::delivery);
+  }
+  drain(service, phase::admission);
+  drain(service, phase::delivery);
+  const auto &failure = outcome<io_error>(write.transfer);
+  const auto same_failure = [&](std::optional<transfer_outcome> const &value) {
+    const auto &saved = outcome<io_error>(value);
+    return saved.code == std::errc::no_space_on_device &&
+           saved.operation == operation_kind::write &&
+           saved.confirmed_bytes == 4 &&
+           saved.effects == effect_state::unknown &&
+           saved.identity == failure.identity && saved.stop == failure.stop;
+  };
+  check(
+      port.prepared == 3 && port.entries[2].opcode == IORING_OP_WRITE &&
+          port.entries[2].off == 32 && same_failure(pending_sync.transfer),
+      "covered failure waited for a nonexistent CQE or lost write attribution");
+  port.submit(1);
+  port.finish(service, 2, 1);
+  drain(service, phase::delivery);
+  native_transfer later{
+      file, operation_kind::sync_all, transfer_done, &later_sync, {}};
+  enqueue(later);
+  drain(service, phase::admission);
+  drain(service, phase::delivery);
+  check(port.prepared == 3 && same_failure(later_sync.transfer),
+        "sticky failure did not survive write destruction and subsequent "
+        "success");
+  service.request_cleanup(file);
+  drain(service, phase::control);
+  port.submit(1);
+  port.finish(service, 3, 0);
+  check(service.quiescent(), "sticky failure test left native obligations");
+}
 } // namespace
 
 int main() {
@@ -392,4 +580,6 @@ int main() {
   retirement_and_exhaustion();
   shared_device_turn();
   precommit_deadline_and_close_recovery();
+  durability_fences();
+  sticky_write_failure();
 }

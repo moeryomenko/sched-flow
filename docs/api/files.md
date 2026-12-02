@@ -1,4 +1,4 @@
-# Positional file transfers
+# File transfers and synchronization
 
 The installed Linux provider supplies `<sched-flow/linux_uring.hpp>` and
 `<sched-flow/files.hpp>`. Enable it when building the package with
@@ -63,6 +63,8 @@ unconditional completion scheduler.
 | `read_exactly_at(file, mutable_buffer, offset, options)` | `transfer_result` |
 | `write_all_at(file, const_buffer, offset, options)` | `transfer_result` |
 | `read_owned_at(file, buffer_lease, offset, options)` | `owned_read_result` |
+| `sync_data(file, options)` | Empty success for file data and metadata needed to retrieve it |
+| `sync_all(file, options)` | Empty success for file data and file metadata |
 | `close(file)` | Empty success |
 
 `file_options` carries an optional steady-clock deadline, an unsigned
@@ -92,6 +94,39 @@ not imply durability. Close has no stopped channel; close on an already
 retired handle may complete inline. Destroying or replacing the owning
 handle requests the same cleanup without a waiter. The owner must continue
 driving until cleanup finishes.
+
+## Durability fences
+
+`sync_data` uses the native data-only synchronization mode; `sync_all`
+also requests synchronization of file metadata. Each fence covers earlier
+writes on the same file control in owner acceptance order, including writes
+that have not reached the kernel and all suffixes of a logical write. Later
+writes cannot commit until the epoch is terminal. Reads can proceed where
+range and ordering-key rules allow. Outstanding compatible waiters may
+share one epoch; an intervening accepted write starts a new coverage interval.
+
+An accepted write failure stays with the file control after the operation is
+destroyed. A fence that covers failed writes returns the earliest such
+failure with its original write identity, confirmed bytes, effect state and
+stop reason. It issues no synchronization request. An accepted nonempty
+write stopped before commitment counts as a canceled write; a positive short
+`write_some_at` is successful. A subsequent write or synchronization does
+not clear the sticky failure. Recovery requires application reconciliation
+and a newly opened file control.
+
+Stop requests and deadlines apply to each synchronization waiter. Precommit
+user stop reports stopped; precommit deadline expiry reports `timed_out` with
+no effect. If a waiter detaches after joining a committed synchronization,
+it reports an error with zero confirmed bytes, the epoch identity and
+unknown effects. A committed result can win a race with withdrawal.
+Detaching one waiter does not cancel the underlying synchronization. Close
+waits for committed synchronization to retire even if all waiters detach.
+
+Transfer success does not imply synchronization. File synchronization does
+not publish a durable directory entry. Creating or renaming an asset can
+require a separate directory synchronization protocol. Closing a file does
+not make it durable. Independent descriptor opens, aliases, mappings and
+other processes require application coordination.
 
 ## Counts, ordering and direct I/O
 
