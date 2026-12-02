@@ -529,11 +529,11 @@ void state::finish_managed_flow() noexcept {
   if (!roots.try_retire(item.accepted, future))
     std::terminate();
   item.observed.memory_released();
+  const auto handoff = item.observed.deliver();
   if (prefetch && item.dated_stages &&
       (item.deadline_missed || item.on_time_stages == item.dated_stages) &&
       !(control.gate_.load(std::memory_order_relaxed) & close_mask))
-    service_prefetch(metrics_clock::now(), item.deadline_missed);
-  item.observed.deliver();
+    service_prefetch(handoff, item.deadline_missed);
   item.completion.complete(
       item.completion.context,
       {item.accepted, std::span{item.results}.first(item.count), future,

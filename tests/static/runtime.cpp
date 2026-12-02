@@ -108,9 +108,15 @@ struct fixture {
     unchanged(before);
     check(native_snapshot() == native_before);
 
-    // Explicit caller purchase. The library sees only the exact byte span.
+    // The overlap probes also construct a control or sampler here. Keep
+    // those constructions within the allocation while passing the runtime
+    // only its exact execution span.
+    const auto alignment = std::max({layout.alignment, layout.control_alignment,
+                                     alignof(sf::runtime_hardware_sampler)});
+    const auto bytes_needed = std::max({layout.bytes + 1, layout.control_bytes,
+                                        sizeof(sf::runtime_hardware_sampler)});
     void *backing{};
-    check(::posix_memalign(&backing, layout.alignment, layout.bytes + 1) == 0);
+    check(::posix_memalign(&backing, alignment, bytes_needed) == 0);
     bytes.reset(backing);
     config.backing = {static_cast<std::byte *>(backing), layout.bytes};
   }

@@ -27,7 +27,8 @@ struct metrics_engine {
 
   auto accept(offer_stamp, flow::flow_handle) noexcept -> metrics_time;
   void expire(offer_stamp, metrics_time) noexcept;
-  void deliver(offer_stamp, flow::flow_handle, metrics_time) noexcept;
+  auto deliver(offer_stamp, flow::flow_handle, metrics_time) noexcept
+      -> metrics_time;
   void complete() noexcept;
   void record(runtime_trace_lane, runtime_trace_event) noexcept;
   void record_submission(offer_stamp, runtime_trace_event) noexcept;
@@ -95,7 +96,7 @@ struct flow_observation {
   void terminal(flow::node_id, flow::outcome, bool skipped = false,
                 io::io_error const * = nullptr) noexcept;
   void memory_released() const noexcept;
-  void deliver() const noexcept;
+  auto deliver() const noexcept -> metrics_time;
 
   metrics_engine *metrics{};
   offer_stamp offer{};

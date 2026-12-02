@@ -124,8 +124,9 @@ void metrics_engine::expire(offer_stamp offer, metrics_time now) noexcept {
   expired_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void metrics_engine::deliver(offer_stamp offer, flow::flow_handle handle,
-                             metrics_time last_terminal) noexcept {
+auto metrics_engine::deliver(offer_stamp offer, flow::flow_handle handle,
+                             metrics_time last_terminal) noexcept
+    -> metrics_time {
   const auto now = metrics_clock::now();
   observe(delay::delivery, now - offer.time);
   observe(delay::downstream, now - last_terminal);
@@ -135,6 +136,7 @@ void metrics_engine::deliver(offer_stamp offer, flow::flow_handle handle,
                                   .flow = handle,
                                   .transition = receiver_delivered,
                                   .route = flow_route});
+  return now;
 }
 
 void metrics_engine::complete() noexcept { unfinished_.store(0); }
@@ -407,8 +409,8 @@ void flow_observation::memory_released() const noexcept {
                    .route = flow_route});
 }
 
-void flow_observation::deliver() const noexcept {
-  metrics->deliver(offer, identity, last_terminal);
+auto flow_observation::deliver() const noexcept -> metrics_time {
+  return metrics->deliver(offer, identity, last_terminal);
 }
 } // namespace sched_flow::runtime_detail
 

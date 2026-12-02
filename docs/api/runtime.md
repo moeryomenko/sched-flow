@@ -344,7 +344,10 @@ Undated work, rejected offers, timer schedules and `transform_file`
 are outside this rate. They still keep their own existing accounting.
 Read `deadline_misses` and `deadline_eligible` on the closed-window status
 to compute the rate. A zero denominator means unavailable, including for
-windows crossed during an owner pause.
+windows crossed during an owner pause. Deadline outcomes belong to the
+window containing the receiver handoff timestamp. Delivery latency and
+the `receiver_delivered` trace event use that same timestamp. Losing a
+trace event does not change deadline attribution.
 
 1. Record the first sufficient service window as the observation reference.
    Consider a demand-only trial after two consecutive sufficient windows
