@@ -4,6 +4,7 @@
 #include <sched-flow/io.hpp>
 #include <sched-flow/net.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,19 @@ private:
 struct accepted_socket {
   socket_handle socket;
   endpoint peer;
+};
+
+struct direct_accepted_socket {
+  socket_handle socket;
+  std::optional<endpoint> peer{}; // Explicitly absent in this profile.
+};
+
+struct direct_accept_result {
+  // The first size entries own sockets in acceptance order.
+  std::array<direct_accepted_socket, 2> sockets{};
+  std::size_t size{};
+  // Preserves an error after partial success. An empty failure uses set_error.
+  std::optional<io::io_error> tail_error{};
 };
 
 struct socket_options {
@@ -135,6 +149,10 @@ public:
   [[nodiscard]] static auto start(std::string_view kernel_release,
                                   std::string_view kernel_build)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+  // Explicit opt-in; fails startup if the exact tuple or live probe fails.
+  [[nodiscard]] static auto start_direct_accept(std::string_view kernel_release,
+                                                std::string_view kernel_build)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   [[nodiscard]] static auto start_development_probe()
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   // Requests the experimental TCP SEND_ZC profile; startup still succeeds if
@@ -169,10 +187,14 @@ public:
 
 private:
   struct state;
+  static auto start_named(std::string_view kernel_release,
+                          std::string_view kernel_build, bool direct_accept)
+      -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
   static auto start_development(bool enable_zero_copy_send,
                                 receive_profile = receive_profile::one_shot)
       -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
-  explicit linux_uring_context(receive_profile = receive_profile::one_shot);
+  explicit linux_uring_context(receive_profile = receive_profile::one_shot,
+                               bool direct_accept = false);
   std::unique_ptr<state> state_;
 };
 
@@ -197,7 +219,8 @@ enum class socket_action : std::uint8_t {
   open_receive_stream,
   open_accept_stream,
   next_receive,
-  next_accept
+  next_accept,
+  accept_direct
 };
 
 struct socket_request {
@@ -218,7 +241,8 @@ using socket_outcome =
     std::variant<std::monostate, io::transfer_result, datagram_result,
                  accepted_socket, socket_handle, endpoint, receive_stream,
                  accept_stream, std::optional<received_chunk>,
-                 std::optional<accepted_socket>, io::io_error, stopped>;
+                 std::optional<accepted_socket>, io::io_error, stopped,
+                 direct_accept_result>;
 
 struct stop_notification {
   void (*notify)(void *) noexcept;
@@ -374,6 +398,11 @@ private:
     -> detail::socket_sender<void>;
 [[nodiscard]] auto accept(socket_handle const &, socket_options = {}) noexcept
     -> detail::socket_sender<accepted_socket>;
+// One finite multishot batch, with at most one batch active per context.
+// The first shot initiates cancellation; further shots may arrive until final.
+[[nodiscard]] auto accept_direct(socket_handle const &,
+                                 socket_options = {}) noexcept
+    -> detail::socket_sender<direct_accept_result>;
 [[nodiscard]] auto receive_some(socket_handle const &, io::mutable_buffer,
                                 socket_options = {}) noexcept
     -> detail::socket_sender<io::transfer_result>;

@@ -104,6 +104,47 @@ The receive path validates selected-buffer CQE metadata even on EOF and
 error, and reuses an ID only after the target, any cancellation acknowledgement,
 and all leases of the previous publication retire.
 
+### Direct multishot TCP accept
+
+`linux_uring_context::start_direct_accept(release, build)` opts in on the
+named LINUX-URING-7.3 A3 tuple. It checks the kernel and liburing identities,
+the fixed-file setup and required opcodes, and runs an accept, cancellation,
+promotion and direct-close probe on the actual ring using process-owned
+loopback peers. Startup returns an error if those checks fail. Ordinary and
+development startup leave this profile disabled.
+
+`accept_direct(listener[, options])` is a lazy sender producing one
+`direct_accept_result`. The context can run one batch at a time across its
+listeners. It reserves two socket controls before admitting a batch and
+does not recycle either fixed-file slot until the multishot target final and
+any separate cancel acknowledgement have arrived. The first shot initiates
+cancellation; a second shot may arrive before the target retires.
+Each installed slot is promoted to an ordinary nonblocking CLOEXEC socket,
+then closed through the direct-slot close operation before the range can be
+reused. The result holds one or two independently owned sockets in CQE
+order. Only the first `size` entries are valid. Each `direct_accepted_socket`
+has an explicitly empty `peer`; the batch does not ask the kernel to write
+to shared peer-address storage.
+
+`tail_error` reports a native error after a partial result. In particular,
+the fixed range can fill before cancellation takes effect and the kernel can
+return `ENFILE`; the caller must not assume later connections were untouched.
+An error with no promoted socket uses `set_error`. Pre-commit stop uses
+`set_stopped`; pre-commit deadline has no I/O effect. A valid partial result
+survives stop after commitment. An incomplete committed cancellation reports
+an error with unknown effects. The batch is never retried as ordinary
+`accept`.
+
+The batch participates in the listener's ordinary accept lane and is
+unavailable while `open_accept_stream` owns that lane. `accept` and
+`open_accept_stream` keep their one-shot peer-address behavior, even on a
+direct-enabled context. Closing the listener drains its batch and leaves
+delivered sockets independently usable. Context shutdown closes all sockets
+and retains the same close tombstones as the ordinary API. The owner-thread,
+operation-state lifetime, stop and context driving requirements below also
+apply to this sender. Connection allocates the reserved socket controls and
+can throw; completion and fixed-slot retirement do not allocate them.
+
 ### Experimental TCP multishot receive
 
 `linux_uring_context::start_development_receive_probe(profile)` accepts a

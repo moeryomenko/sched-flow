@@ -93,9 +93,12 @@ auto new_limits() noexcept -> native::socket_limits {
 
 class provider_context : public ring::owner_work {
 public:
-  explicit provider_context(receive_profile profile)
-      : owner{ring::ring_config{.budgets = {},
-                                .cq_entries = receive_cq_entries(profile)}} {
+  explicit provider_context(receive_profile profile, bool direct_accept)
+      : owner{ring::ring_config{
+            .budgets = {},
+            .cq_entries = receive_cq_entries(profile),
+            .fixed = {.files = direct_accept ? ring::direct_accept::slots : 0U},
+            .direct_files = direct_accept ? ring::direct_accept::slots : 0U}} {
     link->owner.store(this, std::memory_order_release);
   }
 
@@ -170,6 +173,7 @@ auto operation_type(socket_action action) noexcept -> io::operation_kind {
   case connect:
     return io::operation_kind::connect;
   case accept:
+  case accept_direct:
   case open_accept_stream:
   case next_accept:
     return io::operation_kind::accept;
@@ -214,6 +218,8 @@ auto prepare(socket_request request) -> native::operation {
     return native::connect(socket, request.peer, deadline);
   case accept:
     return native::accept(socket, deadline);
+  case accept_direct:
+    return native::accept_direct(socket, deadline);
   case receive_some:
     return native::receive_some(socket, request.output, deadline);
   case receive_exactly:
@@ -275,6 +281,11 @@ struct socket_storage::state {
     if (action == socket_action::accept)
       accepted =
           std::make_shared<socket_control>(socket_control{resource->link, {}});
+    if (action == socket_action::accept_direct) {
+      for (auto &credit : direct_sockets)
+        credit = std::make_shared<socket_control>(
+            socket_control{resource->link, {}});
+    }
     operation.emplace(prepare(std::move(request)));
   }
 
@@ -381,6 +392,17 @@ struct socket_storage::state {
       self.accepted->socket = std::move(accepted->socket);
       self.finish(accepted_socket{
           socket_access::handle(std::move(self.accepted)), accepted->peer});
+    } else if (auto *direct =
+                   std::get_if<native::direct_accept_result>(&value)) {
+      direct_accept_result result{.size = direct->size,
+                                  .tail_error = direct->tail_error};
+      static_assert(result.sockets.size() == ring::direct_accept::slots);
+      for (unsigned i = 0; i != direct->size; ++i) {
+        self.direct_sockets[i]->socket = std::move(direct->sockets[i]);
+        result.sockets[i].socket =
+            socket_access::handle(std::move(self.direct_sockets[i]));
+      }
+      self.finish(std::move(result));
     } else if (auto *socket = std::get_if<native::socket_handle>(&value)) {
       self.resource->socket = std::move(*socket);
       self.finish(socket_access::handle(self.resource));
@@ -411,6 +433,7 @@ struct socket_storage::state {
     stream.reset();
     accept_credit_record.reset();
     accepted.reset();
+    direct_sockets = {};
     if (!progress) {
       complete(target, std::move(result));
       return;
@@ -449,6 +472,8 @@ struct socket_storage::state {
   completion complete;
   void *target;
   std::shared_ptr<socket_control> accepted;
+  std::array<std::shared_ptr<socket_control>, ring::direct_accept::slots>
+      direct_sockets;
   std::optional<native::operation> operation;
   std::optional<native::close_waiter> closing;
   provider_context *owner{};
@@ -472,8 +497,9 @@ struct linux_uring_context::state : detail::provider_context {
   using provider_context::provider_context;
 };
 
-linux_uring_context::linux_uring_context(receive_profile profile)
-    : state_(std::make_unique<state>(profile)) {}
+linux_uring_context::linux_uring_context(receive_profile profile,
+                                         bool direct_accept)
+    : state_(std::make_unique<state>(profile, direct_accept)) {}
 
 linux_uring_context::~linux_uring_context() {
   if (!state_->started || state_->closed)
@@ -510,7 +536,21 @@ linux_uring_context::~linux_uring_context() {
 auto linux_uring_context::start(std::string_view kernel_release,
                                 std::string_view kernel_build)
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
-  std::unique_ptr<linux_uring_context> context{new linux_uring_context};
+  return start_named(kernel_release, kernel_build, false);
+}
+
+auto linux_uring_context::start_direct_accept(std::string_view kernel_release,
+                                              std::string_view kernel_build)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  return start_named(kernel_release, kernel_build, true);
+}
+
+auto linux_uring_context::start_named(std::string_view kernel_release,
+                                      std::string_view kernel_build,
+                                      bool direct_accept)
+    -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
+  std::unique_ptr<linux_uring_context> context{
+      new linux_uring_context{receive_profile::one_shot, direct_accept}};
   auto started = context->state_->owner.start({kernel_release, kernel_build});
   if (!started)
     return std::unexpected(detail::setup_failure(started.error()));
@@ -681,6 +721,13 @@ auto accept(socket_handle const &socket, socket_options options) noexcept
     -> detail::socket_sender<accepted_socket> {
   return detail::socket_access::sender_for<accepted_socket>(
       socket, {.action = detail::socket_action::accept, .options = options});
+}
+
+auto accept_direct(socket_handle const &socket, socket_options options) noexcept
+    -> detail::socket_sender<direct_accept_result> {
+  return detail::socket_access::sender_for<direct_accept_result>(
+      socket,
+      {.action = detail::socket_action::accept_direct, .options = options});
 }
 
 auto receive_some(socket_handle const &socket, io::mutable_buffer bytes,

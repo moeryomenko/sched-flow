@@ -5,6 +5,22 @@ target_link_options(sched-flow-net-test PRIVATE
   "LINKER:--wrap=io_uring_peek_batch_cqe"
 )
 if(TARGET sched_flow::linux_uring)
+  add_executable(sched-flow-net-direct-test direct_accept.cpp)
+  target_include_directories(sched-flow-net-direct-test PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/io/uring")
+  target_link_libraries(sched-flow-net-direct-test PRIVATE
+    sched_flow::linux_uring PkgConfig::SchedFlowLiburing)
+  set_target_properties(sched-flow-net-direct-test PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-net-direct-test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME sched-flow.net-direct-model COMMAND sched-flow-net-direct-test)
+  set_tests_properties(sched-flow.net-direct-model PROPERTIES LABELS unit TIMEOUT 5)
+  if(SCHED_FLOW_TEST_NAMED_URING)
+    add_test(NAME sched-flow.net-direct-named
+      COMMAND sched-flow-net-public-test direct "${uring_baseline_release}" "${uring_baseline_build}")
+    set_tests_properties(sched-flow.net-direct-named PROPERTIES LABELS named-uring TIMEOUT 20)
+  endif()
+
   target_include_directories(sched-flow-net-test PRIVATE
     "${PROJECT_SOURCE_DIR}/src/net"
     "${PROJECT_SOURCE_DIR}/src/io/uring"
@@ -68,6 +84,7 @@ if(TARGET sched_flow::linux_uring)
       "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
       "-Dconsumer_named_uring=${SCHED_FLOW_TEST_NAMED_URING}"
       -Dconsumer_verbose=ON
+      -Dconsumer_parallel=2
       "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer"
       "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
       "-Dgenerator=${CMAKE_GENERATOR}"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "accept/batch.hpp"
 #include "receive/requests.hpp"
 #include "ring.hpp"
 #include "send/requests.hpp"
@@ -44,6 +45,12 @@ struct accepted_socket {
   endpoint peer;
 };
 
+struct direct_accept_result {
+  std::array<socket_handle, io::uring::direct_accept::slots> sockets;
+  unsigned size{};
+  std::optional<io::io_error> tail_error;
+};
+
 class receive_lane {
 public:
   receive_lane() noexcept = default;
@@ -86,9 +93,10 @@ private:
 };
 
 struct stopped {};
-using outcome = std::variant<std::monostate, io::transfer_result,
-                             datagram_result, accepted_socket, socket_handle,
-                             endpoint, io::io_error, stopped>;
+using outcome =
+    std::variant<std::monostate, io::transfer_result, datagram_result,
+                 accepted_socket, socket_handle, endpoint, direct_accept_result,
+                 io::io_error, stopped>;
 using completion = void (*)(void *, outcome) noexcept;
 using deadline = std::optional<io::uring::clock::time_point>;
 
@@ -134,6 +142,7 @@ private:
     adopt_stream,
     connect,
     accept,
+    accept_direct,
     receive_some,
     receive_exactly,
     send_some,
@@ -154,6 +163,7 @@ private:
   friend auto connect(socket_handle const &, endpoint, deadline) noexcept
       -> operation;
   friend auto accept(socket_handle const &, deadline) -> operation;
+  friend auto accept_direct(socket_handle const &, deadline) -> operation;
   friend auto accept(receive_lane const &, accept_reservation) noexcept
       -> operation;
   friend auto receive_some(socket_handle const &, io::mutable_buffer,
@@ -197,6 +207,9 @@ private:
   io::const_buffer input_;
   std::optional<memory::const_buffer_lease> owned_;
   std::shared_ptr<detail::socket_state> accepted_;
+  std::array<std::shared_ptr<detail::socket_state>,
+             io::uring::direct_accept::slots>
+      direct_sockets_;
   provided_buffer *provided_{};
   bool stream_receive_{};
   bool prefer_zero_copy_send_{};
@@ -216,6 +229,8 @@ private:
 [[nodiscard]] auto connect(socket_handle const &, endpoint,
                            deadline = {}) noexcept -> operation;
 [[nodiscard]] auto accept(socket_handle const &, deadline = {}) -> operation;
+[[nodiscard]] auto accept_direct(socket_handle const &, deadline = {})
+    -> operation;
 [[nodiscard]] auto accept(receive_lane const &, accept_reservation) noexcept
     -> operation;
 [[nodiscard]] auto receive_some(socket_handle const &, io::mutable_buffer,
@@ -289,6 +304,7 @@ public:
 
 private:
   struct record;
+  struct direct_batch;
   class management;
   using action = operation::action;
   enum class lane : std::uint8_t { receive, send, setup };
@@ -322,6 +338,9 @@ private:
   [[nodiscard]] bool collect_management() noexcept;
   [[nodiscard]] bool stop_one() noexcept;
   [[nodiscard]] bool admit_one() noexcept;
+  [[nodiscard]] bool advance_direct(record &, direct_batch &) noexcept;
+  void complete_direct(record &, direct_batch &,
+                       io::uring::client_event) noexcept;
   [[nodiscard]] bool deliver_one() noexcept;
   void finish_native(record &, std::uint64_t, int) noexcept;
   void stop_without_target(record &) noexcept;
@@ -348,6 +367,7 @@ private:
   std::vector<std::weak_ptr<detail::socket_state>> resources_;
   std::uint64_t logical_id_{};
   std::uint64_t native_id_{};
+  bool direct_active_{};
   unsigned native_active_{};
   std::array<unsigned, 3> native_by_lane_{};
   std::unique_ptr<management> management_;

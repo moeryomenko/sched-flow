@@ -45,9 +45,10 @@ registration_shutdown shutdown_error(int error) noexcept {
 }
 } // namespace
 
-registration_table::registration_table(io_uring &ring,
-                                       fixed_config config) noexcept
-    : ring_(ring), config_(config), thread_(std::this_thread::get_id()) {}
+registration_table::registration_table(io_uring &ring, fixed_config config,
+                                       unsigned direct_files) noexcept
+    : ring_(ring), config_(config), direct_files_(direct_files),
+      thread_(std::this_thread::get_id()) {}
 
 registration_table::~registration_table() {
   if (!files_.empty() || !buffers_.empty() || pending_)
@@ -62,7 +63,8 @@ void registration_table::check_owner() const noexcept {
 int registration_table::initialize() noexcept {
   check_owner();
   // Bound allocation and keep index/retirement tag representations disjoint.
-  if (config_.files > (1U << index_bits) || config_.buffers > (1U << 14U))
+  if (config_.files > (1U << index_bits) || config_.buffers > (1U << 14U) ||
+      direct_files_ > config_.files)
     return EINVAL;
   try {
     files_.resize(config_.files);
@@ -72,6 +74,12 @@ int registration_table::initialize() noexcept {
   }
   if (!files_.empty()) {
     const int result = io_uring_register_files_sparse(&ring_, config_.files);
+    if (result < 0)
+      return -result;
+  }
+  if (direct_files_) {
+    const int result =
+        io_uring_register_file_alloc_range(&ring_, 0, direct_files_);
     if (result < 0)
       return -result;
   }
@@ -151,7 +159,7 @@ registration_table::register_file(unsigned index,
   check_owner();
   if (sealed_ || files_.empty())
     return failure(EOPNOTSUPP);
-  if (index >= files_.size() || !eligible(resource))
+  if (index < direct_files_ || index >= files_.size() || !eligible(resource))
     return failure(EINVAL);
   const auto &slot = files_[index];
   if (slot.live || slot.retiring || slot.quarantined_generation ||

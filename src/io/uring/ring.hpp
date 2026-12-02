@@ -27,6 +27,7 @@ struct ring_config {
   phase_budgets budgets;
   unsigned cq_entries{};
   fixed_config fixed{};
+  unsigned direct_files{};
 };
 
 inline constexpr std::array mandatory_opcodes{
@@ -59,6 +60,7 @@ enum class startup_stage : std::uint8_t {
   opcode_probe,
   missing_opcode,
   fixed_registration,
+  direct_accept,
   enable,
   wake_poll
 };
@@ -123,6 +125,10 @@ public:
   start_development_probe(bool enable_zero_copy_send = false) noexcept;
   [[nodiscard]] registration_table &fixed() noexcept { return registrations_; }
   [[nodiscard]] bool zero_copy_send_enabled() const noexcept;
+  [[nodiscard]] bool direct_accept_enabled() const noexcept;
+  [[nodiscard]] bool direct_accept_configured() const noexcept {
+    return config_.direct_files != 0;
+  }
 
   // False leaves the command with its producer. True transfers the record
   // even when adoption races the notification tail.
@@ -184,7 +190,7 @@ private:
   park_notification notified_;
   std::atomic<bool> online_{false};
   io_uring ring_{};
-  registration_table registrations_{ring_, config_.fixed};
+  registration_table registrations_{ring_, config_.fixed, config_.direct_files};
   std::array<io_uring_buf_ring *, provided_groups> buffer_groups_{};
   int notifier_ = -1;
   bool ring_live_ = false;

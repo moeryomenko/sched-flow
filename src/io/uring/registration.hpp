@@ -26,7 +26,8 @@ enum class registration_shutdown : std::uint8_t { complete, draining };
 
 class registration_table {
 public:
-  explicit registration_table(io_uring &ring, fixed_config config) noexcept;
+  explicit registration_table(io_uring &ring, fixed_config config,
+                              unsigned direct_files = 0) noexcept;
   ~registration_table();
   registration_table(registration_table const &) = delete;
   registration_table &operator=(registration_table const &) = delete;
@@ -91,6 +92,7 @@ private:
 
   io_uring &ring_;
   const fixed_config config_;
+  const unsigned direct_files_;
   const std::thread::id thread_;
   std::vector<file_slot> files_;
   std::vector<buffer_slot> buffers_;

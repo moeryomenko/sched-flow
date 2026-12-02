@@ -141,6 +141,13 @@ void close_waiter::deliver() noexcept {
   done(context, error ? outcome{*error} : outcome{std::monostate{}});
 }
 
+struct socket_service::direct_batch {
+  io::uring::direct_accept::batch slots;
+  direct_accept_result result;
+  std::uint64_t maintenance{};
+  bool closing_slot{};
+};
+
 struct socket_service::record {
   record(operation op, io::request_identity id, completion complete,
          void *context, std::atomic<bool> const *requested) noexcept
@@ -165,6 +172,7 @@ struct socket_service::record {
   std::uint64_t last_target{};
   std::uint64_t cancel{};
   io::uring::send_lifetime send_memory;
+  std::optional<direct_batch> direct;
   bool target_zero_copy{};
   bool cancel_sent{};
   bool committed{};
@@ -288,6 +296,13 @@ auto connect(socket_handle const &socket, endpoint peer,
 auto accept(socket_handle const &socket, deadline limit) -> operation {
   operation op{operation::action::accept, socket, limit};
   op.accepted_ = std::make_shared<detail::socket_state>();
+  return op;
+}
+
+auto accept_direct(socket_handle const &socket, deadline limit) -> operation {
+  operation op{operation::action::accept_direct, socket, limit};
+  for (auto &credit : op.direct_sockets_)
+    credit = std::make_shared<detail::socket_state>();
   return op;
 }
 
@@ -519,6 +534,7 @@ auto socket_service::direction(action op) noexcept -> lane {
   case action::connect:
     return lane::setup;
   case action::accept:
+  case action::accept_direct:
   case action::receive_some:
   case action::receive_exactly:
   case action::receive_from:
@@ -545,6 +561,7 @@ auto socket_service::kind(action op) noexcept -> io::operation_kind {
   case action::connect:
     return io::operation_kind::connect;
   case action::accept:
+  case action::accept_direct:
     return io::operation_kind::accept;
   case action::receive_some:
   case action::receive_exactly:
@@ -625,11 +642,14 @@ auto socket_service::post(operation op, completion done, void *context,
     if (state->kind != role::stream || state->phase != socket_phase::created ||
         state->family != family(op.peer_))
       return reject(EINVAL);
-  } else if (op.kind_ == action::accept) {
-    if (state->kind != role::listener || !op.accepted_)
+  } else if (op.kind_ == action::accept || op.kind_ == action::accept_direct) {
+    if (state->kind != role::listener ||
+        (op.kind_ == action::accept && !op.accepted_))
       return reject(EINVAL);
     if (op.stream_receive_ != state->stream_receive)
       return reject(EBUSY);
+    if (op.kind_ == action::accept_direct && !ring_.direct_accept_enabled())
+      return reject(EOPNOTSUPP);
   } else if (op.kind_ == action::send_to || op.kind_ == action::receive_from) {
     if (state->kind != role::datagram ||
         (op.kind_ == action::send_to && state->family != family(op.peer_)))
@@ -670,6 +690,12 @@ auto socket_service::post(operation op, completion done, void *context,
     return reject(ENOBUFS);
   if (op.accepted_ && !reserve(op.accepted_))
     return reject(ENOBUFS);
+  if (op.kind_ == action::accept_direct) {
+    for (auto const &credit : op.direct_sockets_) {
+      if (!reserve(credit))
+        return reject(ENOBUFS);
+    }
+  }
 
   if (op.kind_ == action::connect)
     state->phase = socket_phase::connecting;
@@ -804,6 +830,8 @@ bool socket_service::uses_zero_copy(record const &op) const noexcept {
 
 bool socket_service::can_admit(record const &op) const noexcept {
   return !op.cancel &&
+         (op.op.kind_ != action::accept_direct ||
+          (!op.committed && !direct_active_)) &&
          (uses_management(op) ? management_->available()
                               : has_native_credit(direction(op.op.kind_))) &&
          (!uses_zero_copy(op) || send_requests_.available()) &&
@@ -851,11 +879,14 @@ bool socket_service::stop_one() noexcept {
       continue;
     auto &op = *slot;
     observe_stop(op);
-    if (op.stop == io::stop_reason::none)
+    if (op.stop == io::stop_reason::none &&
+        !(op.direct && op.direct->slots.has_connection()))
       continue;
     if (op.managing)
       continue;
     if (!op.target) {
+      if (op.direct)
+        continue; // An already-final target still owns its cleanup tail.
       stop_without_target(op);
       return true;
     }
@@ -865,6 +896,8 @@ bool socket_service::stop_one() noexcept {
     io_uring_prep_cancel64(&sqe, op.target, 0);
     io_uring_sqe_set_data64(&sqe, next_native());
     if (ring_.commit_client(sqe, true)) {
+      if (op.direct && !op.direct->slots.cancel_started())
+        control_failure("invalid direct accept cancellation");
       op.cancel = sqe.user_data;
       op.cancel_sent = true;
       return true;
@@ -970,6 +1003,11 @@ bool socket_service::collect_management() noexcept {
 }
 
 bool socket_service::admit_one() noexcept {
+  for (auto &slot : records_) {
+    if (slot && slot->direct && !slot->result && !slot->direct->maintenance &&
+        !slot->target && !slot->cancel)
+      return advance_direct(*slot, *slot->direct);
+  }
   record *next = nullptr;
   for (auto &slot : records_) {
     if (slot && !slot->result && !slot->target && !slot->managing &&
@@ -1037,6 +1075,9 @@ bool socket_service::admit_one() noexcept {
       io_uring_prep_accept(&sqe, fd, sockaddr_pointer(op.address),
                            &op.address.size, SOCK_NONBLOCK | SOCK_CLOEXEC);
       break;
+    case action::accept_direct:
+      io::uring::direct_accept::prepare(sqe, fd);
+      break;
     case action::receive_some:
     case action::receive_exactly:
       if (auto *provided = request.provided_) {
@@ -1101,6 +1142,10 @@ bool socket_service::admit_one() noexcept {
     // Admission found a free slot; the same owner records it before submit.
     if (zero_copy)
       send_requests_.track(sqe.user_data, op.send_memory);
+    if (type == action::accept_direct) {
+      op.direct.emplace();
+      direct_active_ = true;
+    }
     op.target = sqe.user_data;
     op.target_zero_copy = zero_copy;
     op.target_ticket = *ticket;
@@ -1111,6 +1156,70 @@ bool socket_service::admit_one() noexcept {
     return true;
   }
   return false;
+}
+
+bool socket_service::advance_direct(record &op, direct_batch &batch) noexcept {
+  if (const auto slot = batch.slots.next_slot()) {
+    io_uring_sqe sqe{};
+    if (batch.closing_slot)
+      io_uring_prep_close_direct(&sqe, *slot);
+    else
+      io_uring_prep_fixed_fd_install(&sqe, static_cast<int>(*slot), 0);
+    io_uring_sqe_set_data64(&sqe, next_native());
+    if (!ring_.commit_client(sqe, true))
+      return false;
+    batch.maintenance = sqe.user_data;
+    return true;
+  }
+  if (!batch.slots.reusable())
+    control_failure("direct accept cleanup advanced before retirement");
+  auto &result = batch.result;
+  const int native_error = batch.slots.error();
+  if (native_error && (native_error != ECANCELED || !result.size) &&
+      !result.tail_error) {
+    const int code =
+        native_error == ECANCELED && op.stop == io::stop_reason::deadline
+            ? ETIMEDOUT
+            : native_error;
+    result.tail_error =
+        error(op, code, io::effect_state::unknown, op.last_target);
+  }
+  if (result.size)
+    op.result = std::move(result);
+  else if (result.tail_error)
+    op.result = *result.tail_error;
+  else
+    control_failure("direct accept retired without a result");
+  return true;
+}
+
+void socket_service::complete_direct(record &op, direct_batch &batch,
+                                     io::uring::client_event event) noexcept {
+  const auto slot = batch.slots.next_slot();
+  if (!slot || event.flags)
+    control_failure("unexpected direct accept maintenance event", event.result);
+  batch.maintenance = 0;
+  if (batch.closing_slot) {
+    if (event.result != 0 || !batch.slots.closed(*slot))
+      control_failure("direct accept slot close failed", event.result);
+    batch.closing_slot = false;
+    return;
+  }
+  batch.closing_slot = true;
+  if (event.result < 0) {
+    if (!batch.result.tail_error)
+      batch.result.tail_error =
+          error(op, -event.result, io::effect_state::unknown, event.identity);
+    return;
+  }
+  auto &accepted = op.op.direct_sockets_[*slot];
+  accepted->fd = event.result;
+  accepted->family = op.op.socket_->family;
+  accepted->kind = role::stream;
+  accepted->zero_copy_eligible = true;
+  accepted->phase = socket_phase::established;
+  batch.result.sockets[batch.result.size++] =
+      socket_handle{std::move(accepted)};
 }
 
 void socket_service::finish_native(record &op, std::uint64_t native,
@@ -1179,6 +1288,8 @@ void socket_service::finish_native(record &op, std::uint64_t native,
     op.result = accepted_socket{socket_handle{std::move(accepted)}, *peer};
     return;
   }
+  case action::accept_direct:
+    control_failure("direct accept used the one-shot decoder");
   case action::receive_from: {
     op.address.size = op.message.msg_namelen;
     const auto original = static_cast<std::size_t>(result);
@@ -1239,21 +1350,31 @@ void socket_service::complete(io::uring::client_event event) noexcept {
     if (!slot)
       continue;
     auto &op = *slot;
+    if (op.direct && op.direct->maintenance == id) {
+      complete_direct(op, *op.direct, event);
+      return;
+    }
     const auto release_credit = [&] {
       --native_active_;
       --native_by_lane_[static_cast<std::size_t>(direction(op.op.kind_))];
     };
     if (op.target == id) {
-      // SOCK_NONEMPTY is an informational hint on receive CQEs.
-      // It neither retains the request nor promises another useful receive.
+      // SOCK_NONEMPTY is an informational hint for receive and accept.
+      // It does not retain the request or authorize another operation.
       const auto type = op.op.kind_;
-      const auto receive_hints = op.step == native_step::transfer &&
-                                         (type == action::receive_some ||
-                                          type == action::receive_exactly ||
-                                          type == action::receive_from)
-                                     ? IORING_CQE_F_SOCK_NONEMPTY
-                                     : 0U;
-      if (op.target_zero_copy) {
+      const auto hints =
+          op.step == native_step::transfer &&
+                  (type == action::receive_some ||
+                   type == action::receive_exactly ||
+                   type == action::receive_from || type == action::accept)
+              ? IORING_CQE_F_SOCK_NONEMPTY
+              : 0U;
+      if (op.direct) {
+        if (!op.direct->slots.target({result, flags}))
+          control_failure("unexpected direct accept target event", result);
+        if (flags & IORING_CQE_F_MORE)
+          return;
+      } else if (op.target_zero_copy) {
         if (send_requests_.observe(event) != io::uring::send_event::transfer)
           control_failure("untracked zero-copy send result");
       } else if (op.step == native_step::transfer && op.op.provided_) {
@@ -1268,7 +1389,7 @@ void socket_service::complete(io::uring::client_event event) noexcept {
             return;
           op.result = std::monostate{};
         }
-      } else if (flags & ~receive_hints) {
+      } else if (flags & ~hints) {
         control_failure("unexpected socket target flags",
                         static_cast<int>(flags));
       }
@@ -1276,7 +1397,7 @@ void socket_service::complete(io::uring::client_event event) noexcept {
       if (!op.cancel)
         release_credit();
       op.last_target = id;
-      if (!op.result)
+      if (!op.result && !op.direct)
         finish_native(op, id, result);
       return;
     }
@@ -1286,6 +1407,8 @@ void socket_service::complete(io::uring::client_event event) noexcept {
                         static_cast<int>(flags));
       if (result != 0 && result != -EALREADY && result != -ENOENT)
         control_failure("socket cancel result", result);
+      if (op.direct && !op.direct->slots.cancel_done({result, flags}))
+        control_failure("unexpected direct accept cancellation result", result);
       op.cancel = 0;
       if (!op.target)
         release_credit();
@@ -1329,6 +1452,8 @@ bool socket_service::deliver_one() noexcept {
 
     const bool drain_before_close =
         op.op.provided_ && op.op.provided_->on_event;
+    if (op.direct)
+      direct_active_ = false;
     slot.reset();
     const bool closing =
         --state->pending == 0 && state->phase == socket_phase::closing;
@@ -1353,7 +1478,7 @@ bool socket_service::service_one(io::uring::phase current) noexcept {
           !slot->op.deadline_ || *slot->op.deadline_ > now)
         continue;
       slot->stop = io::stop_reason::deadline;
-      if (!slot->target && !slot->managing)
+      if (!slot->target && !slot->managing && !slot->direct)
         stop_without_target(*slot);
       return true;
     }
@@ -1378,6 +1503,12 @@ bool socket_service::pending() noexcept {
       return false;
     if (slot->result)
       return can_deliver(*slot);
+    if (slot->direct) {
+      if (!slot->target)
+        return !slot->cancel && !slot->direct->maintenance;
+      return !slot->cancel_sent && (slot->stop != io::stop_reason::none ||
+                                    slot->direct->slots.has_connection());
+    }
     if (!slot->target)
       return slot->stop != io::stop_reason::none || can_admit(*slot);
     return slot->stop != io::stop_reason::none && !slot->cancel_sent;
@@ -1402,7 +1533,9 @@ bool socket_service::quiescent() const noexcept {
 
 std::uint64_t socket_service::completion_burst() const noexcept {
   // One target and one cancellation per record. Wake is counted by the ring.
-  return 2ULL * limits_.native_requests;
+  return 2ULL * limits_.native_requests + (ring_.direct_accept_configured()
+                                               ? io::uring::direct_accept::slots
+                                               : 0U);
 }
 
 unsigned socket_service::send_notification_capacity() const noexcept {

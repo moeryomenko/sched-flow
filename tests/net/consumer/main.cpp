@@ -152,6 +152,132 @@ void tcp(linux_uring_context &context, bool prefer_zero_copy = false) {
   run(context, close(client));
 }
 
+void queued_one_shot(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 4));
+  const auto local = run<endpoint>(context, context.local_endpoint(listener));
+  std::array<socket_handle, 2> peers;
+  for (auto &peer : peers) {
+    peer = run<socket_handle>(context,
+                              context.make_tcp_socket(address_family::ipv4));
+    run(context, connect(peer, local));
+  }
+  for (auto const &peer : peers) {
+    auto accepted = run<accepted_socket>(context, accept(listener));
+    check(accepted.peer == run<endpoint>(context, context.local_endpoint(peer)),
+          "one-shot accept lost the peer with multiple connections queued");
+    run(context, close(accepted.socket));
+    run(context, close(peer));
+  }
+  run(context, close(listener));
+}
+
+void direct_accept(linux_uring_context &context) {
+  auto listener = run<socket_handle>(context, context.listen(loopback, 8));
+  const auto local = run<endpoint>(context, context.local_endpoint(listener));
+  {
+    inplace_stop_source stop;
+    stop.request_stop();
+    result<direct_accept_result> cancelled;
+    auto waiting = execution::connect(
+        accept_direct(listener),
+        receiver<direct_accept_result>{&cancelled, stop.get_token()});
+    execution::start(waiting);
+    drive(context, cancelled);
+    check(cancelled.stopped, "pre-commit direct accept did not stop");
+  }
+  {
+    inplace_stop_source stop;
+    result<direct_accept_result> cancelled;
+    auto waiting = execution::connect(
+        accept_direct(listener),
+        receiver<direct_accept_result>{&cancelled, stop.get_token()});
+    execution::start(waiting);
+    context.run_one(linux_uring_context::clock::now());
+    check(!cancelled.ready(), "idle direct accept did not stay live");
+    stop.request_stop();
+    drive(context, cancelled);
+    check(cancelled.error &&
+              cancelled.error->code == std::errc::operation_canceled &&
+              cancelled.error->stop == io::stop_reason::requested &&
+              cancelled.error->effects == io::effect_state::unknown,
+          "committed direct cancel did not retire both native requests");
+  }
+
+  std::array<direct_accept_result, 3> batches;
+  std::array<std::array<socket_handle, 2>, 3> peers;
+  for (std::size_t round = 0; round != batches.size(); ++round) {
+    for (auto &peer : peers[round]) {
+      peer = run<socket_handle>(context,
+                                context.make_tcp_socket(address_family::ipv4));
+      run(context, connect(peer, local));
+    }
+    batches[round] =
+        run<direct_accept_result>(context, accept_direct(listener));
+    check(batches[round].size == 2 && !batches[round].tail_error,
+          "two queued peers did not fill the finite accept batch");
+    for (auto const &accepted : batches[round].sockets)
+      check(accepted.socket && !accepted.peer,
+            "direct accept fabricated peer metadata");
+  }
+
+  {
+    std::array<socket_handle, 4> waiting;
+    for (auto &peer : waiting) {
+      peer = run<socket_handle>(context,
+                                context.make_tcp_socket(address_family::ipv4));
+      run(context, connect(peer, local));
+    }
+    auto full = run<direct_accept_result>(context, accept_direct(listener));
+    check(full.size == 2 && full.tail_error &&
+              full.tail_error->code ==
+                  std::errc::too_many_files_open_in_system &&
+              full.tail_error->effects == io::effect_state::unknown,
+          "direct accept did not preserve the accepted sockets and ENFILE");
+    auto remaining = run<accepted_socket>(context, accept(listener));
+    check(remaining.peer ==
+              run<endpoint>(context, context.local_endpoint(waiting.back())),
+          "the exhausted range affected more than one overflow peer");
+    run(context, close(remaining.socket));
+    for (std::size_t i = 0; i != full.size; ++i)
+      run(context, close(full.sockets[i].socket));
+    for (auto const &peer : waiting)
+      run(context, close(peer));
+  }
+
+  result<direct_accept_result> closing;
+  auto pending = execution::connect(accept_direct(listener),
+                                    receiver<direct_accept_result>{&closing});
+  execution::start(pending);
+  context.run_one(linux_uring_context::clock::now());
+  run(context, close(listener));
+  drive(context, closing);
+  check(closing.error && closing.error->stop == io::stop_reason::shutdown,
+        "listener close did not retire the idle direct batch");
+  for (std::size_t round = 0; round != batches.size(); ++round) {
+    for (std::size_t i = 0; i != peers[round].size(); ++i) {
+      const auto &peer = peers[round][i];
+      auto const &accepted = batches[round].sockets[i].socket;
+      const std::array payload{
+          static_cast<std::byte>(round * peers[round].size() + i)};
+      run<io::transfer_result>(context, send_all(peer, payload));
+      std::array<std::byte, 1> bytes{};
+      const auto received =
+          run<io::transfer_result>(context, receive_exactly(accepted, bytes));
+      check(received.bytes == 1 && bytes == payload,
+            "slot reuse or listener close changed a delivered socket");
+      run(context, close(accepted));
+      const auto eof =
+          run<io::transfer_result>(context, receive_some(peer, bytes));
+      check(eof.end == io::end_condition::end_of_stream,
+            "direct accept left a socket reference after close");
+      run(context, close(peer));
+    }
+  }
+  std::puts("DIRECT native: idle cancellation, 3 full batches, range reuse "
+            "with 6 retained sockets and payloads after listener close, "
+            "and native ENFILE with a partial result");
+}
+
 auto tcp_streams(linux_uring_context &context) -> received_chunk {
   auto listener = run<socket_handle>(context, context.listen(loopback, 4));
   auto address = run<endpoint>(context, context.local_endpoint(listener));
@@ -709,6 +835,22 @@ int main(int argc, char **argv) try {
           "context retirement invalidated a multishot slice");
     return 0;
   }
+  if (argc == 4 && std::string_view(argv[1]) == "direct") {
+    check(!linux_uring_context::start_direct_accept("incorrect", argv[3]),
+          "direct accept admitted a mismatched release");
+    check(!linux_uring_context::start_direct_accept(argv[2], "incorrect"),
+          "direct accept admitted a mismatched build");
+    auto context = linux_uring_context::start_direct_accept(argv[2], argv[3]);
+    if (!context) {
+      std::fprintf(stderr, "DIRECT startup: %s (%d)\n",
+                   context.error().message().c_str(), context.error().value());
+      return 1;
+    }
+    tcp(**context);
+    queued_one_shot(**context);
+    direct_accept(**context);
+    return 0;
+  }
   const bool pinned = argc == 4 && std::string_view(argv[1]) == "pinned";
   if (argc != 1 && !pinned) {
     std::fputs("usage: net-consumer [pinned RELEASE BUILD]\n", stderr);
@@ -726,7 +868,21 @@ int main(int argc, char **argv) try {
         "default startup enabled experimental SEND_ZC");
   check((**opened).receive_stream_profile() == receive_profile::one_shot,
         "default startup enabled experimental multishot receive");
+  {
+    auto listener =
+        run<socket_handle>(**opened, (**opened).listen(loopback, 4));
+    result<direct_accept_result> incoming;
+    auto disabled = execution::connect(
+        accept_direct(listener), receiver<direct_accept_result>{&incoming});
+    execution::start(disabled);
+    drive(**opened, incoming);
+    check(incoming.error && incoming.error->code == std::errc::not_supported &&
+              incoming.error->effects == io::effect_state::none,
+          "default startup permitted a direct accept");
+    run(**opened, close(listener));
+  }
   tcp(**opened, true); // A preference falls back when the context is disabled.
+  queued_one_shot(**opened);
   stream_queued_data_precedes_reset(**opened);
   stream_leases_bound_buffer_reuse(**opened);
   auto retained = tcp_streams(**opened);

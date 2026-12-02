@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in direct multishot TCP accept on the named Linux io_uring
+  tuple. Finite batches retire their two fixed slots before reuse and
+  return ordinary socket handles with explicit absence of peer metadata.
+  One-shot `accept` remains available with peer metadata.
 - Add explicit fixed-file and fixed-buffer registration for the installed
   Linux FILE provider on the qualified A3 tuple. Registrations use
   ring-local generations, bounded leases, and tagged retirement. Both

@@ -1,5 +1,6 @@
 #include "ring.hpp"
 
+#include "accept/batch.hpp"
 #include "baseline.hpp"
 
 #include <poll.h>
@@ -74,7 +75,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   check_owner();
   if (started_ || closed_ || commands_sealed_ || config_.entries < 2 ||
       !config_.commands || config_.commands > publication_gate::max_capacity ||
-      !config_.budgets.valid()) {
+      !config_.budgets.valid() ||
+      (config_.direct_files &&
+       (!pin || config_.direct_files != direct_accept::slots))) {
     return std::unexpected(startup_error{startup_stage::configuration});
   }
 
@@ -159,6 +162,9 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
         return fail(startup_stage::missing_opcode, 0, opcode);
     }
   }
+  if (config_.direct_files &&
+      !io_uring_opcode_supported(probe, IORING_OP_FIXED_FD_INSTALL))
+    return fail(startup_stage::missing_opcode, 0, IORING_OP_FIXED_FD_INSTALL);
   if ((config_.fixed.files || config_.fixed.buffers) &&
       !(params.features & IORING_FEAT_RSRC_TAGS))
     return fail(startup_stage::features, EOPNOTSUPP);
@@ -175,6 +181,8 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
   if (enabled < 0) {
     return fail(startup_stage::enable, -enabled);
   }
+  if (config_.direct_files && !direct_accept::probe(ring_))
+    return fail(startup_stage::direct_accept, EOPNOTSUPP);
   if (!prepare_poll()) {
     return fail(startup_stage::wake_poll, ENOSPC);
   }
@@ -203,6 +211,11 @@ ring_owner::start_impl(std::optional<baseline_pin> pin,
 bool ring_owner::zero_copy_send_enabled() const noexcept {
   check_owner();
   return zero_copy_send_;
+}
+
+bool ring_owner::direct_accept_enabled() const noexcept {
+  check_owner();
+  return started_ && config_.direct_files;
 }
 
 void ring_owner::release_native() noexcept {

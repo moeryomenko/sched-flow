@@ -76,7 +76,10 @@ if(TARGET sched-flow-linux-uring)
       "\"tested_optional_profiles\": {"
       "\"fixed_files\": {\"activation\": \"explicit\", \"resource_tags\": true}, "
       "\"fixed_buffers\": {\"activation\": \"explicit\", \"resource_tags\": true, "
-      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}}}]")
+      "\"supported_opcodes\": [\"READ_FIXED\", \"WRITE_FIXED\"]}, "
+      "\"direct_accept\": {\"activation\": \"explicit\", "
+      "\"supported_opcodes\": [\"FIXED_FD_INSTALL\"], "
+      "\"observed_success_flags\": [\"MORE\", \"SOCK_NONEMPTY\"]}}}]")
   endif()
   string(CONCAT linux_liburing_manifest
     "{\"interface_baseline\": \"${uring_baseline_name}\", "
@@ -84,6 +87,10 @@ if(TARGET sched-flow-linux-uring)
     "\"tested_exact_baseline_tuples\": ${tested_uring_tuples}, "
     "\"installed_provider\": true, "
     "\"facilities\": [\"FILE\", \"NET\", \"STREAM\"], "
+    "\"direct_accept\": {\"default\": \"disabled\", "
+    "\"activation\": \"explicit_exact_tuple_with_live_probe\", "
+    "\"slots\": 2, \"peer_metadata\": \"absent\", "
+    "\"required_additional_opcodes\": [\"FIXED_FD_INSTALL\"]}, "
     "\"receive_stream_profiles\": {\"default\": \"one_shot\", "
     "\"optional_selection\": \"explicit_development_probe\", "
     "\"certified_optional_profiles\": []}, "
