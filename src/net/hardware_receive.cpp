@@ -293,7 +293,8 @@ struct hardware_receive_service::state {
         std::array<std::byte,
                    sizeof(io_uring_probe) + opcodes * sizeof(io_uring_probe_op)>
             storage{};
-    auto *probe = ::new (storage.data()) io_uring_probe{};
+    // Value-initialize the probe without list-initializing its flexible array.
+    auto *probe = ::new (storage.data()) io_uring_probe();
     if (auto rc = io_uring_register_probe(&ring, probe, opcodes); rc < 0)
       return -rc;
     if (!io_uring_opcode_supported(probe, IORING_OP_RECV_ZC) ||
