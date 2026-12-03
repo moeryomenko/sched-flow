@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from scan_ledger import NATIVE_SCAN_SPLIT, validate_ledger
+
 SECOND_NS = 1_000_000_000
 
 
@@ -179,43 +181,52 @@ def read_json(data):
     return json.loads(data, object_pairs_hook=unique_object)
 
 
-def validate_accounted_run(offers, events, cutoff, lost_records):
-    """Require one authoritative disposition per offer and bound missing telemetry."""
-    if type(cutoff) is not int or cutoff <= 0:
-        raise ValueError("invalid cutoff")
-    if type(lost_records) is not int or lost_records < 0:
-        raise ValueError("invalid trace loss count")
-    by_id = {}
-    for offer in offers:
-        job_id, arrival, deadline = (
-            offer[key] for key in ("id", "offer_ns", "deadline_ns")
-        )
-        if not (
-            all(type(value) is int for value in (job_id, arrival, deadline))
-            and job_id >= 0
-            and job_id not in by_id
-            and 0 <= arrival < min(cutoff, deadline)
-            and isinstance(offer["kind"], str)
-        ):
-            raise ValueError(f"invalid or duplicate scheduled offer {job_id}")
-        by_id[job_id] = arrival
+def validate_accounted_run(trace, run):
+    """Reconcile the native fixture with admission, delivery and trace records."""
+    validate_ledger(trace)
+    offers = trace["offers"]
+    cutoff = trace["window_ns"]
+    lost_records = run["lost_records"]
+    losses = run["trace_losses"]
+    if (
+        type(lost_records) is not int
+        or not isinstance(losses, dict)
+        or set(losses) != {"submission", "cpu", "io"}
+        or any(type(count) is not int or count < 0 for count in losses.values())
+        or sum(losses.values()) != lost_records
+    ):
+        raise ValueError("trace loss counters do not reconcile")
 
-    seen = set()
-    missing_trace = 0
-    lifecycle = ("accept_ns", "start_ns", "end_ns", "delivery_ns")
-    timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *lifecycle}
-    for event in events:
+    by_id = {}
+    for event in run["events"]:
         job_id = event["id"]
-        if type(job_id) is not int or job_id not in by_id or job_id in seen:
+        if type(job_id) is not int or not 0 <= job_id < len(offers) or job_id in by_id:
             raise ValueError(f"duplicate or unknown disposition ID: {job_id}")
-        seen.add(job_id)
+        by_id[job_id] = event
+    if len(by_id) != len(offers):
+        raise ValueError("missing authoritative offer dispositions")
+
+    missing_trace = dict.fromkeys(losses, 0)
+    lifecycle = {
+        "accept_ns": "submission",
+        "start_ns": "cpu",
+        "end_ns": "cpu",
+        "delivery_ns": "io",
+    }
+    timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *lifecycle}
+    counts = dict.fromkeys(("unsubmitted", "completed", "rejected"), 0)
+    previous_decision = 0
+    for offer in offers:
+        job_id = offer["id"]
+        event = by_id[job_id]
+        status = event["status"]
         present = timestamps & event.keys()
         if "expire_ns" in event:
             raise ValueError(f"unexpected expiration for offer {job_id}")
         if any(type(event[key]) is not int for key in present):
             raise ValueError(f"non-integer timestamp for offer {job_id}")
 
-        match event["status"]:
+        match status:
             case "unsubmitted":
                 valid = not present
             case "completed" | "rejected":
@@ -223,29 +234,68 @@ def validate_accounted_run(offers, events, cutoff, lost_records):
                     event.get("submit_ns", -1),
                     event.get("decision_ns", -1),
                 )
-                valid = by_id[job_id] <= submit < cutoff and submit <= decision
-                if event["status"] == "completed":
+                if counts["unsubmitted"]:
+                    raise ValueError(
+                        f"offer {job_id} submitted after an unsubmitted offer"
+                    )
+                if submit < previous_decision:
+                    raise ValueError(f"overlapping submission for offer {job_id}")
+                previous_decision = decision
+                valid = offer["offer_ns"] <= submit < cutoff and submit <= decision
+                if status == "completed":
                     finish = event.get("finish_ns", -1)
                     observed = [event[key] for key in lifecycle if key in event]
                     chain = [submit, *observed, finish]
                     valid &= chain == sorted(chain) and "reject_ns" not in present
                     valid &= event.get("accept_ns", submit) <= decision
-                    missing_trace += len(lifecycle) - len(observed)
+                    for field, lane in lifecycle.items():
+                        missing_trace[lane] += field not in present
                 else:
                     rejection = event.get("reject_ns", submit)
                     valid &= submit <= rejection <= decision
                     valid &= not present.intersection((*lifecycle, "finish_ns"))
-                    missing_trace += "reject_ns" not in present
+                    missing_trace["submission"] += "reject_ns" not in present
             case _:
                 valid = False
         if not valid:
             raise ValueError(f"invalid timestamps or disposition for offer {job_id}")
+        counts[status] += 1
 
-    if seen != by_id.keys():
-        raise ValueError("missing authoritative offer dispositions")
-    if missing_trace > lost_records:
-        raise ValueError("missing telemetry is not covered by the trace loss count")
-    return missing_trace
+    for lane, missing in missing_trace.items():
+        if missing > losses[lane]:
+            raise ValueError(f"{lane} trace loss does not cover missing timestamps")
+
+    delivered = counts["completed"]  # Exact final delivery, including drain.
+    expected_counts = {
+        "offered": delivered + counts["rejected"],
+        "accepted": delivered,
+        "rejected": counts["rejected"],
+        "delivered": delivered,
+    }
+    runtime_counts = run["runtime_counts"]
+    if runtime_counts != expected_counts or any(
+        type(count) is not int for count in runtime_counts.values()
+    ):
+        raise ValueError("dispositions do not match runtime counters")
+
+    scan_bytes = trace["elements"] * 4  # Native binary32 input and output.
+    expected_work = {
+        "kind": "split-avx2-affine-f32",
+        "scale": 2,
+        "bias": 1,
+        "bytes_read_per_scan": scan_bytes,
+        "bytes_written_per_scan": scan_bytes,
+        "verified_scans": delivered,
+    }
+    work = run.get("work")
+    if not isinstance(work, dict) or any(
+        work.get(key) != value or type(work[key]) is not type(value)
+        for key, value in expected_work.items()
+    ):
+        raise ValueError(
+            "native scan work metadata does not match fixture or deliveries"
+        )
+    return sum(missing_trace.values())
 
 
 def main():
@@ -265,32 +315,8 @@ def main():
         accounting = run.get("accounting")
         authoritative = accounting == "authoritative-v1"
         if authoritative:
-            missing_trace = validate_accounted_run(
-                offers, events, cutoff, run["lost_records"]
-            )
-            losses = run["trace_losses"]
-            if (
-                set(losses) != {"submission", "io", "cpu"}
-                or any(type(count) is not int or count < 0 for count in losses.values())
-                or sum(losses.values()) != run["lost_records"]
-            ):
-                raise ValueError("trace loss counters do not reconcile")
-            counts = {status: 0 for status in ("unsubmitted", "rejected", "completed")}
-            for event in events:
-                counts[event["status"]] += 1
-            accepted = counts["completed"]  # Exact final delivery, including drain.
-            expected_counts = {
-                "offered": accepted + counts["rejected"],
-                "accepted": accepted,
-                "rejected": counts["rejected"],
-                "delivered": accepted,
-            }
-            runtime_counts = run["runtime_counts"]
-            if runtime_counts != expected_counts or any(
-                type(count) is not int for count in runtime_counts.values()
-            ):
-                raise ValueError("dispositions do not match runtime counters")
-        elif accounting is None and trace.get("split") != "native-scan-dev":
+            missing_trace = validate_accounted_run(trace, run)
+        elif accounting is None and trace.get("split") != NATIVE_SCAN_SPLIT:
             validate_events(offers, events, cutoff)
         else:
             raise ValueError("unsupported or missing authoritative accounting format")

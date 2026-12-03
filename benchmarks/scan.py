@@ -8,11 +8,14 @@ import subprocess
 from pathlib import Path
 
 from evaluate import read_json
-
-MAX_OFFERS = 4096
-MAX_ELEMENTS = 4096  # One registered affine segment.
-MAX_WINDOW_NS = 5_000_000_000
-MAX_BUFFER_ELEMENTS = 16 * 1024**2
+from scan_ledger import (
+    MAX_BUFFER_ELEMENTS,
+    MAX_ELEMENTS,
+    MAX_OFFERS,
+    MAX_WINDOW_NS,
+    NATIVE_SCAN_SPLIT,
+    validate_ledger,
+)
 
 
 def generate(
@@ -40,7 +43,7 @@ def generate(
     starts = buffer_elements - elements + 1
     return {
         "version": 1,
-        "split": "native-scan-dev",
+        "split": NATIVE_SCAN_SPLIT,
         "repeat": 0,
         "seed": seed,
         "window_ns": window_ns,
@@ -61,40 +64,13 @@ def generate(
 
 def native_input(trace):
     """Validate the ledger before sending exact work and offsets to C++."""
-    if (trace["version"], trace["split"], trace["repeat"]) != (1, "native-scan-dev", 0):
-        raise ValueError("expected a version 1 development scan ledger")
+    validate_ledger(trace)
     window, seed, elements, buffer_elements = (
         trace[key] for key in ("window_ns", "seed", "elements", "buffer_elements")
     )
     offers = trace["offers"]
-    if not (
-        all(type(value) is int for value in (window, seed, elements, buffer_elements))
-        and 0 < window <= MAX_WINDOW_NS
-        and 0 <= seed < 2**32
-        and 1 <= elements <= min(MAX_ELEMENTS, buffer_elements)
-        and buffer_elements <= MAX_BUFFER_ELEMENTS
-        and isinstance(offers, list)
-        and 1 <= len(offers) <= MAX_OFFERS
-    ):
-        raise ValueError("invalid native scan fixture bounds")
     rows = [f"{window} {seed} {elements} {buffer_elements} {len(offers)}"]
-    previous = -1
-    for index, offer in enumerate(offers):
-        job_id, arrival, deadline, offset = (
-            offer[key] for key in ("id", "offer_ns", "deadline_ns", "start_index")
-        )
-        if not (
-            all(type(value) is int for value in (job_id, arrival, deadline, offset))
-            and job_id == index
-            and offer["kind"] == "scan"
-            and 0 <= arrival < window
-            and arrival >= previous
-            and 0 < deadline - arrival <= MAX_WINDOW_NS
-            and 0 <= offset <= buffer_elements - elements
-        ):
-            raise ValueError(f"invalid native scan offer at row {index}")
-        rows.append(f"{job_id} {arrival} {offset}")
-        previous = arrival
+    rows.extend("{id} {offer_ns} {start_index}".format_map(offer) for offer in offers)
     return "\n".join(rows) + "\n"
 
 
