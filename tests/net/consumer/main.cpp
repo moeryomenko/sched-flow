@@ -19,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <latch>
 #include <list>
 #include <optional>
 #include <span>
@@ -837,53 +838,123 @@ void udp_and_stop(linux_uring_context &context) {
   run(context, close(sender));
 }
 
-struct held_removal {
-  std::atomic<bool> entered{};
-  std::atomic<bool> release{};
+struct callback_probe {
+  std::latch invoked{1};
+  std::latch resume{1};
+  std::latch deregistering{1};
+  std::atomic<bool> returning{};
+  std::atomic<bool> deregistered{};
 };
 
-struct delayed_token {
+struct held_stop_token {
+  inplace_stop_token token;
+  callback_probe *probe;
+
+  bool stop_possible() const noexcept { return token.stop_possible(); }
+  bool stop_requested() const noexcept { return token.stop_requested(); }
+  bool operator==(held_stop_token const &) const noexcept = default;
+
   template <class Callback> struct callback_type {
-    explicit callback_type(delayed_token token, Callback) noexcept
-        : gate(token.gate) {}
+    callback_type(held_stop_token token, Callback callback) noexcept
+        : probe(token.probe), registration(std::in_place, token.token,
+                                           invocation{callback, probe}) {}
+
     ~callback_type() {
-      gate->entered.store(true, std::memory_order_release);
-      gate->release.wait(false, std::memory_order_acquire);
+      probe->deregistering.count_down();
+      registration.reset(); // Waits for the remote invocation to return.
+      probe->deregistered.store(true, std::memory_order_release);
     }
-    held_removal *gate;
+
+  private:
+    struct invocation {
+      Callback callback;
+      callback_probe *probe;
+
+      void operator()() const noexcept {
+        callback(); // Publish the real socket stop before pausing this call.
+        probe->invoked.count_down();
+        probe->resume.wait();
+        probe->returning.store(true, std::memory_order_release);
+      }
+    };
+
+    callback_probe *probe;
+    std::optional<inplace_stop_callback<invocation>> registration;
   };
-  held_removal *gate{};
-  bool stop_possible() const noexcept { return true; }
-  bool stop_requested() const noexcept { return false; }
-  bool operator==(delayed_token const &) const noexcept = default;
 };
 
-void close_with_delayed_operation_terminal(linux_uring_context &context) {
+void close_during_remote_stop_callback(linux_uring_context &context) {
   auto socket = run<socket_handle>(
       context, context.make_udp_socket(address_family::ipv4));
+  auto unrelated = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
+  auto sender = run<socket_handle>(
+      context, context.make_udp_socket(address_family::ipv4));
   run(context, context.bind(socket, loopback));
+  const auto address = run<endpoint>(context, context.local_endpoint(socket));
+
+  inplace_stop_source stop;
+  callback_probe probe;
   std::array<std::byte, 1> buffer{};
   result<datagram_result> read;
-  held_removal gate;
-  auto waiting = execution::connect(
-      receive_from(socket, buffer),
-      receiver<datagram_result, delayed_token>{&read, {&gate}});
-  execution::start(waiting);
-  context.run_one(linux_uring_context::clock::now());
-  inplace_stop_source stop;
-  check(stop.request_stop(), "could not prepare pre-stopped close token");
+  struct read_receiver {
+    using receiver_concept = execution::receiver_t;
+    result<datagram_result> *state;
+    held_stop_token token;
+    std::thread::id owner;
+
+    auto get_env() const noexcept -> environment<held_stop_token> {
+      return {token};
+    }
+    void set_value(datagram_result) && noexcept {
+      check(false, "cancelled receive returned a datagram");
+    }
+    void set_stopped() && noexcept {
+      check(false, "committed receive used the pre-commit stopped channel");
+    }
+    void set_error(io::io_error error) && noexcept {
+      check(std::this_thread::get_id() == owner,
+            "stopped receive completed off the owner");
+      check(token.probe->deregistered.load(std::memory_order_acquire),
+            "receive completed before callback deregistration");
+      check(!state->ready(), "receive completed more than once");
+      state->error = error;
+    }
+  };
+  auto waiting = execution::connect(receive_from(socket, buffer),
+                                    read_receiver{&read,
+                                                  {stop.get_token(), &probe},
+                                                  std::this_thread::get_id()});
+
+  inplace_stop_source close_stop;
+  check(close_stop.request_stop(), "could not prepare pre-stopped close token");
   result<> first, second;
   auto a = execution::connect(
-      close(socket), receiver<std::monostate>{&first, stop.get_token()});
+      close(socket), receiver<std::monostate>{&first, close_stop.get_token()});
   auto b = execution::connect(
-      close(socket), receiver<std::monostate>{&second, stop.get_token()});
-  std::atomic<bool> start_close{};
-  std::jthread remote([&] {
-    start_close.wait(false, std::memory_order_acquire);
-    execution::start(b);
+      close(socket), receiver<std::monostate>{&second, close_stop.get_token()});
+  result<> bound;
+  auto rebind = execution::connect(context.bind(unrelated, address),
+                                   receiver<std::monostate>{&bound});
+  const std::array payload{std::byte{0x73}};
+  std::array<std::byte, payload.size()> received{};
+  result<io::transfer_result> sent;
+  result<datagram_result> datagram;
+  auto sending = execution::connect(send_to(sender, payload, address),
+                                    receiver<io::transfer_result>{&sent});
+  auto receiving = execution::connect(receive_from(unrelated, received),
+                                      receiver<datagram_result>{&datagram});
+
+  execution::start(waiting);
+  context.run_one(linux_uring_context::clock::now());
+  check(!read.ready(), "idle receive did not stay pending");
+  std::jthread stopper([&] {
+    check(stop.request_stop(), "could not request stop remotely");
+    check(probe.returning.load(std::memory_order_acquire),
+          "remote stop did not invoke the callback");
   });
-  start_close.store(true, std::memory_order_release);
-  start_close.notify_one();
+  probe.invoked.wait();
+  std::jthread remote([&] { execution::start(b); });
   execution::start(a);
   remote.join();
   check(!first.ready() && !second.ready(),
@@ -892,16 +963,45 @@ void close_with_delayed_operation_terminal(linux_uring_context &context) {
   drive(context, second);
   check(first.value && second.value && !first.stopped && !second.stopped,
         "close waiters did not share the successful cleanup result");
-  // Hold the independent read receiver's stop-callback retirement; close
-  // only depends on the native operation and buffer access having retired.
-  check(!read.ready(), "held stop callback did not delay its own terminal");
-  gate.release.store(true, std::memory_order_release);
-  gate.release.notify_one();
+  probe.deregistering.wait();
+  check(!probe.returning.load(std::memory_order_acquire) &&
+            !probe.deregistered.load(std::memory_order_acquire) &&
+            !read.ready(),
+        "target retirement did not overlap the active remote callback");
+
+  // The retired socket no longer owns its port. Use the same reactor to
+  // transfer real bytes between two other sockets while deregistration waits.
+  execution::start(rebind);
+  drive(context, bound);
+  check(bound.value.has_value(), "close did not release the UDP port");
+  execution::start(receiving);
+  execution::start(sending);
+  drive(context, sent);
+  drive(context, datagram);
+  check(sent.value && sent.value->bytes == payload.size() && datagram.value &&
+            datagram.value->copied_bytes == payload.size() &&
+            received == payload,
+        "unrelated native UDP transfer did not complete during deregistration");
+  check(!probe.returning.load(std::memory_order_acquire) &&
+            !probe.deregistered.load(std::memory_order_acquire) &&
+            !read.ready(),
+        "unrelated CQ progress released the held receive terminal");
+
+  probe.resume.count_down();
+  stopper.join();
   drive(context, read);
-  check(gate.entered.load(std::memory_order_acquire) &&
-            (read.stopped ||
-             (read.error && read.error->stop == io::stop_reason::shutdown)),
-        "socket close did not retire the cancelled operation safely");
+  check(probe.returning.load(std::memory_order_acquire) &&
+            probe.deregistered.load(std::memory_order_acquire) && read.error &&
+            read.error->code == std::errc::operation_canceled &&
+            read.error->stop == io::stop_reason::requested &&
+            read.error->identity.native_id != 0 &&
+            read.error->effects == io::effect_state::none &&
+            read.error->confirmed_bytes == 0,
+        "receive did not finalize with the committed remote cancellation");
+  run(context, close(unrelated));
+  run(context, close(sender));
+  std::puts("NET active remote stop: close and unrelated UDP completed before "
+            "the receive finalized");
 }
 
 void close_quota_is_reserved_at_connection(linux_uring_context &context) {
@@ -1354,7 +1454,7 @@ int main(int argc, char **argv) try {
   stream_leases_bound_buffer_reuse(**opened);
   auto retained = tcp_streams(**opened);
   udp_and_stop(**opened);
-  close_with_delayed_operation_terminal(**opened);
+  close_during_remote_stop_callback(**opened);
   close_quota_is_reserved_at_connection(**opened);
   auto idle = run<socket_handle>(
       **opened, (**opened).make_tcp_socket(address_family::ipv4));
