@@ -30,6 +30,7 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
   "LINKER:--wrap=_ZN10sched_flow3cpu7kernels10probe_avx2ESt4spanIKSt4byteLm18446744073709551615EERNS0_6detail11kernel_work11probe_stateEhb"
 )
 foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
+                          lease-return-after-join lease-return-during-detach
                           shutdown-deadline-caller shutdown-deadline-owned
                           seal-after-task seal-after-read seal-after-vector seal-after-write
                           failure-caller failure-owned expired-caller expired-owned

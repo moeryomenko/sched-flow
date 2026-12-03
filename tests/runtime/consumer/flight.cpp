@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <numeric>
 #include <semaphore>
 #include <source_location>
@@ -681,6 +682,198 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   }
   check(::close(result_fd) == 0);
   check(allocations.load() == heap_before);
+  return 0;
+}
+
+struct lease_return_probe {
+  const std::thread::id maintenance = std::this_thread::get_id();
+  bool pause_notify{};
+  std::binary_semaphore entered{0};
+  std::binary_semaphore resume{0};
+  std::atomic<unsigned> notifications{};
+  std::atomic<unsigned> unmaps{};
+  std::span<std::byte> mapping{};
+
+  auto backend(std::size_t page) noexcept -> sf::memory::arena_backend {
+    return {this, page,
+            +[](void *context, std::size_t bytes) noexcept
+                -> std::expected<std::span<std::byte>, int> {
+              auto *base = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (base == MAP_FAILED)
+                return std::unexpected(errno);
+              auto &probe = *static_cast<lease_return_probe *>(context);
+              probe.mapping = {static_cast<std::byte *>(base), bytes};
+              return probe.mapping;
+            },
+            nullptr,
+            +[](void *context, std::span<std::byte> bytes) noexcept {
+              auto &probe = *static_cast<lease_return_probe *>(context);
+              check(std::this_thread::get_id() == probe.maintenance,
+                    "output unmapped outside the maintenance thread");
+              check(bytes.data() == probe.mapping.data() &&
+                    bytes.size() == probe.mapping.size());
+              check(::munmap(bytes.data(), bytes.size()) == 0);
+              probe.mapping = {};
+              ++probe.unmaps;
+            }};
+  }
+
+  auto signal() noexcept -> sf::memory::arena_return_signal {
+    // This is an observable substitute for a notification target. Keep it
+    // live after detachment so even an erroneous late call can be counted.
+    return {this, +[](void *context) noexcept {
+              auto &probe = *static_cast<lease_return_probe *>(context);
+              check(++probe.notifications == 1 && probe.pause_notify,
+                    "unexpected output return notification");
+              check(std::this_thread::get_id() != probe.maintenance);
+              probe.entered.release();
+              check(probe.resume.try_acquire_for(5s),
+                    "shutdown coordinator did not release notification");
+            }};
+  }
+};
+
+int lease_return_flight(int cpu, bool after_join) {
+  const auto page = ::sysconf(_SC_PAGESIZE);
+  check(page > 0);
+  const auto extent = static_cast<std::size_t>(page);
+  constexpr std::array input{0.0F, 2.0F, 4.0F, 6.0F};
+  constexpr std::array expected{1.0F, 5.0F, 9.0F, 13.0F};
+  alignas(64) std::array<std::byte, 64> read_backing{};
+  lease_return_probe probe{.pause_notify = !after_join};
+  sf::memory::root_account root;
+  sf::memory::arena read{root};
+  sf::memory::arena output{root};
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(extent + read_backing.size(), 64, 2).has_value());
+  check(reclamation.start({extent + read_backing.size(), 2}).has_value());
+  const sf::memory::arena_descriptor descriptor{sizeof(input), 64};
+  const auto read_ready = reclamation.prepare(read, descriptor, read_backing);
+  const auto output_ready = reclamation.prepare(
+      output, descriptor, probe.backend(extent), probe.signal());
+  check(read_ready && output_ready);
+
+  sf::runtime_control control;
+  sf::runtime_config config{.agent_mode = sf::runtime_agent_mode::caller_driven,
+                            .cpu = cpu,
+                            .development_probe = true,
+                            .storage = {&root, &reclamation, &read, &output},
+                            .control = &control};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0);
+  std::unique_ptr<void, decltype(&std::free)> backing{allocation, std::free};
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes};
+  auto owner = sf::make_runtime(config);
+  if (!owner) {
+    const auto &error = owner.error();
+    check(error.field == sf::runtime_field::native_io &&
+          (error.cause == sf::initialization_failure::unsupported ||
+           error.native_status == EPERM || error.native_status == EACCES ||
+           error.native_status == ENOSYS || error.native_status == EOPNOTSUPP));
+    check(read.detach_returns() && output.detach_returns());
+    check(reclamation.reclaim() == 2 && reclamation.finish().has_value());
+    return 77;
+  }
+  auto &runtime = **owner;
+  observations work{.runtime = &runtime};
+  {
+    const int source_fd = ::memfd_create("managed lease source", MFD_CLOEXEC);
+    const int sink_fd = ::memfd_create("managed lease sink", MFD_CLOEXEC);
+    check(source_fd >= 0 && sink_fd >= 0);
+    check(::pwrite(source_fd, input.data(), sizeof(input), 0) == sizeof(input));
+    auto source = sf::runtime_file::inspect(source_fd);
+    auto sink = sf::runtime_file::inspect(sink_fd);
+    auto read_reservation = read.try_reserve(read_ready->generation);
+    auto output_reservation = output.try_reserve(output_ready->generation);
+    check(source && sink && read_reservation && output_reservation);
+    auto op = ex::connect(
+        runtime.transform_file({*source,
+                                *sink,
+                                read_reservation->materialize(),
+                                output_reservation->materialize(),
+                                0,
+                                0,
+                                {2.0F, 1.0F},
+                                std::chrono::steady_clock::now() + 5s}),
+        file_receiver{&work});
+    ex::start(op);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!work.deliveries) {
+      for (auto lane : {sf::runtime_lane::io, sf::runtime_lane::cpu,
+                        sf::runtime_lane::retirement}) {
+        const auto progress = runtime.drive(lane, 1);
+        check(progress == sf::runtime_progress::progress ||
+              progress == sf::runtime_progress::idle);
+      }
+      check(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    check(work.deliveries == 1 && !work.failure && !work.rejection);
+    check(work.result.read.bytes == sizeof(input) &&
+          work.result.written.bytes == sizeof(expected));
+    check(::fcntl(source_fd, F_GETFD) < 0 && errno == EBADF);
+    check(::fcntl(sink_fd, F_GETFD) < 0 && errno == EBADF);
+  }
+  check(output.owns(work.result.output) &&
+        output.state() == sf::memory::arena_state::ready);
+  check(probe.notifications == 0 && probe.unmaps == 0);
+  auto result = std::move(work.result.output);
+  if (after_join) {
+    runtime.request_shutdown(sf::shutdown_mode::drain);
+    drive_to_retirement(runtime);
+    check(runtime.join() == sf::runtime_join::joined);
+    owner = std::unexpected(sf::initialization_error{});
+    backing.reset();
+    check(control.idle());
+    const auto closed = output.try_reserve(output_ready->generation);
+    check(!closed && closed.error() == sf::memory::memory_error::arena_closed);
+    check(reclamation.reclaim() == 1 && reclamation.used() == extent &&
+          probe.unmaps == 0 && root.try_usage()->retained == extent);
+  }
+
+  check(std::ranges::equal(result.bytes(), std::as_bytes(std::span{expected})));
+  std::jthread returning([lease = std::move(result)]() mutable {
+    lease.reset();
+    check(!lease);
+  });
+  if (!after_join) {
+    check(probe.entered.try_acquire_for(5s), "online return did not notify");
+    // A real shutdown turn must seal arena returns and wait for the callback
+    // tail. Runtime join already implies this wait has finished.
+    runtime.request_shutdown(sf::shutdown_mode::drain);
+    static_cast<void>(runtime.drive(sf::runtime_lane::io, 1));
+    const auto pending = runtime.shutdown_status();
+    check(pending.requested && !pending.execution_quiescent &&
+          !pending.managed_slot_occupied &&
+          pending.last_io_obligation ==
+              sf::runtime_io_shutdown_obligation::arena_returns);
+    check(output.state() == sf::memory::arena_state::closing);
+    check(reclamation.reclaim() == 1 && reclamation.used() == extent &&
+          probe.unmaps == 0 && root.try_usage()->retained == 0);
+    probe.resume.release();
+    returning.join();
+    check(probe.notifications == 1 && probe.unmaps == 0);
+    drive_to_retirement(runtime);
+    check(runtime.join() == sf::runtime_join::joined);
+    owner = std::unexpected(sf::initialization_error{});
+    backing.reset();
+    check(control.idle());
+  } else {
+    returning.join();
+    check(probe.notifications == 0);
+  }
+  check(root.try_usage()->retained == 0 && reclamation.used() == extent &&
+        probe.unmaps == 0);
+  // Query the live mapping without reading any returned lease bytes.
+  unsigned char residency{};
+  check(::mincore(probe.mapping.data(), probe.mapping.size(), &residency) == 0);
+  check(reclamation.reclaim() == 1 && reclamation.used() == 0 &&
+        probe.unmaps == 1 &&
+        output.state() == sf::memory::arena_state::released);
+  check(reclamation.reclaim() == 0 && reclamation.finish().has_value());
   return 0;
 }
 
@@ -2123,6 +2316,10 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
+  if (scenario == "lease-return-after-join")
+    return lease_return_flight(cpu, true);
+  if (scenario == "lease-return-during-detach")
+    return lease_return_flight(cpu, false);
   if (scenario.starts_with("shutdown-deadline-"))
     return shutdown_deadline_flight(mode, cpu);
   if (scenario.starts_with("prefetch-"))
