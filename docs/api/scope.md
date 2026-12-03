@@ -53,10 +53,12 @@ resources are alive. Forwarding adapters can carry scope dependencies across
 scheduler changes. An eager `spawn` or `spawn_future` forwards an environment
 but starts with its own scope association. When a library control in that
 producer retains additional scope retirement claims, its children also see
-those live dependencies. A leaf producer that only forwards the environment
-does not acquire those claims. Opaque boundaries, raw callbacks and waits
-whose dependencies are introduced outside these environments may have no
-identifiable provenance.
+the identifiable scopes in that held plan. A leaf producer that only
+forwards the environment does not acquire those claims. A generic query
+result cannot supply scope identity. Opaque or custom retirement plans are
+still acquired normally; preparation does not infer their scope identities.
+Raw callbacks and waits whose dependencies are introduced outside these
+environments may also have no identifiable provenance.
 A successful check means no matching dependency was identified. The usual
 outside-work precondition still applies, including if the returned sender
 is moved into a different dependency context. Keep the scope alive through

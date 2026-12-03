@@ -140,9 +140,6 @@ public:
   }
 
   scope_state *state() const noexcept { return state_; }
-  bool retains_scope(const void *scope) const noexcept {
-    return state_ == scope;
-  }
 
   static association acquire(scope_state *state) noexcept {
     return association(state != nullptr && state->acquire() ? state : nullptr);
@@ -239,14 +236,15 @@ struct nested_env_t {
     return retirement_plan{core::child_retirement_plan(parent), state};
   }
 
-  bool query(core::enclosing_scope_query, const void *scope) const noexcept {
+  core::scope_match query(core::enclosing_scope_query,
+                          const void *scope) const noexcept {
     if (state == scope) {
-      return true;
+      return {true};
     }
     if constexpr (InheritDependencies) {
-      return core::depends_on_scope(parent, scope);
+      return {core::depends_on_scope(parent, scope)};
     }
-    return false;
+    return {false};
   }
 
   template <core::forwarding_query_type Query, class... Args>
@@ -629,6 +627,18 @@ auto nest(S &&source, const Token &token) noexcept(
 } // namespace sched_flow::ext
 
 namespace sched_flow::execution::detail {
+
+template <bool Counting, class Env, bool InheritDependencies>
+struct stable_scope_plan<
+    ext::scope_detail::nested_env_t<Counting, Env, InheritDependencies>> {
+  using scope_env =
+      ext::scope_detail::nested_env_t<Counting, Env, InheritDependencies>;
+
+  static bool contains(const scope_env &env, const void *scope) noexcept {
+    return env.state == scope ||
+           lookup_scope<held_plan_scope_query>(env.parent, scope);
+  }
+};
 
 template <bool Counting, class S>
 inline constexpr bool uses_typed_signature_discovery<

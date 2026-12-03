@@ -8,7 +8,6 @@
 #include <memory>
 #include <new>
 #include <span>
-#include <tuple>
 
 namespace sched_flow::execution {
 
@@ -40,7 +39,13 @@ struct no_child_retirement {
 };
 
 template <class Env> auto child_retirement_plan(const Env &env) noexcept {
-  if constexpr (requires { env.query(scoped_child_retirement_query{}); }) {
+  // The result is copied by value before hold(), including when a custom
+  // query returns a reference. Ignore unrelated catch-all query results.
+  if constexpr (requires {
+                  std::declval<std::decay_t<decltype(env.query(
+                      scoped_child_retirement_query{}))>>()
+                      .hold();
+                }) {
     return env.query(scoped_child_retirement_query{});
   } else {
     return no_child_retirement{};
@@ -68,50 +73,84 @@ struct enclosing_scope_query {
   }
 };
 
+struct scope_match {
+  bool found;
+};
+
+// Only library-owned plan carriers can establish stable plan identity. A
+// custom environment may forward ordinary queries but replace its plan.
+struct held_plan_scope_query {};
+
+template <class Env> struct stable_scope_plan {
+  static bool contains(const Env &, const void *) noexcept { return false; }
+};
+
+template <class Query, class Env>
+concept scope_identity_query = requires(const Env &env, const void *scope) {
+  { env.query(Query{}, scope) } noexcept -> std::same_as<scope_match>;
+};
+
+template <class Query, class Env>
+bool lookup_scope(const forwarding_env<Env> &, const void *) noexcept;
+
+template <class Query, class Local, class Parent>
+bool lookup_scope(const joined_env<Local, Parent> &, const void *) noexcept;
+
+template <class Query, class Env>
+bool lookup_scope(const Env &env, const void *scope) noexcept {
+  if constexpr (std::same_as<Query, held_plan_scope_query>) {
+    return stable_scope_plan<Env>::contains(env, scope);
+  } else if constexpr (scope_identity_query<Query, Env>) {
+    return env.query(Query{}, scope).found;
+  }
+  return false;
+}
+
+template <class Query, class Env>
+bool lookup_scope(const forwarding_env<Env> &env, const void *scope) noexcept {
+  return lookup_scope<Query>(std::as_const(env.env), scope);
+}
+
+template <class Query, class Local, class Parent>
+bool lookup_scope(const joined_env<Local, Parent> &env,
+                  const void *scope) noexcept {
+  if constexpr (std::same_as<Query, held_plan_scope_query>) {
+    // Follow the same precedence as the actual unary retirement-plan query.
+    // An opaque override cannot certify the identity its hold acquired.
+    if constexpr (sched_flow::detail::has_query<
+                      scoped_child_retirement_query,
+                      std::remove_reference_t<Local>>) {
+      return lookup_scope<Query>(std::as_const(env.local), scope);
+    }
+  } else if constexpr (scope_identity_query<Query, Local>) {
+    return lookup_scope<Query>(std::as_const(env.local), scope);
+  }
+  return lookup_scope<Query>(std::as_const(env.parent), scope);
+}
+
 template <class Env>
 bool depends_on_scope(const Env &env, const void *scope) noexcept {
-  if constexpr (requires {
-                  {
-                    env.query(enclosing_scope_query{}, scope)
-                  } noexcept -> std::same_as<bool>;
-                }) {
-    return env.query(enclosing_scope_query{}, scope);
-  }
-  return false;
+  return lookup_scope<enclosing_scope_query>(env, scope);
 }
 
-template <class... Claims>
-bool retains_scope(const std::tuple<Claims...> &claims,
-                   const void *scope) noexcept;
-
-template <class Claim>
-bool retains_scope(const Claim &claim, const void *scope) noexcept {
-  if constexpr (requires {
-                  { claim.retains_scope(scope) } noexcept -> std::same_as<bool>;
-                }) {
-    return claim.retains_scope(scope);
-  }
-  return false;
+template <class Env>
+const auto &hold_source(const forwarding_env<Env> &env) noexcept {
+  return env.env;
 }
 
-template <class... Claims>
-bool retains_scope(const std::tuple<Claims...> &claims,
-                   const void *scope) noexcept {
-  return std::apply(
-      [scope](const auto &...claim) noexcept {
-        return (retains_scope(claim, scope) || ...);
-      },
-      claims);
+template <class Env> const auto &hold_source(const Env &env) noexcept {
+  return env.parent;
 }
 
-// Expose the claims the control actually owns, rather than the plan it
-// received. An eager leaf can forward a plan without retaining its scopes.
-template <class Env, class Holds> struct held_scope_environment {
+// The type records the control's unconditional hold. Query the stable
+// upstream plan through the existing environment, before local overrides.
+// No extra state is captured by senders that store this environment.
+template <class Env> struct held_scope_environment {
   Env env;
-  const Holds *holds;
 
-  bool query(enclosing_scope_query, const void *scope) const noexcept {
-    return retains_scope(*holds, scope) || depends_on_scope(env, scope);
+  scope_match query(enclosing_scope_query, const void *scope) const noexcept {
+    return {depends_on_scope(env, scope) ||
+            lookup_scope<held_plan_scope_query>(hold_source(env), scope)};
   }
 
   template <class Query, class... Args>
@@ -124,21 +163,28 @@ template <class Env, class Holds> struct held_scope_environment {
   }
 };
 
+template <class Env> struct stable_scope_plan<held_scope_environment<Env>> {
+  static bool contains(const held_scope_environment<Env> &env,
+                       const void *scope) noexcept {
+    return lookup_scope<held_plan_scope_query>(env.env, scope);
+  }
+};
+
 template <class Env, class Holds>
 using held_scope_env =
     std::conditional_t<std::same_as<Holds, no_child_retirement>, Env,
-                       held_scope_environment<Env, Holds>>;
+                       held_scope_environment<Env>>;
 
 template <class Env, class Parent>
 using child_scope_env = held_scope_env<Env, child_retirement_t<Parent>>;
 
 template <class Holds, class ReadEnv>
-auto with_held_scopes(const Holds &holds, ReadEnv read_env) noexcept
+auto with_held_scopes(const Holds &, ReadEnv read_env) noexcept
     -> held_scope_env<std::invoke_result_t<ReadEnv>, Holds> {
   if constexpr (std::same_as<Holds, no_child_retirement>) {
     return read_env();
   } else {
-    return {read_env(), &holds};
+    return {read_env()};
   }
 }
 

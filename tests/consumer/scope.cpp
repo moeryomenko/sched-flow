@@ -230,6 +230,122 @@ struct empty_receiver {
   void set_stopped() && noexcept { *result = -1; }
 };
 
+struct generic_query_environment {
+  template <class Key> bool query(const Key &) const noexcept { return true; }
+
+  template <class Key, class Arg>
+  bool query(const Key &, const Arg &) const noexcept {
+    return true;
+  }
+};
+
+struct opaque_retirement_environment {
+  unsigned &holds;
+
+  struct claim {};
+  struct plan {
+    unsigned &holds;
+    claim hold() const noexcept {
+      ++holds;
+      return {};
+    }
+  };
+
+  plan query(ex::detail::scoped_child_retirement_query) const noexcept {
+    return {holds};
+  }
+
+  template <class Key, class Arg>
+  bool query(const Key &, const Arg &) const noexcept {
+    return true;
+  }
+};
+
+struct snapshot_sender {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::completion_signatures<ex::set_value_t()>;
+  ext::simple_counting_scope &scope;
+  ex::static_storage_requirements &snapshot_size;
+
+  template <class R> struct operation {
+    using operation_state_concept = ex::operation_state_t;
+    R receiver;
+    ex::env_of_t<R> snapshot;
+    ext::simple_counting_scope &scope;
+    ex::static_storage_requirements &snapshot_size;
+
+    void start() & noexcept {
+      check(scope.try_join_from(snapshot) ==
+            std::unexpected(ext::scope_join_prepare_error::self_dependency));
+      snapshot_size = {sizeof(snapshot), alignof(decltype(snapshot))};
+      ex::set_value(std::move(receiver));
+    }
+  };
+
+  template <class R> auto connect(R receiver) const noexcept {
+    return operation<R>{receiver, ex::get_env(receiver), scope, snapshot_size};
+  }
+};
+
+template <class MakeSender>
+auto measure_snapshot(MakeSender make_sender,
+                      ex::static_storage_requirements &snapshot_size) {
+  ext::simple_counting_scope scope;
+  auto nested = scope.get_token().nest(
+      make_sender(snapshot_sender{scope, snapshot_size}));
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(nested), empty_receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  int finished = 0;
+  auto op = ex::try_prepare_static_connection(storage, std::move(nested),
+                                              empty_receiver{&finished});
+  check(op.has_value());
+  ex::start(*op);
+  op->reset();
+  check(finished == 1 && storage.idle());
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver<>{{}, &joined});
+  ex::start(join);
+  check(joined);
+  return needs;
+}
+
+void checked_join_snapshot_compatibility() {
+  ext::simple_counting_scope unrelated;
+  const bool accepted =
+      unrelated.try_join_from(generic_query_environment{}).has_value();
+  ex::static_storage_requirements leaf{}, predecessor{}, branch{};
+  const auto leaf_needs =
+      measure_snapshot([](auto sender) noexcept { return sender; }, leaf);
+  const auto predecessor_needs = measure_snapshot(
+      [](auto sender) noexcept {
+        return ex::let_value(sender, []() noexcept { return ex::just(); });
+      },
+      predecessor);
+  const auto branch_needs = measure_snapshot(
+      [](auto sender) noexcept {
+        return ex::let_value(ex::just(),
+                             [sender]() noexcept { return sender; });
+      },
+      branch);
+
+  std::printf(
+      "snapshot backing: leaf=%zu/%zu predecessor=%zu/%zu branch=%zu/%zu\n",
+      leaf_needs.bytes, leaf_needs.alignment, predecessor_needs.bytes,
+      predecessor_needs.alignment, branch_needs.bytes, branch_needs.alignment);
+  std::fflush(stdout);
+  if (!accepted || predecessor.bytes != leaf.bytes ||
+      predecessor.alignment != leaf.alignment) {
+    std::fprintf(stderr,
+                 "scope query/storage compatibility: unrelated=%d leaf=%zu/%zu "
+                 "predecessor=%zu/%zu\n",
+                 accepted, leaf.bytes, leaf.alignment, predecessor.bytes,
+                 predecessor.alignment);
+    std::abort();
+  }
+}
+
 void checked_join_from_nested_work() {
   ext::simple_counting_scope outer;
   ext::counting_scope inner;
@@ -252,23 +368,30 @@ void checked_join_from_nested_work() {
                 std::unexpected(error::self_dependency));
           check(independent.try_join_from(env).has_value());
 
+          auto spawn = [&]<class Producer, class Environment>(
+                           Producer producer, const Environment &environment,
+                           bool deferred = false) noexcept {
+            constexpr auto needs =
+                *ext::spawn_requirements<Producer, Environment, false>();
+            alignas(needs.operation.alignment)
+                std::array<std::byte, needs.operation.bytes>
+                    bytes{};
+            ext::scope_storage backing{bytes};
+            check(ext::try_spawn(backing, detached.get_token(),
+                                 std::move(producer), environment)
+                      .has_value());
+            check(backing.idle() != deferred);
+            if (deferred) {
+              check(eager_queue.run_one() && backing.idle());
+            }
+          };
           auto probe = ex::read_env([&](const auto &producer_env) noexcept {
             check(outer.try_join_from(producer_env).has_value());
             check(inner.try_join_from(producer_env).has_value());
             check(detached.try_join_from(producer_env) ==
                   std::unexpected(error::self_dependency));
           });
-          using Env = std::remove_cvref_t<decltype(env)>;
-          constexpr auto needs =
-              *ext::spawn_requirements<decltype(probe), Env, false>();
-          alignas(needs.operation.alignment)
-              std::array<std::byte, needs.operation.bytes>
-                  bytes{};
-          ext::scope_storage backing{bytes};
-          check(ext::try_spawn(backing, detached.get_token(), std::move(probe),
-                               env)
-                    .has_value());
-          check(backing.idle());
+          spawn(probe, env);
 
           auto composed = ex::let_value(
               ex::schedule(eager_queue.get_scheduler()), [&]() noexcept {
@@ -281,17 +404,33 @@ void checked_join_from_nested_work() {
                         std::unexpected(error::self_dependency));
                 });
               });
-          constexpr auto composed_needs =
-              *ext::spawn_requirements<decltype(composed), Env, false>();
-          alignas(composed_needs.operation.alignment)
-              std::array<std::byte, composed_needs.operation.bytes>
-                  composed_bytes{};
-          ext::scope_storage composed_backing{composed_bytes};
-          check(ext::try_spawn(composed_backing, detached.get_token(),
-                               std::move(composed), env)
-                    .has_value());
-          check(!composed_backing.idle() && eager_queue.run_one() &&
-                composed_backing.idle());
+          spawn(std::move(composed), env, true);
+
+          unsigned custom_holds = 0;
+          ex::detail::joined_env<opaque_retirement_environment, decltype(env)>
+              replaced_plan{{custom_holds}, env};
+          spawn(ex::let_value(ex::just(), [probe]() noexcept { return probe; }),
+                replaced_plan);
+          check(custom_holds == 1);
+
+          auto transformed = ext::write_env(
+              ex::let_value(
+                  ex::just(),
+                  [&]() noexcept {
+                    return ex::read_env([&](const auto &producer_env) noexcept {
+                      check(outer.try_join_from(producer_env) ==
+                            std::unexpected(error::self_dependency));
+                      check(inner.try_join_from(producer_env) ==
+                            std::unexpected(error::self_dependency));
+                      check(detached.try_join_from(producer_env) ==
+                            std::unexpected(error::self_dependency));
+                      check(
+                          independent.try_join_from(producer_env).has_value());
+                    });
+                  }),
+              opaque_retirement_environment{custom_holds});
+          spawn(std::move(transformed), env);
+          check(custom_holds == 2);
           checked = true;
         });
       });
@@ -552,6 +691,7 @@ int main() {
   deferred_join_waits_for_destruction(true);
   deferred_join_waits_for_destruction<true>(false);
   deferred_join_waits_for_destruction<true>(true);
+  checked_join_snapshot_compatibility();
   checked_join_from_nested_work();
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
