@@ -84,6 +84,51 @@ class CpuNativeTest(unittest.TestCase):
             self.assertEqual(delayed["runtime_counts"]["delivered"], 1)
             self.assertFalse(delayed["capture_gate_pass"])
 
+    def test_check_rejects_phantom_outcomes_and_requires_matching_trace_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text(command("generate", "--workload", "mixed").stdout)
+            delayed = self.replay(
+                trace, "--pause-cpu-until-ns", 82_000_000, "--hold-after", 4
+            )
+            accepted = delayed["events"][0]
+            run = Path(directory) / "run.json"
+            for index in (0, 1, 4):  # Completed after cutoff, rejected, unsubmitted.
+                with self.subTest(disposition=delayed["events"][index]["status"]):
+                    events = delayed["events"].copy()
+                    events[index] = events[index] | {"expire_ns": 4_000_000}
+                    run.write_text(json.dumps(delayed | {"events": events}))
+                    result = command("check", trace, run)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(result.stdout)
+            events = [
+                {k: v for k, v in accepted.items() if k != "accept_ns"},
+                *delayed["events"][1:],
+            ]
+            for lane in ("cpu", "submission"):
+                run.write_text(
+                    json.dumps(
+                        delayed
+                        | {
+                            "events": events,
+                            "lost_records": 1,
+                            "trace_losses": delayed["trace_losses"] | {lane: 1},
+                        }
+                    )
+                )
+                if lane == "cpu":
+                    rejected = command("check", trace, run)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertFalse(rejected.stdout)
+                else:
+                    summary = self.run_json("check", trace, run)
+                    self.assertEqual(summary["overall"]["expired"], 0)
+                    self.assertEqual(summary["overall"]["unfinished"], 1)
+                    self.assertEqual(
+                        summary["overall"]["unfinished_age_ns"]["max"], 80_000_000
+                    )
+                    self.assertFalse(summary["capture_gate_pass"])
+
     def test_missing_or_duplicate_disposition_is_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "trace.json"
@@ -123,6 +168,46 @@ class CpuNativeTest(unittest.TestCase):
             unavailable = command("replay", trace, BINARY, "--prefetch", "next")
             self.assertEqual(unavailable.returncode, 2)
             self.assertEqual(json.loads(unavailable.stdout)["status"], "unsupported")
+
+    def test_check_and_compare_reject_contradictory_cache_preparation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text(command("generate", "--table-elements", 17).stdout)
+            cold = self.replay(trace, "--cache", "cold")
+            warm = self.replay(trace, "--cache", "warm")
+            left = Path(directory) / "cold.json"
+            right = Path(directory) / "warm.json"
+            left.write_text(json.dumps(cold))
+            right.write_text(json.dumps(warm))
+            pair = self.run_json("compare", trace, left, right)
+            self.assertEqual(pair["changed_mode"], "cache")
+            self.assertTrue(pair["equal_completed_work"])
+            wrong_graph = cold["work"] | {
+                "graph_hash_u64": cold["work"]["graph_hash_u64"] ^ 1
+            }
+            left.write_text(json.dumps(cold | {"work": wrong_graph}))
+            wrong = command("check", trace, left)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertFalse(wrong.stdout)
+            left.write_text(json.dumps(cold))
+            prime = warm["cache_preparation"]["prime_sum"]
+            for candidate, path, values in (
+                (cold, left, ({}, {"prime_sum": prime}, {"prime_sum": False})),
+                (warm, right, ({"prime_sum": prime + 1}, {"prime_sum": float(prime)})),
+            ):
+                for prep in values:
+                    with self.subTest(cache=candidate["modes"]["cache"], prep=prep):
+                        path.write_text(
+                            json.dumps(candidate | {"cache_preparation": prep})
+                        )
+                        for args in (
+                            ("check", trace, path),
+                            ("compare", trace, left, right),
+                        ):
+                            result = command(*args)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertFalse(result.stdout)
+                        path.write_text(json.dumps(candidate))
 
     def test_unsupported_modes_and_placement_have_no_score(self):
         with tempfile.TemporaryDirectory() as directory:

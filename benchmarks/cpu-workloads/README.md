@@ -108,6 +108,10 @@ python3 -B "$driver" compare "$out/large.ledger.json" \
   lines. The size class describes table bytes versus reported LLC capacity,
   and warm preparation above LLC does not make the entire table resident.
   The fixture does not measure per-offer cache residency or DRAM traffic.
+  `check` and `compare` rebuild the seeded graph from the ledger to verify
+  the graph fingerprint, completed endpoints and exact warm-prime sum.
+  Cold runs must report a zero prime sum. These checks happen outside the
+  native replay window and use a temporary permutation of up to 128 MiB.
 - The producer makes one attempt per reached offer, sleeping to absolute
   times irrespective of previous completions. Deadlines are accounting
   targets, not cancellation requests. Cutoff stays fixed while accepted
@@ -119,6 +123,9 @@ python3 -B "$driver" compare "$out/large.ledger.json" \
   submissions, unfinished age and separate TS/VES distributions. Stage
   elapsed time includes any gaps between segments; their summed execution
   time is reported separately. Trace loss invalidates timing evidence.
+  `check` rejects disposition fields the CPU runner cannot emit, including
+  expiry, and requires missing trace boundaries to be covered by loss on
+  their own lane.
 - The fixture confirms reciprocal sysfs sibling topology, effective
   affinity and CPU residency samples before and after the replay; the
   pinned caller drives CPU, I/O and retirement. Foreground CPU IDs are

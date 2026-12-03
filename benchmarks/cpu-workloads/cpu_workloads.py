@@ -7,11 +7,20 @@ import os
 import random
 import subprocess
 import sys
+from array import array
+from functools import lru_cache
 from pathlib import Path
 
 # These are the scan evaluator's shared JSON and cutoff accounting rules.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from evaluate import CONTENDED, FRONTIER_EXHAUSTED, describe, read_json, summarize
+from evaluate import (
+    CONTENDED,
+    FRONTIER_EXHAUSTED,
+    NATIVE_SIGNED_MAX,
+    describe,
+    read_json,
+    summarize,
+)
 
 
 SPLIT = "native-cpu-dev"
@@ -289,19 +298,123 @@ def replay(args, trace):
     return result
 
 
-TIMESTAMPS = {
+OFFER_FIELDS = {"id", "kind", "status"}
+ATTEMPT_FIELDS = OFFER_FIELDS | {"submit_ns", "decision_ns"}
+START_TRACE = {"accept_ns", "ready_ns"}
+END_TRACE = {"terminal_ns", "release_ns", "delivery_ns"}
+STAGE_BOUNDS = {"start_ns", "end_ns"}
+SEGMENT_TRACE = ("eligible_ns", "dispatch_ns", "start_ns", "end_ns")
+SEGMENT_FIELDS = {"irregular", "prefetch", *SEGMENT_TRACE}
+CUTOFF_FIELDS = {
+    "id",
+    "status",
     "submit_ns",
     "decision_ns",
     "accept_ns",
     "reject_ns",
-    "ready_ns",
     "start_ns",
     "end_ns",
-    "terminal_ns",
-    "release_ns",
     "delivery_ns",
     "finish_ns",
 }
+
+
+def timestamps(event, fields, context):
+    observed = [event[key] for key in fields if key in event]
+    check(
+        all(
+            type(value) is int and 0 <= value <= NATIVE_SIGNED_MAX for value in observed
+        ),
+        f"invalid timestamp for {context}",
+    )
+    return observed
+
+
+@lru_cache(maxsize=1)
+def cycle_reference(size, seed, line_bytes, hops, positions):
+    """Rebuild the fixture permutation, using no second successor table."""
+    order = array("I", range(size))
+    for count in range(size, 1, -1):
+        seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
+        swap = seed % count
+        order[count - 1], order[swap] = order[swap], order[count - 1]
+
+    graph_hash = 14695981039346656037
+    prime_sum = 0
+    stride_mask = line_bytes // 4 - 1  # Validated power-of-two line size.
+    previous = order[-1]
+    last_index = size - 1
+    for vertex in order:
+        graph_hash = ((graph_hash ^ vertex) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        # The previous vertex points to this one, including the wraparound.
+        if (previous & stride_mask) == 0:
+            prime_sum += vertex
+        if previous == last_index:
+            prime_sum += vertex  # prepare_cache also reads table.back().
+        previous = vertex
+    endpoints = tuple(
+        tuple(order[(position + hops) % size] for position in starts)
+        for starts in positions
+    )
+    return graph_hash, prime_sum, endpoints
+
+
+def validate_cache(trace, run):
+    llc = run["topology"]["llc"]
+    size = trace["table_elements"]
+    line_bytes, capacity = llc["line_bytes"], llc["bytes"]
+    check(
+        type(line_bytes) is int
+        and 4 <= line_bytes <= 1024
+        and (line_bytes & (line_bytes - 1)) == 0
+        and type(capacity) is int
+        and capacity > 0
+        and run["topology"]["foreground_cpu"] in llc["shared_cpus"],
+        "invalid cache geometry for native preparation",
+    )
+    size_class = "fits-llc" if size * 4 <= capacity else "exceeds-llc"
+    check(run["controls"]["size"] == size_class, "table size classification mismatch")
+
+    work = run["work"]
+    dimensions = {
+        "cycle_edges_verified": size,
+        "table_bytes": size * 4,
+        "hops_per_chain": trace["hops"],
+        "chains_per_offer": trace["chains"],
+    }
+    check(
+        all(
+            type(work[key]) is int and work[key] == value
+            for key, value in dimensions.items()
+        ),
+        "work receipt does not match the ledger",
+    )
+    prime = run["cache_preparation"]
+    cold = run["modes"]["cache"] == "cold"
+    check(
+        isinstance(prime, dict)
+        and prime.keys() == {"prime_sum"}
+        and type(prime["prime_sum"]) is int
+        and prime["prime_sum"] >= 0
+        and (not cold or prime["prime_sum"] == 0),
+        "invalid cache preparation receipt",
+    )
+    graph_hash, warm_prime, endpoints = cycle_reference(
+        size,
+        trace["seed"],
+        line_bytes,
+        trace["hops"],
+        tuple(tuple(offer["positions"]) for offer in trace["offers"]),
+    )
+    check(
+        type(work["graph_hash_u64"]) is int and work["graph_hash_u64"] == graph_hash,
+        "graph fingerprint does not match the ledger",
+    )
+    check(
+        cold or prime["prime_sum"] == warm_prime,
+        "warm prime sum does not match the graph",
+    )
+    return endpoints
 
 
 def reconcile(trace, run):
@@ -310,8 +423,10 @@ def reconcile(trace, run):
     offers = trace["offers"]
     cutoff = trace["window_ns"]
     epochs = run["events"]
+    check(isinstance(epochs, list), "expected native disposition rows")
     by_id = {}
     for event in epochs:
+        check(isinstance(event, dict), "expected a native disposition object")
         index = event["id"]
         check(
             type(index) is int and 0 <= index < len(offers) and index not in by_id,
@@ -323,6 +438,7 @@ def reconcile(trace, run):
     lane_losses = run["trace_losses"]
     check(
         type(losses) is int
+        and isinstance(lane_losses, dict)
         and lane_losses.keys() == {"submission", "io", "cpu"}
         and all(type(value) is int and value >= 0 for value in lane_losses.values())
         and losses == sum(lane_losses.values()),
@@ -330,7 +446,10 @@ def reconcile(trace, run):
     )
     modes = run["modes"]
     check(
-        modes["admission"] in ("observe", "fixed")
+        isinstance(modes, dict)
+        and modes.keys()
+        == {"admission", "prefetch", "cache", "load", "isa", "numerical"}
+        and modes["admission"] in ("observe", "fixed")
         and modes["prefetch"] in ("demand", "next")
         and (modes["prefetch"] != "next" or trace["hops"] >= 2)
         and modes["cache"] in ("cold", "warm")
@@ -341,12 +460,7 @@ def reconcile(trace, run):
     )
     timing = run["placement"]
     topology_info = run["topology"]
-    size_class = (
-        "fits-llc"
-        if trace["table_elements"] * 4 <= topology_info["llc"]["bytes"]
-        else "exceeds-llc"
-    )
-    check(run["controls"]["size"] == size_class, "table size classification mismatch")
+    endpoints = validate_cache(trace, run)
     roles = (
         ("foreground", "producer")
         if modes["load"] == "none"
@@ -405,7 +519,7 @@ def reconcile(trace, run):
     unsubmitted = False
     rounds = min(8, trace["hops"])
     expected_segments = (trace["hops"] + rounds - 1) // rounds
-    evidence_missing = False
+    missing = dict.fromkeys(lane_losses, 0)
     pause = run["controls"]["pause_cpu_until_ns"]
     check(
         type(pause) is int
@@ -418,16 +532,12 @@ def reconcile(trace, run):
         index = offer["id"]
         event = by_id[index]
         status = event["status"]
-        present = event.keys() & TIMESTAMPS
-        check(
-            event["kind"] == offer["kind"]
-            and all(type(event[key]) is int and event[key] >= 0 for key in present),
-            f"invalid class or timestamp for offer {index}",
-        )
+        check(event["kind"] == offer["kind"], f"invalid class for offer {index}")
         if status == "unsubmitted":
-            check(event.keys() == {"id", "kind", "status"}, f"phantom work for {index}")
+            check(event.keys() == OFFER_FIELDS, f"phantom work for {index}")
             unsubmitted = True
             continue
+        timestamps(event, ("submit_ns", "decision_ns"), index)
         submit, decision = event["submit_ns"], event["decision_ns"]
         check(
             not unsubmitted
@@ -440,14 +550,12 @@ def reconcile(trace, run):
         counts["offered"] += 1
         if status == "rejected":
             counts["rejected"] += 1
+            timestamps(event, ("reject_ns",), index)
             check(
                 type(event["rejection_code"]) is int
                 and event["rejection_code"] in (CONTENDED, FRONTIER_EXHAUSTED)
-                and present <= {"submit_ns", "decision_ns", "reject_ns"}
-                and submit <= event.get("reject_ns", submit) <= decision
-                and "segments" not in event
-                and "actual" not in event
-                and "expected" not in event,
+                and event.keys() <= ATTEMPT_FIELDS | {"reject_ns", "rejection_code"}
+                and submit <= event.get("reject_ns", submit) <= decision,
                 f"invalid rejection for offer {index}",
             )
             if event["rejection_code"] == FRONTIER_EXHAUSTED:
@@ -455,26 +563,33 @@ def reconcile(trace, run):
                     last_callback is not None,
                     f"no possible active frontier for {index}",
                 )
-            evidence_missing |= "reject_ns" not in present
+            missing["submission"] += "reject_ns" not in event
             continue
+        is_vector = offer["kind"] == "ves"
+        required = ATTEMPT_FIELDS | {"finish_ns", "actual", "expected", "segments"}
+        if not is_vector:
+            required |= {"task_permit_sampled"}
         check(
-            status == "completed" and "reject_ns" not in present,
+            status == "completed"
+            and required
+            <= event.keys()
+            <= required | START_TRACE | STAGE_BOUNDS | END_TRACE,
             f"invalid outcome {index}",
         )
         counts["accepted"] += 1
         counts["delivered"] += 1
         check(
-            event["actual"] == event["expected"]
-            and len(event["actual"]) == trace["chains"]
-            and all(
-                type(value) is int and 0 <= value < trace["table_elements"]
-                for value in event["actual"]
+            all(
+                isinstance(values, list)
+                and all(type(value) is int for value in values)
+                and tuple(values) == endpoints[index]
+                for values in (event["actual"], event["expected"])
             ),
             f"wrong endpoint evidence for offer {index}",
         )
-        chain = [
-            event[key]
-            for key in (
+        chain = timestamps(
+            event,
+            (
                 "submit_ns",
                 "accept_ns",
                 "ready_ns",
@@ -484,14 +599,16 @@ def reconcile(trace, run):
                 "release_ns",
                 "delivery_ns",
                 "finish_ns",
-            )
-            if key in event
-        ]
+            ),
+            index,
+        )
         check(
             chain == sorted(chain)
             and event.get("accept_ns", submit) <= decision
-            and "finish_ns" in present
-            and "rejection_code" not in event,
+            and event.get("ready_ns", submit) <= decision
+            and not (
+                START_TRACE <= event.keys() and event["ready_ns"] != event["accept_ns"]
+            ),
             f"invalid lifecycle for offer {index}",
         )
         if last_callback is not None:
@@ -501,70 +618,75 @@ def reconcile(trace, run):
             )
         last_callback = event["finish_ns"]
         segments = event["segments"]
-        is_vector = offer["kind"] == "ves"
         check(
-            (
-                "task_permit_sampled" not in event
-                if is_vector
-                else event["task_permit_sampled"] is True
-            ),
+            is_vector or event["task_permit_sampled"] is True,
             f"missing runtime permit sample for TS offer {index}",
         )
         expected_count = expected_segments if is_vector else 1
-        check(len(segments) <= expected_count, f"unexpected segments for {index}")
-        evidence_missing |= len(chain) != 9 or len(segments) != expected_count
-        for segment in segments:
-            eligible, dispatch, start, end = (
-                segment.get(key)
-                for key in ("eligible_ns", "dispatch_ns", "start_ns", "end_ns")
-            )
-            observed = [
-                value for value in (eligible, dispatch, start, end) if value is not None
-            ]
+        check(
+            isinstance(segments, list) and len(segments) <= expected_count,
+            f"unexpected segments for {index}",
+        )
+        missing["submission"] += len(START_TRACE - event.keys())
+        missing["io"] += len(END_TRACE - event.keys())
+        # Losing eligibility can hide a segment from the native join entirely.
+        missing["cpu"] += expected_count - len(segments)
+        lower = event.get("ready_ns", event.get("accept_ns", submit))
+        upper = event.get(
+            "terminal_ns",
+            event.get("release_ns", event.get("delivery_ns", event["finish_ns"])),
+        )
+        units = rounds * 8 if is_vector else 0
+        for segment_index, segment in enumerate(segments):
             check(
-                all(type(value) is int for value in observed)
-                and (start is None or start >= pause)
-                and [event.get("ready_ns", submit), *observed, event["finish_ns"]]
-                == sorted(
-                    [event.get("ready_ns", submit), *observed, event["finish_ns"]]
-                ),
+                isinstance(segment, dict)
+                and {"irregular", "prefetch", "eligible_ns"}
+                <= segment.keys()
+                <= SEGMENT_FIELDS
+                and (segment_index == len(segments) - 1 or "end_ns" in segment),
+                f"invalid CPU segment for {index}",
+            )
+            observed = timestamps(segment, SEGMENT_TRACE, index)
+            start, end = segment.get("start_ns"), segment.get("end_ns")
+            check(
+                observed[0] >= max(lower, pause)
+                and [*observed, upper] == sorted([*observed, upper]),
                 f"out-of-order segment timestamps for {index}",
             )
-            evidence_missing |= len(observed) != 4
+            lower = observed[-1]
+            missing["cpu"] += len(SEGMENT_TRACE) - len(observed)
             if start is not None and end is not None:
                 segments_seen.append((start, end))
-            if dispatch is not None:
-                # The admission charge is the segment's modeled upper bound;
-                # it is not the measured number of prefetches or DRAM accesses.
-                units = rounds * 8 if is_vector else 0
-                check(
-                    segment["irregular"] == units
-                    and segment["prefetch"]
-                    == (units if modes["prefetch"] == "next" else 0),
-                    f"dispatch did not exercise the requested probe mode for {index}",
-                )
-        if len(segments) == expected_count and not losses:
+            # Charges are zero if dispatch was lost; otherwise they describe
+            # the modeled eight lanes, regardless of the actual chain count.
+            charged = units if "dispatch_ns" in segment else 0
             check(
-                event["start_ns"] == segments[0]["start_ns"]
-                and event["end_ns"] == segments[-1]["end_ns"],
-                f"stage and segment evidence do not agree for {index}",
+                type(segment["irregular"]) is int
+                and segment["irregular"] == charged
+                and type(segment["prefetch"]) is int
+                and segment["prefetch"]
+                == (charged if modes["prefetch"] == "next" else 0),
+                f"dispatch did not exercise the requested probe mode for {index}",
             )
-    check(not evidence_missing or losses, "unexplained missing runtime timestamps")
+        check(
+            event.get("start_ns") == (segments[0].get("start_ns") if segments else None)
+            and event.get("end_ns")
+            == (segments[-1].get("end_ns") if segments else None),
+            f"stage and segment evidence do not agree for {index}",
+        )
+    check(
+        all(missing[lane] <= count for lane, count in lane_losses.items()),
+        "missing runtime timestamps exceed trace loss on their lane",
+    )
     ordered = sorted(segments_seen)
     check(
         all(left[1] <= right[0] for left, right in zip(ordered, ordered[1:])),
         "overlapping execution under a single managed CPU permit",
     )
-    check(counts == run["runtime_counts"], "offers do not match exact runtime counters")
-    work = run["work"]
     check(
-        work["cycle_edges_verified"] == trace["table_elements"]
-        and work["table_bytes"] == trace["table_elements"] * 4
-        and work["hops_per_chain"] == trace["hops"]
-        and work["chains_per_offer"] == trace["chains"]
-        and type(work["graph_hash_u64"]) is int
-        and 0 <= work["graph_hash_u64"] < 2**64,
-        "work receipt does not match the ledger",
+        counts == run["runtime_counts"]
+        and all(type(value) is int for value in run["runtime_counts"].values()),
+        "offers do not match exact runtime counters",
     )
     permits = run["permits"]
     check(
@@ -624,7 +746,13 @@ def reconcile(trace, run):
             reason = "requested sibling condition not observed"
 
     def summary(class_offers, class_events):
-        counts = summarize(class_offers, class_events, cutoff, authoritative=True)
+        # The shared evaluator also understands outcomes this fixture cannot
+        # emit (for example expiration). Pass only its validated CPU inputs.
+        cutoff_events = [
+            {key: event[key] for key in event.keys() & CUTOFF_FIELDS}
+            for event in class_events
+        ]
+        counts = summarize(class_offers, cutoff_events, cutoff, authoritative=True)
         # The shared evaluator's service uses first start to final end. Keep
         # that stage span distinct from actual per-segment execution time.
         counts["stage_elapsed_ns"] = counts.pop("service_ns")
