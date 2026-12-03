@@ -754,7 +754,7 @@ struct managed_observations {
 auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
                   std::span<sf::runtime_file const> files,
                   std::span<sf::memory::reserve_request const> future,
-                  managed_observations &observed)
+                  managed_observations &observed, bool ordered)
     -> std::expected<fl::flow_handle, fl::flow_error> {
   const std::array read_input{fl::access{0, 0, 64, read_write}};
   const std::array write_output{fl::access{1, 0, 64, read_only}};
@@ -790,12 +790,17 @@ auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
   check(certificate.has_value());
   const std::array kernel_ranges{fl::access{0, 0, 64, read_only},
                                  fl::access{1, 0, 64, read_write}};
-  const std::array nodes{
-      fl::node{io_route, write_output}, fl::node{control_route, {}},
-      fl::node{cpu_route, kernel_ranges}, fl::node{io_route, read_input},
-      fl::node{cpu_route, {}}};
-  const std::array edges{fl::edge{3, 2}, fl::edge{2, 0}, fl::edge{0, 1},
-                         fl::edge{4, 1}};
+  auto nodes =
+      std::array{fl::node{io_route, write_output}, fl::node{control_route, {}},
+                 fl::node{cpu_route, kernel_ranges},
+                 fl::node{io_route, read_input}, fl::node{cpu_route, {}}};
+  auto edges = std::array{fl::edge{3, 2}, fl::edge{2, 0}, fl::edge{0, 1},
+                          fl::edge{4, 1}};
+  if (ordered) {
+    edges.back() = fl::edge{4, 3};
+    edges[2].policy = fl::dependency::after_terminal;
+    nodes[1].kind = fl::stage_kind::cleanup;
+  }
   const std::array<sf::runtime_stage, 5> stages{
       write, observed.cleanup(),
       sf::runtime_vector_stage{*certificate, 0, 1, {}, {2.0F, 1.0F}}, read,
@@ -808,6 +813,51 @@ auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
   check(!bad && bad.error() == fl::flow_error::unauthorized_route);
   return runtime.try_submit({nodes, edges, {}, future}, stages, files,
                             observed.completion());
+}
+
+struct node_boundary {
+  fl::node_id before;
+  fl::node_id after;
+};
+
+void drive_to_node_boundary(sf::runtime &runtime, fl::flow_handle accepted,
+                            node_boundary boundary) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+  for (;;) {
+    check(std::chrono::steady_clock::now() < deadline);
+    // A single I/O turn consumes one managed node completion and publishes its
+    // successor's readiness. It cannot dispatch the successor in that turn.
+    for (auto lane : {sf::runtime_lane::cpu, sf::runtime_lane::retirement,
+                      sf::runtime_lane::io}) {
+      const auto progress = runtime.drive(lane, 1);
+      check(progress == sf::runtime_progress::idle ||
+            progress == sf::runtime_progress::progress);
+    }
+    const auto events = std::span{trace}.first(
+        runtime.drain_trace(sf::runtime_trace_lane::io, trace));
+    bool predecessor_terminal = false;
+    bool successor_ready = false;
+    for (const auto &event : events) {
+      if (event.flow != accepted)
+        continue;
+      if (event.node == boundary.before &&
+          event.transition == sf::runtime_transition::node_terminal) {
+        check(event.outcome == fl::outcome::success);
+        predecessor_terminal = true;
+      }
+      if (event.node == boundary.after) {
+        check(predecessor_terminal);
+        check(event.transition == sf::runtime_transition::dependency_ready);
+        successor_ready = true;
+      }
+    }
+    if (predecessor_terminal) {
+      check(successor_ready);
+      check(runtime.metrics().trace_losses[1] == 0);
+      return;
+    }
+  }
 }
 
 void verify_managed_metrics(sf::runtime &runtime,
@@ -946,7 +996,7 @@ void verify_managed_metrics(sf::runtime &runtime,
 }
 
 int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
-                   bool expired) {
+                   bool expired, std::optional<node_boundary> seal_at = {}) {
   sf::memory::root_account root;
   sf::memory::reclamation_domain reclamation;
   check(root.configure(128, 64, 2).has_value());
@@ -1002,8 +1052,8 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   observed.cpu = cpu;
   const bool caller = mode == sf::runtime_agent_mode::caller_driven;
   observed.caller_driven = caller;
-  auto accepted =
-      submit_shape(**runtime, failure, expired, files, promises, observed);
+  auto accepted = submit_shape(**runtime, failure, expired, files, promises,
+                               observed, seal_at.has_value());
   check(accepted.has_value());
   if (mode == sf::runtime_agent_mode::caller_driven) {
     const auto pending = (*runtime)->metrics();
@@ -1031,7 +1081,11 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
           saturated.offers.unfinished->offer == unfinished.offer &&
           saturated.offers.unfinished->age >= unfinished.age &&
           saturated.active_flows == 1);
-    if (!failure) {
+    if (seal_at) {
+      drive_to_node_boundary(**runtime, *accepted, *seal_at);
+      check(observed.deliveries == 0 && observed.controls == 0);
+      check((*runtime)->metrics().device.operations == 0);
+    } else if (!failure) {
       // Check the held device charge between committing the first SQE and
       // retiring its CQE. The trace remains paused during real progress.
       check((*runtime)->drive(sf::runtime_lane::io, 1) ==
@@ -1040,20 +1094,42 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
       check(committed.device.operations == 1 && committed.device.bytes == 64);
     }
   }
-  (*runtime)->request_shutdown(sf::shutdown_mode::drain);
-  auto rejected = (*runtime)->try_submit({}, {}, {}, {});
-  check(!rejected && rejected.error() == fl::flow_error::roots_sealed);
-  if (mode == sf::runtime_agent_mode::caller_driven)
-    drive_to_retirement(**runtime);
-  check((*runtime)->join() == sf::runtime_join::joined);
+  {
+    (*runtime)->request_shutdown(sf::shutdown_mode::drain);
+    int quiescent = 0;
+    auto observer =
+        ex::connect((*runtime)->when_quiescent(), wait_receiver{&quiescent});
+    if (seal_at) {
+      ex::start(observer);
+      check(quiescent == 0);
+      check(::fcntl(input, F_GETFD) >= 0 && ::fcntl(output, F_GETFD) >= 0);
+    }
+    const std::array nodes{fl::node{control_route, {}}};
+    const std::array<sf::runtime_stage, 1> stages{observed.cleanup()};
+    auto rejected = (*runtime)->try_submit({nodes, {}, {}, {}}, stages, {},
+                                           observed.completion());
+    check(!rejected && rejected.error() == fl::flow_error::roots_sealed);
+    if (caller)
+      drive_to_retirement(**runtime);
+    check((*runtime)->join() == sf::runtime_join::joined);
+    if (seal_at) {
+      const auto retired = (*runtime)->metrics();
+      check(quiescent == 1 && retired.offers.delivered == 1 &&
+            !retired.offers.unfinished && !retired.managed_slot_occupied);
+      check(retired.device.operations == 0 && retired.device.bytes == 0);
+      check(std::get<sf::io::transfer_result>(observed.nodes[3].detail).bytes ==
+            sizeof(values));
+    }
+  }
   check(observed.identity == *accepted && observed.deliveries == 1 &&
         observed.tasks == 1 && observed.controls == 1);
   check((observed.worker != std::this_thread::get_id()) ==
         (mode == sf::runtime_agent_mode::runtime_owned));
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
-  verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired,
-                         observed.nodes[3]);
+  if (!seal_at)
+    verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired,
+                           observed.nodes[3]);
   runtime = std::unexpected(sf::initialization_error{});
   std::free(allocation);
   check(control.idle());
@@ -1884,6 +1960,14 @@ int main(int argc, char **argv) {
     return prefetch_flight(mode, cpu, scenario);
   if (scenario.starts_with("observation-"))
     return observation_flight(mode, cpu);
+  if (scenario == "seal-after-task")
+    return managed_flight(mode, cpu, false, false, node_boundary{4, 3});
+  if (scenario == "seal-after-read")
+    return managed_flight(mode, cpu, false, false, node_boundary{3, 2});
+  if (scenario == "seal-after-vector")
+    return managed_flight(mode, cpu, false, false, node_boundary{2, 0});
+  if (scenario == "seal-after-write")
+    return managed_flight(mode, cpu, false, false, node_boundary{0, 1});
   const bool expired = scenario.starts_with("expired-");
   if (scenario.starts_with("plan-") || scenario.starts_with("failure-") ||
       expired)
