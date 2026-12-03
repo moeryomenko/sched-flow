@@ -1,0 +1,126 @@
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+RUNNER = Path(__file__).parent / "pressure-workloads" / "workloads.py"
+
+
+def command(*args, check=True):
+    result = subprocess.run(
+        [sys.executable, "-B", str(RUNNER), *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if check and result.returncode:
+        raise AssertionError(result.stderr)
+    return result
+
+
+class PressureLedgerTests(unittest.TestCase):
+    def test_seed_controls_repeatable_storm_with_every_phase(self):
+        first = command("generate", "cancel", "--seed", 2021).stdout
+        self.assertEqual(first, command("generate", "cancel", "--seed", 2021).stdout)
+        self.assertNotEqual(first, command("generate", "cancel", "--seed", 2022).stdout)
+        rows = json.loads(first)["offers"]
+        phases = {row["target_phase"] for row in rows if row["kind"] == "target"}
+        self.assertEqual(phases, {"idle", "queued", "committed"})
+        self.assertEqual([row["id"] for row in rows], list(range(len(rows))))
+        self.assertEqual(
+            sorted(row["offer_ns"] for row in rows), [row["offer_ns"] for row in rows]
+        )
+
+    def test_tampered_ledger_and_excessive_cutoff_fail_before_replay(self):
+        trace = json.loads(command("generate", "cancel").stdout)
+        trace["offers"].append(trace["offers"][0])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trace.json"
+            path.write_text(json.dumps(trace))
+            result = command("replay", path, "/nonexistent", "--cpu", 0, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid development ledger", result.stderr)
+        self.assertNotEqual(
+            command(
+                "generate", "cancel", "--cutoff-ns", 6_000_000_000, check=False
+            ).returncode,
+            0,
+        )
+
+    def test_missing_and_duplicate_dispositions_fail_reconciliation(self):
+        helper = runpy.run_path(str(RUNNER))
+        trace = helper["generate"]("cancel", 2021, 1, None, False, False)
+        events = [dict(id=row["id"], status="unsubmitted") for row in trace["offers"]]
+        self.assertEqual(
+            helper["reconcile"](trace, {"events": events})["unsubmitted"], len(events)
+        )
+        with self.assertRaisesRegex(ValueError, "lost or extra"):
+            helper["reconcile"](trace, {"events": events[:-1]})
+        events[1] = events[0]
+        with self.assertRaisesRegex(ValueError, "duplicate or misordered"):
+            helper["reconcile"](trace, {"events": events})
+
+
+@unittest.skipUnless(
+    os.environ.get("SCHED_FLOW_PRESSURE_BINARY"),
+    "set SCHED_FLOW_PRESSURE_BINARY for the installed consumer",
+)
+class InstalledPressureTests(unittest.TestCase):
+    def replay(self, mode, *options):
+        trace = command("generate", mode, *options).stdout
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trace.json"
+            path.write_text(trace)
+            return json.loads(
+                command(
+                    "replay",
+                    path,
+                    os.environ["SCHED_FLOW_PRESSURE_BINARY"],
+                    "--cpu",
+                    min(os.sched_getaffinity(0)),
+                ).stdout
+            )
+
+    def test_storm_checks_actual_phases_and_reports_cutoff(self):
+        run = self.replay("cancel")
+        self.assertEqual(run["phase_counts"], {"idle": 3, "queued": 3, "committed": 3})
+        self.assertGreater(run["runtime_counts"]["rejected"], 0)
+        self.assertEqual(run["lost_records"], 0)
+        cut = self.replay("cancel", "--cutoff-ns", 1)
+        self.assertEqual(cut["summary"]["unsubmitted"], cut["summary"]["offered"])
+        cut = self.replay("cancel", "--cutoff-ns", 6_000_000)
+        self.assertEqual(cut["summary"]["unfinished"], 1)
+        self.assertEqual(cut["summary"]["oldest_unfinished_age_ns"], 5_000_000)
+        self.assertGreater(cut["stops"][0]["stop_ns"], 6_000_000)
+        self.assertEqual(cut["runtime_counts"]["delivered"], 1)
+
+    def test_memory_ramp_caps_charge_and_returns_mappings(self):
+        run = self.replay("memory")
+        self.assertEqual(run["peak_retained_bytes"], run["retention_cap_bytes"])
+        self.assertGreater(run["capacity_rejections"], 0)
+        self.assertEqual(run["samples"][-1]["retained_bytes"], 0)
+        self.assertEqual(run["samples"][-1]["mapped_bytes"], 0)
+        off = self.replay("memory", "--no-observers")
+        self.assertIsNone(off["samples"][0]["resident_bytes"])
+        self.assertIsNone(off["samples"][0]["cache_misses"])
+
+    def test_shutdown_continues_offers_and_recovers_timeout(self):
+        for offset in (12_000_000, 21_000_000, 30_000_000):
+            run = self.replay("shutdown", "--seal-ns", offset)
+            self.assertFalse(run["timed_out"])
+            self.assertGreater(run["pre_seal_rejected"], 0)
+            self.assertGreater(run["post_seal_rejected"], 0)
+            self.assertGreater(run["reclamation"]["bytes_after_join"], 0)
+            self.assertEqual(run["reclamation"]["bytes_after_reclaim"], 0)
+        run = self.replay("shutdown", "--timeout-control")
+        self.assertTrue(run["timed_out"])
+        self.assertFalse(run["timeout"]["execution_quiescent"])
+        self.assertTrue(run["timeout"]["managed_slot_occupied"])
+        self.assertGreater(run["timeout"]["unfinished_age_ns"], 0)
+        self.assertLess(run["quiescent_ns"], run["joined_ns"])
+        self.assertLess(run["joined_ns"], run["reclaimed_ns"])
