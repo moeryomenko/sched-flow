@@ -16,6 +16,15 @@ layouts or inline definitions. Availability of a header alone does not
 advertise a capability. Enabling exceptions in a consumer does not relax a
 STATIC component's constraints.
 
+`enabled_profiles` contains `STATIC` for the supported restricted forms,
+with `partial_modules.STATIC.exceptions` set to `false`. `profile_revision`
+names the specification revision that defines those forms. The per-module
+entries describe the supported forms; the installed targets and provider
+entries determine which provider-specific facilities are available. For
+example, the managed forms and agent modes are listed under `RT` only when
+the package includes `sched_flow::runtime`. This inventory is published
+with `implementation_status: "partial-implementation"`.
+
 The following inventory is required for STATIC. A facility is supported for
 the restricted forms listed here, and all composed senders, schedulers,
 environments and providers must satisfy the same restrictions.

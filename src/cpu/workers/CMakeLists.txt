@@ -17,3 +17,9 @@ target_compile_options(sched-flow-hosted PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
 )
 add_subdirectory(../kernels kernels)
+
+# Keep both public names on the same worker fabric and kernel registry.
+add_library(sched-flow-cpu INTERFACE)
+add_library(sched_flow::cpu ALIAS sched-flow-cpu)
+set_target_properties(sched-flow-cpu PROPERTIES EXPORT_NAME cpu)
+target_link_libraries(sched-flow-cpu INTERFACE sched-flow-hosted)

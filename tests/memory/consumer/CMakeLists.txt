@@ -28,7 +28,7 @@ string(JSON profiles LENGTH "${manifest}" enabled_profiles)
 if(TARGET sched_flow::try_schedule)
   math(EXPR profiles "${profiles} - 1")
 endif()
-if(NOT caller_backed OR exceptions OR profiles OR
+if(NOT caller_backed OR exceptions OR NOT profiles EQUAL 1 OR
    (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT service OR NOT native)) OR
    (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (service OR native)))
   message(FATAL_ERROR "Unexpected memory feature manifest")

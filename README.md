@@ -65,6 +65,8 @@ For [authenticated transport services](docs/api/transport.md), build with
 the `transport` component and link `sched_flow::transport`.
 For the [hosted fixed thread pool], request the `hosted` component and link
 `sched_flow::hosted`.
+For [registered vector dispatch](docs/api/cpu.md), request the `cpu`
+component and link `sched_flow::cpu`, which uses the same hosted backend.
 For [bounded queues], [environment and cleanup adaptors], and
 [timers, races, and repetition], request the
 `extensions` component and link `sched_flow::extensions`.

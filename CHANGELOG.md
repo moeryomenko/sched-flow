@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Export the `cpu` package component as `sched_flow::cpu`, sharing the
+  hosted CPU backend. List the supported STATIC profile and its revision
+  in the installed feature manifest.
+
 - Arbitrate managed vector stop against CPU admission before charging
   the segment, and report stopped when a committed segment skips its body.
 - Preserve the managed vector cancellation reason when CPU retirement

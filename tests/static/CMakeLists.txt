@@ -11,11 +11,23 @@ find_package(sched-flow CONFIG REQUIRED COMPONENTS hosted extensions memory io
 
 file(READ "${sched-flow_FEATURE_MANIFEST}" features)
 string(JSON revision GET "${features}" design_revision)
+string(JSON profile_revision TYPE "${features}" profile_revision)
+string(JSON status GET "${features}" implementation_status)
+string(JSON profiles GET "${features}" enabled_profiles)
+if(NOT profiles MATCHES "\"STATIC\"")
+  message(FATAL_ERROR "Installed manifest omits the STATIC profile")
+endif()
+if(NOT profile_revision STREQUAL "STRING")
+  message(FATAL_ERROR "Installed manifest omits the profile revision")
+endif()
+string(JSON profile_revision GET "${features}" profile_revision)
+string(JSON static_exceptions GET "${features}" partial_modules STATIC exceptions)
 string(JSON amendments GET "${features}" partial_modules execution profile_amendment_ids)
 string(JSON targets GET "${features}" targets)
-if(NOT revision STREQUAL "1.1" OR NOT amendments MATCHES "\"A1\"" OR
-   NOT amendments MATCHES "\"A2\"")
-  message(FATAL_ERROR "Unexpected STATIC acceptance inventory revision")
+if(NOT revision STREQUAL "1.1" OR NOT profile_revision STREQUAL revision OR
+   NOT status STREQUAL "partial-implementation" OR static_exceptions OR
+   NOT amendments MATCHES "\"A1\"" OR NOT amendments MATCHES "\"A2\"")
+  message(FATAL_ERROR "Unexpected STATIC acceptance inventory")
 endif()
 if((targets MATCHES "\"sched_flow::runtime\"" AND NOT TARGET sched_flow::runtime) OR
    (TARGET sched_flow::runtime AND NOT targets MATCHES "\"sched_flow::runtime\""))

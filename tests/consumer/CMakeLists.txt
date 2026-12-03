@@ -16,6 +16,7 @@ if(DEFINED producer_libdir)
     set(sched-flow_DIR "${CMAKE_PREFIX_PATH}/${expected_package_dir}")
   endif()
 endif()
+find_package(sched-flow CONFIG REQUIRED COMPONENTS cpu)
 set(package_components hosted extensions io)
 if(expect_try_schedule)
   list(APPEND package_components try_schedule)
@@ -48,8 +49,9 @@ file(READ "${sched-flow_FEATURE_MANIFEST}" features)
 file(READ "${sched-flow_TOOLCHAIN_MANIFEST}" toolchain)
 string(JSON library_version GET "${features}" library_version)
 string(JSON status GET "${features}" implementation_status)
-string(JSON profile_revision_type TYPE "${features}" profile_revision)
+string(JSON profile_revision GET "${features}" profile_revision)
 string(JSON profile_count LENGTH "${features}" enabled_profiles)
+string(JSON static_profile GET "${features}" enabled_profiles 0)
 string(JSON module_count LENGTH "${features}" enabled_modules)
 string(JSON stop_module GET "${features}" enabled_modules 0)
 string(JSON queue_module GET "${features}" enabled_modules 1)
@@ -116,7 +118,7 @@ if(expect_bulk)
 endif()
 if(NOT library_version STREQUAL sched-flow_VERSION OR
    NOT status STREQUAL "partial-implementation" OR
-   NOT profile_revision_type STREQUAL "NULL" OR
+   NOT profile_revision STREQUAL "1.1" OR NOT static_profile STREQUAL "STATIC" OR
    NOT module_count EQUAL expected_module_count OR NOT stop_module STREQUAL "stop" OR
    NOT queue_module STREQUAL "QUEUE" OR NOT queue_backed OR
    NOT cleanup_module STREQUAL "CLEANUP" OR
@@ -148,7 +150,7 @@ if(NOT library_version STREQUAL sched-flow_VERSION OR
 endif()
 
 if(expect_try_schedule)
-  string(JSON try_profile GET "${features}" enabled_profiles 0)
+  string(JSON try_profile GET "${features}" enabled_profiles 1)
   string(JSON try_provider GET "${features}" providers 0)
   string(JSON targets GET "${features}" targets)
   string(JSON try_header GET "${features}" public_headers 9)
@@ -156,7 +158,7 @@ if(expect_try_schedule)
   string(JSON try_receiver GET "${features}" partial_modules TRY-SCHEDULE receiver)
   string(JSON try_capacity GET "${features}" partial_modules TRY-SCHEDULE capacity_per_slot)
   if(NOT TARGET sched_flow::try_schedule OR NOT sched-flow_try_schedule_FOUND
-     OR NOT profile_count EQUAL 1 OR NOT provider_count EQUAL 1
+     OR NOT profile_count EQUAL 2 OR NOT provider_count EQUAL 1
      OR NOT try_profile STREQUAL "TRY-SCHEDULE" OR NOT try_provider STREQUAL "linux_x86_64_signal_slot"
      OR NOT targets MATCHES "\"sched_flow::try_schedule\"" OR NOT try_header STREQUAL "sched-flow/try_schedule.hpp"
      OR NOT try_token STREQUAL "never_stop_token" OR NOT try_receiver STREQUAL "signal_schedule_receiver"
@@ -164,7 +166,7 @@ if(expect_try_schedule)
     message(FATAL_ERROR "The installed TRY-SCHEDULE capability does not match the selected provider")
   endif()
 else()
-  if(profile_count OR provider_count OR TARGET sched_flow::try_schedule
+  if(NOT profile_count EQUAL 1 OR provider_count OR TARGET sched_flow::try_schedule
      OR sched-flow_try_schedule_FOUND OR features MATCHES "TRY-SCHEDULE|try_schedule")
     message(FATAL_ERROR "A package without the signal provider advertises TRY-SCHEDULE")
   endif()
@@ -321,12 +323,13 @@ set_tests_properties(consumer.fixed-pool PROPERTIES TIMEOUT 10)
 add_executable(consumer-cpu cpu.cpp)
 set_target_properties(consumer-cpu PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
-target_link_libraries(consumer-cpu PRIVATE sched_flow::hosted)
+target_link_libraries(consumer-cpu PRIVATE sched_flow::cpu)
 string(JSON kernel_schema GET "${features}" kernel_manifest_schema)
 string(JSON vec_native GET "${features}" partial_modules VEC native_linux_x86_64)
 string(JSON vec_count LENGTH "${features}" partial_modules VEC built_variants)
 string(JSON vec_static GET "${features}" partial_modules VEC static_provider)
-if(NOT public_headers MATCHES "\"sched-flow/cpu\\.hpp\"" OR NOT kernel_schema EQUAL 1 OR
+if(NOT target_names MATCHES "\"sched_flow::cpu\"" OR
+   NOT public_headers MATCHES "\"sched-flow/cpu\\.hpp\"" OR NOT kernel_schema EQUAL 1 OR
    (vec_native AND NOT vec_count EQUAL 3) OR
    (NOT vec_native AND NOT vec_count EQUAL 0) OR vec_static)
   message(FATAL_ERROR "Unexpected installed vector feature manifest")

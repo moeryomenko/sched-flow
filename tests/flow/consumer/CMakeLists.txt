@@ -26,7 +26,7 @@ string(JSON facility GET "${manifest}" partial_modules FLOW facilities 0)
 if(TARGET sched_flow::try_schedule)
   math(EXPR profiles "${profiles} - 1")
 endif()
-if(NOT caller_backed OR exceptions OR profiles OR NOT modules MATCHES "\"stop\"" OR
+if(NOT caller_backed OR exceptions OR NOT profiles EQUAL 1 OR NOT modules MATCHES "\"stop\"" OR
    NOT facility STREQUAL "lease_bound_dag")
   message(FATAL_ERROR "Unexpected flow feature manifest")
 endif()
