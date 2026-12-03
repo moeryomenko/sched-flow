@@ -142,6 +142,7 @@ struct managed_flow {
   std::array<std::uint8_t, managed_limits.nodes * managed_limits.nodes>
       scratch{};
   std::array<runtime_stage, managed_limits.nodes> stages{};
+  std::optional<provider_task> provider;
   std::array<flow::stage_kind, managed_limits.nodes> kinds{};
   std::array<runtime_node_result, managed_limits.nodes> results{};
   std::array<bool, managed_limits.nodes> terminal{};
@@ -235,7 +236,8 @@ struct state {
   void finish_pipeline() noexcept;
   auto accept_managed(flow::description const &, std::span<runtime_stage const>,
                       std::span<runtime_file const>, runtime_flow_completion,
-                      inplace_stop_token, offer_stamp) noexcept
+                      inplace_stop_token, offer_stamp,
+                      provider_task const *) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
   bool managed_turn(unsigned mode) noexcept;
   void finish_managed_node(runtime_node_result result) noexcept;

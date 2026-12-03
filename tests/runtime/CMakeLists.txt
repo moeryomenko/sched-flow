@@ -24,6 +24,7 @@ foreach(scenario IN ITEMS backlog service inconclusive guard-regression
 endforeach()
 
 add_subdirectory(consumer)
+add_subdirectory(consumer/provider)
 
 get_property(consumer_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 add_test(NAME sched-flow.runtime-installed-consumer
@@ -43,3 +44,21 @@ add_test(NAME sched-flow.runtime-installed-consumer
 )
 set_tests_properties(sched-flow.runtime-installed-consumer
   PROPERTIES LABELS consumer TIMEOUT 120)
+
+add_test(NAME sched-flow.runtime-provider-installed
+  COMMAND "${CMAKE_COMMAND}"
+    "-Dproducer_build=${PROJECT_BINARY_DIR}"
+    "-Dproducer_libdir=${CMAKE_INSTALL_LIBDIR}"
+    "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/consumer/provider"
+    "-Dtest_root=${CMAKE_CURRENT_BINARY_DIR}"
+    "-Dgenerator=${CMAKE_GENERATOR}"
+    "-Dgenerator_platform=${CMAKE_GENERATOR_PLATFORM}"
+    "-Dgenerator_toolset=${CMAKE_GENERATOR_TOOLSET}"
+    "-Dmulti_config=${consumer_multi_config}"
+    "-Dcompiler=${CMAKE_CXX_COMPILER}"
+    "-Dconfig=$<CONFIG>"
+    "-Dctest=${CMAKE_CTEST_COMMAND}"
+    -Dconsumer_parallel=1
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake")
+set_tests_properties(sched-flow.runtime-provider-installed
+  PROPERTIES LABELS "consumer;provider" TIMEOUT 120)

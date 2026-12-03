@@ -6,6 +6,10 @@
   outstanding obligations after their deadline and distinguish them from
   published execution quiescence.
 
+- Add a [versioned native CPU task provider ABI](docs/api/provider.md) to
+  the managed runtime. An accepted provider task keeps its registration
+  alive through completion return, and early application unload is refused.
+
 - Add capability-only Linux io_uring startup for FILE, fixed registration,
   polling, NET, direct accept, segmented bundles, and the managed runtime.
   Use `file_context::start_polling_with_capabilities()` for polling and

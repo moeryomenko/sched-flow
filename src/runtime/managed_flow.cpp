@@ -11,6 +11,26 @@ auto runtime::try_submit(flow::description const &plan,
                          runtime_flow_completion completion,
                          inplace_stop_token stop) noexcept
     -> std::expected<flow::flow_handle, flow::flow_error> {
+  return submit_managed(plan, stages, files, completion, stop, nullptr);
+}
+
+auto runtime::try_submit_provider_task(flow::description const &plan,
+                                       provider_task const &task,
+                                       runtime_flow_completion completion,
+                                       inplace_stop_token stop) noexcept
+    -> std::expected<flow::flow_handle, flow::flow_error> {
+  const runtime_stage binding{runtime_task_stage{}};
+  return submit_managed(plan, std::span{&binding, 1}, {}, completion, stop,
+                        &task);
+}
+
+auto runtime::submit_managed(flow::description const &plan,
+                             std::span<runtime_stage const> stages,
+                             std::span<runtime_file const> files,
+                             runtime_flow_completion completion,
+                             inplace_stop_token stop,
+                             provider_task const *provider) noexcept
+    -> std::expected<flow::flow_handle, flow::flow_error> {
   auto &identity = *ref_.control_;
   const auto offer = identity.offers_.offer();
   if (!identity.enter()) {
@@ -18,8 +38,8 @@ auto runtime::try_submit(flow::description const &plan,
     return std::unexpected(flow::flow_error::roots_sealed);
   }
   auto &state = *identity.state_;
-  auto result =
-      state.accept_managed(plan, stages, files, completion, stop, offer);
+  auto result = state.accept_managed(plan, stages, files, completion, stop,
+                                     offer, provider);
   if (result)
     state.wake_io();
   else
@@ -101,9 +121,28 @@ auto state::accept_managed(flow::description const &plan,
                            std::span<runtime_stage const> stages,
                            std::span<runtime_file const> files,
                            runtime_flow_completion completion,
-                           inplace_stop_token stop, offer_stamp offer) noexcept
+                           inplace_stop_token stop, offer_stamp offer,
+                           provider_task const *provider) noexcept
     -> std::expected<flow::flow_handle, flow::flow_error> {
   using enum flow::flow_error;
+  std::optional<provider_task> retained;
+  if (provider) {
+    if (plan.nodes.size() != 1 || !plan.edges.empty() ||
+        !plan.bindings.empty() || !plan.future.empty() ||
+        !plan.nodes.front().accesses.empty() ||
+        plan.nodes.front().kind != flow::stage_kind::useful ||
+        plan.nodes.front().target.resource != flow::domain::cpu)
+      return std::unexpected(invalid_binding);
+    auto pin = provider->retain();
+    if (!pin) {
+      if (pin.error() == provider_error::contended)
+        return std::unexpected(contended);
+      if (pin.error() == provider_error::capacity)
+        return std::unexpected(capacity_exhausted);
+      return std::unexpected(invalid_binding);
+    }
+    retained.emplace(std::move(*pin));
+  }
   if (plan.nodes.size() != stages.size() || !completion.complete)
     return std::unexpected(invalid_description);
   if (stages.size() > managed_limits.nodes || files.size() > managed_files ||
@@ -123,8 +162,9 @@ auto state::accept_managed(flow::description const &plan,
     auto const &binding = stages[index];
     using enum memory::access_mode;
     if (const auto *task = std::get_if<runtime_task_stage>(&binding)) {
-      if (!task->run || (node.target.resource != flow::domain::cpu &&
-                         node.target.resource != flow::domain::control))
+      if ((!task->run && !retained) ||
+          (node.target.resource != flow::domain::cpu &&
+           node.target.resource != flow::domain::control))
         return std::unexpected(invalid_binding);
     } else if (const auto *kernel =
                    std::get_if<runtime_vector_stage>(&binding)) {
@@ -181,6 +221,7 @@ auto state::accept_managed(flow::description const &plan,
     return accepted;
   }
   std::ranges::copy(stages, item.stages.begin());
+  item.provider = std::move(retained);
   std::ranges::copy(files, item.descriptors.begin());
   item.dated_stages = 0;
   item.on_time_stages = 0;
@@ -376,10 +417,14 @@ bool state::dispatch_managed_node() noexcept {
                flow.cpu_outcome = flow::outcome::stopped;
                return;
              }
-             auto const &work =
-                 std::get<runtime_task_stage>(flow.stages[flow.active_id]);
-             flow.cpu_outcome =
-                 work.run(work.context, flow.active_id, flow.active_stage());
+             if (flow.provider) {
+               flow.cpu_outcome = flow.provider->run(flow.active_id);
+             } else {
+               auto const &work =
+                   std::get<runtime_task_stage>(flow.stages[flow.active_id]);
+               flow.cpu_outcome =
+                   work.run(work.context, flow.active_id, flow.active_stage());
+             }
            },
        .complete =
            +[](void *context, workers::outcome outcome) noexcept {
@@ -551,6 +596,7 @@ void state::finish_managed_flow() noexcept {
     lease.reset();
   for (auto &binding : std::span{item.stages}.first(item.count))
     binding = runtime_task_stage{};
+  item.provider.reset();
   item.terminal.fill(false);
   item.association.reset();
   item.attached = item.finishing = false;

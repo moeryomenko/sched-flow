@@ -117,6 +117,9 @@ through joining.
 
 ## Application-declared managed flows
 
+To run a native provider task with an explicit unload gate, see
+[managed CPU task providers](provider.md).
+
 `runtime::try_submit(plan, stages, files, completion, stop)` takes the
 existing [FLOW description](flow.md) unchanged. `stages[node_id]` binds
 that node to an execution action. Submit nodes and edges in any order;

@@ -4,6 +4,7 @@
 #include <sched-flow/detail/observation.hpp>
 #include <sched-flow/flow.hpp>
 #include <sched-flow/io.hpp>
+#include <sched-flow/runtime-provider.hpp>
 
 #include <array>
 #include <atomic>
@@ -870,6 +871,12 @@ public:
                                 runtime_flow_completion completion,
                                 inplace_stop_token stop = {}) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
+  // Submits one useful CPU node with no FLOW resources or edges. Acceptance
+  // keeps an independent provider reference through completion return.
+  [[nodiscard]] auto try_submit_provider_task(
+      flow::description const &plan, provider_task const &task,
+      runtime_flow_completion completion, inplace_stop_token stop = {}) noexcept
+      -> std::expected<flow::flow_handle, flow::flow_error>;
   // Nonblocking samples of individual ledgers; not a cross-lane transaction.
   [[nodiscard]] auto metrics() const noexcept -> runtime_metrics;
   // Copy and remove up to output.size() events; zero on contention or empty.
@@ -891,6 +898,13 @@ public:
 private:
   friend struct runtime_detail::state;
   explicit runtime(runtime_control &control) noexcept : ref_(control) {}
+  auto submit_managed(flow::description const &plan,
+                      std::span<runtime_stage const> stages,
+                      std::span<runtime_file const> files,
+                      runtime_flow_completion completion,
+                      inplace_stop_token stop,
+                      provider_task const *provider) noexcept
+      -> std::expected<flow::flow_handle, flow::flow_error>;
   runtime_reference ref_;
 };
 

@@ -1,5 +1,5 @@
 add_library(sched-flow-runtime STATIC
-  runtime.cpp file_transform.cpp managed_flow.cpp metrics/hardware.cpp
+  runtime.cpp file_transform.cpp managed_flow.cpp provider.cpp metrics/hardware.cpp
   metrics/metrics.cpp policy/prefetch.cpp)
 add_library(sched_flow::runtime ALIAS sched-flow-runtime)
 set_target_properties(sched-flow-runtime PROPERTIES
@@ -26,5 +26,7 @@ target_sources(sched-flow-runtime
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
     FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/runtime.hpp"
+          "${PROJECT_SOURCE_DIR}/include/sched-flow/runtime-provider.hpp"
+          "${PROJECT_SOURCE_DIR}/include/sched-flow/provider.h"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/detail/observation.hpp"
 )

@@ -106,11 +106,14 @@ if(TARGET sched-flow-linux-uring)
 endif()
 if(TARGET sched-flow-runtime)
   set(runtime_target [=[, "sched_flow::runtime"]=])
-  set(runtime_header [=[, "sched-flow/runtime.hpp"]=])
+  set(runtime_header [=[, "sched-flow/runtime.hpp", "sched-flow/runtime-provider.hpp", "sched-flow/provider.h"]=])
   set(runtime_details [=[,
     "RT": {
       "facilities": ["managed_flow", "managed_file_affine", "schedule", "schedule_at",
-                     "request_shutdown", "shutdown_status", "when_quiescent", "join"],
+                     "request_shutdown", "shutdown_status", "when_quiescent", "join",
+                     "managed_provider_task"],
+      "task_provider": {"abi_version": 1, "module_owner": "application",
+                        "supports_direct_link": true},
       "agent_modes": ["caller-driven", "runtime-owned"],
       "caller_backed": true,
       "exceptions_disabled_forms": true,
