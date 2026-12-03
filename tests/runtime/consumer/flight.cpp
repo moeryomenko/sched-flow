@@ -153,11 +153,11 @@ int __wrap_pthread_join(pthread_t thread, void **result) {
 }
 
 namespace {
-void check(bool good,
+void check(bool good, const char *message = "runtime assertion failed",
            std::source_location where = std::source_location::current()) {
   if (!good) {
-    std::fprintf(stderr, "%s:%u runtime assertion failed\n", where.file_name(),
-                 where.line());
+    std::fprintf(stderr, "%s:%u %s\n", where.file_name(), where.line(),
+                 message);
     std::abort();
   }
 }
@@ -751,6 +751,35 @@ struct managed_observations {
   }
 };
 
+struct managed_quiescence_receiver {
+  using receiver_concept = ex::receiver_t;
+  const managed_observations &flow;
+  fl::flow_handle accepted;
+  int input;
+  int output;
+  unsigned &notifications;
+
+  void set_value() && noexcept {
+    check(++notifications == 1, "quiescence: duplicate terminal");
+    check(flow.deliveries == 1 && flow.identity == accepted,
+          "quiescence: accepted flow has not delivered");
+    const auto retired = flow.runtime->metrics();
+    check(retired.offers.delivered == 1 && !retired.offers.unfinished &&
+              retired.active_flows == 0 && !retired.managed_slot_occupied,
+          "quiescence: managed flow slot is not retired");
+    check(retired.device.operations == 0 && retired.device.bytes == 0,
+          "quiescence: device permits or bytes are still held");
+    check(::fcntl(input, F_GETFD) < 0 && errno == EBADF,
+          "quiescence: owned input descriptor is not closed");
+    check(::fcntl(output, F_GETFD) < 0 && errno == EBADF,
+          "quiescence: owned output descriptor is not closed");
+  }
+
+  void set_error(sf::runtime_error) && noexcept {
+    check(false, "quiescence: unexpected observer error");
+  }
+};
+
 auto submit_shape(sf::runtime &runtime, bool failure, bool expired,
                   std::span<sf::runtime_file const> files,
                   std::span<sf::memory::reserve_request const> future,
@@ -1096,12 +1125,17 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   }
   {
     (*runtime)->request_shutdown(sf::shutdown_mode::drain);
-    int quiescent = 0;
+    unsigned quiescent = 0;
     auto observer =
-        ex::connect((*runtime)->when_quiescent(), wait_receiver{&quiescent});
+        ex::connect((*runtime)->when_quiescent(),
+                    managed_quiescence_receiver{observed, *accepted, input,
+                                                output, quiescent});
     if (seal_at) {
+      // These cases drive both the flow and the observer on this coordinator.
+      check(caller);
       ex::start(observer);
-      check(quiescent == 0);
+      check(quiescent == 0,
+            "quiescence: completed before the first drain turn");
       check(::fcntl(input, F_GETFD) >= 0 && ::fcntl(output, F_GETFD) >= 0);
     }
     const std::array nodes{fl::node{control_route, {}}};
@@ -1114,8 +1148,9 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
     check((*runtime)->join() == sf::runtime_join::joined);
     if (seal_at) {
       const auto retired = (*runtime)->metrics();
-      check(quiescent == 1 && retired.offers.delivered == 1 &&
-            !retired.offers.unfinished && !retired.managed_slot_occupied);
+      check(quiescent == 1, "quiescence: expected one terminal after join");
+      check(retired.offers.delivered == 1 && !retired.offers.unfinished &&
+            !retired.managed_slot_occupied);
       check(retired.device.operations == 0 && retired.device.bytes == 0);
       check(std::get<sf::io::transfer_result>(observed.nodes[3].detail).bytes ==
             sizeof(values));
