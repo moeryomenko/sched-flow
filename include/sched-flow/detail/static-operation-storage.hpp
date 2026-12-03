@@ -8,6 +8,7 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <tuple>
 
 namespace sched_flow::execution {
 
@@ -59,6 +60,98 @@ auto hold_child_retirement(const R &receiver) noexcept
   } else {
     return {};
   }
+}
+
+struct enclosing_scope_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+template <class Env>
+bool depends_on_scope(const Env &env, const void *scope) noexcept {
+  if constexpr (requires {
+                  {
+                    env.query(enclosing_scope_query{}, scope)
+                  } noexcept -> std::same_as<bool>;
+                }) {
+    return env.query(enclosing_scope_query{}, scope);
+  }
+  return false;
+}
+
+template <class... Claims>
+bool retains_scope(const std::tuple<Claims...> &claims,
+                   const void *scope) noexcept;
+
+template <class Claim>
+bool retains_scope(const Claim &claim, const void *scope) noexcept {
+  if constexpr (requires {
+                  { claim.retains_scope(scope) } noexcept -> std::same_as<bool>;
+                }) {
+    return claim.retains_scope(scope);
+  }
+  return false;
+}
+
+template <class... Claims>
+bool retains_scope(const std::tuple<Claims...> &claims,
+                   const void *scope) noexcept {
+  return std::apply(
+      [scope](const auto &...claim) noexcept {
+        return (retains_scope(claim, scope) || ...);
+      },
+      claims);
+}
+
+// Expose the claims the control actually owns, rather than the plan it
+// received. An eager leaf can forward a plan without retaining its scopes.
+template <class Env, class Holds> struct held_scope_environment {
+  Env env;
+  const Holds *holds;
+
+  bool query(enclosing_scope_query, const void *scope) const noexcept {
+    return retains_scope(*holds, scope) || depends_on_scope(env, scope);
+  }
+
+  template <class Query, class... Args>
+    requires(!std::same_as<Query, enclosing_scope_query>) &&
+            sched_flow::detail::has_query<Query, std::remove_reference_t<Env>,
+                                          Args...>
+  decltype(auto) query(const Query &key, Args &&...args) const noexcept(
+      noexcept(std::as_const(env).query(key, std::forward<Args>(args)...))) {
+    return std::as_const(env).query(key, std::forward<Args>(args)...);
+  }
+};
+
+template <class Env, class Holds>
+using held_scope_env =
+    std::conditional_t<std::same_as<Holds, no_child_retirement>, Env,
+                       held_scope_environment<Env, Holds>>;
+
+template <class Env, class Parent>
+using child_scope_env = held_scope_env<Env, child_retirement_t<Parent>>;
+
+template <class Holds, class ReadEnv>
+auto with_held_scopes(const Holds &holds, ReadEnv read_env) noexcept
+    -> held_scope_env<std::invoke_result_t<ReadEnv>, Holds> {
+  if constexpr (std::same_as<Holds, no_child_retirement>) {
+    return read_env();
+  } else {
+    return {read_env(), &holds};
+  }
+}
+
+template <class Env>
+using scoped_forwarding_env = child_scope_env<forwarding_env<Env>, Env>;
+
+template <class R>
+auto forward_with_held_scopes(
+    const R &receiver, const child_retirement_t<env_of_t<R>> &holds) noexcept
+    -> scoped_forwarding_env<env_of_t<R>> {
+  return with_held_scopes(holds, [&]() noexcept -> forwarding_env<env_of_t<R>> {
+    return {execution::get_env(receiver)};
+  });
 }
 
 // Each concurrently live allocation gets room for its worst-case alignment

@@ -140,6 +140,9 @@ public:
   }
 
   scope_state *state() const noexcept { return state_; }
+  bool retains_scope(const void *scope) const noexcept {
+    return state_ == scope;
+  }
 
   static association acquire(scope_state *state) noexcept {
     return association(state != nullptr && state->acquire() ? state : nullptr);
@@ -220,24 +223,6 @@ template <class Parent> struct retirement_plan {
   }
 };
 
-struct enclosing_scope_query {
-  static constexpr bool query(const forwarding_query_t &) noexcept {
-    return true;
-  }
-};
-
-template <class Env>
-bool depends_on_scope(const Env &env, const scope_state *scope) noexcept {
-  if constexpr (requires {
-                  {
-                    env.query(enclosing_scope_query{}, scope)
-                  } noexcept -> std::same_as<bool>;
-                }) {
-    return env.query(enclosing_scope_query{}, scope);
-  }
-  return false;
-}
-
 template <bool Counting, class Env, bool InheritDependencies = true>
 struct nested_env_t {
   scope_state *state;
@@ -254,19 +239,19 @@ struct nested_env_t {
     return retirement_plan{core::child_retirement_plan(parent), state};
   }
 
-  bool query(enclosing_scope_query, const scope_state *scope) const noexcept {
+  bool query(core::enclosing_scope_query, const void *scope) const noexcept {
     if (state == scope) {
       return true;
     }
     if constexpr (InheritDependencies) {
-      return depends_on_scope(parent, scope);
+      return core::depends_on_scope(parent, scope);
     }
     return false;
   }
 
   template <core::forwarding_query_type Query, class... Args>
     requires(!std::same_as<Query, core::scoped_child_retirement_query>) &&
-            (!std::same_as<Query, enclosing_scope_query>) &&
+            (!std::same_as<Query, core::enclosing_scope_query>) &&
             (!Counting || !std::same_as<Query, get_stop_token_t>) &&
             requires(const core::forwarding_env<Env> &env, const Query &key,
                      Args &&...args) {
@@ -279,6 +264,10 @@ struct nested_env_t {
 };
 
 template <bool Counting, class S> class nested_sender;
+
+template <bool Counting, class Env>
+using nested_child_env =
+    core::child_scope_env<nested_env_t<Counting, Env>, Env>;
 
 template <bool Counting> class token {
 public:
@@ -322,7 +311,8 @@ template <bool Counting, class Source, class R>
 struct nest_control
     : core::child_control_lifetime<nest_control<Counting, Source, R>,
                                    core::static_storage_env<ex::env_of_t<R>>> {
-  using Env = nested_env_t<Counting, ex::env_of_t<R>>;
+  using Parent = ex::env_of_t<R>;
+  using Env = nested_child_env<Counting, Parent>;
   using ChildReceiver = core::input_receiver_t<Source, Env>;
   using Child = ex::connect_result_t<Source, ChildReceiver>;
   static constexpr auto nested_storage = core::operation_storage<Child>::value;
@@ -353,7 +343,10 @@ struct nest_control
   }
 
   auto child_env() const noexcept -> Env {
-    return {association_.state(), stop_, {ex::get_env(receiver_)}};
+    return core::with_held_scopes(
+        retirement_, [this]() noexcept -> nested_env_t<Counting, Parent> {
+          return {association_.state(), stop_, {ex::get_env(receiver_)}};
+        });
   }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
@@ -410,7 +403,7 @@ public:
   template <
       class Env, class Self,
       class Source = decltype(std::forward_like<Self>(std::declval<S &>())),
-      class ChildEnv = nested_env_t<Counting, Env>>
+      class ChildEnv = nested_child_env<Counting, Env>>
     requires core::routed_sender<Source, ChildEnv> &&
              (core::execution_exceptions ||
               core::nothrow_routed_sender<Source, ChildEnv>)
@@ -423,7 +416,7 @@ public:
       class Self, class R,
       class Source = decltype(std::forward_like<Self>(std::declval<S &>())),
       class Env = ex::env_of_t<std::remove_cvref_t<R>>,
-      class ChildEnv = nested_env_t<Counting, Env>>
+      class ChildEnv = nested_child_env<Counting, Env>>
     requires core::routed_sender<Source, ChildEnv> &&
              ex::receiver_of<R, nest_signatures<Source, ChildEnv>> &&
              std::constructible_from<std::remove_cvref_t<R>, R> &&
@@ -562,7 +555,7 @@ struct join_sender {
 template <class Env>
 auto prepare_join(scope_state &state, const Env &env) noexcept
     -> std::expected<join_sender, scope_join_prepare_error> {
-  if (depends_on_scope(env, &state)) {
+  if (core::depends_on_scope(env, &state)) {
     return std::unexpected(scope_join_prepare_error::self_dependency);
   }
   return join_sender{&state};

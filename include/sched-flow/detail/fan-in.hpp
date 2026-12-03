@@ -21,7 +21,8 @@ struct request_child_stop {
   void operator()() const noexcept { request(state); }
 };
 
-template <class Env> using fan_env = joined_env<child_stop_env, Env>;
+template <class Env> using fan_stop_env = joined_env<child_stop_env, Env>;
+template <class Env> using fan_env = child_scope_env<fan_stop_env<Env>, Env>;
 
 template <class... Args> using fan_value = std::tuple<std::decay_t<Args>...>;
 
@@ -179,7 +180,10 @@ struct fan_control<S, R, std::index_sequence<I...>>
   }
 
   Env input_env() const noexcept {
-    return {{stop.get_token()}, execution::get_env(receiver)};
+    return with_held_scopes(
+        scope_retirement, [&]() noexcept -> fan_stop_env<env_of_t<R>> {
+          return {{stop.get_token()}, execution::get_env(receiver)};
+        });
   }
 
   void start() noexcept {

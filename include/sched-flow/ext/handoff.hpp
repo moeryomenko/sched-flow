@@ -110,7 +110,7 @@ template <class T, std::size_t N>
 struct owning_payload<std::array<T, N>> : std::bool_constant<owns_payload<T>> {
 };
 
-template <class Env> using source_env = detail::forwarding_env<Env>;
+template <class Env> using source_env = detail::scoped_forwarding_env<Env>;
 
 struct masked_stop {
   constexpr never_stop_token query(get_stop_token_t) const noexcept {
@@ -202,7 +202,7 @@ struct control : detail::child_control_lifetime<control<S, R>, false> {
   }
 
   auto input_env() const noexcept -> source_env<Env> {
-    return {ex::get_env(receiver)};
+    return detail::forward_with_held_scopes(receiver, retirement);
   }
 
   auto child_env() const noexcept -> target_env<Env> {

@@ -147,13 +147,13 @@ struct finally_plan {
 
 template <class S, class Env>
 using finally_plan_t =
-    finally_plan<part_t<S, 2>, part_t<S, 3>, core::forwarding_env<Env>>;
+    finally_plan<part_t<S, 2>, part_t<S, 3>, core::scoped_forwarding_env<Env>>;
 
 template <bool Always, class S, class R>
 struct finally_control
     : core::child_control_lifetime<finally_control<Always, S, R>,
                                    core::static_storage_env<ex::env_of_t<R>>> {
-  using Env = core::forwarding_env<ex::env_of_t<R>>;
+  using Env = core::scoped_forwarding_env<ex::env_of_t<R>>;
   using Primary = part_t<S, 2>;
   using Cleanup = part_t<S, 3>;
   using PrimaryReceiver = core::input_receiver_t<Primary, Env>;
@@ -183,7 +183,9 @@ struct finally_control
     this->register_retirement(ex::get_env(receiver));
   }
 
-  Env input_env() const noexcept { return {ex::get_env(receiver)}; }
+  Env input_env() const noexcept {
+    return core::forward_with_held_scopes(receiver, scope_retirement);
+  }
   Env child_env() const noexcept { return input_env(); }
 
   template <class Channel, class... Args>
@@ -234,8 +236,11 @@ auto connect_control(S &&source, R &&receiver) noexcept(
 }
 
 template <class S, class Env>
-using overridden_env =
+using written_env =
     core::written_environment<std::remove_cvref_t<part_t<S, 1>>, Env>;
+
+template <class S, class Env>
+using overridden_env = core::child_scope_env<written_env<S, Env>, Env>;
 
 template <class S, class R>
 struct write_env_control
@@ -263,7 +268,12 @@ struct write_env_control
     this->register_retirement(ex::get_env(receiver));
   }
 
-  Env child_env() const noexcept { return {local, ex::get_env(receiver)}; }
+  Env child_env() const noexcept {
+    return core::with_held_scopes(
+        scope_retirement, [&]() noexcept -> written_env<S, ex::env_of_t<R>> {
+          return {local, ex::get_env(receiver)};
+        });
+  }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
     [[maybe_unused]] auto active = this->pin();
@@ -412,13 +422,13 @@ using resource_plan_t =
     resource_plan<part_t<S, 2>,
                   typename std::remove_cvref_t<part_t<S, 1>>::first_type,
                   typename std::remove_cvref_t<part_t<S, 1>>::second_type,
-                  core::forwarding_env<Env>>;
+                  core::scoped_forwarding_env<Env>>;
 
 template <class S, class R>
 struct resource_control
     : core::child_control_lifetime<resource_control<S, R>,
                                    core::static_storage_env<ex::env_of_t<R>>> {
-  using Env = core::forwarding_env<ex::env_of_t<R>>;
+  using Env = core::scoped_forwarding_env<ex::env_of_t<R>>;
   using Plan = resource_plan_t<S, ex::env_of_t<R>>;
   using Acquire = part_t<S, 2>;
   using AcquireReceiver = core::input_receiver_t<Acquire, Env>;
@@ -462,7 +472,9 @@ struct resource_control
     this->register_retirement(ex::get_env(receiver));
   }
 
-  Env input_env() const noexcept { return {ex::get_env(receiver)}; }
+  Env input_env() const noexcept {
+    return core::forward_with_held_scopes(receiver, scope_retirement);
+  }
 
   auto child_env() const noexcept -> resource_release_env<Env> {
     return {{}, input_env()};

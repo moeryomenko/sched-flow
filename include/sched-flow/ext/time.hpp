@@ -199,8 +199,11 @@ struct race_stop_property {
 };
 
 template <class Env>
-using race_env =
+using race_stop_env =
     core::joined_env<race_stop_property, core::forwarding_env<Env>>;
+
+template <class Env>
+using race_env = core::child_scope_env<race_stop_env<Env>, Env>;
 
 template <bool Timeout, std::size_t I, class Child, class Env>
 using child_records = decltype(race_records<Timeout, I>(
@@ -316,7 +319,10 @@ struct race_control<Timeout, S, R, std::index_sequence<I...>>
   }
 
   auto child_env() const noexcept -> race_env<Env> {
-    return {{stop_source_.get_token()}, {ex::get_env(receiver_)}};
+    return core::with_held_scopes(
+        scope_retirement_, [&]() noexcept -> race_stop_env<Env> {
+          return {{stop_source_.get_token()}, {ex::get_env(receiver_)}};
+        });
   }
 
   void start() noexcept {
@@ -517,19 +523,20 @@ template <class Factory> struct repeat_data {
 template <class...> using discard_values = ex::completion_signatures<>;
 
 template <class F, class Env, class Child = std::invoke_result_t<F &>>
-  requires core::routed_sender<Child, core::forwarding_env<Env>>
+  requires core::routed_sender<Child, core::scoped_forwarding_env<Env>>
 struct repeat_plan {
-  using Receiver = core::input_receiver_t<Child, core::forwarding_env<Env>>;
+  using Receiver =
+      core::input_receiver_t<Child, core::scoped_forwarding_env<Env>>;
   using Operation = ex::connect_result_t<Child, Receiver>;
   static constexpr bool nothrow =
       std::is_nothrow_invocable_v<F &> &&
-      core::nothrow_routed_sender<Child, core::forwarding_env<Env>>;
+      core::nothrow_routed_sender<Child, core::scoped_forwarding_env<Env>>;
   static constexpr bool static_supported =
       nothrow && core::operation_storage<Operation>::value.bytes == 0 &&
       core::operation_storage<Operation>::value.alignment != 0;
   using signatures = core::with_capture_error<
       ex::transform_completion_signatures_of<
-          Child, core::forwarding_env<Env>,
+          Child, core::scoped_forwarding_env<Env>,
           ex::completion_signatures<ex::set_value_t(), ex::set_stopped_t()>,
           discard_values>,
       nothrow>;
@@ -571,8 +578,8 @@ struct repeat_control
     this->register_retirement(ex::get_env(receiver_));
   }
 
-  auto child_env() const noexcept -> core::forwarding_env<Env> {
-    return {ex::get_env(receiver_)};
+  auto child_env() const noexcept -> core::scoped_forwarding_env<Env> {
+    return core::forward_with_held_scopes(receiver_, scope_retirement_);
   }
 
   void start() noexcept { next(); }

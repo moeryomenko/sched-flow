@@ -185,24 +185,26 @@ struct transfer_plan<Static, completion_signatures<Input...>,
 };
 
 template <class S, class Env>
-  requires routed_sender<sender_part_t<S, 2>, forwarding_env<Env>> &&
-               routed_sender<scheduling_sender_t<S>, forwarding_env<Env>> &&
+  requires routed_sender<sender_part_t<S, 2>, scoped_forwarding_env<Env>> &&
+               routed_sender<scheduling_sender_t<S>,
+                             scoped_forwarding_env<Env>> &&
                (!static_storage_env<Env> ||
                 (nothrow_routed_sender<sender_part_t<S, 2>,
-                                       forwarding_env<Env>> &&
+                                       scoped_forwarding_env<Env>> &&
                  nothrow_routed_sender<scheduling_sender_t<S>,
-                                       forwarding_env<Env>> &&
+                                       scoped_forwarding_env<Env>> &&
                  noexcept(schedule(std::declval<scheduling_part_t<S>>()))))
 using transfer_plan_t = transfer_plan<
     static_storage_env<Env>,
-    completion_signatures_of_t<sender_part_t<S, 2>, forwarding_env<Env>>,
-    completion_signatures_of_t<scheduling_sender_t<S>, forwarding_env<Env>>>;
+    completion_signatures_of_t<sender_part_t<S, 2>, scoped_forwarding_env<Env>>,
+    completion_signatures_of_t<scheduling_sender_t<S>,
+                               scoped_forwarding_env<Env>>>;
 
 template <class S, class R>
 struct transfer_control
     : child_control_lifetime<transfer_control<S, R>,
                              static_storage_env<env_of_t<R>>> {
-  using Env = forwarding_env<env_of_t<R>>;
+  using Env = scoped_forwarding_env<env_of_t<R>>;
   using Source = sender_part_t<S, 2>;
   using Schedule = scheduling_sender_t<S>;
   using Input = input_receiver_t<Source, Env>;
@@ -231,7 +233,7 @@ struct transfer_control
   }
 
   auto input_env() const noexcept -> Env {
-    return {execution::get_env(receiver)};
+    return forward_with_held_scopes(receiver, retirement);
   }
   auto child_env() const noexcept -> Env { return input_env(); }
 

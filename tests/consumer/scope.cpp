@@ -3,6 +3,7 @@
 #include <sched-flow/hosted.hpp>
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <latch>
 #include <memory>
@@ -235,7 +236,10 @@ void checked_join_from_nested_work() {
   ext::simple_counting_scope independent;
   ext::simple_counting_scope detached;
   ex::manual_execution_context child_queue;
+  ex::manual_execution_context eager_queue;
   bool checked = false;
+  bool retained_outer = false;
+  bool retained_inner = false;
   int delivered = 0;
   auto work =
       ex::let_value(ex::schedule(child_queue.get_scheduler()), [&]() noexcept {
@@ -265,6 +269,29 @@ void checked_join_from_nested_work() {
                                env)
                     .has_value());
           check(backing.idle());
+
+          auto composed = ex::let_value(
+              ex::schedule(eager_queue.get_scheduler()), [&]() noexcept {
+                return ex::read_env([&](const auto &producer_env) noexcept {
+                  retained_outer = outer.try_join_from(producer_env) ==
+                                   std::unexpected(error::self_dependency);
+                  retained_inner = inner.try_join_from(producer_env) ==
+                                   std::unexpected(error::self_dependency);
+                  check(detached.try_join_from(producer_env) ==
+                        std::unexpected(error::self_dependency));
+                });
+              });
+          constexpr auto composed_needs =
+              *ext::spawn_requirements<decltype(composed), Env, false>();
+          alignas(composed_needs.operation.alignment)
+              std::array<std::byte, composed_needs.operation.bytes>
+                  composed_bytes{};
+          ext::scope_storage composed_backing{composed_bytes};
+          check(ext::try_spawn(composed_backing, detached.get_token(),
+                               std::move(composed), env)
+                    .has_value());
+          check(!composed_backing.idle() && eager_queue.run_one() &&
+                composed_backing.idle());
           checked = true;
         });
       });
@@ -306,6 +333,13 @@ void checked_join_from_nested_work() {
   auto join = ex::connect(inner.join(), join_receiver<>{{}, &inner_joined});
   ex::start(join);
   check(inner_joined);
+  if (!retained_outer || !retained_inner) {
+    std::fprintf(
+        stderr,
+        "eager control missed retained dependency: simple=%d counting=%d\n",
+        !retained_outer, !retained_inner);
+    std::abort();
+  }
 }
 
 struct immovable_environment {

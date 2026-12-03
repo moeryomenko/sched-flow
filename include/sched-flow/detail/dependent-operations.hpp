@@ -270,13 +270,14 @@ using let_local_t = decltype(let_environment<Selected>(
     std::declval<const std::remove_reference_t<Child> &>()));
 
 template <class Selected, class Child, class F, class Env>
-  requires routed_sender<Child, forwarding_env<Env>> &&
+  requires routed_sender<Child, scoped_forwarding_env<Env>> &&
                (!static_storage_env<Env> ||
-                nothrow_routed_sender<Child, forwarding_env<Env>>)
-using let_plan_t = let_plan<
-    Selected, F,
-    joined_env<const let_local_t<Selected, Child> &, forwarding_env<Env>>,
-    completion_signatures_of_t<Child, forwarding_env<Env>>>;
+                nothrow_routed_sender<Child, scoped_forwarding_env<Env>>)
+using let_plan_t =
+    let_plan<Selected, F,
+             joined_env<const let_local_t<Selected, Child> &,
+                        scoped_forwarding_env<Env>>,
+             completion_signatures_of_t<Child, scoped_forwarding_env<Env>>>;
 
 template <class... Branches>
 constexpr static_storage_requirements
@@ -296,10 +297,10 @@ let_branch_storage(const std::variant<Branches...> *) noexcept {
 template <class Selected, class Child, class F, class R>
 struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
                                             static_storage_env<env_of_t<R>>> {
-  using InputEnv = forwarding_env<env_of_t<R>>;
+  using InputEnv = scoped_forwarding_env<env_of_t<R>>;
   using Input = input_receiver_t<Child, InputEnv>;
   using Local = let_local_t<Selected, Child>;
-  using ChildEnv = joined_env<const Local &, forwarding_env<env_of_t<R>>>;
+  using ChildEnv = joined_env<const Local &, InputEnv>;
   using Predecessor = connect_result_t<Child, Input>;
   using Branches =
       typename let_plan_t<Selected, Child, F, env_of_t<R>>::storage;
@@ -324,12 +325,10 @@ struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
   }
 
   auto input_env() const noexcept -> InputEnv {
-    return {execution::get_env(receiver)};
+    return forward_with_held_scopes(receiver, retirement);
   }
 
-  auto child_env() const noexcept -> ChildEnv {
-    return {local, {execution::get_env(receiver)}};
-  }
+  auto child_env() const noexcept -> ChildEnv { return {local, input_env()}; }
 
   template <class Channel, class... Args> void finish(Args &&...args) noexcept {
     [[maybe_unused]] auto active = this->pin();

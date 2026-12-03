@@ -50,9 +50,13 @@ external coordinator from joining the scope.
 
 Use the environment only while its originating operation and borrowed
 resources are alive. Forwarding adapters can carry scope dependencies across
-scheduler changes; an eager `spawn` or `spawn_future` starts an independent
-producer that carries its own scope association. Opaque boundaries, raw
-callbacks and separately arranged waits may have no identifiable provenance.
+scheduler changes. An eager `spawn` or `spawn_future` forwards an environment
+but starts with its own scope association. When a library control in that
+producer retains additional scope retirement claims, its children also see
+those live dependencies. A leaf producer that only forwards the environment
+does not acquire those claims. Opaque boundaries, raw callbacks and waits
+whose dependencies are introduced outside these environments may have no
+identifiable provenance.
 A successful check means no matching dependency was identified. The usual
 outside-work precondition still applies, including if the returned sender
 is moved into a different dependency context. Keep the scope alive through
