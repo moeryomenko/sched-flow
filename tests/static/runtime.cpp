@@ -77,7 +77,8 @@ struct fixture {
   std::unique_ptr<void, decltype(&std::free)> bytes{nullptr, &std::free};
 
   fixture(sf::runtime_agent_mode mode, std::string_view release,
-          std::string_view build, bool development = false)
+          std::string_view build, bool development = false,
+          std::size_t units = 2)
       : config{.agent_mode = mode,
                .cpu = ::sched_getcpu(),
                .authorized_threads =
@@ -96,7 +97,7 @@ struct fixture {
 
     const auto before = snapshot();
     const auto native_before = native_snapshot();
-    check(root.configure(2 * block_bytes, 64, 2).has_value());
+    check(root.configure(units * block_bytes, 64, units).has_value());
     check(reclamation.start({2 * block_bytes, 2}).has_value());
     auto plan = sf::runtime_requirements(config);
     check(plan.has_value());
@@ -516,6 +517,261 @@ void refill_and_cancel(fixture &test, owner_slot &owner,
     check(runtime.join() == sf::runtime_join::joined);
   }
   std::puts("Fixed CPU admission: deferred FLOW stop and timed refill passed");
+}
+
+struct cancelled_read {
+  int fd;
+  fl::flow_handle accepted{};
+  std::optional<sf::io::request_identity> target{};
+  std::optional<int> result{};
+  bool retiring{};
+  bool retired{};
+  bool terminal{};
+  unsigned cleanup{};
+  unsigned delivered{};
+
+  void observe(sf::runtime_trace_event const &event) {
+    if (event.flow != accepted || event.node != 0)
+      return;
+    using enum sf::runtime_transition;
+    switch (event.transition) {
+    case native_committed:
+      check(!target && event.request && event.request->valid() &&
+            event.request->native_id != 0 && event.bytes == block_bytes);
+      target = event.request;
+      break;
+    case native_result:
+      check(target && event.request == target && event.native_result &&
+            !result && event.stop == sf::io::stop_reason::requested &&
+            event.bytes == block_bytes);
+      result = event.native_result;
+      break;
+    case callback_retirement_started:
+      check(result && !retiring && !retired && event.request == target);
+      retiring = true;
+      break;
+    case callback_retired:
+      check(retiring && !retired && event.request == target);
+      retired = true;
+      break;
+    case node_terminal:
+      check(retired && !terminal && event.outcome == fl::outcome::failed);
+      terminal = true;
+      break;
+    default:
+      break;
+    }
+  }
+};
+
+void cancel_under_pressure(fixture &test, owner_slot &owner,
+                           coordinator *external) {
+  if (!owner)
+    static_test::fail(std::source_location::current());
+  check(external != nullptr);
+  auto &runtime = **owner;
+  using enum sf::runtime_lane;
+  affine_buffers buffers{test};
+  const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+  check(kernel.has_value());
+  const auto dispatch = buffers.dispatch(runtime, *kernel);
+  slot<decltype(buffers.dispatch(runtime, *kernel))> spend;
+  slot<decltype(buffers.dispatch(runtime, *kernel))> denied;
+  const auto schedule = ex::schedule(runtime.task_scheduler());
+  const auto timer = runtime.io_scheduler().schedule_at(
+      sf::io::scheduler::clock::time_point::max());
+  std::array<slot<decltype(ex::schedule(runtime.task_scheduler()))>, 8>
+      cpu_queue;
+  std::array<slot<decltype(runtime.io_scheduler().schedule())>, 9> io_queue;
+  check(test.layout.cpu_application_slots == cpu_queue.size() &&
+        test.layout.io_application_slots == io_queue.size() - 1);
+
+  constexpr auto prefix_size = block_bytes / 2;
+  constexpr std::byte pattern{0x42};
+  std::array<std::byte, prefix_size> prefix;
+  prefix.fill(pattern);
+  const int fd = ::memfd_create("STATIC committed read", MFD_CLOEXEC);
+  check(fd >= 0);
+  check(::pwrite(fd, prefix.data(), prefix.size(), 0) == prefix_size);
+  const auto file = sf::runtime_file::inspect(fd);
+  check(file.has_value());
+  const std::array files{*file};
+  alignas(64) std::array<std::byte, block_bytes> bytes{};
+  sf::memory::unit_slot unit{test.root};
+  const std::array storage{
+      sf::memory::reserve_request{&unit, bytes, block_bytes, 64}};
+  const std::array accesses{
+      fl::access{0, 0, block_bytes, sf::memory::access_mode::read_write}};
+  const std::array nodes{fl::node{io_route, accesses},
+                         fl::node{control_route, {}, fl::stage_kind::cleanup}};
+  const std::array edges{fl::edge{0, 1, fl::dependency::after_terminal}};
+  cancelled_read seen{.fd = fd};
+  const std::array<sf::runtime_stage, 2> stages{
+      sf::runtime_file_stage{sf::runtime_file_action::read_exactly, 0, 0},
+      sf::runtime_task_stage{&seen, +[](void *context, fl::node_id node,
+                                        fl::stage const &stage) noexcept {
+                               auto &state =
+                                   *static_cast<cancelled_read *>(context);
+                               check(node == 1 && stage.stop_requested() &&
+                                     state.terminal && ++state.cleanup == 1 &&
+                                     !state.delivered &&
+                                     ::fcntl(state.fd, F_GETFD) >= 0);
+                               return fl::outcome::success;
+                             }}};
+  const sf::runtime_flow_completion complete{
+      &seen, +[](void *context, sf::runtime_flow_result result) noexcept {
+        auto &state = *static_cast<cancelled_read *>(context);
+        check(++state.delivered == 1 && state.cleanup == 1 &&
+              result.identity == state.accepted && result.nodes.size() == 2 &&
+              result.nodes[1].outcome == fl::outcome::success &&
+              result.file_close_errors.size() == 1 &&
+              !result.file_close_errors[0] &&
+              ::fcntl(state.fd, F_GETFD) == -1 && errno == EBADF);
+        const auto *error =
+            std::get_if<sf::io::io_error>(&result.nodes[0].detail);
+        check(error && error->code == std::errc::operation_canceled &&
+              error->operation == sf::io::operation_kind::read &&
+              error->identity == state.target &&
+              error->stop == sf::io::stop_reason::requested);
+        check(result.future.size() == 1 && result.future[0] &&
+              result.future[0].bytes().size() == block_bytes);
+        if (state.result == static_cast<int>(prefix_size)) {
+          check(error->confirmed_bytes == prefix_size &&
+                error->effects == sf::io::effect_state::confirmed_prefix &&
+                std::ranges::all_of(result.future[0].bytes().first(prefix_size),
+                                    [](std::byte b) { return b == pattern; }));
+        } else {
+          check(state.result == -ECANCELED && error->confirmed_bytes == 0 &&
+                error->effects == sf::io::effect_state::unknown);
+        }
+      }};
+  sf::inplace_stop_source source;
+  const auto heap = snapshot();
+  const auto native = native_snapshot();
+  constexpr std::uint64_t credits_per_unit = 1'000'000'000;
+  const auto initial = runtime.metrics().cpu;
+  check(initial && initial->root_token_credits[0] == 514 * credits_per_unit &&
+        initial->root_token_credits[1] == 257 * credits_per_unit);
+  spend.submit(dispatch);
+  const auto pressure_end = std::chrono::steady_clock::now() + 5s;
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::progress &&
+        spend.result == outcome::value &&
+        std::ranges::all_of(test.output, [](float v) { return v == 5.0F; }));
+  const auto debited = runtime.metrics().cpu;
+  check(debited && debited->active_permits == 0 &&
+        debited->root_token_credits[0] == 0 &&
+        debited->root_token_credits[1] == 0);
+  test.output.fill(-1.0F);
+  denied.submit(dispatch);
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::idle &&
+        denied.result == outcome::pending);
+
+  constexpr auto scheduled_cpu = 7;
+  constexpr auto scheduled_io = 8;
+  for (auto &entry : std::span{cpu_queue}.first(scheduled_cpu))
+    entry.submit(schedule);
+  for (auto &entry : std::span{io_queue}.first(scheduled_io))
+    entry.submit(timer);
+  // Neither queue can run while CPU turns are withheld and timers are nondue.
+  // The actual debit plus at most five units of refill cannot fund the witness.
+  const auto pressure = [&] {
+    check(std::chrono::steady_clock::now() < pressure_end);
+    const auto sample = runtime.metrics();
+    check(sample.cpu && sample.cpu->occupied_slots == 8 &&
+          sample.cpu->active_permits == 0 && denied.result == outcome::pending);
+    check(std::ranges::all_of(
+        std::span{cpu_queue}.first(scheduled_cpu),
+        [](auto const &s) { return s.result == outcome::pending; }));
+    check(std::ranges::all_of(
+        std::span{io_queue}.first(scheduled_io),
+        [](auto const &s) { return s.result == outcome::pending; }));
+    cpu_queue.back().submit(schedule);
+    io_queue.back().submit(timer);
+    check(cpu_queue.back().result == outcome::capacity &&
+          io_queue.back().result == outcome::capacity);
+    return sample;
+  };
+  pressure();
+  const auto accepted = runtime.try_submit({nodes, edges, {}, storage}, stages,
+                                           files, complete, source.get_token());
+  check(accepted.has_value());
+  seen.accepted = *accepted;
+  const auto io_turn = [&] {
+    check(std::chrono::steady_clock::now() < pressure_end);
+    const auto progress = runtime.drive(io, 1);
+    check(progress == sf::runtime_progress::progress ||
+          progress == sf::runtime_progress::idle);
+    std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+    const auto count = runtime.drain_trace(sf::runtime_trace_lane::io, trace);
+    for (const auto &event : std::span{trace}.first(count))
+      seen.observe(event);
+    std::this_thread::yield();
+  };
+  while (!seen.target)
+    io_turn();
+  const auto committed = pressure();
+  check(!seen.result && !seen.retiring && !seen.cleanup && !seen.delivered &&
+        committed.managed_slot_occupied && committed.device.operations == 1 &&
+        committed.device.bytes == block_bytes && !unit.idle() &&
+        committed.retention &&
+        committed.retention->retained == 3 * block_bytes &&
+        ::fcntl(fd, F_GETFD) >= 0);
+  check(source.request_stop());
+  while (!seen.retiring)
+    io_turn();
+  for (unsigned i = 0; i != 2; ++i) {
+    const auto held = pressure();
+    check(seen.result && !seen.retired && !seen.terminal && !seen.cleanup &&
+          !seen.delivered && held.managed_slot_occupied &&
+          held.device.operations == 0 && held.device.bytes == 0 &&
+          !unit.idle() && ::fcntl(fd, F_GETFD) >= 0);
+    if (i == 0)
+      io_turn();
+  }
+  check(runtime.drive(retirement, 1) == sf::runtime_progress::progress &&
+        !seen.cleanup && !seen.delivered);
+  while (!seen.delivered) {
+    io_turn();
+    pressure();
+  }
+  const auto completed = pressure();
+  check(seen.retired && seen.terminal && seen.cleanup == 1 &&
+        seen.delivered == 1 && completed.active_flows == 0 &&
+        !completed.managed_slot_occupied && completed.device.operations == 0 &&
+        completed.device.bytes == 0 && unit.idle() && completed.retention &&
+        completed.retention->retained == 2 * block_bytes &&
+        completed.retention->reserved == 0 &&
+        std::ranges::all_of(completed.trace_losses,
+                            [](auto n) { return n == 0; }));
+  unchanged(heap);
+  check(native_snapshot() == native);
+
+  runtime.request_shutdown(sf::shutdown_mode::cancel);
+  // Apply the CPU cancellation on the I/O owner before driving CPU again;
+  // otherwise uncharged fillers can run before the asynchronous seal.
+  check(runtime.drive(io, 1) == sf::runtime_progress::progress);
+  external->begin(runtime);
+  drive_to_retirement(runtime);
+  external->finish();
+  check(runtime.shutdown_status().execution_quiescent &&
+        denied.result == outcome::stopped &&
+        std::ranges::all_of(test.output, [](float v) { return v == -1.0F; }));
+  check(std::ranges::all_of(
+      std::span{cpu_queue}.first(scheduled_cpu),
+      [](auto const &s) { return s.result == outcome::stopped; }));
+  check(std::ranges::all_of(
+      std::span{io_queue}.first(scheduled_io),
+      [](auto const &s) { return s.result == outcome::stopped; }));
+  unchanged(heap, 0, 1);
+  auto closed = native;
+  ++closed.notifier_close;
+  ++closed.ring_close;
+  check(native_snapshot() == closed);
+  if (!seen.result)
+    static_test::fail(std::source_location::current());
+  std::printf("Real FILE target CQE: %d; retirement and close with full queues "
+              "and insufficient CPU traffic credits\n",
+              *seen.result);
 }
 
 struct file_pair {
@@ -967,7 +1223,8 @@ int main(int argc, char **argv) {
   const std::string_view phase = argv[2];
   check(mode == "caller" || mode == "owned");
   check(phase == "unwind" || phase == "capabilities" ||
-        phase == "development" || phase == "named" || phase == "fixed");
+        phase == "development" || phase == "named" || phase == "fixed" ||
+        phase == "cancel-pressure");
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
@@ -990,7 +1247,8 @@ int main(int argc, char **argv) {
   static_test::verify_native_instrumentation();
   fixture test(mode == "caller" ? sf::runtime_agent_mode::caller_driven
                                 : sf::runtime_agent_mode::runtime_owned,
-               release, build, phase == "development");
+               release, build, phase == "development",
+               phase == "cancel-pressure" ? 3 : 2);
   if (phase == "unwind") {
     const auto all_checkpoints = unwind(test);
     return all_checkpoints && run(test) ? 0 : 1;
@@ -1000,6 +1258,13 @@ int main(int argc, char **argv) {
                sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
                ? 0
                : 1;
+  if (phase == "cancel-pressure") {
+    check(mode == "caller");
+    return run(test, cancel_under_pressure,
+               sf::runtime_fixed_cpu_profile{{1, 1, 1, 1}, fixed_burst})
+               ? 0
+               : 1;
+  }
   if (phase == "named" && !unwind(test))
     return 1;
   if (!run(test, saturate_and_close) || !run(test, drain_plan))

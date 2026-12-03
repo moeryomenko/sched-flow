@@ -121,4 +121,8 @@ if(TARGET sched_flow::runtime)
       endif()
     endforeach()
   endforeach()
+  add_test(NAME static.runtime-caller-cancel-pressure
+    COMMAND static-runtime caller cancel-pressure)
+  set_tests_properties(static.runtime-caller-cancel-pressure PROPERTIES
+    LABELS static TIMEOUT 20)
 endif()
