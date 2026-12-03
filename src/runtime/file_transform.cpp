@@ -53,10 +53,9 @@ pipeline::vector_work::vector_work(pipeline &pipeline,
     : kernel_work{std::move(kernel), std::move(bindings), options,
                   +[](kernel_work const &item) noexcept {
                     auto const &vector = static_cast<vector_work const &>(item);
-                    return (vector.gate.load(std::memory_order_acquire) &
-                            cancel_bit) ||
-                           vector.owner.stage->stop_requested() ||
-                           vector.owner.external_stop.stop_requested();
+                    return vector.owner.cancel.observe(
+                               vector.gate, vector.owner.external_stop) !=
+                           io::stop_reason::none;
                   },
                   +[](kernel_work &item, bool stopped) noexcept {
                     auto &self = static_cast<vector_work &>(item).owner;
@@ -156,20 +155,19 @@ bool state::flow_turn(unsigned mode) noexcept {
     work.attached = true;
     return true;
   }
-  const auto reason = mode & cancel_bit ? io::stop_reason::shutdown
-                      : work.external_stop.stop_requested()
-                          ? io::stop_reason::requested
-                          : io::stop_reason::none;
+  const auto reason =
+      work.cancel.observe(control.gate_, work.external_stop, mode);
   return advance_pipeline(reason);
 }
 
 bool state::advance_pipeline(io::stop_reason reason) noexcept {
   auto &item = work;
-  const bool new_cancel = reason != io::stop_reason::none && !item.cancelled;
+  const bool new_cancel =
+      reason != io::stop_reason::none && !item.cancel.applied;
   if (new_cancel) {
     if (!roots.try_cancel(item.accepted))
       std::terminate();
-    item.cancelled = true;
+    item.cancel.applied = true;
     if (item.transfer && !item.native_result) {
       active_provider().service.stop(*item.transfer, reason);
       if (!item.transfer_stop)
@@ -215,11 +213,14 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
     const auto outcome =
         result == 1 ? flow::outcome::success : flow::outcome::stopped;
     item.active_stage().finish(outcome);
-    if (outcome == flow::outcome::stopped)
-      item.observed.nodes[item.next].terminal_stop = reason;
+    if (outcome == flow::outcome::stopped) {
+      // The acquire of vector_result also observes the CPU's cancel decision,
+      // even when this I/O turn entered with an older shutdown snapshot.
+      const auto stop = item.cancel.reason();
+      item.observed.nodes[item.next].terminal_stop = stop;
+      item.failure.emplace(file_transform_stage::vector, stop);
+    }
     item.observed.terminal(item.next, outcome);
-    if (result != 1)
-      item.failure.emplace(file_transform_stage::vector, reason);
     item.stage.reset();
     ++item.next;
     return true;
@@ -246,7 +247,7 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
     }
     item.stage.emplace(std::move(*stage));
   }
-  if (item.next != cleanup_node && item.cancelled) {
+  if (item.next != cleanup_node && item.cancel.applied) {
     if (!item.failure)
       item.failure.emplace(stage_name(item.next), reason);
     item.stage->finish(flow::outcome::stopped);
@@ -364,7 +365,7 @@ void state::finish_pipeline() noexcept {
   item.request = {};
   item.failure.reset();
   item.attached = false;
-  item.cancelled = false;
+  item.cancel.reset();
   item.read = {};
   item.written = {};
   item.next = 0;

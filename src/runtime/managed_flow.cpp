@@ -107,10 +107,8 @@ managed_flow::vector_work::vector_work(
                     auto const &vector = static_cast<vector_work const &>(work);
                     auto &item = vector.owner;
                     return item.useful() &&
-                           ((vector.gate.load(std::memory_order_acquire) &
-                             cancel_bit) ||
-                            item.active_stage().stop_requested() ||
-                            item.stop.stop_requested());
+                           item.cancel.observe(vector.gate, item.stop) !=
+                               io::stop_reason::none;
                   },
                   +[](kernel_work &work, bool stopped) noexcept {
                     auto &item = static_cast<vector_work &>(work).owner;
@@ -270,13 +268,13 @@ bool state::managed_turn(unsigned mode) noexcept {
   }
 
   using enum io::stop_reason;
-  if (item.cancel_reason == none &&
-      ((mode & cancel_bit) || item.stop.stop_requested())) {
+  const auto reason = item.cancel.observe(control.gate_, item.stop, mode);
+  if (!item.cancel.applied && reason != none) {
     if (!roots.try_cancel(item.accepted))
       std::terminate();
-    item.cancel_reason = mode & cancel_bit ? shutdown : requested;
+    item.cancel.applied = true;
     if (item.useful() && item.transfer && !item.native_result) {
-      active_provider().service.stop(*item.transfer, item.cancel_reason);
+      active_provider().service.stop(*item.transfer, reason);
       if (!item.transfer_stop)
         std::terminate();
       item.transfer_stop->request_stop();
@@ -300,15 +298,18 @@ bool state::managed_turn(unsigned mode) noexcept {
     return true;
   }
   if (item.cpu_done.load(std::memory_order_acquire)) {
+    // Read the reason after acquiring the CPU result. A runtime task can
+    // independently report stopped and has its own explicit attribution.
+    const auto stop = item.kernel ? item.cancel.reason() : item.task_stop;
     item.kernel.reset();
     item.cpu_done.store(false, std::memory_order_relaxed);
-    finish_managed_node({item.cpu_outcome});
+    finish_managed_node({item.cpu_outcome}, stop);
     return true;
   }
   if (item.dispatched)
     return false;
   if (item.stage) {
-    if (item.cancel_reason != none && item.useful()) {
+    if (item.cancel.applied && item.useful()) {
       finish_managed_node({flow::outcome::stopped});
       return true;
     }
@@ -338,7 +339,7 @@ bool state::managed_turn(unsigned mode) noexcept {
       item.terminal[node] = true;
       --item.remaining;
       if (item.kinds[node] == flow::stage_kind::useful)
-        item.observed.nodes[node].terminal_stop = item.cancel_reason;
+        item.observed.nodes[node].terminal_stop = reason;
       item.observed.terminal(node, flow::outcome::stopped, true);
       return true;
     }
@@ -348,7 +349,8 @@ bool state::managed_turn(unsigned mode) noexcept {
   std::terminate(); // FLOW validated that the finite graph is acyclic.
 }
 
-void state::finish_managed_node(runtime_node_result result) noexcept {
+void state::finish_managed_node(runtime_node_result result,
+                                std::optional<io::stop_reason> stop) noexcept {
   auto &item = graph;
   auto &observed = item.observed.nodes[item.active_id];
   if (prefetch && observed.probe_timing &&
@@ -366,7 +368,7 @@ void state::finish_managed_node(runtime_node_result result) noexcept {
   --item.remaining;
   if (result.outcome == flow::outcome::stopped &&
       observed.terminal_stop == io::stop_reason::none)
-    observed.terminal_stop = item.cancel_reason;
+    observed.terminal_stop = stop.value_or(item.cancel.reason());
   const auto *error = std::get_if<io::io_error>(&result.detail);
   item.observed.terminal(item.active_id, result.outcome, false, error);
   if (item.dated_stages && item.useful()) {
@@ -408,9 +410,10 @@ bool state::dispatch_managed_node() noexcept {
     last_io_obligation.store(runtime_io_shutdown_obligation::none,
                              std::memory_order_release);
     observed.emit(runtime_transition::execution_ended);
-    finish_managed_node({outcome});
+    finish_managed_node({outcome}, io::stop_reason::none);
     return true;
   }
+  item.task_stop = io::stop_reason::none;
   auto const published = fabric.publish(
       {.plan = {admission::service_class::normal, {}, {}},
        .view = workers::placement::task,
@@ -420,6 +423,10 @@ bool state::dispatch_managed_node() noexcept {
              auto &flow = *static_cast<managed_flow *>(context);
              if (flow.useful() && (flow.stop.stop_requested() ||
                                    flow.active_stage().stop_requested())) {
+               const auto reason = flow.cancel.reason();
+               flow.task_stop = reason == io::stop_reason::none
+                                    ? io::stop_reason::requested
+                                    : reason;
                flow.cpu_outcome = flow::outcome::stopped;
                return;
              }
@@ -607,7 +614,7 @@ void state::finish_managed_flow() noexcept {
   item.terminal.fill(false);
   item.association.reset();
   item.attached = item.finishing = false;
-  item.cancel_reason = io::stop_reason::none;
+  item.cancel.reset();
   item.ready.store(false, std::memory_order_relaxed);
   observation.complete();
   managed_occupied.store(false, std::memory_order_release);

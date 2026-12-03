@@ -98,6 +98,8 @@ if(TARGET sched_flow::runtime)
   add_static_probe(static-runtime runtime.cpp)
   target_sources(static-runtime PRIVATE native-audit.cpp)
   target_link_libraries(static-runtime PRIVATE sched_flow::runtime)
+  target_link_options(static-runtime PRIVATE
+    "LINKER:--wrap=_ZN10sched_flow14runtime_detail5state9flow_turnEj")
   foreach(symbol IN ITEMS eventfd close io_uring_queue_init_params io_uring_queue_exit mmap mmap64 munmap)
     target_link_options(static-runtime PRIVATE "LINKER:--wrap=${symbol}")
   endforeach()
@@ -130,6 +132,12 @@ if(TARGET sched_flow::runtime)
     add_test(NAME "static.runtime-caller-${phase}"
       COMMAND static-runtime caller "${phase}")
     set_tests_properties("static.runtime-caller-${phase}" PROPERTIES
+      LABELS static TIMEOUT 20)
+  endforeach()
+  foreach(phase IN ITEMS stale-managed-shutdown stale-managed-requested
+                         stale-transform-shutdown stale-transform-requested)
+    add_test(NAME "static.runtime-owned-${phase}" COMMAND static-runtime owned "${phase}")
+    set_tests_properties("static.runtime-owned-${phase}" PROPERTIES
       LABELS static TIMEOUT 20)
   endforeach()
 endif()

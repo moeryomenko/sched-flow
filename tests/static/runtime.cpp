@@ -1182,6 +1182,44 @@ void drain_transform(fixture &test, owner_slot &lifetime,
 
 using work = void (*)(fixture &, owner_slot &, coordinator *);
 
+std::atomic<unsigned> io_snapshot_barrier{};
+
+void wait_until(auto &&condition) {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!condition()) {
+    check(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
+}
+
+void stop_with_stale_io_mode(sf::runtime &runtime,
+                             sf::inplace_stop_source &source,
+                             sf::io::stop_reason expected) {
+  wait_until([&] {
+    const auto cpu = runtime.metrics().cpu;
+    return cpu && cpu->occupied_slots == 1 && cpu->active_permits == 0;
+  });
+  io_snapshot_barrier.store(1, std::memory_order_release);
+  wait_until(
+      [&] { return io_snapshot_barrier.load(std::memory_order_acquire) == 2; });
+
+  if (expected == sf::io::stop_reason::requested)
+    check(source.request_stop());
+  else
+    runtime.request_shutdown(sf::shutdown_mode::cancel);
+  wait_until([&] {
+    const auto cpu = runtime.metrics().cpu;
+    return cpu && cpu->occupied_slots == 0 && cpu->active_permits == 0 &&
+           cpu->delivering == 0;
+  });
+  // The worker has already frozen the requested stop. Shutdown must not
+  // replace its reason before the I/O owner consumes the result.
+  runtime.request_shutdown(sf::shutdown_mode::cancel);
+  io_snapshot_barrier.store(3, std::memory_order_release);
+  check(runtime.join() == sf::runtime_join::joined);
+  io_snapshot_barrier.store(0, std::memory_order_release);
+}
+
 struct stop_environment {
   sf::inplace_stop_token token;
   auto query(sf::get_stop_token_t) const noexcept { return token; }
@@ -1207,6 +1245,130 @@ struct cancelled_transform_receiver {
     result->emplace(error);
   }
 };
+
+void spend_affine(sf::runtime &runtime, affine_buffers const &buffers,
+                  sf::cpu::kernel_handle const &kernel) {
+  const auto sender = buffers.dispatch(runtime, kernel);
+  slot<decltype(buffers.dispatch(runtime, kernel))> spend;
+  spend.submit(sender);
+  wait_until([&] { return spend.result != outcome::pending; });
+  check(spend.result == outcome::value);
+}
+
+template <sf::io::stop_reason expected>
+void managed_stale_io_mode(fixture &test, owner_slot &owner,
+                           coordinator *external) {
+  if (!owner || external)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  affine_buffers buffers{test};
+  const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+  check(kernel.has_value());
+  spend_affine(runtime, buffers, *kernel);
+  test.output.fill(-1.0F);
+  sf::inplace_stop_source source;
+  using enum sf::memory::access_mode;
+  const std::array bindings{
+      fl::binding{&buffers.input, buffers.input.identity()},
+      fl::binding{&buffers.output, buffers.output.identity()}};
+  const std::array accesses{fl::access{0, 0, block_bytes, read_only},
+                            fl::access{1, 0, block_bytes, read_write}};
+  const std::array nodes{fl::node{cpu_route, accesses},
+                         fl::node{control_route, {}, fl::stage_kind::cleanup}};
+  const std::array edges{fl::edge{0, 1, fl::dependency::after_terminal}};
+  const std::array<sf::runtime_stage, 2> stages{
+      sf::runtime_vector_stage{*kernel, 0, 1, {}, {2.0F, 1.0F}},
+      sf::runtime_task_stage{
+          nullptr, +[](void *, fl::node_id, fl::stage const &) noexcept {
+            return fl::outcome::stopped;
+          }}};
+  std::optional<fl::outcome> seen;
+  const auto accepted = runtime.try_submit(
+      {nodes, edges, bindings, {}}, stages, {},
+      {&seen,
+       +[](void *context, sf::runtime_flow_result result) noexcept {
+         auto &node = *static_cast<std::optional<fl::outcome> *>(context);
+         check(!node && result.nodes.size() == 2 &&
+               result.nodes[1].outcome == fl::outcome::stopped);
+         node = result.nodes[0].outcome;
+       }},
+      source.get_token());
+  check(accepted.has_value());
+  stop_with_stale_io_mode(runtime, source, expected);
+  check(seen == fl::outcome::stopped &&
+        std::ranges::all_of(test.output, [](float v) { return v == -1.0F; }));
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+  const auto count = runtime.drain_trace(sf::runtime_trace_lane::io, trace);
+  unsigned terminals{}, unrelated{};
+  for (const auto &event : std::span{trace}.first(count)) {
+    if (event.flow == *accepted && event.node == 1 &&
+        event.transition == sf::runtime_transition::node_terminal) {
+      check(event.outcome == fl::outcome::stopped &&
+            event.stop == sf::io::stop_reason::none && ++unrelated == 1);
+    }
+    if (event.flow == *accepted && event.node == 0 &&
+        event.transition == sf::runtime_transition::node_terminal) {
+      check(event.outcome == fl::outcome::stopped && ++terminals == 1);
+      std::fprintf(stderr, "Managed stale I/O mode: stop=%u expected=%u\n",
+                   static_cast<unsigned>(event.stop),
+                   static_cast<unsigned>(expected));
+      check(event.stop == expected);
+    }
+  }
+  check(terminals == 1 && unrelated == 1);
+}
+
+template <sf::io::stop_reason expected>
+void transform_stale_io_mode(fixture &test, owner_slot &owner,
+                             coordinator *external) {
+  if (!owner || external)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  {
+    alignas(64) samples in{}, out{};
+    affine_buffers buffers{test.root, in, out};
+    const auto kernel =
+        sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+    check(kernel.has_value());
+    spend_affine(runtime, buffers, *kernel);
+  }
+  file_pair file;
+  const auto files = file.inspect();
+  auto read = test.input_arena.try_reserve(test.input_generation);
+  auto write = test.output_arena.try_reserve(test.output_generation);
+  check(read && write);
+  test.output.fill(-1.0F);
+  sf::inplace_stop_source source;
+  std::optional<sf::file_transform_error> result;
+  auto op =
+      ex::connect(runtime.transform_file({files[0],
+                                          files[1],
+                                          read->materialize(),
+                                          write->materialize(),
+                                          0,
+                                          0,
+                                          {2.0F, 1.0F},
+                                          {}}),
+                  cancelled_transform_receiver{{source.get_token()}, &result});
+  ex::start(op);
+  stop_with_stale_io_mode(runtime, source, expected);
+  if (!result)
+    static_test::fail(std::source_location::current());
+  check(result->stage == sf::file_transform_stage::vector &&
+        result->read.bytes == block_bytes && result->written.bytes == 0 &&
+        !result->cleanup_errors[0] && !result->cleanup_errors[1]);
+  check(std::ranges::all_of(test.output, [](float v) { return v == -1.0F; }));
+  check(::fcntl(file.input, F_GETFD) == -1 && errno == EBADF);
+  check(::fcntl(file.output, F_GETFD) == -1 && errno == EBADF);
+  file.check_output_pending();
+  check(test.reclamation.reclaim() == 2 &&
+        test.root.try_usage()->retained == 0);
+  const auto *cause = std::get_if<sf::io::stop_reason>(&result->cause);
+  std::fprintf(stderr, "Transform stale I/O mode: cause=%u expected=%u\n",
+               cause ? static_cast<unsigned>(*cause) : 255U,
+               static_cast<unsigned>(expected));
+  check(cause && *cause == expected);
+}
 
 void dispatch_stop_first(fixture &test, owner_slot &owner,
                          coordinator *external) {
@@ -1415,16 +1577,34 @@ bool run(fixture &test, work exercise = nullptr,
 
 } // namespace
 
+// Interpose one existing I/O edge. Forward the real object and its original
+// mode after the CPU retires; clocks, submission and CQ processing are real.
+extern "C" bool real_flow_turn(void *, unsigned) asm(
+    "__real__ZN10sched_flow14runtime_detail5state9flow_turnEj");
+extern "C" bool wrap_flow_turn(void *, unsigned) asm(
+    "__wrap__ZN10sched_flow14runtime_detail5state9flow_turnEj");
+bool wrap_flow_turn(void *state, unsigned mode) {
+  unsigned armed = 1;
+  if (io_snapshot_barrier.compare_exchange_strong(armed, 2)) {
+    check(mode == 0);
+    wait_until([&] {
+      return io_snapshot_barrier.load(std::memory_order_acquire) == 3;
+    });
+  }
+  return real_flow_turn(state, mode);
+}
+
 int main(int argc, char **argv) {
   check(argc == 3 || argc == 5);
   const std::string_view mode = argv[1];
   const std::string_view phase = argv[2];
+  const bool stale_mode = phase.starts_with("stale-");
   check(mode == "caller" || mode == "owned");
   check(phase == "unwind" || phase == "capabilities" ||
         phase == "development" || phase == "named" || phase == "fixed" ||
         phase == "cancel-pressure" || phase == "fixed-cpu-first" ||
         phase == "dispatch-stop-first" || phase == "transform-stop-first" ||
-        phase == "transform-stop-after");
+        phase == "transform-stop-after" || stale_mode);
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
@@ -1448,7 +1628,30 @@ int main(int argc, char **argv) {
   fixture test(mode == "caller" ? sf::runtime_agent_mode::caller_driven
                                 : sf::runtime_agent_mode::runtime_owned,
                release, build, phase == "development",
-               phase == "cancel-pressure" ? 3 : 2);
+               phase == "cancel-pressure"             ? 3
+               : phase.starts_with("stale-transform") ? 4
+                                                      : 2);
+  if (stale_mode) {
+    using enum sf::io::stop_reason;
+    check(mode == "owned");
+    work exercise{};
+    if (phase == "stale-managed-shutdown")
+      exercise = managed_stale_io_mode<shutdown>;
+    if (phase == "stale-managed-requested")
+      exercise = managed_stale_io_mode<requested>;
+    if (phase.starts_with("stale-transform")) {
+      test.prepare_arenas(false);
+      if (phase == "stale-transform-shutdown")
+        exercise = transform_stale_io_mode<shutdown>;
+      if (phase == "stale-transform-requested")
+        exercise = transform_stale_io_mode<requested>;
+    }
+    check(exercise != nullptr);
+    return run(test, exercise,
+               sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
+               ? 0
+               : 1;
+  }
   if (phase == "unwind") {
     const auto all_checkpoints = unwind(test);
     return all_checkpoints && run(test) ? 0 : 1;

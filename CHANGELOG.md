@@ -4,6 +4,8 @@
 
 - Arbitrate managed vector stop against CPU admission before charging
   the segment, and report stopped when a committed segment skips its body.
+- Preserve the managed vector cancellation reason when CPU retirement
+  outruns the I/O owner's shutdown snapshot.
 
 - Add opt-in [fixed CPU admission](docs/api/runtime.md#fixed-cpu-admission)
   to the managed runtime. Existing startup functions still observe modeled

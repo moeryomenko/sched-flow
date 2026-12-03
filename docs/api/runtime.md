@@ -150,6 +150,10 @@ there prevents spending or running the segment. If cancellation is
 observed after commit, any charge and effects already incurred remain.
 Cancellation cannot change a productive vector result after the worker
 freezes it; the coordinator can still cancel useful stages that follow it.
+Managed FLOW and `transform_file` retain the first published cancellation
+reason across lanes. Shutdown takes precedence when both shutdown and
+per-operation stop are observed together; a later stop does not replace
+the recorded reason.
 
 In `runtime::metrics()`, `cpu->root_token_credits` is the latest published
 root balance in fixed-point credits (one modeled unit is 1,000,000,000

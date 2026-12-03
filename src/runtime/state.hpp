@@ -62,6 +62,45 @@ struct managed_file_record {
   bool closed;
 };
 
+class managed_cancellation {
+public:
+  [[nodiscard]] auto reason() const noexcept -> io::stop_reason {
+    return reason_.load(std::memory_order_acquire);
+  }
+
+  // Shutdown wins when both sources are visible at the same observation.
+  // Across observations the first publication wins, on either lane.
+  auto observe(std::atomic<unsigned> const &gate, inplace_stop_token token,
+               unsigned mode = 0) noexcept -> io::stop_reason {
+    using enum io::stop_reason;
+    auto first = reason();
+    if (first != none)
+      return first;
+    const bool stopped = token.stop_requested();
+    const auto candidate =
+        (mode | gate.load(std::memory_order_acquire)) & cancel_bit ? shutdown
+        : stopped                                                  ? requested
+                                                                   : none;
+    if (candidate == none)
+      return none;
+    if (reason_.compare_exchange_strong(first, candidate,
+                                        std::memory_order_acq_rel))
+      return candidate;
+    return first;
+  }
+
+  void reset() noexcept {
+    reason_.store(io::stop_reason::none, std::memory_order_relaxed);
+    applied = false;
+  }
+
+  bool applied{}; // Only the I/O owner applies stop to the graph and FILE.
+
+private:
+  static_assert(std::atomic<io::stop_reason>::is_always_lock_free);
+  std::atomic<io::stop_reason> reason_{io::stop_reason::none};
+};
+
 struct pipeline {
   explicit pipeline(flow::root_gate &gate) noexcept
       : slot(gate, {nodes, accesses, edges, leases, promises}) {}
@@ -109,10 +148,10 @@ struct pipeline {
   std::atomic<unsigned> vector_result{};
   std::array<std::optional<managed_file_record>, 2> files;
   std::optional<file_transform_error> failure;
+  managed_cancellation cancel;
   io::transfer_result read;
   io::transfer_result written;
   bool attached{};
-  bool cancelled{};
   std::array<node_observation, 4> observed_nodes{};
   flow_observation observed{observed_nodes};
 };
@@ -170,9 +209,10 @@ struct managed_flow {
   std::optional<vector_work> kernel;
   std::atomic<bool> cpu_done{};
   flow::outcome cpu_outcome{};
+  io::stop_reason task_stop{};
   bool attached{};
   bool finishing{};
-  io::stop_reason cancel_reason{};
+  managed_cancellation cancel;
   bool dispatched{};
   std::size_t dated_stages{};
   std::size_t on_time_stages{};
@@ -247,7 +287,8 @@ struct state {
                       provider_task const *) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
   bool managed_turn(unsigned mode) noexcept;
-  void finish_managed_node(runtime_node_result result) noexcept;
+  void finish_managed_node(runtime_node_result result,
+                           std::optional<io::stop_reason> stop = {}) noexcept;
   bool dispatch_managed_node() noexcept;
   bool dispatch_managed_vector(runtime_vector_stage const &) noexcept;
   void dispatch_managed_file(runtime_file_stage const &) noexcept;
