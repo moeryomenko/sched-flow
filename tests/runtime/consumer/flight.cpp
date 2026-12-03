@@ -1,3 +1,4 @@
+#include <sched-flow/ext/scope.hpp>
 #include <sched-flow/runtime.hpp>
 #include <sched-flow/static-connect.hpp>
 
@@ -1010,6 +1011,214 @@ int shutdown_deadline_flight(sf::runtime_agent_mode mode, int cpu) {
   check(::fcntl(fd, F_GETFD) < 0 && errno == EBADF);
   owner = std::unexpected(sf::initialization_error{});
   std::free(allocation);
+  check(reclamation.finish().has_value());
+  return 0;
+}
+
+struct scope_drain {
+  ex::manual_execution_context delivery;
+  ex::static_operation *child{};
+  bool destroyed{};
+  bool tail_returning{};
+  unsigned runtime_rejections{};
+  unsigned scope_rejections{};
+  unsigned managed_deliveries{};
+  unsigned scope_joins{};
+  unsigned runtime_waits{};
+
+  struct child_receiver {
+    using receiver_concept = ex::receiver_t;
+    scope_drain &state;
+
+    void set_value() && noexcept {
+      auto &saved = state;
+      check(saved.managed_deliveries == 1 && !saved.destroyed);
+      saved.child->reset();
+      check(!saved.destroyed && !saved.delivery.run_one(),
+            "scope join became deliverable in the child callback tail");
+      saved.tail_returning = true;
+    }
+    void set_error(auto) && noexcept { check(false, "scoped child error"); }
+    void set_stopped() && noexcept { check(false, "scoped child stopped"); }
+  };
+
+  struct join_receiver {
+    using receiver_concept = ex::receiver_t;
+    scope_drain &state;
+
+    auto get_env() const noexcept {
+      struct environment {
+        decltype(state.delivery.get_scheduler()) scheduler;
+        auto query(ex::get_scheduler_t) const noexcept { return scheduler; }
+      };
+      return environment{state.delivery.get_scheduler()};
+    }
+    void set_value() && noexcept {
+      check(state.tail_returning && state.destroyed &&
+                state.managed_deliveries == 1 && state.scope_joins++ == 0,
+            "scope join delivered before child retirement or more than once");
+    }
+    void set_error(sf::ext::scope_join_error) && noexcept {
+      check(false, "scope join delivery failed");
+    }
+  };
+
+  struct observer {
+    using receiver_concept = ex::receiver_t;
+    sf::runtime &runtime;
+    scope_drain &state;
+
+    void set_value() && noexcept {
+      const auto status = runtime.shutdown_status();
+      check(state.managed_deliveries == 1 && state.tail_returning &&
+                state.destroyed && state.runtime_waits++ == 0 &&
+                status.execution_quiescent &&
+                !status.root_publications_pending &&
+                !runtime.metrics().managed_slot_occupied &&
+                status.cpu_work_pending == false &&
+                !status.callback_retirement_pending,
+            "runtime quiescence delivered before downstream work retired");
+    }
+    void set_error(sf::runtime_error) && noexcept {
+      check(false, "external runtime observer failed");
+    }
+  };
+};
+
+struct managed_scope_work {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::completion_signatures<ex::set_value_t()>;
+  sf::runtime &runtime;
+  scope_drain &state;
+
+  template <class R> struct operation {
+    using operation_state_concept = ex::operation_state_t;
+    sf::runtime &runtime;
+    scope_drain &state;
+    R receiver;
+
+    void start() & noexcept {
+      const std::array nodes{fl::node{control_route, {}}};
+      const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+          nullptr, +[](void *, fl::node_id, const fl::stage &) noexcept {
+            return fl::outcome::success;
+          }}};
+      const auto accepted = runtime.try_submit(
+          {nodes, {}, {}, {}}, stages, {},
+          {this, +[](void *context, sf::runtime_flow_result result) noexcept {
+             auto &self = *static_cast<operation *>(context);
+             check(result.nodes.size() == 1 &&
+                   result.nodes[0].outcome == fl::outcome::success);
+             check(self.runtime.shutdown_status().managed_slot_occupied);
+             check(self.runtime.join() == sf::runtime_join::would_deadlock);
+             int observed = 0;
+             auto wait = ex::connect(self.runtime.when_quiescent(),
+                                     wait_receiver{&observed});
+             ex::start(wait);
+             check(observed == -2 && self.state.runtime_rejections++ == 0);
+             ex::set_value(std::move(self.receiver));
+           }});
+      check(accepted.has_value(), "managed root admission closed too early");
+    }
+  };
+
+  template <class R>
+    requires std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R>
+  auto connect(R &&receiver) const noexcept {
+    return operation<std::remove_cvref_t<R>>{runtime, state,
+                                             std::forward<R>(receiver)};
+  }
+};
+
+int scope_drain_flight(int cpu) {
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(128, 64, 2).has_value());
+  check(reclamation.start({0, 1}).has_value());
+  sf::runtime_control control;
+  sf::runtime_config config{
+      .agent_mode = sf::runtime_agent_mode::caller_driven,
+      .cpu = cpu,
+      .development_probe = true,
+      .storage = {.account = &root, .reclamation = &reclamation},
+      .control = &control};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0);
+  const std::unique_ptr<void, decltype(&std::free)> backing{allocation,
+                                                            &std::free};
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes};
+  auto owner = sf::make_runtime(config);
+  if (!owner) {
+    const auto error = owner.error();
+    check(error.field == sf::runtime_field::native_io &&
+          (error.cause == sf::initialization_failure::unsupported ||
+           error.native_status == EPERM || error.native_status == EACCES ||
+           error.native_status == ENOSYS || error.native_status == EOPNOTSUPP));
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+  auto &runtime = **owner;
+  sf::ext::simple_counting_scope scope;
+  ex::manual_execution_context downstream;
+  scope_drain state;
+
+  auto checked_work = ex::let_value(
+      ex::continues_on(ex::schedule(runtime.task_scheduler()),
+                       downstream.get_scheduler()),
+      [&]() noexcept {
+        return ex::read_env([&](const auto &env) noexcept {
+          check(scope.try_join_from(env) ==
+                    std::unexpected(
+                        sf::ext::scope_join_prepare_error::self_dependency) &&
+                state.scope_rejections++ == 0);
+        });
+      });
+  auto work = scope.get_token().nest(
+      ex::let_value(std::move(checked_work), [&]() noexcept {
+        // This is a new root, so the coordinator must keep admission open.
+        auto mark_destroyed = [](bool *flag) noexcept { *flag = true; };
+        return ex::then(
+            managed_scope_work{runtime, state},
+            [&, lifetime = std::unique_ptr<bool, decltype(mark_destroyed)>(
+                    &state.destroyed, mark_destroyed)]() noexcept {
+              check(state.managed_deliveries++ == 0);
+            });
+      }));
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(work),
+                                          scope_drain::child_receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage storage{bytes};
+  auto child = ex::try_prepare_static_connection(
+      storage, std::move(work), scope_drain::child_receiver{state});
+  check(child.has_value());
+  state.child = &*child;
+  ex::start(*child);
+  scope.close();
+  auto join = ex::connect(scope.join(), scope_drain::join_receiver{state});
+  ex::start(join);
+  auto observer = ex::connect(runtime.when_quiescent(),
+                              scope_drain::observer{runtime, state});
+  ex::start(observer);
+  check(!state.scope_joins && !state.runtime_waits && !downstream.run_one());
+  check(runtime.drive(sf::runtime_lane::cpu, 1) ==
+        sf::runtime_progress::progress);
+  check(!state.scope_rejections && !state.managed_deliveries &&
+        !state.runtime_waits && !state.scope_joins);
+  check(downstream.run_one());
+  check(state.scope_rejections == 1 && !state.managed_deliveries &&
+        !state.runtime_waits && !state.scope_joins);
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  check(runtime.shutdown_status().managed_slot_occupied);
+  drive_to_retirement(runtime);
+  check(state.runtime_rejections == 1 && state.runtime_waits == 1 &&
+        !state.scope_joins && state.destroyed && storage.idle());
+  check(state.delivery.run_one() && state.scope_joins == 1);
+  check(runtime.join() == sf::runtime_join::joined);
+  state.delivery.finish();
+  downstream.finish();
   check(reclamation.finish().has_value());
   return 0;
 }
@@ -2397,6 +2606,8 @@ int main(int argc, char **argv) {
     return lease_return_flight(cpu, false);
   if (scenario.starts_with("shutdown-deadline-"))
     return shutdown_deadline_flight(mode, cpu);
+  if (scenario == "scope-drain")
+    return scope_drain_flight(cpu);
   if (scenario.starts_with("prefetch-"))
     return prefetch_flight(mode, cpu, scenario);
   if (scenario.starts_with("observation-"))

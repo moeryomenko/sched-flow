@@ -31,7 +31,7 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
 )
 foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
                           lease-return-after-join lease-return-during-detach
-                          shutdown-deadline-caller shutdown-deadline-owned
+                          shutdown-deadline-caller shutdown-deadline-owned scope-drain
                           seal-after-task seal-after-read seal-after-vector seal-after-write
                           failure-caller failure-owned expired-caller expired-owned
                           observation-caller observation-owned
