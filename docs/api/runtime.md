@@ -470,6 +470,48 @@ its own completion. `join()` returns `would_deadlock` from a required
 agent, or `joined` after external thread joining/driver detachment.
 It does not itself request shutdown.
 
+An external coordinator can wait on `when_quiescent()` with its own deadline
+and call `runtime::shutdown_status()` if that deadline expires. The query
+returns a `runtime_shutdown_status` value. It is nonthrowing, does not allocate
+or wait, and does not drive, cancel, close, or join anything. It is safe on
+non-owner threads, including while a callback or native release holds a lane.
+Keep the runtime and its caller-provided storage alive for the call;
+serialize observation with owner destruction. The coordinator must keep the
+owner and storage in place after a timeout so the lanes can finish and the
+normal join can run.
+
+- `requested` means the root gate recorded a shutdown request. Before a
+  request, the query returns empty diagnostics.
+- `execution_quiescent` reports the same publication that makes
+  `when_quiescent()` eligible to deliver value. It can be true before
+  management receivers return or agents join. It says nothing about arena
+  reclamation. When true, the returned obligation fields are clear.
+- `root_publications_pending` samples pre-seal holders of the root gate.
+  `managed_slot_occupied` includes managed admission, accepted FLOW work,
+  cleanup and the completion callback tail.
+- `cpu_work_pending` samples occupied CPU work slots and deliveries,
+  including callbacks running on the CPU. An empty optional means the
+  ledger sample was unavailable. `callback_retirement_pending` samples
+  queued or running native callback destruction; the retirement
+  acknowledgement may still be pending after destruction.
+- `last_io_obligation` is the I/O owner's last reported
+  `runtime_io_shutdown_obligation`:
+
+  | Value | Meaning |
+  |---|---|
+  | `application_callback` | The I/O owner entered an application control task or a receiver for a managed flow, file transform, or scheduled I/O. |
+  | `scheduled_io` | A scheduled I/O delivery remained when the owner checked whether it could seal execution. |
+  | `arena_returns`, `notifier_publishers` | In-flight online arena returns or runtime notifier users delayed teardown. |
+  | `ring_close` | The owner entered a ring close attempt whose result has not been reported. |
+  | `ring_commands`, `ring_service`, `ring_publishers`, `ring_native` | The ring close attempt reported pending commands, service, ring publishers, or native retirement respectively. Native retirement includes final wake/cancel events and registration shutdown. |
+  | `lane_retirement` | The owner found the CPU or callback retirement lane still needed to retire. |
+  | `none` | No I/O checkpoint identified an obligation. |
+
+These are independent observations. A checkpoint can lag progress, and
+the fields do not enumerate every request or form a cross-lane snapshot.
+Clear obligation fields alone are insufficient to establish quiescence,
+including before the caller-driven owner has run any shutdown turns.
+
 Output leases can survive runtime join and destruction. Their subsequent
 release is offline and cannot access an I/O agent or recycled notifier.
 The independent reclamation domain reclaims eligible arenas on its

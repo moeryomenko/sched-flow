@@ -110,7 +110,7 @@ if(TARGET sched-flow-runtime)
   set(runtime_details [=[,
     "RT": {
       "facilities": ["managed_flow", "managed_file_affine", "schedule", "schedule_at",
-                     "request_shutdown", "when_quiescent", "join"],
+                     "request_shutdown", "shutdown_status", "when_quiescent", "join"],
       "agent_modes": ["caller-driven", "runtime-owned"],
       "caller_backed": true,
       "exceptions_disabled_forms": true,

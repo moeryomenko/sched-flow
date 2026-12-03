@@ -361,8 +361,12 @@ bool state::service_io_queue(unsigned mode) noexcept {
       }
     }
   }
+  last_io_obligation.store(runtime_io_shutdown_obligation::application_callback,
+                           std::memory_order_release);
   selected.complete(selected.context, {},
                     (mode & cancel_bit) || selected.stopping(selected.context));
+  last_io_obligation.store(runtime_io_shutdown_obligation::none,
+                           std::memory_order_release);
   return true;
 }
 
@@ -385,6 +389,7 @@ void state::service_prefetch(metrics_time now,
 }
 
 auto state::io_turn() noexcept -> runtime_progress {
+  using enum runtime_io_shutdown_obligation;
   if (io_retired)
     return runtime_progress::retired;
   const auto gate = control.gate_.load(std::memory_order_acquire);
@@ -416,10 +421,13 @@ auto state::io_turn() noexcept -> runtime_progress {
     bool native_work = false;
     static_cast<void>(provider.ring.run_one(provider.work, &native_work));
     progress = progress || native_work || managed_work || scheduled_work;
-    if (!sealed || managed_occupied.load(std::memory_order_acquire) ||
-        std::ranges::any_of(io_queue,
-                            [](auto const &item) { return item.complete; }))
+    if (!sealed || managed_occupied.load(std::memory_order_acquire))
       return progress ? runtime_progress::progress : runtime_progress::idle;
+    if (std::ranges::any_of(io_queue,
+                            [](auto const &item) { return item.complete; })) {
+      last_io_obligation.store(scheduled_io, std::memory_order_release);
+      return progress ? runtime_progress::progress : runtime_progress::idle;
+    }
 
     // No publisher can access io_queue after the root count was drained.
     if (!scope.begin_join({nullptr, nullptr}))
@@ -434,22 +442,49 @@ auto state::io_turn() noexcept -> runtime_progress {
         !config.storage.input || config.storage.input->detach_returns();
     const bool output_detached =
         !config.storage.output || config.storage.output->detach_returns();
-    if (!input_detached || !output_detached)
+    if (!input_detached || !output_detached) {
+      last_io_obligation.store(arena_returns, std::memory_order_release);
       return runtime_progress::idle;
+    }
     notifier_users.seal();
-    if (!notifier_users.drained())
+    if (!notifier_users.drained()) {
+      last_io_obligation.store(notifier_publishers, std::memory_order_release);
       return runtime_progress::idle;
-    if (io->ring.try_close() != native::close_result::closed)
+    }
+    last_io_obligation.store(ring_close, std::memory_order_release);
+    auto obligation = none;
+    switch (io->ring.try_close()) {
+    case native::close_result::commands_pending:
+      obligation = ring_commands;
+      break;
+    case native::close_result::service_pending:
+      obligation = ring_service;
+      break;
+    case native::close_result::publishers_pending:
+      obligation = ring_publishers;
+      break;
+    case native::close_result::native_pending:
+      obligation = ring_native;
+      break;
+    case native::close_result::closed:
+      break;
+    }
+    if (obligation != none) {
+      last_io_obligation.store(obligation, std::memory_order_release);
       return runtime_progress::idle;
+    }
     io.reset();
     no_more_callbacks.store(true, std::memory_order_release);
     progress = true;
   }
   if (!cpu_retired.load(std::memory_order_acquire) ||
-      !retirement_retired.load(std::memory_order_acquire))
+      !retirement_retired.load(std::memory_order_acquire)) {
+    last_io_obligation.store(lane_retirement, std::memory_order_release);
     return progress ? runtime_progress::progress : runtime_progress::idle;
+  }
 
   affine.reset();
+  last_io_obligation.store(none, std::memory_order_release);
   publish_quiescence();
   io_retired = true;
   return runtime_progress::retired;
@@ -560,6 +595,31 @@ void runtime::request_shutdown(shutdown_mode mode) noexcept {
   const auto bit = mode == shutdown_mode::cancel ? cancel_bit : drain_bit;
   ref_.control_->gate_.fetch_or(bit, std::memory_order_acq_rel);
   ref_.control_->state_->wake_io();
+}
+
+auto runtime::shutdown_status() const noexcept -> runtime_shutdown_status {
+  auto const &control = *ref_.control_;
+  const auto gate = control.gate_.load(std::memory_order_acquire);
+  if (!(gate & close_mask))
+    return {};
+  auto const &state = *control.state_;
+  runtime_shutdown_status status{
+      .requested = true,
+      .root_publications_pending = (gate & count_mask) != 0,
+      .managed_slot_occupied =
+          state.managed_occupied.load(std::memory_order_acquire),
+      .callback_retirement_pending =
+          state.callback_lane.has_queued_destruction(),
+      .last_io_obligation =
+          state.last_io_obligation.load(std::memory_order_acquire),
+  };
+  if (const auto cpu = state.fabric.try_usage())
+    status.cpu_work_pending = cpu->occupied != 0 || cpu->delivering != 0;
+  if (control.quiescent_.load(std::memory_order_acquire))
+    return {.requested = true,
+            .execution_quiescent = true,
+            .cpu_work_pending = false};
+  return status;
 }
 
 auto runtime::drive(runtime_lane lane, std::size_t limit) noexcept

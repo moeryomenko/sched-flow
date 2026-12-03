@@ -365,7 +365,11 @@ void state::finish_pipeline() noexcept {
   item.next = 0;
   item.observed.memory_released();
   item.observed.deliver();
+  last_io_obligation.store(runtime_io_shutdown_obligation::application_callback,
+                           std::memory_order_release);
   item.done(item.context, std::move(outcome));
+  last_io_obligation.store(runtime_io_shutdown_obligation::none,
+                           std::memory_order_release);
   item.association.reset(); // Delivery and receiver tails precede scope join.
   item.ready.store(false, std::memory_order_relaxed);
   observation.complete();

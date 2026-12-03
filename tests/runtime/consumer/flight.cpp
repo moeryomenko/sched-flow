@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
+#include <semaphore>
 #include <source_location>
 #include <thread>
 
@@ -688,6 +689,137 @@ using enum sf::memory::access_mode;
 constexpr fl::route io_route{fl::domain::io, 0, 0};
 constexpr fl::route cpu_route{fl::domain::cpu, 0, 0};
 constexpr fl::route control_route{fl::domain::control, 0, 0};
+
+struct shutdown_deadline_fixture {
+  std::binary_semaphore callback_entered{0};
+  std::binary_semaphore release_callback{0};
+  std::binary_semaphore quiescent{0};
+  unsigned deliveries{};
+
+  struct observer {
+    using receiver_concept = ex::receiver_t;
+    sf::runtime &runtime;
+    shutdown_deadline_fixture &fixture;
+
+    void set_value() && noexcept {
+      check(runtime.shutdown_status().execution_quiescent);
+      check(fixture.deliveries == 1);
+      fixture.quiescent.release();
+    }
+    void set_error(sf::runtime_error) && noexcept { check(false); }
+  };
+};
+
+int shutdown_deadline_flight(sf::runtime_agent_mode mode, int cpu) {
+  const bool caller = mode == sf::runtime_agent_mode::caller_driven;
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(128, 64, 2).has_value());
+  check(reclamation.start({0, 1}).has_value());
+  sf::runtime_control control;
+  sf::runtime_config config{
+      .agent_mode = mode,
+      .cpu = cpu,
+      .authorized_threads = caller ? 0U : 3U,
+      .development_probe = true,
+      .storage = {.account = &root, .reclamation = &reclamation},
+      .control = &control};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
+        0);
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  auto owner = verify_startup(config);
+  if (!owner) {
+    std::free(allocation);
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+  using enum sf::runtime_io_shutdown_obligation;
+  if (caller) {
+    (*owner)->request_shutdown(sf::shutdown_mode::drain);
+    const auto pending = (*owner)->shutdown_status();
+    check(pending.requested && !pending.execution_quiescent &&
+          !pending.root_publications_pending &&
+          !pending.managed_slot_occupied && pending.cpu_work_pending == false &&
+          !pending.callback_retirement_pending &&
+          pending.last_io_obligation == none);
+    drive_to_retirement(**owner);
+    check((*owner)->join() == sf::runtime_join::joined);
+    owner = std::unexpected(sf::initialization_error{});
+    owner = sf::make_runtime(config);
+    check(owner.has_value());
+  }
+  auto &runtime = **owner;
+  const auto open = runtime.shutdown_status();
+  check(!open.requested && !open.execution_quiescent &&
+        open.last_io_obligation == none);
+
+  shutdown_deadline_fixture fixture;
+  const int fd = ::memfd_create("shutdown deadline", MFD_CLOEXEC);
+  check(fd >= 0);
+  const auto file = sf::runtime_file::inspect(fd);
+  check(file.has_value());
+  const std::array nodes{fl::node{control_route, {}}};
+  const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+      &fixture, +[](void *context, fl::node_id, fl::stage const &) noexcept {
+        auto &held = *static_cast<shutdown_deadline_fixture *>(context);
+        held.callback_entered.release();
+        check(held.release_callback.try_acquire_for(5s),
+              "coordinator did not release application callback");
+        return fl::outcome::success;
+      }}};
+  // The flow owns this descriptor until cleanup, after the control callback.
+  const auto accepted = runtime.try_submit(
+      {nodes, {}, {}, {}}, stages, std::span{&*file, 1},
+      {&fixture, +[](void *context, sf::runtime_flow_result result) noexcept {
+         check(result.nodes.size() == 1 &&
+               result.nodes[0].outcome == fl::outcome::success);
+         check(result.file_close_errors.size() == 1 &&
+               !result.file_close_errors[0]);
+         ++static_cast<shutdown_deadline_fixture *>(context)->deliveries;
+       }});
+  check(accepted.has_value());
+  auto observer =
+      ex::connect(runtime.when_quiescent(),
+                  shutdown_deadline_fixture::observer{runtime, fixture});
+  ex::start(observer);
+
+  std::thread coordinator([&] {
+    check(fixture.callback_entered.try_acquire_for(5s),
+          "application callback did not enter");
+    runtime.request_shutdown(sf::shutdown_mode::drain);
+    const auto deadline = std::chrono::steady_clock::now() + 10ms;
+    check(!fixture.quiescent.try_acquire_until(deadline),
+          "runtime published quiescence while the callback was held");
+    check(std::chrono::steady_clock::now() >= deadline);
+    const auto heap_before = allocations.load();
+    const auto pending = runtime.shutdown_status();
+    check(allocations.load() == heap_before);
+    check(pending.requested && !pending.execution_quiescent &&
+          pending.last_io_obligation == application_callback &&
+          pending.managed_slot_occupied);
+    check(!control.idle() && ::fcntl(fd, F_GETFD) >= 0);
+    fixture.release_callback.release();
+    check(fixture.quiescent.try_acquire_for(5s),
+          "runtime did not publish quiescence after release");
+  });
+  if (caller)
+    drive_to_retirement(runtime);
+  coordinator.join();
+  const auto retired = runtime.shutdown_status();
+  check(retired.requested && retired.execution_quiescent &&
+        retired.last_io_obligation == none && !retired.managed_slot_occupied);
+  check(runtime.join() == sf::runtime_join::joined);
+  check(runtime.shutdown_status().execution_quiescent);
+  check(::fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+  owner = std::unexpected(sf::initialization_error{});
+  std::free(allocation);
+  check(reclamation.finish().has_value());
+  return 0;
+}
 
 struct managed_observations {
   sf::runtime *runtime{};
@@ -1991,6 +2123,8 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
+  if (scenario.starts_with("shutdown-deadline-"))
+    return shutdown_deadline_flight(mode, cpu);
   if (scenario.starts_with("prefetch-"))
     return prefetch_flight(mode, cpu, scenario);
   if (scenario.starts_with("observation-"))

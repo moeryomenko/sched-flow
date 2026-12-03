@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `runtime::shutdown_status()` so external coordinators can inspect
+  outstanding obligations after their deadline and distinguish them from
+  published execution quiescence.
+
 - Add capability-only Linux io_uring startup for FILE, fixed registration,
   polling, NET, direct accept, segmented bundles, and the managed runtime.
   Use `file_context::start_polling_with_capabilities()` for polling and

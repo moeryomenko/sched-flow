@@ -294,6 +294,9 @@ struct state {
   std::atomic<bool> cpu_retired{};
   std::atomic<bool> retirement_retired{};
   std::atomic<bool> no_more_callbacks{};
+  static_assert(
+      std::atomic<runtime_io_shutdown_obligation>::is_always_lock_free);
+  std::atomic<runtime_io_shutdown_obligation> last_io_obligation{};
   bool io_retired{};
   bool sealed{};
   bool cancel_applied{};

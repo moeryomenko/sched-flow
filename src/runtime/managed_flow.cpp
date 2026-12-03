@@ -353,8 +353,13 @@ bool state::dispatch_managed_node() noexcept {
   auto &observed = item.observed.nodes[item.active_id];
   if (item.active_stage().target().resource == flow::domain::control) {
     observed.local_start();
+    last_io_obligation.store(
+        runtime_io_shutdown_obligation::application_callback,
+        std::memory_order_release);
     const auto outcome =
         task.run(task.context, item.active_id, item.active_stage());
+    last_io_obligation.store(runtime_io_shutdown_obligation::none,
+                             std::memory_order_release);
     observed.emit(runtime_transition::execution_ended);
     finish_managed_node({outcome});
     return true;
@@ -534,10 +539,14 @@ void state::finish_managed_flow() noexcept {
       (item.deadline_missed || item.on_time_stages == item.dated_stages) &&
       !(control.gate_.load(std::memory_order_relaxed) & close_mask))
     service_prefetch(handoff, item.deadline_missed);
+  last_io_obligation.store(runtime_io_shutdown_obligation::application_callback,
+                           std::memory_order_release);
   item.completion.complete(
       item.completion.context,
       {item.accepted, std::span{item.results}.first(item.count), future,
        std::span{item.close_errors}.first(item.file_count)});
+  last_io_obligation.store(runtime_io_shutdown_obligation::none,
+                           std::memory_order_release);
   for (auto &lease : future)
     lease.reset();
   for (auto &binding : std::span{item.stages}.first(item.count))

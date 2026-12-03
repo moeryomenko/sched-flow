@@ -144,6 +144,16 @@ public:
     return std::nullopt;
   }
 
+  // One independent observation of queued destruction. The acknowledgement
+  // can still be in progress after drive_one frees the slot.
+  [[nodiscard]] bool has_queued_destruction() const noexcept {
+    for (auto const &record : slots_) {
+      if (record.state.load(std::memory_order_acquire) == queued)
+        return true;
+    }
+    return false;
+  }
+
   // Exactly one driver, independent of the protected execution agent.
   [[nodiscard]] bool drive_one() noexcept {
     for (auto &record : slots_) {

@@ -37,6 +37,35 @@ enum class runtime_progress : std::uint8_t {
   wrong_agent
 };
 enum class runtime_join : std::uint8_t { joined, would_deadlock };
+
+// Last I/O-owner checkpoint. See docs/api/runtime.md for obligation coverage.
+enum class runtime_io_shutdown_obligation : std::uint8_t {
+  none,
+  application_callback,
+  scheduled_io,
+  arena_returns,
+  notifier_publishers,
+  ring_close,
+  ring_commands,
+  ring_service,
+  ring_publishers,
+  ring_native,
+  lane_retirement,
+};
+
+struct runtime_shutdown_status {
+  bool requested{};
+  // The actual when_quiescent() publication, independent of thread join.
+  bool execution_quiescent{};
+  // The fields below are independent observations. Empty/clear does not
+  // prove quiescence.
+  bool root_publications_pending{};
+  bool managed_slot_occupied{};
+  std::optional<bool> cpu_work_pending{}; // Empty if no sample is available.
+  bool callback_retirement_pending{};
+  runtime_io_shutdown_obligation last_io_obligation{};
+};
+
 enum class runtime_error : std::uint8_t {
   closed,
   busy,
@@ -848,6 +877,10 @@ public:
                                  std::span<runtime_trace_event> output) noexcept
       -> std::size_t;
   void request_shutdown(shutdown_mode mode) noexcept;
+  // No allocation, waiting or progress. Concurrent observations are safe
+  // while the runtime owner remains alive; serialize against destruction.
+  [[nodiscard]] auto shutdown_status() const noexcept
+      -> runtime_shutdown_status;
   [[nodiscard]] auto when_quiescent() const noexcept {
     return runtime_detail::quiescence_sender{ref_};
   }
