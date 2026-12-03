@@ -1,6 +1,7 @@
 #include <sched-flow/runtime.hpp>
 
 #include <cstdlib>
+#include <limits>
 #include <type_traits>
 
 namespace sf = sched_flow;
@@ -9,12 +10,14 @@ int main() {
   static_assert(noexcept(std::declval<sf::runtime &>().try_submit(
       sf::flow::description{}, {}, {}, {})));
   static_assert(noexcept(sf::make_runtime(sf::runtime_config{})));
+  constexpr auto make_observing = &sf::make_runtime;
+  constexpr auto requirements_observing = &sf::runtime_requirements;
   static_assert(
       noexcept(std::declval<sf::runtime const &>().shutdown_status()));
   static_assert(sf::execution::scheduler<sf::cpu::task_scheduler>);
   static_assert(sf::execution::scheduler<sf::cpu::vector_scheduler>);
   static_assert(sf::execution::scheduler<sf::io::scheduler>);
-  const auto invalid = sf::runtime_requirements({});
+  const auto invalid = requirements_observing({});
   if (invalid || invalid.error().field != sf::runtime_field::agent_mode)
     std::abort();
   using namespace std::chrono_literals;
@@ -29,6 +32,30 @@ int main() {
   config.adaptive_prefetch->trial_limit = 6ms;
   if (!sf::runtime_requirements(config))
     std::abort();
+  const sf::runtime_fixed_cpu_profile fixed{.rate = {1, 1, 1, 1},
+                                            .burst = {514, 257, 64, 64}};
+  const auto layout = sf::runtime_requirements_fixed_cpu(config, fixed);
+  if (!layout || layout->bytes != requirements_observing(config)->bytes)
+    std::abort();
+  const auto unbound = make_observing(config);
+  if (unbound || unbound.error().field != sf::runtime_field::control)
+    std::abort();
+  for (auto profile : {
+           sf::runtime_fixed_cpu_profile{{1, 1, 0, 1}, fixed.burst},
+           sf::runtime_fixed_cpu_profile{fixed.rate, {514, 257, 64, 63}},
+           sf::runtime_fixed_cpu_profile{
+               fixed.rate,
+               {std::numeric_limits<std::uint64_t>::max(), 257, 64, 64}},
+       }) {
+    const auto plan = sf::runtime_requirements_fixed_cpu(config, profile);
+    const auto owner = sf::make_runtime_fixed_cpu(config, profile);
+    if (plan || owner || plan.error().field != sf::runtime_field::cpu ||
+        owner.error().field != sf::runtime_field::cpu ||
+        plan.error().cause !=
+            sf::initialization_failure::invalid_configuration ||
+        owner.error().cause != plan.error().cause)
+      std::abort();
+  }
   config.kernel_release = "example release";
   auto mismatch = sf::runtime_requirements(config);
   if (mismatch || mismatch.error().field != sf::runtime_field::provider)

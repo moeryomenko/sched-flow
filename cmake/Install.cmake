@@ -111,7 +111,7 @@ if(TARGET sched-flow-runtime)
     "RT": {
       "facilities": ["managed_flow", "managed_file_affine", "schedule", "schedule_at",
                      "request_shutdown", "shutdown_status", "when_quiescent", "join",
-                     "managed_provider_task"],
+                     "managed_provider_task", "fixed_cpu_admission"],
       "task_provider": {"abi_version": 1, "module_owner": "application",
                         "supports_direct_link": true},
       "agent_modes": ["caller-driven", "runtime-owned"],

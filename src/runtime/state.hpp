@@ -194,7 +194,11 @@ struct managed_flow {
 };
 
 struct state {
-  explicit state(runtime_config const &, runtime_control &) noexcept;
+  explicit state(runtime_config const &, runtime_control &,
+                 admission::configuration_policy const &) noexcept;
+  static auto make(runtime_config const &,
+                   admission::configuration_policy const &) noexcept
+      -> std::expected<runtime_owner, initialization_error>;
   ~state() = default;
 
   static auto submit_pool(void *, ex::detail::fixed_pool_work &, bool) noexcept

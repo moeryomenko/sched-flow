@@ -278,6 +278,9 @@ bool state::managed_turn(unsigned mode) noexcept {
         std::terminate();
       item.transfer_stop->request_stop();
     }
+    if (item.useful() && item.kernel)
+      static_cast<void>(
+          fabric.stop(static_cast<cpu::detail::kernel_work *>(&*item.kernel)));
   }
 
   if (item.native_result) {

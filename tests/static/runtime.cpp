@@ -329,6 +329,12 @@ struct schedule_receiver {
     record(error == sf::runtime_error::busy ? outcome::busy
                                             : outcome::capacity);
   }
+  void set_error(sf::cpu::dispatch_error error) && noexcept {
+    check(error == sf::cpu::dispatch_error::busy ||
+          error == sf::cpu::dispatch_error::queue_full);
+    record(error == sf::cpu::dispatch_error::busy ? outcome::busy
+                                                  : outcome::capacity);
+  }
 
 private:
   void record(outcome next) noexcept {
@@ -394,6 +400,123 @@ struct coordinator {
 };
 
 using owner_slot = std::optional<sf::runtime_owner>;
+
+constexpr sf::runtime_cpu_charge fixed_burst{514, 257, 64, 64};
+
+struct affine_buffers {
+  sf::memory::unit_slot input_unit;
+  sf::memory::unit_slot output_unit;
+  sf::memory::lease input;
+  sf::memory::lease output;
+
+  affine_buffers(fixture &test)
+      : input_unit(test.root), output_unit(test.root) {
+    test.input.fill(2.0F);
+    const std::array requests{
+        sf::memory::reserve_request{
+            &input_unit, std::as_writable_bytes(std::span{test.input}),
+            block_bytes, 64},
+        sf::memory::reserve_request{
+            &output_unit, std::as_writable_bytes(std::span{test.output}),
+            block_bytes, 64}};
+    std::array<sf::memory::reservation, requests.size()> reservations;
+    check(test.root.try_reserve(requests, reservations).has_value());
+    input = reservations[0].materialize();
+    output = reservations[1].materialize();
+  }
+
+  auto dispatch(sf::runtime &runtime, sf::cpu::kernel_handle kernel) const {
+    const auto source =
+        sf::memory::const_buffer_lease::slice(input, 0, block_bytes);
+    check(source.has_value());
+    return sf::cpu::dispatch(runtime.vector_scheduler(), std::move(kernel),
+                             {*source, output}, {2.0F, 1.0F});
+  }
+};
+
+void refill_and_cancel(fixture &test, owner_slot &owner,
+                       coordinator *external) {
+  if (!owner)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  affine_buffers buffers{test};
+  const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+  check(kernel.has_value());
+  const auto sender = buffers.dispatch(runtime, *kernel);
+  slot<decltype(buffers.dispatch(runtime, *kernel))> spend;
+  const auto turn = [&] {
+    if (external) {
+      check(runtime.drive(sf::runtime_lane::io, 1) !=
+            sf::runtime_progress::wrong_agent);
+      check(runtime.drive(sf::runtime_lane::cpu, 1) !=
+            sf::runtime_progress::wrong_agent);
+    }
+    std::this_thread::yield();
+  };
+  const auto start = std::chrono::steady_clock::now();
+  spend.submit(sender);
+  while (spend.result == outcome::pending) {
+    check(std::chrono::steady_clock::now() < start + 1s);
+    turn();
+  }
+  check(spend.result == outcome::value &&
+        std::ranges::all_of(test.output, [](float x) { return x == 5.0F; }));
+  test.output.fill(-1.0F);
+  sf::inplace_stop_source source;
+  using enum sf::memory::access_mode;
+  const std::array bindings{
+      fl::binding{&buffers.input, buffers.input.identity()},
+      fl::binding{&buffers.output, buffers.output.identity()}};
+  const std::array accesses{fl::access{0, 0, block_bytes, read_only},
+                            fl::access{1, 0, block_bytes, read_write}};
+  const std::array nodes{fl::node{cpu_route, accesses}};
+  const std::array<sf::runtime_stage, 1> stages{
+      sf::runtime_vector_stage{*kernel, 0, 1, {}, {2.0F, 1.0F}}};
+  std::atomic<bool> delivered{};
+  const auto accepted = runtime.try_submit(
+      {nodes, {}, bindings, {}}, stages, {},
+      {&delivered,
+       +[](void *context, sf::runtime_flow_result result) noexcept {
+         check(result.nodes.size() == 1 &&
+               result.nodes[0].outcome == fl::outcome::stopped);
+         check(!static_cast<std::atomic<bool> *>(context)->exchange(true));
+       }},
+      source.get_token());
+  check(accepted.has_value());
+  for (;;) {
+    const auto cpu = runtime.metrics().cpu;
+    if (cpu && cpu->occupied_slots == 1 && cpu->active_permits == 0)
+      break;
+    check(!delivered && std::chrono::steady_clock::now() < start + 1s);
+    turn();
+  }
+  check(!delivered && source.request_stop());
+  while (!delivered) {
+    check(std::chrono::steady_clock::now() < start + 1s);
+    turn();
+  }
+  check(std::ranges::all_of(test.output, [](float x) { return x == -1.0F; }));
+  // The full affine charge cannot refill for two seconds. A new accepted
+  // dispatch must wait for that credit and then run without another publisher.
+  slot<decltype(buffers.dispatch(runtime, *kernel))> refill;
+  refill.submit(sender);
+  while (refill.result == outcome::pending) {
+    check(std::chrono::steady_clock::now() < start + 5s);
+    turn();
+  }
+  check(std::chrono::steady_clock::now() >= start + 2s &&
+        refill.result == outcome::value &&
+        std::ranges::all_of(test.output, [](float x) { return x == 5.0F; }));
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  if (external) {
+    external->begin(runtime);
+    drive_to_retirement(runtime);
+    external->finish();
+  } else {
+    check(runtime.join() == sf::runtime_join::joined);
+  }
+  std::puts("Fixed CPU admission: deferred FLOW stop and timed refill passed");
+}
 
 struct file_pair {
   int input = ::memfd_create("STATIC input", MFD_CLOEXEC);
@@ -771,11 +894,13 @@ void drain_transform(fixture &test, owner_slot &lifetime,
 
 using work = void (*)(fixture &, owner_slot &, coordinator *);
 
-bool run(fixture &test, work exercise = nullptr) {
+bool run(fixture &test, work exercise = nullptr,
+         std::optional<sf::runtime_fixed_cpu_profile> fixed = {}) {
   coordinator external;
   const auto setup_before = snapshot();
   const auto native_before = native_snapshot();
-  auto initialized = sf::make_runtime(test.config);
+  auto initialized = fixed ? sf::make_runtime_fixed_cpu(test.config, *fixed)
+                           : sf::make_runtime(test.config);
   if (!initialized) {
     report_unavailable(initialized.error());
     check(test.control.idle());
@@ -842,7 +967,7 @@ int main(int argc, char **argv) {
   const std::string_view phase = argv[2];
   check(mode == "caller" || mode == "owned");
   check(phase == "unwind" || phase == "capabilities" ||
-        phase == "development" || phase == "named");
+        phase == "development" || phase == "named" || phase == "fixed");
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
@@ -870,6 +995,11 @@ int main(int argc, char **argv) {
     const auto all_checkpoints = unwind(test);
     return all_checkpoints && run(test) ? 0 : 1;
   }
+  if (phase == "fixed")
+    return run(test, refill_and_cancel,
+               sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
+               ? 0
+               : 1;
   if (phase == "named" && !unwind(test))
     return 1;
   if (!run(test, saturate_and_close) || !run(test, drain_plan))

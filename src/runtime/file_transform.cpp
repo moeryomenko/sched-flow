@@ -174,6 +174,9 @@ bool state::advance_pipeline(io::stop_reason reason) noexcept {
         std::terminate();
       item.transfer_stop->request_stop();
     }
+    if (item.kernel)
+      static_cast<void>(
+          fabric.stop(static_cast<cpu::detail::kernel_work *>(&*item.kernel)));
   }
 
   if (item.transfer) {

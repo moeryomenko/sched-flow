@@ -424,8 +424,6 @@ private:
   friend class runtime;
   friend class runtime_reference;
   friend class runtime_detail::transform_sender;
-  friend auto make_runtime(runtime_config const &) noexcept
-      -> std::expected<runtime_owner, initialization_error>;
 
   void retain() noexcept;
   void release() noexcept;
@@ -640,6 +638,13 @@ struct runtime_config {
   int (*checkpoint)(void *, runtime_startup_step) noexcept {};
   runtime_hardware_sampler const *hardware_sampler{};
   std::optional<runtime_prefetch_config> adaptive_prefetch{};
+};
+
+// Startup-only normal-class and root budget. Rate is in modeled units/second;
+// burst is in whole modeled units. All rates must be positive.
+struct runtime_fixed_cpu_profile {
+  runtime_cpu_charge rate;
+  runtime_cpu_charge burst;
 };
 
 // A validated, still caller-owned buffered descriptor. Keep it open and its
@@ -919,8 +924,7 @@ public:
   }
 
 private:
-  friend auto make_runtime(runtime_config const &) noexcept
-      -> std::expected<runtime_owner, initialization_error>;
+  friend struct runtime_detail::state;
   explicit runtime_owner(runtime_detail::state *state) noexcept
       : state_(state) {}
   runtime_detail::state *state_;
@@ -929,6 +933,13 @@ private:
 [[nodiscard]] auto runtime_requirements(runtime_config const &) noexcept
     -> std::expected<runtime_layout, initialization_error>;
 [[nodiscard]] auto make_runtime(runtime_config const &) noexcept
+    -> std::expected<runtime_owner, initialization_error>;
+[[nodiscard]] auto
+runtime_requirements_fixed_cpu(runtime_config const &,
+                               runtime_fixed_cpu_profile) noexcept
+    -> std::expected<runtime_layout, initialization_error>;
+[[nodiscard]] auto make_runtime_fixed_cpu(runtime_config const &,
+                                          runtime_fixed_cpu_profile) noexcept
     -> std::expected<runtime_owner, initialization_error>;
 
 } // namespace sched_flow

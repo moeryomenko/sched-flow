@@ -85,9 +85,9 @@ through joining.
   [registered CPU dispatch](cpu.md) using the pinned worker's detected
   capabilities. A raw vector schedule does not claim ISA execution.
   The fabric has one active CPU permit, eight ordinary queue slots and a
-  ninth slot reserved to the managed handoff. Its ledger observes
-  modeled segment traffic. The optional prefetch controller below operates
-  within these same limits.
+  ninth slot reserved to the managed handoff. Its ledger observes modeled
+  segment traffic by default. Fixed admission and the optional prefetch
+  controller operate within the same slot and permit limits.
 - `io_scheduler(0)` schedules values on the ring owner. `schedule`,
   `schedule_at`, and `schedule_after` share eight ordinary slots. The
   relative forms use `steady_clock`, take nonpositive delays as immediate
@@ -114,6 +114,41 @@ through joining.
   Stages execute one at a time; independent ready stages need not follow
   declaration order. There is no NET, STREAM, TRANSPORT, direct I/O,
   durability-fence stage, or runtime queue for waiting flow roots.
+
+## Fixed CPU admission
+
+Pass a `runtime_fixed_cpu_profile` by value to
+`runtime_requirements_fixed_cpu(config, profile)` and
+`make_runtime_fixed_cpu(config, profile)`. The configuration, caller backing,
+startup checks, ownership and join rules are the same as for `make_runtime`.
+The runtime copies the profile into its admission ledger during construction;
+there is no profile storage to keep alive and no live policy switch.
+`runtime_requirements` and `make_runtime` continue to select observe mode.
+The installed `RT.facilities` lists `fixed_cpu_admission`.
+
+The four dimensions are modeled read lines, write work, irregular accesses,
+and prefetch requests. A `rate` is whole modeled units per second; all four
+must be positive. A `burst` is a whole-unit capacity and must fit the largest
+supported registered segment: at least `{514, 257, 64, 64}` in this build.
+Each burst must fit a `uint64_t` after multiplication by 1,000,000,000.
+Either fixed-profile function reports `invalid_configuration` for field
+`cpu` if the profile is invalid. No agents or native resources start for
+an invalid profile.
+
+The root and normal-class buckets both start full and are charged at
+segment commit. Insufficient credit defers execution until monotonic refill;
+caller-driven runtimes still require CPU turns, and owned runtimes use
+their worker's timer. Segment permit return and cancellation do not refund
+committed traffic. This profile does not charge plain scheduler submissions
+or runtime task callbacks, and does not change application queue capacities,
+I/O admission, callback retirement or reserved cleanup. The modeled work
+does not measure hardware traffic.
+
+In `runtime::metrics()`, `cpu->root_token_credits` is the latest published
+root balance in fixed-point credits (one modeled unit is 1,000,000,000
+credits). It does not project refill through the time of the metrics read.
+`cpu->modeled_traffic` reports the ledger's observe-mode shadow counters;
+fixed-mode spending is not included in those counters.
 
 ## Application-declared managed flows
 

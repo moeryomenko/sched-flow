@@ -42,6 +42,28 @@ auto field_for(runtime_lane lane) noexcept -> runtime_field {
   }
   std::terminate();
 }
+
+auto fixed_policy(runtime_fixed_cpu_profile profile) noexcept
+    -> std::expected<admission::configuration_policy, initialization_error> {
+  const auto traffic = [](runtime_cpu_charge charge) -> admission::traffic {
+    return {charge.read_lines, charge.write_work, charge.irregular_accesses,
+            charge.prefetch_requests};
+  };
+  const admission::bucket_policy bucket{traffic(profile.rate),
+                                        traffic(profile.burst)};
+  constexpr auto max_burst = std::numeric_limits<admission::quantity>::max() /
+                             admission::credit_per_unit;
+  for (std::size_t dim = 0; dim != bucket.burst.size(); ++dim) {
+    if (bucket.rate[dim] == 0 || bucket.burst[dim] > max_burst ||
+        bucket.burst[dim] < kernels::maximum_charge[dim])
+      return std::unexpected(initialization_error{
+          initialization_failure::invalid_configuration, runtime_field::cpu});
+  }
+  admission::configuration_policy policy{admission::mode::fixed, bucket, {}};
+  policy.classes[static_cast<std::size_t>(admission::service_class::normal)] =
+      bucket;
+  return policy;
+}
 } // namespace
 
 namespace runtime_detail {
@@ -63,12 +85,12 @@ provider::provider(native::native_callback_retirement &callbacks,
                .context_generation = generation},
               records, callbacks) {}
 
-state::state(runtime_config const &cfg, runtime_control &identity) noexcept
+state::state(runtime_config const &cfg, runtime_control &identity,
+             admission::configuration_policy const &policy) noexcept
     : control(identity), facade(control), config(cfg),
       generation(native::next_context_generation()),
-      fabric(workers::fabric::checked{}, cpu_slots, cores, lanes,
-             {admission::mode::observe, {}, {}}, kernels::maximum_charge, 1, {},
-             {}, {}, 1, true) {
+      fabric(workers::fabric::checked{}, cpu_slots, cores, lanes, policy,
+             kernels::maximum_charge, 1, {}, {}, {}, 1, true) {
   control.offers_.generation = generation;
 }
 
@@ -738,6 +760,30 @@ auto runtime_requirements(runtime_config const &config) noexcept
 
 auto make_runtime(runtime_config const &config) noexcept
     -> std::expected<runtime_owner, initialization_error> {
+  return state::make(config, {admission::mode::observe, {}, {}});
+}
+
+auto runtime_requirements_fixed_cpu(runtime_config const &config,
+                                    runtime_fixed_cpu_profile profile) noexcept
+    -> std::expected<runtime_layout, initialization_error> {
+  if (const auto policy = fixed_policy(profile); !policy)
+    return std::unexpected(policy.error());
+  return runtime_requirements(config);
+}
+
+auto make_runtime_fixed_cpu(runtime_config const &config,
+                            runtime_fixed_cpu_profile profile) noexcept
+    -> std::expected<runtime_owner, initialization_error> {
+  const auto policy = fixed_policy(profile);
+  if (!policy)
+    return std::unexpected(policy.error());
+  return state::make(config, *policy);
+}
+
+auto runtime_detail::state::make(
+    runtime_config const &config,
+    admission::configuration_policy const &policy) noexcept
+    -> std::expected<runtime_owner, initialization_error> {
   using fail = initialization_failure;
   auto const layout = runtime_requirements(config);
   if (!layout)
@@ -797,7 +843,7 @@ auto make_runtime(runtime_config const &config) noexcept
       state::capabilities,
       state::publish_pool};
   control.state_ = std::construct_at(reinterpret_cast<state *>(backing.data()),
-                                     config, control);
+                                     config, control, policy);
   auto const status = control.state_->initialize();
   if (!status) {
     control.state_->unwind();

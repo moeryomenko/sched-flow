@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in [fixed CPU admission](docs/api/runtime.md#fixed-cpu-admission)
+  to the managed runtime. Existing startup functions still observe modeled
+  traffic without limiting it.
+
 - Add [checked scope join preparation](docs/api/scope.md) to reject
   identifiable enclosing-scope dependencies before starting a join.
 
