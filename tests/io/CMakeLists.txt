@@ -140,6 +140,12 @@ if(TARGET sched-flow-linux-uring)
   add_test(NAME sched-flow.uring-poll-config COMMAND sched-flow-files-test poll-config)
   set_tests_properties(sched-flow.files-native sched-flow.uring-poll-config
     PROPERTIES LABELS integration TIMEOUT 20)
+  add_executable(sched-flow-file-delivery-test consumer/file_delivery.cpp)
+  target_link_libraries(sched-flow-file-delivery-test PRIVATE
+    sched_flow::linux_uring sched_flow::extensions sched_flow::hosted)
+  add_test(NAME sched-flow.file-delivery-native COMMAND sched-flow-file-delivery-test)
+  set_tests_properties(sched-flow.file-delivery-native PROPERTIES LABELS integration TIMEOUT 20)
+  list(APPEND io_test_targets sched-flow-file-delivery-test)
   if(SCHED_FLOW_TEST_NAMED_URING)
     add_executable(sched-flow-uring-batch-test uring_batch.cpp)
     # Compile the park-boundary latches only into this fixture.
