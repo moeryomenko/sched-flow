@@ -129,11 +129,23 @@ neither destructor waits or implicitly cancels.
 Methods are `noexcept` and do not allocate, invoke callbacks or wait for
 capacity. Gate mutation methods make one nonblocking transaction attempt
 and can return `contended`; `seal_roots`, `stage::finish` and stage release
-do not need that gate. Admission has at most cubic work in the node
-count plus pairwise range checks within and across active frontiers. Each
-transfer binding also scans the requested live bindings and access records.
-Starting scans the accepted edge span and the node's accesses. Retirement
-scans the bounded active-flow list and the retired flow's records.
+do not need that gate.
+
+- `try_accept` validates live leases in a linear pass over the bindings and
+  searches the route allowlist linearly for each node. It checks one
+  backing lease slot per live or future resource. Each transfer binding
+  adds a scan of the live bindings and a search of the new flow's access
+  records. Reachability scans the edges and takes at most cubic work in
+  the node count. For each new access, the gate checks earlier accesses
+  in the same flow and scans the access records of each active flow.
+  The ledger also checks future reservation requests pairwise within the
+  batch, if any.
+- `try_start` scans the accepted edge span and the node's accesses.
+- `try_retire` scans the bounded active-flow list, the retiring flow's
+  node, lease and reservation records, and any supplied output leases.
+- `try_cancel`, `seal_roots`, `stage::finish` and stage release do not scan
+  those records.
+
 These are configured work bounds, not wall-clock or signal-safety
 guarantees. Gate methods can run concurrently with separate inputs and
 output objects. Publish handle or stage transfers with ordinary
