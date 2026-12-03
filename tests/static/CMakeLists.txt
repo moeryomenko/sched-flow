@@ -125,4 +125,11 @@ if(TARGET sched_flow::runtime)
     COMMAND static-runtime caller cancel-pressure)
   set_tests_properties(static.runtime-caller-cancel-pressure PROPERTIES
     LABELS static TIMEOUT 20)
+  foreach(phase IN ITEMS fixed-cpu-first dispatch-stop-first transform-stop-first
+                         transform-stop-after)
+    add_test(NAME "static.runtime-caller-${phase}"
+      COMMAND static-runtime caller "${phase}")
+    set_tests_properties("static.runtime-caller-${phase}" PROPERTIES
+      LABELS static TIMEOUT 20)
+  endforeach()
 endif()

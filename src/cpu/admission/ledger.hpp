@@ -41,6 +41,17 @@ struct eligibility {
   bool authorized_placement;
 };
 
+struct stop_check {
+  // Internal, bounded observation only. The final sample orders external stop
+  // against the charge after all other commit checks succeed.
+  void const *context{};
+  bool (*requested)(void const *) noexcept {};
+
+  [[nodiscard]] bool stopping() const noexcept {
+    return requested && requested(context);
+  }
+};
+
 // Runtime clock readers are trusted, bounded provider primitives. An explicit
 // logical timestamp is supported for caller-driven clocks and deterministic
 // tests.
@@ -210,10 +221,10 @@ public:
   [[nodiscard]] auto try_reconfigure(configuration_policy const &policy,
                                      accounting_time time) noexcept
       -> std::expected<void, error>;
-  [[nodiscard]] auto
-  try_commit(segment &item, std::size_t core, accounting_time time,
-             eligibility eligible,
-             std::optional<grants::token> grant = {}) noexcept -> decision;
+  [[nodiscard]] auto try_commit(segment &item, std::size_t core,
+                                accounting_time time, eligibility eligible,
+                                std::optional<grants::token> grant = {},
+                                stop_check stop = {}) noexcept -> decision;
   [[nodiscard]] auto try_assess(segment const &item, std::size_t core,
                                 accounting_time time,
                                 eligibility eligible) noexcept -> decision;

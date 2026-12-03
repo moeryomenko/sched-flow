@@ -127,6 +127,66 @@ void native_refill() {
   check(std::max(times[0], times[1]) - start >= 50ms);
 }
 
+void stop_orders_against_commit() {
+  using enum workers::work_transition;
+  for (const auto boundary : {eligible, dispatched, ended}) {
+    admission::configuration_policy policy{};
+    policy.root = {{}, {1, 0, 0, 0}};
+    policy.classes[2] = policy.root;
+    std::array cores{admission::core_state{1}};
+    std::array<workers::slot, 1> queue{};
+    const std::array lanes{workers::lane{0, true}};
+    workers::fabric fabric(workers::fabric::checked{}, queue, cores, lanes,
+                           policy, {1, 0, 0, 0}, 1, {}, {}, {}, 0, true);
+    check(fabric.valid());
+    struct observation {
+      workers::work_transition boundary;
+      std::atomic<bool> stop{};
+      unsigned executed{};
+      unsigned deliveries{};
+    } state{boundary};
+    const workers::work item{
+        .plan = {admission::service_class::normal, {1, 0, 0, 0}, {}},
+        .view = workers::placement::vector,
+        .context = &state,
+        .execute = nullptr,
+        .complete =
+            +[](void *context, workers::outcome result) noexcept {
+              auto &seen = *static_cast<observation *>(context);
+              check(result == workers::outcome::stopped);
+              check(++seen.deliveries == 1);
+            },
+        .step =
+            +[](void *context) noexcept {
+              ++static_cast<observation *>(context)->executed;
+              return false;
+            },
+        .observer = {&state,
+                     +[](void *context, workers::work_transition transition,
+                         admission::traffic const &, std::size_t,
+                         admission::tick) noexcept {
+                       auto &seen = *static_cast<observation *>(context);
+                       if (transition == seen.boundary)
+                         seen.stop.store(true, std::memory_order_release);
+                     }},
+        .stop = {&state,
+                 +[](void const *context) noexcept {
+                   return static_cast<observation const *>(context)->stop.load(
+                       std::memory_order_acquire);
+                 }},
+        .bounded_stop = true};
+    check(fabric.publish(item) == workers::publication::accepted);
+    check(fabric.drive(0, {}).progressed);
+    const auto sample = fabric.try_usage();
+    check(sample && sample->occupied == 0 &&
+          sample->permits_and_tokens.active == 0 &&
+          sample->permits_and_tokens.root_balance[0] ==
+              (boundary == eligible ? admission::credit_per_unit : 0));
+    check(state.deliveries == 1 &&
+          state.executed == (boundary == ended ? 1U : 0U));
+  }
+}
+
 struct event {
   unsigned id;
   std::span<unsigned> order;
@@ -789,6 +849,7 @@ int main(int argc, char **argv) {
   check(argc == 1);
   refill();
   yielded_segments_reacquire_admission();
+  stop_orders_against_commit();
   native_refill();
   weighted_deadline_and_control();
   accumulation();

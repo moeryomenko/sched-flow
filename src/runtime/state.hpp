@@ -68,9 +68,10 @@ struct pipeline {
 
   struct vector_work : cpu::detail::kernel_work {
     vector_work(pipeline &owner, cpu::kernel_handle kernel,
-                cpu::kernel_bindings bindings,
-                cpu::dispatch_options options) noexcept;
+                cpu::kernel_bindings bindings, cpu::dispatch_options options,
+                std::atomic<unsigned> const &gate) noexcept;
     pipeline &owner;
+    std::atomic<unsigned> const &gate;
   };
 
   auto active_stage() noexcept -> flow::stage & {
@@ -129,8 +130,10 @@ struct managed_flow {
 
   struct vector_work : cpu::detail::kernel_work {
     vector_work(managed_flow &, runtime_vector_stage const &,
-                cpu::kernel_bindings) noexcept;
+                cpu::kernel_bindings,
+                std::atomic<unsigned> const &gate) noexcept;
     managed_flow &owner;
+    std::atomic<unsigned> const &gate;
   };
 
   std::array<flow::node_slot, managed_limits.nodes> nodes{};

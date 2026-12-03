@@ -39,7 +39,8 @@ struct kernel_access {
   static auto start(vector_scheduler const &scheduler, kernel_work &work,
                     workers::fabric *reserved_fabric = nullptr,
                     workers::work_observer observer = {},
-                    bool demand_only = false) noexcept -> kernel_publication;
+                    bool demand_only = false,
+                    bool inplace_stop = false) noexcept -> kernel_publication;
   static bool step(void *context) noexcept;
 };
 

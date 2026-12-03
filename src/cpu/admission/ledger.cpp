@@ -440,8 +440,8 @@ auto ledger::try_assess(segment const &item, std::size_t core,
 
 auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
                         eligibility eligible,
-                        std::optional<grants::token> grant) noexcept
-    -> decision {
+                        std::optional<grants::token> grant,
+                        stop_check stop) noexcept -> decision {
   gate_attempt const attempt{gate_};
   if (!attempt.acquired)
     return {status::contended};
@@ -458,6 +458,8 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
     return {status::sealed};
   if (result.status != status::committed)
     return result;
+  if (stop.stopping())
+    return {status::sealed};
 
   auto const &charge = item.plan_.charge;
   auto &service = classes_[static_cast<std::size_t>(item.plan_.service)];

@@ -48,20 +48,22 @@ bool valid_buffer(memory::lease const &buffer) noexcept {
 pipeline::vector_work::vector_work(pipeline &pipeline,
                                    cpu::kernel_handle kernel,
                                    cpu::kernel_bindings bindings,
-                                   cpu::dispatch_options options) noexcept
+                                   cpu::dispatch_options options,
+                                   std::atomic<unsigned> const &gate) noexcept
     : kernel_work{std::move(kernel), std::move(bindings), options,
                   +[](kernel_work const &item) noexcept {
-                    auto const &self =
-                        static_cast<vector_work const &>(item).owner;
-                    return self.stage->stop_requested() ||
-                           self.external_stop.stop_requested();
+                    auto const &vector = static_cast<vector_work const &>(item);
+                    return (vector.gate.load(std::memory_order_acquire) &
+                            cancel_bit) ||
+                           vector.owner.stage->stop_requested() ||
+                           vector.owner.external_stop.stop_requested();
                   },
                   +[](kernel_work &item, bool stopped) noexcept {
                     auto &self = static_cast<vector_work &>(item).owner;
                     self.vector_result.store(stopped ? 2U : 1U,
                                              std::memory_order_release);
                   }},
-      owner(pipeline) {}
+      owner(pipeline), gate(gate) {}
 
 auto state::accept(file_transform_request &request, inplace_stop_token token,
                    transform_done done, void *context,
@@ -310,7 +312,7 @@ bool state::start_vector() noexcept {
     std::terminate();
   item.kernel.emplace(item, *affine,
                       cpu::kernel_bindings{*input, item.request.output_buffer},
-                      item.request.affine);
+                      item.request.affine, control.gate_);
   auto const result = cpu::detail::kernel_access::start(
       facade.vector_scheduler(), *item.kernel, &fabric,
       item.observed.nodes[item.next].cpu_observer());

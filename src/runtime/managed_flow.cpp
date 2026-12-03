@@ -99,14 +99,17 @@ auto validate_file_order(void *context, flow::description const &plan,
 }
 } // namespace
 
-managed_flow::vector_work::vector_work(managed_flow &flow,
-                                       runtime_vector_stage const &binding,
-                                       cpu::kernel_bindings buffers) noexcept
+managed_flow::vector_work::vector_work(
+    managed_flow &flow, runtime_vector_stage const &binding,
+    cpu::kernel_bindings buffers, std::atomic<unsigned> const &gate) noexcept
     : kernel_work{binding.kernel, std::move(buffers), binding.options,
                   +[](kernel_work const &work) noexcept {
-                    auto &item = static_cast<vector_work const &>(work).owner;
+                    auto const &vector = static_cast<vector_work const &>(work);
+                    auto &item = vector.owner;
                     return item.useful() &&
-                           (item.active_stage().stop_requested() ||
+                           ((vector.gate.load(std::memory_order_acquire) &
+                             cancel_bit) ||
+                            item.active_stage().stop_requested() ||
                             item.stop.stop_requested());
                   },
                   +[](kernel_work &work, bool stopped) noexcept {
@@ -115,7 +118,7 @@ managed_flow::vector_work::vector_work(managed_flow &flow,
                                                : flow::outcome::success;
                     item.cpu_done.store(true, std::memory_order_release);
                   }},
-      owner(flow) {}
+      owner(flow), gate(gate) {}
 
 auto state::accept_managed(flow::description const &plan,
                            std::span<runtime_stage const> stages,
@@ -478,7 +481,8 @@ bool state::dispatch_managed_vector(
   }
   auto &kernel = item.kernel.emplace(
       item, binding,
-      cpu::kernel_bindings{*input_view, std::move(*output), *starts_view});
+      cpu::kernel_bindings{*input_view, std::move(*output), *starts_view},
+      control.gate_);
   auto &observed = item.observed.nodes[item.active_id];
   std::optional<prefetch_controller::probe_shape> shape;
   bool demand_only = false;

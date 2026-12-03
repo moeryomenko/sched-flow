@@ -59,6 +59,8 @@ struct work {
   std::optional<grants::token> grant{};
   bool reserved{};
   work_observer observer{};
+  admission::stop_check stop{};
+  bool bounded_stop{}; // Only built-in atomic observations run under a gate.
 };
 
 struct delivery {
@@ -227,7 +229,7 @@ private:
                               readiness const &current) const noexcept;
   [[nodiscard]] selection select(std::size_t worker,
                                  readiness const &current) noexcept;
-  void dispatch(selection selected, lane where,
+  bool dispatch(selection selected, std::size_t worker,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
   void signal_change(std::optional<pending_dispatch> committing = {}) noexcept;
   void publish_usage() noexcept;

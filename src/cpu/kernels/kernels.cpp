@@ -50,7 +50,7 @@ auto detail::kernel_access::start(vector_scheduler const &scheduler,
                                   kernel_work &work,
                                   workers::fabric *reserved_fabric,
                                   workers::work_observer observer,
-                                  bool demand_only) noexcept
+                                  bool demand_only, bool inplace_stop) noexcept
     -> kernel_publication {
   if (work.handle.scheduler_ != scheduler)
     return kernel_publication::wrong_pool;
@@ -82,6 +82,12 @@ auto detail::kernel_access::start(vector_scheduler const &scheduler,
     return kernel_publication::invalid_bindings;
   }
   work.output = *output;
+  admission::stop_check stop;
+  if (work.stop_requested)
+    stop = {&work, +[](void const *context) noexcept {
+              auto const &item = *static_cast<kernel_work const *>(context);
+              return item.stop_requested(item);
+            }};
   workers::work const descriptor{
       .plan = {admission::service_class::normal, charge, {}},
       .view = workers::placement::vector,
@@ -97,7 +103,9 @@ auto detail::kernel_access::start(vector_scheduler const &scheduler,
           },
       .step = &step,
       .reserved = reserved_fabric != nullptr,
-      .observer = observer};
+      .observer = observer,
+      .stop = stop,
+      .bounded_stop = reserved_fabric != nullptr || inplace_stop};
   auto const &binding = scheduler.pool_;
   auto result = workers::publication::closed;
   if (reserved_fabric)
@@ -126,11 +134,15 @@ auto detail::publish_kernel(vector_scheduler const &scheduler,
   return kernel_access::start(scheduler, work);
 }
 
+auto detail::publish_kernel_with_inplace_stop(vector_scheduler const &scheduler,
+                                              kernel_work &work) noexcept
+    -> kernel_publication {
+  return kernel_access::start(scheduler, work, nullptr, {}, false, true);
+}
+
 bool detail::kernel_access::step(void *context) noexcept {
 #if SCHED_FLOW_NATIVE_VECTOR
   auto &work = *static_cast<kernel_work *>(context);
-  if (work.stop_requested(work))
-    return false;
   auto const manifest = work.handle.manifest_;
   auto const input = work.bindings.input.bytes();
   if (manifest.kind == kernel_kind::affine_f32) {

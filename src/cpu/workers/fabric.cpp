@@ -372,8 +372,10 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
       continue;
     auto &entry = *candidate.entry;
     const auto deadline = entry.item.plan.deadline;
-    if (entry.stopped || (deadline && *deadline <= logical_now_)) {
-      entry.result = entry.stopped ? outcome::stopped : outcome::expired;
+    const bool stopped = entry.stopped || (entry.item.bounded_stop &&
+                                           entry.item.stop.stopping());
+    if (stopped || (deadline && *deadline <= logical_now_)) {
+      entry.result = stopped ? outcome::stopped : outcome::expired;
       entry.assessed = {status::sealed};
       continue;
     }
@@ -580,11 +582,39 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
   std::terminate();
 }
 
-void fabric::dispatch(selection selected, lane where,
+bool fabric::dispatch(selection selected, std::size_t worker,
                       std::unique_lock<std::mutex> &lock,
                       bool realtime) noexcept {
   auto &chosen = *selected.chosen;
   auto &entry = chosen.occupied();
+  const auto where = lanes_[worker];
+  if (selected.execute && entry.item.stop.requested &&
+      !entry.item.bounded_stop) {
+    // Keep this record claimed while polling outside both gates, then check
+    // that admission still fits before attempting to commit.
+    entry.active = true;
+    lock.unlock();
+    const bool stopped = entry.item.stop.stopping();
+    lock.lock();
+    entry.active = false;
+    if (stopped || entry.stopped) {
+      entry.result = outcome::stopped;
+      selected.execute = false;
+    } else {
+      if (realtime)
+        logical_now_ = steady_now();
+      const auto current = inspect();
+      if (!runnable(entry, worker, current)) {
+        signal_change();
+        return false;
+      }
+      selected.grant =
+          entry.item.grant && current.traffic.grant_funds(entry.item.plan,
+                                                          *entry.item.grant)
+              ? entry.item.grant
+              : std::nullopt;
+    }
+  }
   prefer_control_ = selected.execute;
   next_ =
       (static_cast<std::size_t>(&chosen - slots_.data()) + 1) % slots_.size();
@@ -617,12 +647,16 @@ void fabric::dispatch(selection selected, lane where,
         pending_dispatch{where.core, entry.item.plan, selected.grant});
     if (realtime)
       logical_now_ = steady_now();
-    auto const decision =
-        ledger_.try_commit(entry.admitted_segment(), where.core,
-                           admission::accounting_time{logical_now_},
-                           {true, true, true}, selected.grant);
+    auto const decision = ledger_.try_commit(
+        entry.admitted_segment(), where.core,
+        admission::accounting_time{logical_now_}, {true, true, true},
+        selected.grant,
+        entry.item.bounded_stop ? entry.item.stop : admission::stop_check{});
     if (decision.status == status::expired) {
       entry.result = outcome::expired;
+      selected.execute = false;
+    } else if (decision.status == status::sealed) {
+      entry.result = outcome::stopped;
       selected.execute = false;
     } else if (decision.status != status::committed) {
       std::terminate();
@@ -633,16 +667,22 @@ void fabric::dispatch(selection selected, lane where,
     publish_usage();
     lock.unlock();
     bool more{};
-    observe(work_transition::started);
-    if (entry.item.execute != nullptr)
-      entry.item.execute(entry.item.context);
-    else if (entry.item.step != nullptr)
-      more = entry.item.step(entry.item.context);
-    observe(work_transition::ended);
+    bool stopped = entry.item.stop.stopping();
+    if (!stopped) {
+      observe(work_transition::started);
+      if (entry.item.execute != nullptr)
+        entry.item.execute(entry.item.context);
+      else if (entry.item.step != nullptr)
+        more = entry.item.step(entry.item.context);
+      observe(work_transition::ended);
+      if (!entry.item.bounded_stop)
+        stopped = entry.item.stop.stopping();
+    }
     lock.lock();
     if (realtime)
       logical_now_ = steady_now();
-    if (entry.stopped)
+    if (stopped || entry.stopped ||
+        (entry.item.bounded_stop && entry.item.stop.stopping()))
       entry.result = outcome::stopped;
     else if (entry.item.plan.deadline &&
              *entry.item.plan.deadline <= logical_now_)
@@ -661,7 +701,7 @@ void fabric::dispatch(selection selected, lane where,
       entry.order = publication_order_++;
       entry.bypassed = 0;
       signal_change();
-      return;
+      return true;
     }
   }
 
@@ -680,7 +720,7 @@ void fabric::dispatch(selection selected, lane where,
       lock.lock();
       entry.retirement_submitted = true;
       signal_change();
-      return;
+      return true;
     }
     std::move(*drain).complete();
   }
@@ -702,6 +742,7 @@ void fabric::dispatch(selection selected, lane where,
     signal_change();
   else
     publish_usage();
+  return true;
 }
 
 void fabric::spend_permit(readiness &current, std::size_t core) const noexcept {
@@ -873,8 +914,8 @@ auto fabric::drive_locked(std::size_t worker, tick now,
   auto const current = inspect();
   auto const action = select(worker, current);
   if (action.chosen != nullptr) {
-    dispatch(action, lanes_[worker], lock, realtime);
-    return {true, retired(), {}};
+    const bool progressed = dispatch(action, worker, lock, realtime);
+    return {progressed, retired(), {}};
   }
   return {false, retired(), current.wake};
 }
@@ -893,7 +934,7 @@ void fabric::run(std::size_t worker) noexcept {
     logical_now_ = steady_now();
     auto const action = select(worker, inspect());
     if (action.chosen != nullptr) {
-      dispatch(action, lanes_[worker], lock, true);
+      dispatch(action, worker, lock, true);
     } else {
       park(worker, lock);
     }

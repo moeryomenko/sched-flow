@@ -90,6 +90,9 @@ struct kernel_work {
 [[nodiscard]] auto publish_kernel(vector_scheduler const &scheduler,
                                   kernel_work &work) noexcept
     -> kernel_publication;
+[[nodiscard]] auto publish_kernel_with_inplace_stop(vector_scheduler const &,
+                                                    kernel_work &) noexcept
+    -> kernel_publication;
 
 class kernel_sender {
   using signatures =
@@ -98,22 +101,30 @@ class kernel_sender {
                                        execution::set_error_t(dispatch_error)>;
 
   template <class Receiver> class operation : private kernel_work {
+    using token_type = stop_token_of_t<execution::env_of_t<Receiver const &>>;
+    static constexpr bool inplace =
+        std::same_as<token_type, inplace_stop_token>;
+
   public:
     using operation_state_concept = execution::operation_state_t;
 
     template <class R>
     operation(kernel_sender const &sender, R &&receiver) noexcept
         : kernel_work{sender.handle_, sender.bindings_, sender.options_,
-                      &stopping, &deliver},
+                      unstoppable_token<token_type> ? nullptr : &stopping,
+                      &deliver},
           scheduler_(sender.scheduler_), receiver_(std::forward<R>(receiver)) {}
     operation(operation &&) = delete;
 
     void start() & noexcept {
-      if (stopping(*this)) {
+      if constexpr (inplace)
+        stop_ = get_stop_token(execution::get_env(std::as_const(receiver_)));
+      if (stop_requested && stopping(*this)) {
         deliver(*this, true);
         return;
       }
-      switch (publish_kernel(scheduler_, *this)) {
+      switch (inplace ? publish_kernel_with_inplace_stop(scheduler_, *this)
+                      : publish_kernel(scheduler_, *this)) {
       case kernel_publication::accepted:
         return;
       case kernel_publication::closed:
@@ -136,8 +147,11 @@ class kernel_sender {
 
   private:
     static bool stopping(kernel_work const &work) noexcept {
-      return execution::detail::schedule_stop_requested(
-          static_cast<operation const &>(work).receiver_);
+      auto const &self = static_cast<operation const &>(work);
+      if constexpr (inplace)
+        return self.stop_.stop_requested();
+      else
+        return execution::detail::schedule_stop_requested(self.receiver_);
     }
 
     static void deliver(kernel_work &work, bool stopped) noexcept {
@@ -146,7 +160,7 @@ class kernel_sender {
       if (stopped)
         execution::set_stopped(std::move(self.receiver_));
       else
-        execution::detail::complete_scheduled(self.receiver_);
+        execution::set_value(std::move(self.receiver_));
     }
 
     void fail(dispatch_error error) noexcept {
@@ -156,6 +170,8 @@ class kernel_sender {
 
     vector_scheduler scheduler_;
     Receiver receiver_;
+    [[no_unique_address]]
+    std::conditional_t<inplace, inplace_stop_token, never_stop_token> stop_{};
   };
 
 public:

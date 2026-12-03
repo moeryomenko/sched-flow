@@ -82,17 +82,29 @@ struct receiver {
   sched_flow::inplace_stop_source *source{};
   unsigned *polls{};
 
-  struct env {
+  struct scripted_token {
     sched_flow::inplace_stop_source *source;
     unsigned *polls;
-    auto query(sched_flow::get_stop_token_t) const noexcept {
-      if (polls != nullptr && ++*polls == 3)
+
+    template <class Callback>
+    using callback_type = sched_flow::inplace_stop_callback<Callback>;
+
+    bool stop_possible() const noexcept { return source != nullptr; }
+    bool stop_requested() const noexcept {
+      // Start; first admission, entry and exit; second admission and entry.
+      // Stop after the second commit but before the next probe step.
+      if (polls != nullptr && ++*polls == 6)
         check(source->request_stop());
-      return source == nullptr ? sched_flow::inplace_stop_token{}
-                               : source->get_token();
+      return source && source->stop_requested();
     }
+    bool operator==(const scripted_token &) const noexcept = default;
   };
-  auto get_env() const noexcept { return env{source, polls}; }
+
+  struct env {
+    scripted_token token;
+    auto query(sched_flow::get_stop_token_t) const noexcept { return token; }
+  };
+  auto get_env() const noexcept { return env{{source, polls}}; }
 
   void set_value() && noexcept { complete(signal::value); }
   void set_stopped() && noexcept { complete(signal::stopped); }
@@ -305,7 +317,7 @@ void probes(cpu::vector_scheduler scheduler) {
       sched_flow::inplace_stop_source source;
       unsigned polls{};
       run(scheduler, *kernel, bindings, result, {}, &source, &polls);
-      check(result.result == signal::stopped && polls == 4);
+      check(result.result == signal::stopped && polls == 6);
       check(
           std::ranges::all_of(output, [](auto index) { return index == 99; }));
     }

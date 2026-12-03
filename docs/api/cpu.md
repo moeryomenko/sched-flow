@@ -90,11 +90,18 @@ outputs, including accesses through distinct mappings of the same memory.
 `start` validates the bindings and makes one bounded, non-waiting
 publication attempt. Failure completes inline with `dispatch_error`;
 `busy` may be retried by connecting a new operation. Already-requested stop
-or closure found during publication completes inline with stopped. Value completion
-is delivered on the vector view's worker. Stop is also polled between
-admitted segments and before value delivery; it does not wake the pool
-or interrupt a tile. A stopped operation may have written a prefix of
-its output; callers must only consume the entire result on value.
+or closure found during publication completes inline with stopped. Value
+completion is delivered on the vector view's worker. With an
+`inplace_stop_token`, the worker checks the token at commit. For other
+stoppable token types, the worker polls outside scheduler locks after
+claiming a ready segment and revalidates admission before committing.
+The worker also checks stop after commit before running and before
+freezing the terminal outcome. A stop seen before admission consumes no
+segment charge. A committed charge is retained even if the body is
+skipped. Polling does not wake the pool or interrupt a tile. Once the
+outcome is frozen, delivery
+does not poll again. A stopped operation may have written a prefix of its
+output; callers must only consume the entire result on value.
 Operation leases and the queue entry are retired before invoking the
 receiver. Receivers may run concurrently on different workers and may
 destroy the completed operation.

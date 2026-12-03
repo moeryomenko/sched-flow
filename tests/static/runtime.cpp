@@ -129,7 +129,7 @@ struct fixture {
     unchanged(before);
   }
 
-  void prepare_arenas() {
+  void prepare_arenas(bool sample_hardware = true) {
     const auto before = snapshot();
     const auto native_before = native_snapshot();
     const sf::memory::arena_descriptor options{block_bytes, 64};
@@ -142,11 +142,13 @@ struct fixture {
     output_generation = out->generation;
     config.storage.input = &input_arena;
     config.storage.output = &output_arena;
-    check(sampler.prepare({.sample_thread_pmu = false}));
-    sampler.collect();
-    sampled_faults = sampler.latest().page_faults;
-    check(sampled_faults.has_value());
-    config.hardware_sampler = &sampler;
+    if (sample_hardware) {
+      check(sampler.prepare({.sample_thread_pmu = false}));
+      sampler.collect();
+      sampled_faults = sampler.latest().page_faults;
+      check(sampled_faults.has_value());
+      config.hardware_sampler = &sampler;
+    }
     unchanged(before);
     check(native_snapshot() == native_before);
   }
@@ -411,17 +413,20 @@ struct affine_buffers {
   sf::memory::lease output;
 
   affine_buffers(fixture &test)
-      : input_unit(test.root), output_unit(test.root) {
-    test.input.fill(2.0F);
+      : affine_buffers(test.root, test.input, test.output) {}
+
+  affine_buffers(sf::memory::root_account &root, samples &in, samples &out)
+      : input_unit(root), output_unit(root) {
+    in.fill(2.0F);
     const std::array requests{
-        sf::memory::reserve_request{
-            &input_unit, std::as_writable_bytes(std::span{test.input}),
-            block_bytes, 64},
-        sf::memory::reserve_request{
-            &output_unit, std::as_writable_bytes(std::span{test.output}),
-            block_bytes, 64}};
+        sf::memory::reserve_request{&input_unit,
+                                    std::as_writable_bytes(std::span{in}),
+                                    block_bytes, 64},
+        sf::memory::reserve_request{&output_unit,
+                                    std::as_writable_bytes(std::span{out}),
+                                    block_bytes, 64}};
     std::array<sf::memory::reservation, requests.size()> reservations;
-    check(test.root.try_reserve(requests, reservations).has_value());
+    check(root.try_reserve(requests, reservations).has_value());
     input = reservations[0].materialize();
     output = reservations[1].materialize();
   }
@@ -435,6 +440,7 @@ struct affine_buffers {
   }
 };
 
+template <bool cpu_first = false>
 void refill_and_cancel(fixture &test, owner_slot &owner,
                        coordinator *external) {
   if (!owner)
@@ -460,6 +466,7 @@ void refill_and_cancel(fixture &test, owner_slot &owner,
     check(std::chrono::steady_clock::now() < start + 1s);
     turn();
   }
+  const auto spent = std::chrono::steady_clock::now();
   check(spend.result == outcome::value &&
         std::ranges::all_of(test.output, [](float x) { return x == 5.0F; }));
   test.output.fill(-1.0F);
@@ -473,14 +480,17 @@ void refill_and_cancel(fixture &test, owner_slot &owner,
   const std::array nodes{fl::node{cpu_route, accesses}};
   const std::array<sf::runtime_stage, 1> stages{
       sf::runtime_vector_stage{*kernel, 0, 1, {}, {2.0F, 1.0F}}};
-  std::atomic<bool> delivered{};
+  std::atomic<unsigned> delivered{};
   const auto accepted = runtime.try_submit(
       {nodes, {}, bindings, {}}, stages, {},
       {&delivered,
        +[](void *context, sf::runtime_flow_result result) noexcept {
-         check(result.nodes.size() == 1 &&
-               result.nodes[0].outcome == fl::outcome::stopped);
-         check(!static_cast<std::atomic<bool> *>(context)->exchange(true));
+         check(result.nodes.size() == 1);
+         const unsigned value =
+             result.nodes[0].outcome == fl::outcome::stopped   ? 1
+             : result.nodes[0].outcome == fl::outcome::success ? 2
+                                                               : 3;
+         check(!static_cast<std::atomic<unsigned> *>(context)->exchange(value));
        }},
       source.get_token());
   check(accepted.has_value());
@@ -491,12 +501,34 @@ void refill_and_cancel(fixture &test, owner_slot &owner,
     check(!delivered && std::chrono::steady_clock::now() < start + 1s);
     turn();
   }
+  if constexpr (cpu_first) {
+    check(external != nullptr);
+    check(runtime.drive(sf::runtime_lane::cpu, 1) ==
+          sf::runtime_progress::idle);
+  }
   check(!delivered && source.request_stop());
+  if constexpr (cpu_first) {
+    // Withhold I/O after stop publication. The elapsed time only opens the
+    // refill gate; the controlled CPU turn decides the ordering.
+    std::this_thread::sleep_until(spent + 2s);
+    check(runtime.drive(sf::runtime_lane::cpu, 1) ==
+          sf::runtime_progress::progress);
+    const auto cpu = runtime.metrics().cpu;
+    if (!cpu)
+      static_test::fail(std::source_location::current());
+    check(cpu->active_permits == 0 && cpu->occupied_slots == 0);
+    std::fprintf(stderr, "FLOW CPU-first remaining credits: %llu/%llu\n",
+                 static_cast<unsigned long long>(cpu->root_token_credits[0]),
+                 static_cast<unsigned long long>(cpu->root_token_credits[1]));
+    check(cpu->root_token_credits[0] == 514'000'000'000ULL &&
+          cpu->root_token_credits[1] == 257'000'000'000ULL);
+  }
   while (!delivered) {
-    check(std::chrono::steady_clock::now() < start + 1s);
+    check(std::chrono::steady_clock::now() < start + (cpu_first ? 5s : 1s));
     turn();
   }
-  check(std::ranges::all_of(test.output, [](float x) { return x == -1.0F; }));
+  check(delivered == 1 &&
+        std::ranges::all_of(test.output, [](float x) { return x == -1.0F; }));
   // The full affine charge cannot refill for two seconds. A new accepted
   // dispatch must wait for that credit and then run without another publisher.
   slot<decltype(buffers.dispatch(runtime, *kernel))> refill;
@@ -1150,6 +1182,172 @@ void drain_transform(fixture &test, owner_slot &lifetime,
 
 using work = void (*)(fixture &, owner_slot &, coordinator *);
 
+struct stop_environment {
+  sf::inplace_stop_token token;
+  auto query(sf::get_stop_token_t) const noexcept { return token; }
+};
+
+struct stopped_dispatch_receiver : schedule_receiver {
+  stop_environment env;
+  auto get_env() const noexcept { return env; }
+};
+
+struct cancelled_transform_receiver {
+  using receiver_concept = ex::receiver_t;
+  stop_environment env;
+  std::optional<sf::file_transform_error> *result;
+
+  auto get_env() const noexcept { return env; }
+  void set_value(const sf::file_transform_result &) && noexcept {
+    check(false);
+  }
+  void set_error(sf::runtime_error) && noexcept { check(false); }
+  void set_error(const sf::file_transform_error &error) && noexcept {
+    check(!*result);
+    result->emplace(error);
+  }
+};
+
+void dispatch_stop_first(fixture &test, owner_slot &owner,
+                         coordinator *external) {
+  if (!owner || !external)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  constexpr auto cpu = sf::runtime_lane::cpu;
+  affine_buffers buffers{test};
+  const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+  check(kernel.has_value());
+  const auto sender = buffers.dispatch(runtime, *kernel);
+  slot<decltype(buffers.dispatch(runtime, *kernel))> spend;
+  spend.submit(sender);
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::progress &&
+        spend.result == outcome::value);
+  const auto refill = std::chrono::steady_clock::now() + 2s;
+  test.output.fill(-1.0F);
+  sf::inplace_stop_source source;
+  std::atomic<outcome> result{outcome::pending};
+  auto op = ex::connect(
+      sender, stopped_dispatch_receiver{{&result}, {source.get_token()}});
+  ex::start(op);
+  check(result == outcome::pending &&
+        runtime.drive(cpu, 1) == sf::runtime_progress::idle);
+  check(source.request_stop());
+  std::this_thread::sleep_until(refill);
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::progress);
+  const auto accounted = runtime.metrics().cpu;
+  if (!accounted)
+    static_test::fail(std::source_location::current());
+  check(accounted->active_permits == 0 && accounted->occupied_slots == 0);
+  std::fprintf(
+      stderr, "Dispatch CPU-first remaining credits: %llu/%llu\n",
+      static_cast<unsigned long long>(accounted->root_token_credits[0]),
+      static_cast<unsigned long long>(accounted->root_token_credits[1]));
+  check(result == outcome::stopped &&
+        accounted->root_token_credits[0] == 514'000'000'000ULL &&
+        accounted->root_token_credits[1] == 257'000'000'000ULL &&
+        std::ranges::all_of(test.output, [](float x) { return x == -1.0F; }));
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  external->begin(runtime);
+  drive_to_retirement(runtime);
+  external->finish();
+}
+
+template <bool stop_after>
+void transform_stop_order(fixture &test, owner_slot &owner,
+                          coordinator *external) {
+  if (!owner || !external)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  using enum sf::runtime_lane;
+  {
+    // Warm up the same fabric without using the transform's arena ranges.
+    alignas(64) samples in{}, out{};
+    affine_buffers buffers{test.root, in, out};
+    const auto kernel =
+        sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+    check(kernel.has_value());
+    const auto sender = buffers.dispatch(runtime, *kernel);
+    slot<decltype(buffers.dispatch(runtime, *kernel))> spend;
+    spend.submit(sender);
+    check(runtime.drive(cpu, 1) == sf::runtime_progress::progress &&
+          spend.result == outcome::value);
+  }
+  const auto refill = std::chrono::steady_clock::now() + 2s;
+  file_pair file;
+  const auto files = file.inspect();
+  auto read = test.input_arena.try_reserve(test.input_generation);
+  auto write = test.output_arena.try_reserve(test.output_generation);
+  check(read && write);
+  test.output.fill(-1.0F);
+  sf::inplace_stop_source source;
+  std::optional<sf::file_transform_error> result;
+  auto op =
+      ex::connect(runtime.transform_file({files[0],
+                                          files[1],
+                                          read->materialize(),
+                                          write->materialize(),
+                                          0,
+                                          0,
+                                          {2.0F, 1.0F},
+                                          {}}),
+                  cancelled_transform_receiver{{source.get_token()}, &result});
+  ex::start(op);
+  const auto turn_io = [&] {
+    check(std::chrono::steady_clock::now() < refill + 3s);
+    check(runtime.drive(io, 1) != sf::runtime_progress::wrong_agent);
+    check(runtime.drive(retirement, 1) != sf::runtime_progress::wrong_agent);
+  };
+  for (;;) {
+    const auto sample = runtime.metrics().cpu;
+    if (sample && sample->occupied_slots == 1 && sample->active_permits == 0)
+      break;
+    check(!result && std::chrono::steady_clock::now() < refill - 1s);
+    turn_io();
+  }
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::idle);
+  if constexpr (!stop_after)
+    check(source.request_stop());
+  // The gates are open for the next legal CPU admission, but the I/O
+  // owner cannot yet consume the stop or the vector's terminal result.
+  std::this_thread::sleep_until(refill);
+  check(runtime.drive(cpu, 1) == sf::runtime_progress::progress);
+  if constexpr (stop_after)
+    check(source.request_stop());
+  const auto accounted = runtime.metrics().cpu;
+  if (!accounted)
+    static_test::fail(std::source_location::current());
+  check(accounted->active_permits == 0 && accounted->occupied_slots == 0);
+  std::fprintf(
+      stderr, "Transform remaining credits: %llu/%llu\n",
+      static_cast<unsigned long long>(accounted->root_token_credits[0]),
+      static_cast<unsigned long long>(accounted->root_token_credits[1]));
+  while (!result)
+    turn_io();
+  check(result->stage == (stop_after ? sf::file_transform_stage::write
+                                     : sf::file_transform_stage::vector) &&
+        std::get_if<sf::io::stop_reason>(&result->cause) &&
+        std::get<sf::io::stop_reason>(result->cause) ==
+            sf::io::stop_reason::requested &&
+        result->read.bytes == block_bytes && result->written.bytes == 0 &&
+        !result->cleanup_errors[0] && !result->cleanup_errors[1]);
+  check(accounted->root_token_credits[0] ==
+            (stop_after ? 0 : 514'000'000'000ULL) &&
+        accounted->root_token_credits[1] ==
+            (stop_after ? 0 : 257'000'000'000ULL));
+  for (std::size_t i = 0; i != test.output.size(); ++i)
+    check(test.output[i] ==
+          (stop_after ? 2.0F * static_cast<float>(i) + 1.0F : -1.0F));
+  file.check_output_pending();
+  check(::fcntl(file.input, F_GETFD) == -1 && errno == EBADF);
+  check(::fcntl(file.output, F_GETFD) == -1 && errno == EBADF);
+  runtime.request_shutdown(sf::shutdown_mode::drain);
+  external->begin(runtime);
+  drive_to_retirement(runtime);
+  external->finish();
+  check(test.reclamation.reclaim() == 2 &&
+        test.root.try_usage()->retained == 0);
+}
+
 bool run(fixture &test, work exercise = nullptr,
          std::optional<sf::runtime_fixed_cpu_profile> fixed = {}) {
   coordinator external;
@@ -1224,7 +1422,9 @@ int main(int argc, char **argv) {
   check(mode == "caller" || mode == "owned");
   check(phase == "unwind" || phase == "capabilities" ||
         phase == "development" || phase == "named" || phase == "fixed" ||
-        phase == "cancel-pressure");
+        phase == "cancel-pressure" || phase == "fixed-cpu-first" ||
+        phase == "dispatch-stop-first" || phase == "transform-stop-first" ||
+        phase == "transform-stop-after");
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
@@ -1254,10 +1454,31 @@ int main(int argc, char **argv) {
     return all_checkpoints && run(test) ? 0 : 1;
   }
   if (phase == "fixed")
-    return run(test, refill_and_cancel,
+    return run(test, refill_and_cancel<>,
                sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
                ? 0
                : 1;
+  if (phase == "fixed-cpu-first") {
+    check(mode == "caller");
+    return run(test, refill_and_cancel<true>,
+               sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
+               ? 0
+               : 1;
+  }
+  if (phase == "dispatch-stop-first" || phase == "transform-stop-first" ||
+      phase == "transform-stop-after") {
+    check(mode == "caller");
+    work exercise = dispatch_stop_first;
+    if (phase != "dispatch-stop-first") {
+      test.prepare_arenas(false);
+      exercise = phase == "transform-stop-first" ? transform_stop_order<false>
+                                                 : transform_stop_order<true>;
+    }
+    return run(test, exercise,
+               sf::runtime_fixed_cpu_profile{{257, 129, 1, 1}, fixed_burst})
+               ? 0
+               : 1;
+  }
   if (phase == "cancel-pressure") {
     check(mode == "caller");
     return run(test, cancel_under_pressure,

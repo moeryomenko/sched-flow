@@ -144,6 +144,13 @@ or runtime task callbacks, and does not change application queue capacities,
 I/O admission, callback retirement or reserved cleanup. The modeled work
 does not measure hardware traffic.
 
+In both observe and fixed mode, the worker checks a managed vector's stop
+source at commit, independently of I/O lane progress. A stop observed
+there prevents spending or running the segment. If cancellation is
+observed after commit, any charge and effects already incurred remain.
+Cancellation cannot change a productive vector result after the worker
+freezes it; the coordinator can still cancel useful stages that follow it.
+
 In `runtime::metrics()`, `cpu->root_token_credits` is the latest published
 root balance in fixed-point credits (one modeled unit is 1,000,000,000
 credits). It does not project refill through the time of the metrics read.
