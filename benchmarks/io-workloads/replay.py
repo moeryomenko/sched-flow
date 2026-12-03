@@ -1,6 +1,7 @@
 """Replay bounded development FILE and ordinary TCP workload pairs."""
 
 import argparse
+import errno
 import hashlib
 import json
 import subprocess
@@ -14,6 +15,64 @@ from scan_ledger import MAX_WINDOW_NS
 
 MAX_OFFERS = 64
 ARMS = {"file": ("fixed", "repeat"), "tcp": ("one-shot", "multishot")}
+FILE_BLOCK_BYTES = 4096
+TCP_FRAME_BYTES = 257
+TCP_CHUNK_BYTES = 4096
+TCP_BUFFER_ENTRIES = 8
+TCP_SEND_REJECTIONS = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR}
+OFFER_TIMESTAMPS = (
+    "attempt_ns",
+    "accept_ns",
+    "reject_ns",
+    "expire_ns",
+    "failed_ns",
+    "delivery_ns",
+)
+
+
+def integer(record, key, minimum=0, maximum=None):
+    value = record[key]
+    if (
+        type(value) is not int
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        raise ValueError(f"{key} is outside the native capture range")
+    return value
+
+
+def check_counts(record, **expected):
+    for key, count in expected.items():
+        if integer(record, key) != count:
+            raise ValueError(f"{key} disagrees with native capture accounting")
+
+
+def check_native_offers(trace, rows):
+    """Validate the producer's attempt prefix and full-drain observations."""
+    if not isinstance(rows, list) or len(rows) != len(trace["offers"]):
+        raise ValueError("missing or extra I/O capture rows")
+    cutoff = trace["window_ns"]
+    previous_attempt = 0
+    missed = False
+    for row in rows:
+        integer(row, "confirmed_bytes")
+        if type(row["error"]) is not int:
+            raise ValueError("invalid native I/O error code")
+        for key in OFFER_TIMESTAMPS:
+            if key in row:
+                integer(row, key)
+        if "attempt_ns" not in row:
+            missed = True
+            if row["confirmed_bytes"] or row["error"]:
+                raise ValueError("unattempted I/O offer has effects")
+            continue
+        if missed or not previous_attempt <= row["attempt_ns"] < cutoff:
+            raise ValueError("I/O attempts must be an ordered prefix before cutoff")
+        previous_attempt = row["attempt_ns"]
+        if not any(key in row for key in OFFER_TIMESTAMPS[2:]):
+            raise ValueError(
+                f"attempted offer {row['id']} has no terminal observation after drain"
+            )
 
 
 def generate(
@@ -104,15 +163,7 @@ def reconcile(trace, rows):
     lags, ages, missing_ages, latency = [], [], [], []
     for offer, row in zip(offered, rows, strict=True):
         attempt, accept, reject, expire, failure, delivery = (
-            row.get(name)
-            for name in (
-                "attempt_ns",
-                "accept_ns",
-                "reject_ns",
-                "expire_ns",
-                "failed_ns",
-                "delivery_ns",
-            )
+            row.get(name) for name in OFFER_TIMESTAMPS
         )
         arrival, deadline = offer["offer_ns"], offer["deadline_ns"]
         ended = [
@@ -181,7 +232,7 @@ def single(records, event, stage=None):
     ]
     if len(entries) != 1:
         raise ValueError(f"expected exactly one FILE {stage or 'root'} {event}")
-    return entries[0]["ns"]
+    return integer(entries[0], "ns")
 
 
 def native_delays(records, stage, ready, end):
@@ -208,57 +259,131 @@ def file_delays(result):
     """Reconcile FILE stage boundaries and describe the observed intervals."""
     offers = result["offers"]
     stages = result["file_stages"]
-    if len(stages) != len(offers) or result["trace_losses"] != 0:
+    if not isinstance(stages, list) or len(stages) != len(offers):
         raise ValueError("incomplete FILE capture")
+    if result["backend"] != "managed-buffered-file-avx2":
+        raise ValueError("unexpected FILE backend")
+    integer(result, "runtime_backing_bytes", 1)
+    arena_capacity = 2 * FILE_BLOCK_BYTES
+    check_counts(
+        result,
+        trace_losses=0,
+        arena_capacity_bytes=arena_capacity,
+        scratch_file_bytes=arena_capacity * len(offers),
+        max_fixture_descriptors=4,
+        max_active_flows=1,
+    )
+    integer(result, "peak_retained_bytes", 0, arena_capacity)
+    shutdown = integer(result, "shutdown_ns")
+    joined = integer(result, "joined_ns", shutdown)
+    reclaimed = integer(result, "reclaimed_ns", joined)
     all_records = defaultdict(list)
     for row in result["runtime_trace"]:
-        if not 0 <= row["id"] < len(offers):
-            raise ValueError("unknown FILE stage offer")
-        all_records[row["id"]].append(row)
+        all_records[integer(row, "id", 0, len(offers) - 1)].append(row)
     samples = defaultdict(list)
-    runtime_id = 0
+    runtime_id = admitted = 0
     successes = 0
+    slot_available = 0
+    last_readback = reclaimed
     for offer, stage in zip(offers, stages, strict=True):
         job_id = offer["id"]
         rows = all_records[job_id]
-        if stage["id"] != job_id:
+        if integer(stage, "id") != job_id:
             raise ValueError("FILE stage ID mismatch")
+        for key in OFFER_TIMESTAMPS:
+            if key in offer and offer[key] > shutdown:
+                raise ValueError("FILE offer observation after shutdown began")
+        if "send_start_ns" in offer:
+            raise ValueError("FILE offer has a TCP send timestamp")
+        read_bytes = integer(stage, "confirmed_read_bytes", 0, FILE_BLOCK_BYTES)
+        written = integer(offer, "confirmed_bytes", 0, FILE_BLOCK_BYTES)
+        accepted = "accept_ns" in offer
+        success = "delivery_ns" in offer
+        failure_stage = stage.get("failure_stage")
+        if ("failure_stage" in stage) != (accepted and not success) or (
+            "failure_stage" in stage
+            and failure_stage not in ("read", "transform", "write", "close")
+        ):
+            raise ValueError("invalid FILE failure stage")
+        if accepted != ("descriptor_closed_observed_ns" in stage) or success != (
+            "output_return_ns" in stage
+        ):
+            raise ValueError(
+                "FILE descriptor or lease ownership disagrees with admission"
+            )
+        if (not accepted and (read_bytes or written)) or (success and offer["error"]):
+            raise ValueError("FILE bytes or error disagrees with offer outcome")
+        if failure_stage in ("read", "transform") and written:
+            raise ValueError("FILE write bytes reported before the write stage")
+        readback = stage["readback_verified"]
+        if type(readback) is not bool or readback != ("readback_ns" in stage):
+            raise ValueError("invalid FILE readback observation")
+        # A failed write can have unknown effects. The receipt contains no
+        # independent effect-state field, so only require known readback.
+        if readback:
+            last_readback = integer(stage, "readback_ns", last_readback)
+        elif failure_stage != "write":
+            raise ValueError("missing FILE readback of a known sink range")
         if "start_ns" not in stage:
-            if rows:
-                raise ValueError("FILE runtime trace for an offer never started")
+            if (
+                rows
+                or "callback_ns" in stage
+                or accepted
+                or (
+                    "attempt_ns" in offer
+                    and ("reject_ns" not in offer or offer["error"] != errno.EBUSY)
+                )
+            ):
+                raise ValueError("invalid FILE offer that never reached the runtime")
             continue
         runtime_id += 1
-        if {row["runtime_offer"] for row in rows} != {runtime_id}:
+        if not rows or any(integer(row, "runtime_offer") != runtime_id for row in rows):
             raise ValueError("FILE runtime offer ID mismatch")
-        started = single(rows, "offered")
-        if (
-            not offer["attempt_ns"]
-            <= stage["start_ns"]
-            <= started
-            <= stage["callback_ns"]
-        ):
-            raise ValueError("invalid FILE start or callback")
-        samples["mailbox_to_sender_start_ns"].append(
-            stage["start_ns"] - offer["attempt_ns"]
+        start = integer(
+            stage, "start_ns", max(slot_available, offer["attempt_ns"]), shutdown
         )
+        callback = integer(stage, "callback_ns", start, shutdown)
+        if any(not start <= integer(row, "ns") <= callback for row in rows):
+            raise ValueError("FILE trace event outside sender lifetime")
+        started = single(rows, "offered")
+        samples["mailbox_to_sender_start_ns"].append(start - offer["attempt_ns"])
+        slot_available = callback
         if "reject_ns" in offer:
-            if not started <= single(rows, "rejected") <= offer["reject_ns"]:
+            if (
+                len(rows) != 2
+                or not started
+                <= single(rows, "rejected")
+                <= callback
+                == offer["reject_ns"]
+            ):
                 raise ValueError("invalid FILE runtime rejection")
             continue
-        accepted = single(rows, "accepted")
+        if any(row["event"] == "rejected" for row in rows):
+            raise ValueError("FILE runtime rejected an accepted offer")
+        admitted += 1
+        accepted_ns = single(rows, "accepted")
         cleanup_end = single(rows, "node_terminal", "close")
         references_released = single(rows, "memory_released")
         dispatched_delivery = single(rows, "receiver_delivered")
-        callback = stage["callback_ns"]
+        terminal_key = (
+            "delivery_ns"
+            if success
+            else "expire_ns"
+            if "expire_ns" in offer
+            else "failed_ns"
+        )
+        descriptor_check = integer(
+            stage, "descriptor_closed_observed_ns", callback, shutdown
+        )
         if not (
             started
-            <= accepted
+            <= accepted_ns
             == offer["accept_ns"]
             <= cleanup_end
             <= references_released
             <= dispatched_delivery
             <= callback
-            <= stage["descriptor_closed_observed_ns"]
+            == offer[terminal_key]
         ):
             raise ValueError(
                 "invalid FILE acceptance, cleanup, reference release or delivery"
@@ -266,21 +391,16 @@ def file_delays(result):
         samples["receiving_callback_after_delivery_event_ns"].append(
             callback - dispatched_delivery
         )
-        if "delivery_ns" not in offer:
+        slot_available = descriptor_check
+        if not success:
             continue
         successes += 1
-        if not (
-            offer["delivery_ns"]
-            == callback
-            <= stage["output_return_ns"]
-            <= stage["readback_ns"]
-            and stage["readback_verified"] is True
-            and stage["confirmed_read_bytes"] == offer["confirmed_bytes"] == 4096
-        ):
+        slot_available = integer(stage, "output_return_ns", descriptor_check, shutdown)
+        if not read_bytes == written == FILE_BLOCK_BYTES:
             raise ValueError(
                 "FILE successful result did not match readback or lease retirement"
             )
-        previous = accepted
+        previous = accepted_ns
         for node in ("read", "transform", "write", "close"):
             ready = single(rows, "dependency_ready", node)
             end = single(rows, "node_terminal", node)
@@ -298,45 +418,135 @@ def file_delays(result):
                 samples[f"{node}_commit_to_result_ns"].extend(
                     native_delays(rows, node, ready, end)
                 )
-    if result["verified_writes"] != successes:
-        raise ValueError("FILE verified count disagrees with ledger")
+    check_counts(
+        result,
+        verified_writes=successes,
+        peak_retained_bytes=arena_capacity if runtime_id else 0,
+    )
+    check_counts(
+        result["runtime_counts"],
+        offered=runtime_id,
+        accepted=admitted,
+        rejected=runtime_id - admitted,
+        delivered=admitted,
+    )
     return {name: describe(values) for name, values in samples.items()}
 
 
 def tcp_delays(result):
-    """Keep local send return, product chunk receipt and lease return distinct."""
-    send, next_wait, leases = [], [], []
-    for row in result["offers"]:
-        if "attempt_ns" not in row:
-            continue
-        returned = row.get("accept_ns", row.get("reject_ns"))
-        start = row["send_start_ns"]
-        if not row["attempt_ns"] <= start <= returned:
-            raise ValueError("invalid TCP send invocation interval")
-        if "delivery_ns" in row and row["delivery_ns"] < start:
-            raise ValueError("TCP frame arrived before send invocation")
-        send.append(returned - start)
-    if not (
-        result["half_close_start_ns"]
-        <= result["eof_ns"]
-        <= result["sticky_eof_ns"]
-        <= result["stream_close_start_ns"]
-        <= result["stream_close_callback_ns"]
-        <= result["context_retired_ns"]
+    """Reconcile the ordinary backend, frame bytes and serial chunk ownership."""
+    offers = result["offers"]
+    requested = result["requested_backend"]
+    actual = result["actual_backend"]
+    if (
+        requested != result["arm"]
+        or actual not in ("one-shot", requested)
+        or result["fallback"] is not (actual != requested)
     ):
-        raise ValueError("invalid TCP EOF or close ordering")
-    for index, chunk in enumerate(result["chunks"]):
-        begin, delivered, returned = (
-            chunk[key] for key in ("next_start_ns", "delivered_ns", "lease_return_ns")
-        )
-        if not (
-            chunk["id"] == index
-            and begin <= delivered <= returned
-            and ((returned >= result["context_retired_ns"]) == (index == 0))
+        raise ValueError("inconsistent TCP backend or fallback")
+    check_counts(
+        result,
+        frame_bytes=TCP_FRAME_BYTES,
+        wire_offer_capacity_bytes=len(offers) * TCP_FRAME_BYTES,
+        provider_buffer_entries=TCP_BUFFER_ENTRIES,
+        provider_buffer_entry_bytes=TCP_CHUNK_BYTES,
+    )
+    integer(result, "producer_socket_send_buffer_bytes", 1)
+
+    # EOF can precede the producer's half-close syscall return. The main
+    # thread then joins the producer before closing its descriptor.
+    half_close = integer(result, "half_close_start_ns")
+    half_closed = integer(result, "half_close_return_ns", half_close)
+    eof = integer(result, "eof_ns", half_close)
+    producer_closed = integer(result, "producer_close_ns", max(eof, half_closed))
+    sticky_eof = integer(result, "sticky_eof_ns", producer_closed)
+    closing = integer(result, "stream_close_start_ns", sticky_eof)
+    closed = integer(result, "stream_close_callback_ns", closing)
+    retired = integer(result, "context_retired_ns", closed)
+
+    send, frame_starts, frame_deliveries = [], [], []
+    previous_send_return = previous_delivery = 0
+    for row in offers:
+        if "attempt_ns" not in row:
+            if "send_start_ns" in row:
+                raise ValueError("unattempted TCP offer has a send timestamp")
+            continue
+        if "expire_ns" in row or "failed_ns" in row:
+            raise ValueError(
+                "TCP successful drain cannot report per-frame expiry or failure"
+            )
+        start = integer(row, "send_start_ns", row["attempt_ns"])
+        if "reject_ns" in row:
+            returned = row["reject_ns"]
+            if row["confirmed_bytes"] or row["error"] not in TCP_SEND_REJECTIONS:
+                raise ValueError("TCP rejection must be a no-effect send failure")
+        else:
+            returned = row["accept_ns"]
+            if row["confirmed_bytes"] != TCP_FRAME_BYTES or row["error"]:
+                raise ValueError("TCP accepted offer must send one whole frame")
+            previous_delivery = integer(
+                row, "delivery_ns", max(start, previous_delivery), eof
+            )
+            frame_starts.append(start)
+            frame_deliveries.append(previous_delivery)
+        if (
+            not previous_send_return
+            <= row["attempt_ns"]
+            <= start
+            <= returned
+            <= half_close
         ):
-            raise ValueError("invalid TCP chunk or lease ordering")
+            raise ValueError("invalid TCP send interval or send after half-close")
+        send.append(returned - start)
+        previous_send_return = returned
+
+    chunks = result["chunks"]
+    if not isinstance(chunks, list):
+        raise ValueError("TCP chunks must be a list")
+    expected_bytes = len(frame_deliveries) * TCP_FRAME_BYTES
+    check_counts(
+        result,
+        verified_frames=len(frame_deliveries),
+        received_bytes=expected_bytes,
+        peak_application_chunk_leases=min(len(chunks), 2),
+    )
+    # The first `next` can be attached before the scheduled-offer origin.
+    # All later attachments follow the preceding chunk's processing.
+    previous_chunk_end = -10_000_000
+    received = 0
+    next_wait, leases = [], []
+    for index, chunk in enumerate(chunks):
+        if integer(chunk, "id") != index:
+            raise ValueError("TCP chunk IDs must be contiguous")
+        begin = integer(chunk, "next_start_ns", previous_chunk_end)
+        delivered = integer(chunk, "delivered_ns", max(0, begin), eof)
+        if index == 0:
+            returned = integer(chunk, "lease_return_ns", retired)
+            # The first lease stays live, but its frames must be processed
+            # before the next attachment (or before EOF if no more chunks).
+            chunk_end = chunks[1]["next_start_ns"] if len(chunks) > 1 else eof
+            previous_chunk_end = delivered
+        else:
+            returned = integer(chunk, "lease_return_ns", delivered, eof)
+            chunk_end = previous_chunk_end = returned
+
+        before = received // TCP_FRAME_BYTES
+        received += integer(chunk, "bytes", 1, TCP_CHUNK_BYTES)
+        if received > expected_bytes:
+            raise ValueError("TCP chunk bytes exceed the accepted frame bytes")
+        # All bytes in a chunk must come from frames whose sends have started.
+        if frame_starts[(received - 1) // TCP_FRAME_BYTES] > delivered:
+            raise ValueError("TCP chunk contains bytes from a send not yet started")
+        after = received // TCP_FRAME_BYTES
+        if any(
+            not delivered <= time <= chunk_end
+            for time in frame_deliveries[before:after]
+        ):
+            raise ValueError("TCP frame delivery outside the chunk processing interval")
         next_wait.append(delivered - begin)
         leases.append(returned - delivered)
+    if received != expected_bytes:
+        raise ValueError("TCP chunks do not cover the accepted frames")
     return {
         "nonblocking_send_invocation_ns": describe(send),
         "next_to_chunk_delivery_ns": describe(next_wait),
@@ -369,18 +579,11 @@ def replay(trace_bytes, binary, arm, cpu):
     if (
         result["workload"] != trace["kind"]
         or result["arm"] != arm
-        or result["cpu"] != cpu
+        or integer(result, "cpu") != cpu
     ):
         raise ValueError("binary reported the wrong workload, CPU or arm")
+    check_native_offers(trace, result["offers"])
     summary = reconcile(trace, result["offers"])
-    for row in result["offers"]:
-        if "attempt_ns" in row and not any(
-            name in row
-            for name in ("delivery_ns", "failed_ns", "expire_ns", "reject_ns")
-        ):
-            raise ValueError(
-                f"attempted offer {row['id']} has no terminal observation after drain"
-            )
     return result | {
         "ledger_sha256": hashlib.sha256(trace_bytes).hexdigest(),
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

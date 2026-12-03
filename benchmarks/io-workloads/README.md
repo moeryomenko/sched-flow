@@ -55,8 +55,10 @@ qualifies a profile or supports a comparative latency claim.
 - Both workloads schedule at most 64 contiguous IDs before execution. The
   producer sleeps to absolute times and never waits for a preceding result
   before offering the next ID. The common cutoff is at most five seconds;
-  work already attempted can drain for another two seconds. The wrapper has
-  a 15-second process timeout. Only ordinary process-owned I/O runs: no
+  the native runner uses a two-second drain allowance for drive and wait
+  checks. A last drive turn, callback tail or teardown may finish after a
+  wait limit. The wrapper has a 15-second process timeout. Only ordinary
+  process-owned I/O runs: no
   external addresses, physical devices, raw block I/O or hardware receive.
 - FILE uses two anonymous, pre-sized buffered regular `memfd` files, at most
   512 KiB combined. One mailbox slot covers both waiting intake and the
@@ -100,8 +102,13 @@ qualifies a profile or supports a comparative latency claim.
   delivery, and do not cancel individual frames. FILE output completion
   at cutoff is distinct from later verification by readback.
 - Capture keeps one row per scheduled ID, validates terminal timestamps
-  and FILE traces, separates overdue/missing work at cutoff from late
-  drain results, and reports latency distributions and rates. A corrupt
+  against observed EOF or FILE shutdown boundaries, and separates
+  overdue/missing work at cutoff from late drain results. It checks FILE
+  trace, readback and arena accounting, and reconciles TCP backend,
+  accepted frames, chunk extents and application leases. The native TCP
+  parser checks payload bytes; the receipt contains byte counts and
+  timestamps, with no payload bytes or separate native retirement clock.
+  The wrapper reports latency distributions and rates. A corrupt
   capture, trace loss, timeout or integrity failure exits nonzero rather
   than dropping rows from a reported success. CPU time, faults and peak
   RSS are process-lifetime observations before the end of serialization,
