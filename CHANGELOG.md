@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add [checked scope join preparation](docs/api/scope.md) to reject
+  identifiable enclosing-scope dependencies before starting a join.
+
 - Add `runtime::shutdown_status()` so external coordinators can inspect
   outstanding obligations after their deadline and distinguish them from
   published execution quiescence.

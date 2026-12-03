@@ -229,6 +229,85 @@ struct empty_receiver {
   void set_stopped() && noexcept { *result = -1; }
 };
 
+void checked_join_from_nested_work() {
+  ext::simple_counting_scope outer;
+  ext::counting_scope inner;
+  ext::simple_counting_scope independent;
+  ext::simple_counting_scope detached;
+  ex::manual_execution_context child_queue;
+  bool checked = false;
+  int delivered = 0;
+  auto work =
+      ex::let_value(ex::schedule(child_queue.get_scheduler()), [&]() noexcept {
+        return ex::read_env([&](const auto &env) noexcept {
+          static_assert(noexcept(outer.try_join_from(env)));
+          using error = ext::scope_join_prepare_error;
+          check(outer.try_join_from(env) ==
+                std::unexpected(error::self_dependency));
+          check(inner.try_join_from(env) ==
+                std::unexpected(error::self_dependency));
+          check(independent.try_join_from(env).has_value());
+
+          auto probe = ex::read_env([&](const auto &producer_env) noexcept {
+            check(outer.try_join_from(producer_env).has_value());
+            check(inner.try_join_from(producer_env).has_value());
+            check(detached.try_join_from(producer_env) ==
+                  std::unexpected(error::self_dependency));
+          });
+          using Env = std::remove_cvref_t<decltype(env)>;
+          constexpr auto needs =
+              *ext::spawn_requirements<decltype(probe), Env, false>();
+          alignas(needs.operation.alignment)
+              std::array<std::byte, needs.operation.bytes>
+                  bytes{};
+          ext::scope_storage backing{bytes};
+          check(ext::try_spawn(backing, detached.get_token(), std::move(probe),
+                               env)
+                    .has_value());
+          check(backing.idle());
+          checked = true;
+        });
+      });
+  auto nested = outer.get_token().nest(inner.get_token().nest(std::move(work)));
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(nested), empty_receiver>();
+  alignas(needs.alignment) std::array<std::byte, needs.bytes> bytes{};
+  ex::static_operation_storage backing{bytes};
+  auto child = ex::try_prepare_static_connection(backing, std::move(nested),
+                                                 empty_receiver{&delivered});
+  check(child.has_value());
+  ex::start(*child);
+  check(!checked);
+  // Create the thread before disabling allocation in the checked paths.
+  std::latch ready(1);
+  std::latch go(1);
+  std::jthread worker([&] {
+    ready.count_down();
+    go.wait();
+    check(child_queue.run_one());
+  });
+  ready.wait();
+  erased_test::fail_ordinary_allocation = true;
+  go.count_down();
+  worker.join();
+  erased_test::fail_ordinary_allocation = false;
+  check(checked && delivered == 1);
+  child->reset();
+  check(backing.idle());
+  for (auto *scope : {&outer, &independent, &detached}) {
+    auto prepared = scope->try_join_from(ex::empty_env{});
+    check(prepared.has_value());
+    bool joined = false;
+    auto join = ex::connect(*prepared, join_receiver<>{{}, &joined});
+    ex::start(join);
+    check(joined);
+  }
+  bool inner_joined = false;
+  auto join = ex::connect(inner.join(), join_receiver<>{{}, &inner_joined});
+  ex::start(join);
+  check(inner_joined);
+}
+
 struct immovable_environment {
   immovable_environment() = default;
   immovable_environment(immovable_environment &&) = delete;
@@ -439,6 +518,7 @@ int main() {
   deferred_join_waits_for_destruction(true);
   deferred_join_waits_for_destruction<true>(false);
   deferred_join_waits_for_destruction<true>(true);
+  checked_join_from_nested_work();
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
   nesting_preserves_environment_category<false>();

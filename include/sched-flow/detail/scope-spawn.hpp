@@ -190,7 +190,7 @@ using eager_env_t = std::conditional_t<
     const Env &>;
 
 template <bool Static, bool Counting, class Env>
-using producer_env_t = nested_env_t<Counting, eager_env_t<Static, Env>>;
+using producer_env_t = nested_env_t<Counting, eager_env_t<Static, Env>, false>;
 
 template <class S, bool Static, bool Counting, class Env>
 concept spawn_source =

@@ -17,6 +17,7 @@
 namespace sched_flow::ext {
 
 enum class scope_join_error : std::uint8_t { delivery_failed };
+enum class scope_join_prepare_error : std::uint8_t { self_dependency };
 
 namespace scope_detail {
 
@@ -219,7 +220,26 @@ template <class Parent> struct retirement_plan {
   }
 };
 
-template <bool Counting, class Env> struct nested_env_t {
+struct enclosing_scope_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+template <class Env>
+bool depends_on_scope(const Env &env, const scope_state *scope) noexcept {
+  if constexpr (requires {
+                  {
+                    env.query(enclosing_scope_query{}, scope)
+                  } noexcept -> std::same_as<bool>;
+                }) {
+    return env.query(enclosing_scope_query{}, scope);
+  }
+  return false;
+}
+
+template <bool Counting, class Env, bool InheritDependencies = true>
+struct nested_env_t {
   scope_state *state;
   inplace_stop_token stop;
   core::forwarding_env<Env> parent;
@@ -234,8 +254,19 @@ template <bool Counting, class Env> struct nested_env_t {
     return retirement_plan{core::child_retirement_plan(parent), state};
   }
 
+  bool query(enclosing_scope_query, const scope_state *scope) const noexcept {
+    if (state == scope) {
+      return true;
+    }
+    if constexpr (InheritDependencies) {
+      return depends_on_scope(parent, scope);
+    }
+    return false;
+  }
+
   template <core::forwarding_query_type Query, class... Args>
     requires(!std::same_as<Query, core::scoped_child_retirement_query>) &&
+            (!std::same_as<Query, enclosing_scope_query>) &&
             (!Counting || !std::same_as<Query, get_stop_token_t>) &&
             requires(const core::forwarding_env<Env> &env, const Query &key,
                      Args &&...args) {
@@ -528,6 +559,15 @@ struct join_sender {
   }
 };
 
+template <class Env>
+auto prepare_join(scope_state &state, const Env &env) noexcept
+    -> std::expected<join_sender, scope_join_prepare_error> {
+  if (depends_on_scope(env, &state)) {
+    return std::unexpected(scope_join_prepare_error::self_dependency);
+  }
+  return join_sender{&state};
+}
+
 } // namespace scope_detail
 
 class simple_counting_scope {
@@ -537,6 +577,10 @@ public:
   }
   void close() noexcept { state_.close(); }
   auto join() noexcept { return scope_detail::join_sender{&state_}; }
+  template <class Env>
+  [[nodiscard]] auto try_join_from(const Env &env) noexcept {
+    return scope_detail::prepare_join(state_, env);
+  }
 
 private:
   scope_detail::scope_state state_;
@@ -550,6 +594,10 @@ public:
   }
   void close() noexcept { state_.close(); }
   auto join() noexcept { return scope_detail::join_sender{&state_}; }
+  template <class Env>
+  [[nodiscard]] auto try_join_from(const Env &env) noexcept {
+    return scope_detail::prepare_join(state_, env);
+  }
 
   bool request_stop() noexcept {
     if (!state_.begin_stop()) {

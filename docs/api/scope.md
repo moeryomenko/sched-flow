@@ -33,6 +33,31 @@ interface is in `sched_flow::ext` and follows
   scope, from outside work that contributes to that scope. An open scope
   can accept work after join starts, until the joined transition.
 
+Both concrete scopes also provide `scope.try_join_from(env)`. Use it in work
+that will await the join, with that work's live receiver environment:
+
+```cpp
+auto prepare = sched_flow::execution::read_env(
+    [&scope](const auto &env) noexcept { return scope.try_join_from(env); });
+```
+
+The result is a `std::expected` containing the regular lazy join sender or
+`scope_join_prepare_error::self_dependency` if the environment identifies
+the target as an active enclosing scope. Preparation does not start or
+reserve a join, acquire an association, allocate, block, or throw. A
+preparation error gives no proof of quiescence. It does not prevent an
+external coordinator from joining the scope.
+
+Use the environment only while its originating operation and borrowed
+resources are alive. Forwarding adapters can carry scope dependencies across
+scheduler changes; an eager `spawn` or `spawn_future` starts an independent
+producer that carries its own scope association. Opaque boundaries, raw
+callbacks and separately arranged waits may have no identifiable provenance.
+A successful check means no matching dependency was identified. The usual
+outside-work precondition still applies, including if the returned sender
+is moved into a different dependency context. Keep the scope alive through
+use of the returned sender and its operation.
+
 Connection of a join requires the receiver's current scheduler even when the
 scope is already empty. Connection prepares the operation for deferred
 delivery. If started empty, join completes inline; otherwise, the last
