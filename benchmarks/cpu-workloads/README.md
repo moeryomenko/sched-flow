@@ -1,0 +1,144 @@
+# Native CPU development workloads
+
+This standalone CMake consumer builds against the installed Linux x86-64
+`sched_flow::runtime` target. It has no install rules. Its ledgers use a
+separate development split and do not produce release comparisons.
+
+## Reproduce
+
+From the repository root, build and install the product with the supported
+liburing version available on the host. The runtime also checks the running
+kernel's io_uring capabilities. Python 3 and Linux CPU topology in sysfs
+are required to drive the fixture.
+
+```sh
+out=$(mktemp -d)
+cmake --preset gcc -B "$out/product" -DBUILD_TESTING=OFF \
+  -DSCHED_FLOW_BUILD_URING=ON \
+  -DSCHED_FLOW_LIBURING_VERSION="$(pkg-config --modversion liburing)"
+cmake --build "$out/product" --parallel 3
+cmake --install "$out/product" --prefix "$out/prefix"
+cmake -S benchmarks/cpu-workloads -B "$out/consumer" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$out/prefix"
+cmake --build "$out/consumer"
+bin="$out/consumer/sched-flow-cpu-workloads"
+driver=benchmarks/cpu-workloads/cpu_workloads.py
+
+python3 -B "$driver" generate --workload mixed > "$out/mixed.ledger.json"
+for admission in observe fixed; do
+  python3 -B "$driver" replay "$out/mixed.ledger.json" "$bin" \
+    --admission "$admission" > "$out/$admission.json"
+done
+python3 -B "$driver" compare "$out/mixed.ledger.json" \
+  "$out/observe.json" "$out/fixed.json"
+python3 -B "$driver" replay "$out/mixed.ledger.json" "$bin" \
+  --prefetch next > "$out/next.json"
+python3 -B "$driver" compare "$out/mixed.ledger.json" \
+  "$out/observe.json" "$out/next.json"
+
+# Negative accounting control: keep the first accepted TS offer unfinished at
+# cutoff, continue trying later offers, then deliberately omit the tail.
+python3 -B "$driver" replay "$out/mixed.ledger.json" "$bin" \
+  --pause-cpu-until-ns 82000000 --hold-after 4 > "$out/delayed.json"
+python3 -B "$driver" check "$out/mixed.ledger.json" "$out/delayed.json"
+
+SCHED_FLOW_CPU_WORKLOADS_BINARY="$bin" python3 -B -m unittest discover -s benchmarks
+```
+
+By default the driver selects an online CPU in the current affinity mask
+and an allowed CPU on a separate physical core for the ledger producer.
+For a paired sibling replay, choose CPUs from your actual allowed topology.
+For example, on a host where CPUs 0 and 8 are siblings and CPU 1 belongs
+to a separate core:
+
+```sh
+for load in parked sibling-ts; do
+  python3 -B "$driver" replay "$out/mixed.ledger.json" "$bin" \
+    --cpu 0 --producer-cpu 1 --sibling-cpu 8 --load "$load" \
+    > "$out/$load.json"
+done
+python3 -B "$driver" compare "$out/mixed.ledger.json" \
+  "$out/parked.json" "$out/sibling-ts.json"
+```
+
+The default 4,096-element table is 16 KiB. For a chase-only cache-size
+variant, use a table strictly larger than the selected CPU's reported
+last-level cache. This example uses a 128 MiB table, the fixture's hard
+upper limit; graph creation temporarily needs another 128 MiB for the
+permutation. Omit `--size exceeds-llc` for a fitting size. If the required
+size class cannot be established within the bound, the driver exits 2.
+
+```sh
+python3 -B "$driver" generate --table-elements 33554432 --count 4 \
+  > "$out/large.ledger.json"
+for cache in cold warm; do
+  python3 -B "$driver" replay "$out/large.ledger.json" "$bin" \
+    --size exceeds-llc --cache "$cache" > "$out/large-$cache.json"
+done
+python3 -B "$driver" compare "$out/large.ledger.json" \
+  "$out/large-cold.json" "$out/large-warm.json"
+```
+
+## Work and accounting
+
+- The independent ledger contains intended time, deadline, class and start
+  positions per ID. The native runner builds a seeded permutation and its
+  successor table, walks and checks the entire cycle, then derives each
+  expected endpoint by indexing the permutation at `position + hops` modulo
+  table length. Every chain performs dependent `next[index]` reads. `chase`
+  uses registered `probe_u32` (AVX2, split, temporal); `mixed` alternates
+  real managed CPU task callbacks and registered VES dispatches with the
+  same operand layout and operation size. Each offer has its own output
+  slice. The runner checks every admitted output and verifies that rejected
+  and unsubmitted slices remain untouched. Minimum geometry is one hop and
+  one chain; the bounds are 64 hops, 8 chains and 256 offers.
+- The runtime uses one caller-driven CPU worker, one active CPU permit and
+  one managed frontier slot shared between TS and VES. Each offer is one
+  managed node. TS and VES are ledger classes, both using runtime CPU class
+  0. `observe` is the documented default, and `fixed` uses the startup API
+  with root/class rates of 1,000,000 modeled units per second in each of
+  the four dimensions and bursts `{514, 257, 64, 64}`. Only registered
+  segments are charged. `demand` and `next` select explicit registered
+  probe settings. Dispatch charges are upper bounds for eight lanes per
+  segment, including when fewer chains run; they are not observed hardware
+  accesses. `next` requires at least two hops.
+- `warm` reads one word per cache line before replay. `cold` checks the
+  pinned CPU's CLFLUSH support and flushes the table's lines once before
+  replay. This prepares the **table** at startup; later offers can reuse its
+  lines. The size class describes table bytes versus reported LLC capacity,
+  and warm preparation above LLC does not make the entire table resident.
+  The fixture does not measure per-offer cache residency or DRAM traffic.
+- The producer makes one attempt per reached offer, sleeping to absolute
+  times irrespective of previous completions. Deadlines are accounting
+  targets, not cancellation requests. Cutoff stays fixed while accepted
+  work drains. The receipt contains one disposition per ledger ID and exact
+  post-drain offer counters. Runtime trace boundaries include acceptance,
+  readiness, per-segment eligibility/dispatch/execution, terminal outcome,
+  release of runtime references and delivery. The cutoff summaries reuse
+  the scan evaluator and retain rejected offers, late work, missing
+  submissions, unfinished age and separate TS/VES distributions. Stage
+  elapsed time includes any gaps between segments; their summed execution
+  time is reported separately. Trace loss invalidates timing evidence.
+- The fixture confirms reciprocal sysfs sibling topology, effective
+  affinity and CPU residency samples before and after the replay; the
+  pinned caller drives CPU, I/O and retirement. Foreground CPU IDs are
+  sampled around drive turns, producer IDs at attempts, and sibling IDs
+  at batches. Migration counts are observed sample transitions, not
+  scheduler-event counters. The sibling, if enabled, is one separate
+  process-owned thread with a private checked dependent walk. `parked`
+  sleeps on the same logical CPU that `sibling-ts` loads continuously with
+  bounded batches until the cutoff plus 1 ms. The latter requires at least
+  80% thread CPU time over the peer interval and coverage of all observed
+  foreground execution intervals. That checks the fixture load over the
+  interval; it does not prove simultaneous execution at every instant.
+  The external thread does not own a managed permit and affinity does not
+  reserve the core.
+
+`compare` requires matching ledger bytes, topology, work and controls and
+one explicit mode change. It reports equal completed IDs and values both
+at cutoff and after drain. A capture gate can still fail due to producer
+lag, loss, or omissions. An unexercised class or sibling mode is
+`inconclusive`. Unsupported preconditions, integrated SMT pairing,
+throughput and the unexercised adaptive controller return `unsupported`
+(exit 2) without a score. No PMU traffic, quiet-core isolation,
+or performance improvement is implied by a development receipt.
