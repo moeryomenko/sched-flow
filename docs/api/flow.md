@@ -126,10 +126,19 @@ neither destructor waits or implicitly cancels.
    promises are abandoned. Retirement ends the gate's access reservation;
    consumers of exported leases coordinate their later accesses.
 
-Methods are `noexcept` and do not allocate, invoke callbacks or wait for
-capacity. Gate mutation methods make one nonblocking transaction attempt
-and can return `contended`; `seal_roots`, `stage::finish` and stage release
-do not need that gate.
+Methods are `noexcept` and do not allocate, wait for capacity or run stage
+or application work. Gate mutation methods make one nonblocking
+transaction attempt and can return `contended`; `seal_roots`,
+`stage::finish` and stage release do not need that gate.
+
+When `try_retire` releases the last lease reference to an arena unit or
+abandons a reservation for one, it can invoke the configured
+`arena_return_signal` synchronously while the gate transaction is still
+held. The wake hint runs after the unit is marked idle and only if online
+returns were open when the return began. Keep the notifier context alive
+until `arena.detach_returns()` reports true. The hint must be bounded and
+must not block, run user work inline or acquire maintenance ownership.
+See [arena return notifications](arena.md#admission-detachment-and-reclamation).
 
 - `try_accept` validates live leases in a linear pass over the bindings and
   searches the route allowlist linearly for each node. It checks one
