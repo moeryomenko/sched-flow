@@ -8,6 +8,7 @@ from pathlib import Path
 from scan_ledger import NATIVE_SCAN_SPLIT, validate_ledger
 
 SECOND_NS = 1_000_000_000
+NATIVE_SIGNED_MAX = (1 << 63) - 1
 SCAN_TRACE_CAPACITY = 32
 # Order on each producer's ring. None represents an emitted transition
 # that the native runner drains but does not serialize.
@@ -237,6 +238,30 @@ def validate_scan_capture(events, losses):
     return missing_count
 
 
+def validate_scan_resources(resources, expected_payload):
+    """Check the Linux native runner's counters before using them in a score."""
+    if not isinstance(resources, dict):
+        raise ValueError("expected native resource counters and payload capacity")
+    payload_field = "resident_payload_capacity_bytes"
+    payload = resources.get(payload_field)
+    if type(payload) is not int or payload != expected_payload:
+        raise ValueError(
+            "native scan payload capacity does not match fixture allocation"
+        )
+    counters = {
+        "pre_serialization_cpu_ns",
+        "peak_process_rss_bytes",
+        "measurement_minor_faults",
+        "measurement_major_faults",
+    }
+    for field in sorted(counters):
+        value = resources.get(field)
+        if type(value) is not int or not 0 <= value <= NATIVE_SIGNED_MAX:
+            raise ValueError(f"{field} must be a nonnegative native integer")
+    if resources.keys() != counters | {payload_field}:
+        raise ValueError("unexpected native resource field")
+
+
 def validate_accounted_run(trace, run):
     """Reconcile the native fixture with admission, delivery and trace records."""
     validate_ledger(trace)
@@ -266,15 +291,18 @@ def validate_accounted_run(trace, run):
     timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *SCAN_LIFECYCLE}
     counts = dict.fromkeys(("unsubmitted", "completed", "rejected"), 0)
     previous_decision = 0
-    previous_finish = 0
+    slot_callback_entry = None
     for offer, event in zip(offers, events):
         job_id = offer["id"]
         status = event["status"]
         present = timestamps & event.keys()
         if "expire_ns" in event:
             raise ValueError(f"unexpected expiration for offer {job_id}")
-        if any(type(event[key]) is not int for key in present):
-            raise ValueError(f"non-integer timestamp for offer {job_id}")
+        if any(
+            type(event[key]) is not int or not 0 <= event[key] <= NATIVE_SIGNED_MAX
+            for key in present
+        ):
+            raise ValueError(f"invalid native timestamp for offer {job_id}")
         code = event.get("rejection_code")
         if status == "rejected":
             if type(code) is not int or code not in (CONTENDED, FRONTIER_EXHAUSTED):
@@ -309,22 +337,33 @@ def validate_accounted_run(trace, run):
                     # The prior callback starts before the slot is released.
                     # Every upper bound on this acceptance must be at least
                     # that late, even if acceptance and CPU timestamps were lost.
-                    if valid and min(decision, *observed, finish) < previous_finish:
+                    if (
+                        valid
+                        and slot_callback_entry is not None
+                        and min(decision, *observed, finish) < slot_callback_entry
+                    ):
                         raise ValueError(
                             f"managed slot still occupied at acceptance or execution of offer {job_id}"
                         )
-                    previous_finish = finish
+                    slot_callback_entry = finish
                 else:
                     rejection = event.get("reject_ns", submit)
                     valid &= submit <= rejection <= decision
                     valid &= not present.intersection((*SCAN_LIFECYCLE, "finish_ns"))
-                    # Frontier exhaustion means an earlier scan holds the
-                    # slot. Contention in FLOW validation occurs after the
-                    # slot was acquired; the rejection gives an upper bound.
                     if code == FRONTIER_EXHAUSTED:
-                        valid &= counts["completed"] > 0
+                        if slot_callback_entry is None:
+                            raise ValueError(
+                                f"frontier exhausted with no possible slot owner for offer {job_id}"
+                            )
                     else:
-                        valid &= previous_finish <= event.get("reject_ns", decision)
+                        # Contention follows slot acquisition and the temporary
+                        # slot is released before returning. Even if the trace
+                        # stamp was lost, a later attempt starts with it free.
+                        if slot_callback_entry is not None:
+                            valid &= slot_callback_entry <= event.get(
+                                "reject_ns", decision
+                            )
+                        slot_callback_entry = None
             case _:
                 valid = False
         if not valid:
@@ -356,27 +395,21 @@ def validate_accounted_run(trace, run):
         "verified_scans": delivered,
     }
     work = run.get("work")
-    if not isinstance(work, dict) or any(
-        work.get(key) != value or type(work[key]) is not type(value)
-        for key, value in expected_work.items()
+    if (
+        not isinstance(work, dict)
+        or work.keys() != expected_work.keys()
+        or any(
+            work[key] != value or type(work[key]) is not type(value)
+            for key, value in expected_work.items()
+        )
     ):
         raise ValueError(
             "native scan work metadata does not match fixture or deliveries"
         )
 
-    resources = run.get("resources")
-    payload = (
-        resources.get("resident_payload_capacity_bytes")
-        if isinstance(resources, dict)
-        else None
+    validate_scan_resources(
+        run.get("resources"), trace["buffer_elements"] * 4 + len(offers) * scan_bytes
     )
-    if (
-        type(payload) is not int
-        or payload != trace["buffer_elements"] * 4 + len(offers) * scan_bytes
-    ):
-        raise ValueError(
-            "native scan payload capacity does not match fixture allocation"
-        )
     return missing_trace
 
 

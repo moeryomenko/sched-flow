@@ -55,7 +55,10 @@ class NativeScorerTests(unittest.TestCase):
             "trace_losses": {"submission": 0, "cpu": 0, "io": 0},
             "resources": {
                 "pre_serialization_cpu_ns": 10,
+                "peak_process_rss_bytes": 4 * 1024**2,
                 "resident_payload_capacity_bytes": (65536 + 3 * 32) * 4,
+                "measurement_minor_faults": 0,
+                "measurement_major_faults": 0,
             },
         }
 
@@ -102,6 +105,7 @@ class NativeScorerTests(unittest.TestCase):
             ("kind", "other"),
             ("scale", 1),
             ("bias", True),
+            ("unexpected", float("nan")),
         ):
             with self.subTest(field=field, value=value):
                 self.run_data["work"] = work | {field: value}
@@ -115,6 +119,52 @@ class NativeScorerTests(unittest.TestCase):
                     "resident_payload_capacity_bytes": value
                 }
                 self.assert_rejected("payload capacity")
+
+    def test_native_resource_fields_are_finite_nonnegative_integers(self):
+        resources = self.run_data["resources"]
+        for field in (
+            "pre_serialization_cpu_ns",
+            "peak_process_rss_bytes",
+            "measurement_minor_faults",
+            "measurement_major_faults",
+        ):
+            for value in (
+                -1000,
+                True,
+                1.5,
+                "12",
+                None,
+                float("nan"),
+                float("inf"),
+                1 << 63,
+            ):
+                with self.subTest(field=field, value=value):
+                    self.run_data["resources"] = resources | {field: value}
+                    self.assert_rejected(field)
+            with self.subTest(missing=field):
+                self.run_data["resources"] = {
+                    key: value for key, value in resources.items() if key != field
+                }
+                self.assert_rejected(field)
+        self.run_data["resources"] = resources | {"unexpected": float("inf")}
+        self.assert_rejected("unexpected native resource field")
+
+    def test_zero_cpu_delta_yields_zero_cost_for_completed_work(self):
+        self.run_data["resources"]["pre_serialization_cpu_ns"] = 0
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout)["resources"][
+                "cpu_seconds_per_on_time_completion"
+            ],
+            0,
+        )
+        self.trace["offers"][0]["deadline_ns"] = 1
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(
+            json.loads(result.stdout)["resources"]["cpu_seconds_per_on_time_completion"]
+        )
 
     def test_only_rejected_attempts_have_an_allowed_rejection_code(self):
         first, rejected, last = self.run_data["events"]
@@ -259,6 +309,54 @@ class NativeScorerTests(unittest.TestCase):
         rejected["rejection_code"] = 1
         self.assert_rejected("invalid timestamps or disposition")
 
+    def test_contended_return_proves_release_until_another_acceptance(self):
+        first, contended, _ = self.run_data["events"]
+        first["finish_ns"] = 13
+        frontier = {
+            "id": 2,
+            "status": "rejected",
+            "rejection_code": 10,
+            "submit_ns": 14,
+            "reject_ns": 14,
+            "decision_ns": 14,
+        }
+        self.run_data.update(
+            events=[first, contended, frontier],
+            runtime_counts={"offered": 3, "accepted": 1, "rejected": 2, "delivered": 1},
+        )
+        self.assert_rejected("frontier exhausted with no possible slot owner")
+
+        # A new acceptance after contention can occupy the slot again.
+        self.trace = generate(count=4, spacing_ns=0, window_ns=100, elements=32)
+        self.run_data["events"] = [
+            first,
+            contended,
+            first
+            | {
+                "id": 2,
+                "submit_ns": 14,
+                "accept_ns": 14,
+                "decision_ns": 15,
+                "start_ns": 15,
+                "end_ns": 16,
+                "delivery_ns": 17,
+                "finish_ns": 18,
+            },
+            frontier | {"id": 3, "submit_ns": 15, "reject_ns": 17, "decision_ns": 18},
+        ]
+        self.run_data["runtime_counts"] = {
+            "offered": 4,
+            "accepted": 2,
+            "rejected": 2,
+            "delivered": 2,
+        }
+        self.run_data["resources"]["resident_payload_capacity_bytes"] = (
+            65536 + 4 * 32
+        ) * 4
+        self.run_data["work"]["verified_scans"] = 2
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_deferred_capture_keeps_exact_lane_prefixes_including_hidden_events(self):
         self.trace = generate(count=19, spacing_ns=0, window_ns=140, elements=32)
         accepted = []
@@ -322,6 +420,37 @@ class NativeScorerTests(unittest.TestCase):
         del accepted[6]["accept_ns"]
         accepted[7]["accept_ns"] = 71
         self.assert_rejected("submission trace retention")
+
+        # A contended return still proves release when reject_ns was lost.
+        accepted[6]["accept_ns"] = 61
+        del accepted[7]["accept_ns"]
+        self.trace = generate(count=20, spacing_ns=0, window_ns=140, elements=32)
+        contended = {
+            "id": 18,
+            "status": "rejected",
+            "rejection_code": 1,
+            "submit_ns": 130,
+            "decision_ns": 132,
+        }
+        self.run_data["events"][-1:] = [contended, {"id": 19, "status": "unsubmitted"}]
+        self.run_data["resources"]["resident_payload_capacity_bytes"] = (
+            65536 + 20 * 32
+        ) * 4
+        self.run_data["runtime_counts"].update(offered=19, rejected=6)
+        self.run_data["trace_losses"]["submission"] += 2
+        self.run_data["lost_records"] += 2
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.run_data["events"][-1] = contended | {
+            "id": 19,
+            "rejection_code": 10,
+            "submit_ns": 132,
+            "decision_ns": 134,
+        }
+        self.run_data["runtime_counts"].update(offered=20, rejected=7)
+        self.run_data["trace_losses"]["submission"] += 2
+        self.run_data["lost_records"] += 2
+        self.assert_rejected("frontier exhausted with no possible slot owner")
 
 
 class ScanInputTests(unittest.TestCase):
@@ -418,7 +547,13 @@ class AuthoritativeAccountingTests(unittest.TestCase):
                 "bytes_read_per_scan": 16384,
                 "bytes_written_per_scan": 16384,
             },
-            "resources": {"resident_payload_capacity_bytes": (65536 + 5 * 4096) * 4},
+            "resources": {
+                "pre_serialization_cpu_ns": 0,
+                "peak_process_rss_bytes": 4 * 1024**2,
+                "resident_payload_capacity_bytes": (65536 + 5 * 4096) * 4,
+                "measurement_minor_faults": 0,
+                "measurement_major_faults": 0,
+            },
         }
 
     def test_unfinished_work_retains_scheduled_age_after_drain(self):
@@ -458,6 +593,7 @@ class AuthoritativeAccountingTests(unittest.TestCase):
             [self.events[0] | {"start_ns": 12}, *self.events[1:]],
             [self.events[0] | {"end_ns": 23}, *self.events[1:]],
             [self.events[0] | {"finish_ns": None}, *self.events[1:]],
+            [self.events[0] | {"finish_ns": 1 << 63}, *self.events[1:]],
             [*self.events[:4], self.events[4] | {"submit_ns": 101}],
         ):
             with self.subTest(events=events), self.assertRaises(ValueError):
