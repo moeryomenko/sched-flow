@@ -99,16 +99,14 @@ auto validate_file_order(void *context, flow::description const &plan,
 }
 } // namespace
 
-managed_flow::vector_work::vector_work(
-    managed_flow &flow, runtime_vector_stage const &binding,
-    cpu::kernel_bindings buffers, std::atomic<unsigned> const &gate) noexcept
+managed_flow::vector_work::vector_work(managed_flow &flow,
+                                       runtime_vector_stage const &binding,
+                                       cpu::kernel_bindings buffers) noexcept
     : kernel_work{binding.kernel, std::move(buffers), binding.options,
                   +[](kernel_work const &work) noexcept {
-                    auto const &vector = static_cast<vector_work const &>(work);
-                    auto &item = vector.owner;
+                    auto &item = static_cast<vector_work const &>(work).owner;
                     return item.useful() &&
-                           item.cancel.observe(vector.gate, item.stop) !=
-                               io::stop_reason::none;
+                           item.observe_stop() != io::stop_reason::none;
                   },
                   +[](kernel_work &work, bool stopped) noexcept {
                     auto &item = static_cast<vector_work &>(work).owner;
@@ -116,7 +114,7 @@ managed_flow::vector_work::vector_work(
                                                : flow::outcome::success;
                     item.cpu_done.store(true, std::memory_order_release);
                   }},
-      owner(flow), gate(gate) {}
+      owner(flow) {}
 
 auto state::accept_managed(flow::description const &plan,
                            std::span<runtime_stage const> stages,
@@ -268,7 +266,7 @@ bool state::managed_turn(unsigned mode) noexcept {
   }
 
   using enum io::stop_reason;
-  const auto reason = item.cancel.observe(control.gate_, item.stop, mode);
+  const auto reason = item.observe_stop(mode);
   if (!item.cancel.applied && reason != none) {
     if (!roots.try_cancel(item.accepted))
       std::terminate();
@@ -354,8 +352,8 @@ void state::finish_managed_node(runtime_node_result result,
   auto &item = graph;
   auto &observed = item.observed.nodes[item.active_id];
   if (prefetch && observed.probe_timing &&
-      result.outcome == flow::outcome::success && !item.stop.stop_requested() &&
-      !item.active_stage().stop_requested()) {
+      result.outcome == flow::outcome::success &&
+      item.observe_stop() == io::stop_reason::none) {
     auto const &timing = *observed.probe_timing;
     prefetch->record({timing.epoch, timing.published, timing.ended,
                       metrics_clock::now(), timing.service, timing.queue});
@@ -421,14 +419,14 @@ bool state::dispatch_managed_node() noexcept {
        .execute =
            +[](void *context) noexcept {
              auto &flow = *static_cast<managed_flow *>(context);
-             if (flow.useful() && (flow.stop.stop_requested() ||
-                                   flow.active_stage().stop_requested())) {
-               const auto reason = flow.cancel.reason();
-               flow.task_stop = reason == io::stop_reason::none
-                                    ? io::stop_reason::requested
-                                    : reason;
-               flow.cpu_outcome = flow::outcome::stopped;
-               return;
+             if (flow.useful()) {
+               // Publish the flow-wide decision before reporting this task's
+               // bypass. A callback's own result carries no stop attribution.
+               flow.task_stop = flow.observe_stop();
+               if (flow.task_stop != io::stop_reason::none) {
+                 flow.cpu_outcome = flow::outcome::stopped;
+                 return;
+               }
              }
              if (flow.provider) {
                flow.cpu_outcome = flow.provider->run(flow.active_id);
@@ -488,8 +486,7 @@ bool state::dispatch_managed_vector(
   }
   auto &kernel = item.kernel.emplace(
       item, binding,
-      cpu::kernel_bindings{*input_view, std::move(*output), *starts_view},
-      control.gate_);
+      cpu::kernel_bindings{*input_view, std::move(*output), *starts_view});
   auto &observed = item.observed.nodes[item.active_id];
   std::optional<prefetch_controller::probe_shape> shape;
   bool demand_only = false;

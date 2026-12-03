@@ -6,6 +6,8 @@
   the segment, and report stopped when a committed segment skips its body.
 - Preserve the managed vector cancellation reason when CPU retirement
   outruns the I/O owner's shutdown snapshot.
+- Preserve the first cancellation reason for managed CPU tasks and their
+  successors when the CPU worker sees stop before the I/O owner.
 
 - Add opt-in [fixed CPU admission](docs/api/runtime.md#fixed-cpu-admission)
   to the managed runtime. Existing startup functions still observe modeled

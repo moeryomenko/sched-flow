@@ -154,6 +154,10 @@ Managed FLOW and `transform_file` retain the first published cancellation
 reason across lanes. Shutdown takes precedence when both shutdown and
 per-operation stop are observed together; a later stop does not replace
 the recorded reason.
+This also applies when the CPU worker sees stop and bypasses a useful
+task before the coordinator sees either source. An outcome returned by
+a task callback is recorded as returned; a callback's own stopped
+result does not establish a cancellation reason.
 
 In `runtime::metrics()`, `cpu->root_token_credits` is the latest published
 root balance in fixed-point credits (one modeled unit is 1,000,000,000

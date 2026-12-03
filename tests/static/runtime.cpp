@@ -1182,6 +1182,109 @@ void drain_transform(fixture &test, owner_slot &lifetime,
 
 using work = void (*)(fixture &, owner_slot &, coordinator *);
 
+enum class task_stop_order : std::uint8_t {
+  cpu_first,
+  both_on_cpu,
+  both_on_io,
+  callback,
+};
+
+template <task_stop_order order, fl::outcome produced = fl::outcome::stopped>
+void task_stop_sources(fixture &, owner_slot &owner, coordinator *external) {
+  if (!owner || !external)
+    static_test::fail(std::source_location::current());
+  auto &runtime = **owner;
+  using enum sf::runtime_lane;
+  using enum sf::io::stop_reason;
+  using enum task_stop_order;
+  const std::array nodes{fl::node{cpu_route, {}}, fl::node{control_route, {}},
+                         fl::node{cpu_route, {}, fl::stage_kind::cleanup}};
+  const std::array edges{fl::edge{0, 1, fl::dependency::after_terminal},
+                         fl::edge{1, 2, fl::dependency::after_terminal}};
+  struct observation {
+    std::array<unsigned, 3> invocations{};
+    std::array<fl::outcome, 3> outcomes{};
+    unsigned deliveries{};
+  } seen;
+  std::array<sf::runtime_stage, 3> stages;
+  for (auto &stage : stages)
+    stage = sf::runtime_task_stage{
+        &seen,
+        +[](void *context, fl::node_id node, fl::stage const &) noexcept {
+          ++static_cast<observation *>(context)->invocations[node];
+          return node == 0 ? produced : fl::outcome::stopped;
+        }};
+  sf::inplace_stop_source source;
+  const auto accepted = runtime.try_submit(
+      {nodes, edges, {}, {}}, stages, {},
+      {&seen,
+       +[](void *context, sf::runtime_flow_result result) noexcept {
+         auto &state = *static_cast<observation *>(context);
+         check(++state.deliveries == 1 && result.nodes.size() == 3 &&
+               result.future.empty() && result.file_close_errors.empty());
+         for (std::size_t node = 0; node != result.nodes.size(); ++node)
+           state.outcomes[node] = result.nodes[node].outcome;
+       }},
+      source.get_token());
+  check(accepted.has_value());
+
+  if constexpr (order != both_on_io) {
+    check(runtime.drive(io, 1) == sf::runtime_progress::progress);
+    const auto queued = runtime.metrics().cpu;
+    check(queued && queued->occupied_slots == 1 && queued->active_permits == 0);
+  }
+  if constexpr (order != callback)
+    check(source.request_stop());
+  if constexpr (order == both_on_cpu || order == both_on_io)
+    runtime.request_shutdown(sf::shutdown_mode::cancel);
+  if constexpr (order != both_on_io) {
+    check(runtime.drive(cpu, 1) == sf::runtime_progress::progress);
+    const auto settled = runtime.metrics().cpu;
+    check(settled && settled->occupied_slots == 0 &&
+          settled->active_permits == 0 && settled->delivering == 0 &&
+          seen.invocations[0] == (order == callback ? 1U : 0U) &&
+          seen.deliveries == 0);
+  }
+  if constexpr (order == cpu_first || order == callback)
+    runtime.request_shutdown(sf::shutdown_mode::cancel);
+
+  external->begin(runtime);
+  drive_to_retirement(runtime);
+  external->finish();
+  check(runtime.shutdown_status().execution_quiescent && seen.deliveries == 1 &&
+        (seen.invocations ==
+         std::array<unsigned, 3>{order == callback ? 1U : 0U, 0, 1}));
+  check((seen.outcomes ==
+         std::array{order == callback ? produced : fl::outcome::stopped,
+                    fl::outcome::stopped, fl::outcome::stopped}));
+  std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+  const auto count = runtime.drain_trace(sf::runtime_trace_lane::io, trace);
+  std::array<unsigned, 3> terminals{};
+  std::array<sf::io::stop_reason, 3> reasons{};
+  for (const auto &event : std::span{trace}.first(count)) {
+    if (event.flow != *accepted ||
+        (event.transition != sf::runtime_transition::node_terminal &&
+         event.transition != sf::runtime_transition::skipped))
+      continue;
+    if (!event.node)
+      static_test::fail(std::source_location::current());
+    const auto node = *event.node;
+    check(node < 3 && ++terminals[node] == 1 &&
+          event.outcome == seen.outcomes[node]);
+    if (node == 1)
+      check(event.transition == sf::runtime_transition::skipped);
+    reasons[node] = event.stop;
+  }
+  const auto flow_reason = order == cpu_first ? requested : shutdown;
+  std::fprintf(stderr, "Task/successor/cleanup reasons: %u/%u/%u; joined\n",
+               static_cast<unsigned>(reasons[0]),
+               static_cast<unsigned>(reasons[1]),
+               static_cast<unsigned>(reasons[2]));
+  check((terminals == std::array<unsigned, 3>{1, 1, 1}) &&
+        (reasons == std::array{order == callback ? none : flow_reason,
+                               flow_reason, none}));
+}
+
 std::atomic<unsigned> io_snapshot_barrier{};
 
 void wait_until(auto &&condition) {
@@ -1599,12 +1702,13 @@ int main(int argc, char **argv) {
   const std::string_view mode = argv[1];
   const std::string_view phase = argv[2];
   const bool stale_mode = phase.starts_with("stale-");
+  const bool task_order = phase.starts_with("task-stop-");
   check(mode == "caller" || mode == "owned");
   check(phase == "unwind" || phase == "capabilities" ||
         phase == "development" || phase == "named" || phase == "fixed" ||
         phase == "cancel-pressure" || phase == "fixed-cpu-first" ||
         phase == "dispatch-stop-first" || phase == "transform-stop-first" ||
-        phase == "transform-stop-after" || stale_mode);
+        phase == "transform-stop-after" || stale_mode || task_order);
   std::string_view release;
   std::string_view build;
   if (phase == "named") {
@@ -1631,6 +1735,24 @@ int main(int argc, char **argv) {
                phase == "cancel-pressure"             ? 3
                : phase.starts_with("stale-transform") ? 4
                                                       : 2);
+  if (task_order) {
+    check(mode == "caller");
+    using enum task_stop_order;
+    using namespace std::string_view_literals;
+    const std::array selectors{
+        std::pair{"task-stop-cpu-first"sv, &task_stop_sources<cpu_first>},
+        std::pair{"task-stop-both-on-cpu"sv, &task_stop_sources<both_on_cpu>},
+        std::pair{"task-stop-both-on-io"sv, &task_stop_sources<both_on_io>},
+        std::pair{"task-stop-callback-success"sv,
+                  &task_stop_sources<callback, fl::outcome::success>},
+        std::pair{"task-stop-callback-stopped"sv, &task_stop_sources<callback>},
+        std::pair{"task-stop-callback-failed"sv,
+                  &task_stop_sources<callback, fl::outcome::failed>}};
+    for (const auto &[name, exercise] : selectors)
+      if (phase == name)
+        return run(test, exercise) ? 0 : 1;
+    return 1;
+  }
   if (stale_mode) {
     using enum sf::io::stop_reason;
     check(mode == "owned");

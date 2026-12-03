@@ -164,15 +164,15 @@ struct agent {
 };
 
 struct managed_flow {
-  explicit managed_flow(flow::root_gate &gate) noexcept
-      : slot(gate, {nodes, accesses, edges, leases, promises}) {}
+  managed_flow(flow::root_gate &gate,
+               std::atomic<unsigned> const &shutdown_gate) noexcept
+      : slot(gate, {nodes, accesses, edges, leases, promises}),
+        shutdown_gate(shutdown_gate) {}
 
   struct vector_work : cpu::detail::kernel_work {
     vector_work(managed_flow &, runtime_vector_stage const &,
-                cpu::kernel_bindings,
-                std::atomic<unsigned> const &gate) noexcept;
+                cpu::kernel_bindings) noexcept;
     managed_flow &owner;
-    std::atomic<unsigned> const &gate;
   };
 
   std::array<flow::node_slot, managed_limits.nodes> nodes{};
@@ -196,6 +196,7 @@ struct managed_flow {
   std::optional<ext::scope_detail::association> association;
   flow::flow_handle accepted;
   runtime_flow_completion completion;
+  std::atomic<unsigned> const &shutdown_gate;
   inplace_stop_token stop;
   std::size_t count{};
   std::size_t remaining{};
@@ -219,6 +220,10 @@ struct managed_flow {
   bool deadline_missed{};
   std::array<node_observation, managed_limits.nodes> observed_nodes{};
   flow_observation observed{observed_nodes};
+
+  auto observe_stop(unsigned mode = 0) noexcept -> io::stop_reason {
+    return cancel.observe(shutdown_gate, stop, mode);
+  }
 
   auto active_stage() noexcept -> flow::stage & {
     if (!stage)
@@ -321,7 +326,7 @@ struct state {
   ext::scope_detail::scope_state scope;
   std::atomic<bool> managed_occupied{};
   pipeline work{roots};
-  managed_flow graph{roots};
+  managed_flow graph{roots, control.gate_};
 
   native::native_callback_retirement::static_backing callback_backing;
   native::native_callback_retirement callback_lane{callback_backing};
