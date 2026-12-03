@@ -635,8 +635,7 @@ struct stable_scope_plan<
       ext::scope_detail::nested_env_t<Counting, Env, InheritDependencies>;
 
   static bool contains(const scope_env &env, const void *scope) noexcept {
-    return env.state == scope ||
-           lookup_scope<held_plan_scope_query>(env.parent, scope);
+    return env.state == scope || plan_contains_scope(env.parent, scope);
   }
 };
 

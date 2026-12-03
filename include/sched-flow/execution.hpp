@@ -1168,13 +1168,22 @@ template <class Env> struct forwarding_env {
 
 template <class Env> forwarding_env(Env &&) -> forwarding_env<Env>;
 
+// Current scope dependencies follow the downstream receiver, even when a
+// local property environment was copied from work in another scope.
+struct enclosing_scope_query {
+  static constexpr bool query(const forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
 template <class Local, class Parent> struct joined_env {
   Local local;
   Parent parent;
 
   template <class Query, class... Args>
-    requires sched_flow::detail::has_query<
-        Query, std::remove_reference_t<Local>, Args...>
+    requires(!std::same_as<Query, enclosing_scope_query>) &&
+            sched_flow::detail::has_query<Query, std::remove_reference_t<Local>,
+                                          Args...>
   constexpr decltype(auto) query(const Query &key, Args &&...args) const
       noexcept(noexcept(
           std::as_const(local).query(key, std::forward<Args>(args)...))) {
@@ -1182,8 +1191,9 @@ template <class Local, class Parent> struct joined_env {
   }
 
   template <class Query, class... Args>
-    requires(!sched_flow::detail::has_query<
-                Query, std::remove_reference_t<Local>, Args...>) &&
+    requires(std::same_as<Query, enclosing_scope_query> ||
+             !sched_flow::detail::has_query<
+                 Query, std::remove_reference_t<Local>, Args...>) &&
             sched_flow::detail::has_query<
                 Query, std::remove_reference_t<Parent>, Args...>
   constexpr decltype(auto) query(const Query &key, Args &&...args) const

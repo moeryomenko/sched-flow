@@ -67,70 +67,56 @@ auto hold_child_retirement(const R &receiver) noexcept
   }
 }
 
-struct enclosing_scope_query {
-  static constexpr bool query(const forwarding_query_t &) noexcept {
-    return true;
-  }
-};
-
 struct scope_match {
   bool found;
 };
 
 // Only library-owned plan carriers can establish stable plan identity. A
 // custom environment may forward ordinary queries but replace its plan.
-struct held_plan_scope_query {};
-
 template <class Env> struct stable_scope_plan {
   static bool contains(const Env &, const void *) noexcept { return false; }
 };
 
-template <class Query, class Env>
-concept scope_identity_query = requires(const Env &env, const void *scope) {
-  { env.query(Query{}, scope) } noexcept -> std::same_as<scope_match>;
-};
-
-template <class Query, class Env>
-bool lookup_scope(const forwarding_env<Env> &, const void *) noexcept;
-
-template <class Query, class Local, class Parent>
-bool lookup_scope(const joined_env<Local, Parent> &, const void *) noexcept;
-
-template <class Query, class Env>
-bool lookup_scope(const Env &env, const void *scope) noexcept {
-  if constexpr (std::same_as<Query, held_plan_scope_query>) {
-    return stable_scope_plan<Env>::contains(env, scope);
-  } else if constexpr (scope_identity_query<Query, Env>) {
-    return env.query(Query{}, scope).found;
+template <class Env>
+bool depends_on_scope(const Env &env, const void *scope) noexcept {
+  if constexpr (requires {
+                  {
+                    env.query(enclosing_scope_query{}, scope)
+                  } noexcept -> std::same_as<scope_match>;
+                }) {
+    return env.query(enclosing_scope_query{}, scope).found;
   }
   return false;
 }
 
-template <class Query, class Env>
-bool lookup_scope(const forwarding_env<Env> &env, const void *scope) noexcept {
-  return lookup_scope<Query>(std::as_const(env.env), scope);
-}
+template <class Env>
+bool plan_contains_scope(const forwarding_env<Env> &, const void *) noexcept;
 
-template <class Query, class Local, class Parent>
-bool lookup_scope(const joined_env<Local, Parent> &env,
-                  const void *scope) noexcept {
-  if constexpr (std::same_as<Query, held_plan_scope_query>) {
-    // Follow the same precedence as the actual unary retirement-plan query.
-    // An opaque override cannot certify the identity its hold acquired.
-    if constexpr (sched_flow::detail::has_query<
-                      scoped_child_retirement_query,
-                      std::remove_reference_t<Local>>) {
-      return lookup_scope<Query>(std::as_const(env.local), scope);
-    }
-  } else if constexpr (scope_identity_query<Query, Local>) {
-    return lookup_scope<Query>(std::as_const(env.local), scope);
-  }
-  return lookup_scope<Query>(std::as_const(env.parent), scope);
+template <class Local, class Parent>
+bool plan_contains_scope(const joined_env<Local, Parent> &,
+                         const void *) noexcept;
+
+template <class Env>
+bool plan_contains_scope(const Env &env, const void *scope) noexcept {
+  return stable_scope_plan<Env>::contains(env, scope);
 }
 
 template <class Env>
-bool depends_on_scope(const Env &env, const void *scope) noexcept {
-  return lookup_scope<enclosing_scope_query>(env, scope);
+bool plan_contains_scope(const forwarding_env<Env> &env,
+                         const void *scope) noexcept {
+  return plan_contains_scope(std::as_const(env.env), scope);
+}
+
+template <class Local, class Parent>
+bool plan_contains_scope(const joined_env<Local, Parent> &env,
+                         const void *scope) noexcept {
+  // A later holder sees the same overlay precedence as the retirement query.
+  if constexpr (sched_flow::detail::has_query<scoped_child_retirement_query,
+                                              std::remove_reference_t<Local>>) {
+    return plan_contains_scope(std::as_const(env.local), scope);
+  } else {
+    return plan_contains_scope(std::as_const(env.parent), scope);
+  }
 }
 
 template <class Env>
@@ -150,7 +136,7 @@ template <class Env> struct held_scope_environment {
 
   scope_match query(enclosing_scope_query, const void *scope) const noexcept {
     return {depends_on_scope(env, scope) ||
-            lookup_scope<held_plan_scope_query>(hold_source(env), scope)};
+            plan_contains_scope(hold_source(env), scope)};
   }
 
   template <class Query, class... Args>
@@ -166,7 +152,7 @@ template <class Env> struct held_scope_environment {
 template <class Env> struct stable_scope_plan<held_scope_environment<Env>> {
   static bool contains(const held_scope_environment<Env> &env,
                        const void *scope) noexcept {
-    return lookup_scope<held_plan_scope_query>(env.env, scope);
+    return plan_contains_scope(env.env, scope);
   }
 };
 

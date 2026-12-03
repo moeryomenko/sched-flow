@@ -57,6 +57,9 @@ the identifiable scopes in that held plan. A leaf producer that only
 forwards the environment does not acquire those claims. A generic query
 result cannot supply scope identity. Opaque or custom retirement plans are
 still acquired normally; preparation does not infer their scope identities.
+A local `write_env` snapshot supplies ordinary properties and can supply a
+retirement plan to a child that acquires it. Copying that snapshot into a
+local overlay does not itself make its scopes active dependencies.
 Raw callbacks and waits whose dependencies are introduced outside these
 environments may also have no identifiable provenance.
 A successful check means no matching dependency was identified. The usual

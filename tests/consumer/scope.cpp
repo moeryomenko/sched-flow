@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <latch>
 #include <memory>
 #include <thread>
@@ -344,6 +345,146 @@ void checked_join_snapshot_compatibility() {
                  predecessor.alignment);
     std::abort();
   }
+}
+
+struct overlay_property {
+  static constexpr bool query(const sched_flow::forwarding_query_t &) noexcept {
+    return true;
+  }
+};
+
+struct overlay_properties {
+  int value;
+  int query(overlay_property) const noexcept { return value; }
+};
+
+struct overlay_receiver {
+  using receiver_concept = ex::receiver_t;
+  int &delivered;
+
+  auto get_env() const noexcept { return overlay_properties{7}; }
+  void set_value() && noexcept { delivered = 1; }
+  void set_stopped() && noexcept { std::abort(); }
+};
+
+struct overlay_gate {
+  void *state{};
+  void (*complete)(void *) noexcept {};
+};
+
+template <class Probe> struct paused_overlay_leaf {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::completion_signatures<ex::set_value_t()>;
+  Probe probe;
+  overlay_gate &gate;
+
+  template <class R> struct operation {
+    using operation_state_concept = ex::operation_state_t;
+    R receiver;
+    Probe probe;
+    overlay_gate &gate;
+
+    void start() & noexcept {
+      probe(ex::get_env(receiver));
+      gate = {this, [](void *state) noexcept {
+                ex::set_value(
+                    std::move(static_cast<operation *>(state)->receiver));
+              }};
+    }
+  };
+
+  template <class R> auto connect(R receiver) const noexcept {
+    return operation<R>{std::move(receiver), probe, gate};
+  }
+};
+
+template <class Scope, bool RetainsLocal> void checked_join_from_overlay() {
+  Scope outer;
+  ext::simple_counting_scope eager;
+  ext::counting_scope downstream;
+  // The snapshot includes the originating STATIC reservation as an ordinary
+  // property. Keep that backing live and leave room for the later holder.
+  alignas(std::max_align_t) std::array<std::byte, 4096> origin_bytes{};
+  std::size_t origin_used = 0;
+  bool matched = false;
+  std::function<void(ex::static_operation &)> run_producer;
+  auto capture = ex::read_env([&](const auto &env) noexcept {
+    run_producer = [&, snapshot = env](ex::static_operation &origin) {
+      using error = ext::scope_join_prepare_error;
+      bool rejected_outer = false;
+      overlay_gate gate;
+      auto inspect = [&](const auto &routed_env) noexcept {
+        rejected_outer = outer.try_join_from(routed_env) ==
+                         std::unexpected(error::self_dependency);
+        check(eager.try_join_from(routed_env) ==
+              std::unexpected(error::self_dependency));
+        check((downstream.try_join_from(routed_env) ==
+               std::unexpected(error::self_dependency)) == RetainsLocal);
+        check(routed_env.query(overlay_property{}) == 7);
+      };
+      auto leaf = paused_overlay_leaf{inspect, gate};
+      auto producer = [&] {
+        if constexpr (RetainsLocal) {
+          auto held = ex::let_value(leaf, []() noexcept { return ex::just(); });
+          auto overlaid = ext::write_env(std::move(held), snapshot);
+          return ext::write_env(
+              downstream.get_token().nest(std::move(overlaid)),
+              overlay_properties{9});
+        } else {
+          return ext::write_env(leaf, snapshot);
+        }
+      }();
+      constexpr auto needs =
+          *ext::spawn_requirements<decltype(producer), ex::empty_env, false>();
+      check(needs.operation.bytes <= origin_bytes.size() - origin_used &&
+            needs.operation.alignment <= alignof(std::max_align_t));
+      alignas(needs.operation.alignment)
+          std::array<std::byte, needs.operation.bytes>
+              bytes{};
+      ext::scope_storage backing{bytes};
+      erased_test::fail_ordinary_allocation = true;
+      check(ext::try_spawn(backing, eager.get_token(), std::move(producer))
+                .has_value());
+      check(gate.complete != nullptr && !backing.idle());
+      origin.reset();
+      bool joined = false;
+      auto join = ex::connect(outer.join(), join_receiver<>{{}, &joined});
+      ex::start(join);
+      check(joined == !RetainsLocal && !backing.idle());
+      gate.complete(gate.state);
+      check(backing.idle() && joined);
+      erased_test::fail_ordinary_allocation = false;
+      matched = rejected_outer == RetainsLocal;
+      if (!matched) {
+        std::fprintf(stderr, "local overlay: rejected=%d held=%d\n",
+                     rejected_outer, RetainsLocal);
+      }
+    };
+  });
+  auto nested = outer.get_token().nest(std::move(capture));
+  constexpr auto needs =
+      *ex::static_connection_requirements<decltype(nested), overlay_receiver>();
+  check(needs.bytes <= origin_bytes.size() &&
+        needs.alignment <= alignof(std::max_align_t));
+  origin_used = needs.bytes;
+  ex::static_operation_storage backing{origin_bytes};
+  int delivered = 0;
+  auto origin = ex::try_prepare_static_connection(backing, std::move(nested),
+                                                  overlay_receiver{delivered});
+  check(origin.has_value());
+  ex::start(*origin);
+  check(delivered == 1 && run_producer);
+  run_producer(*origin);
+  check(backing.idle());
+  auto join_external = [](auto &scope) {
+    bool done = false;
+    auto join = ex::connect(scope.join(), join_receiver<>{{}, &done});
+    ex::start(join);
+    check(done);
+  };
+  join_external(eager);
+  join_external(downstream);
+  check(matched);
 }
 
 void checked_join_from_nested_work() {
@@ -692,6 +833,10 @@ int main() {
   deferred_join_waits_for_destruction<true>(false);
   deferred_join_waits_for_destruction<true>(true);
   checked_join_snapshot_compatibility();
+  checked_join_from_overlay<ext::simple_counting_scope, false>();
+  checked_join_from_overlay<ext::simple_counting_scope, true>();
+  checked_join_from_overlay<ext::counting_scope, false>();
+  checked_join_from_overlay<ext::counting_scope, true>();
   checked_join_from_nested_work();
   closed_nest_and_cancellation(false);
   closed_nest_and_cancellation(true);
