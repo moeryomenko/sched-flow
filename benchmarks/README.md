@@ -64,6 +64,92 @@ Only one reference policy runs in this calibration.
 See the [recorded local calibration](calibration-results.md) for all six
 run summaries and capture limitations.
 
+## Native sequential scan smoke
+
+This development fixture uses the installed managed runtime and its registered
+`affine_f32` AVX2 split-mode temporal kernel. It starts one CPU worker, one
+I/O owner and one retirement agent; the scan submits no I/O. Run on a Linux
+x86-64 AVX2 host with the required io_uring capabilities, CMake 4.4 or newer,
+the exact installed liburing, and Python 3.10 or newer. These are engineering
+smoke runs for §§33 and 35.6, not release timings or comparison inputs.
+
+From the repository root, choose an allowed CPU for `cpu`. Use a fresh build
+directory and a new temporary directory for the installed consumer:
+
+```sh
+cpu=0
+out=$(mktemp -d)
+cmake --preset gcc -B "$out/product" -DBUILD_TESTING=OFF \
+  -DSCHED_FLOW_BUILD_URING=ON \
+  -DSCHED_FLOW_LIBURING_VERSION="$(pkg-config --modversion liburing)"
+cmake --build "$out/product" --parallel 4
+cmake --install "$out/product" --prefix "$out/staging"
+mv "$out/staging" "$out/prefix"
+cmake -S benchmarks/scan -B "$out/consumer" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$out/prefix"
+cmake --build "$out/consumer"
+scan="$out/consumer/sched-flow-scan"
+python3 -B benchmarks/scan.py generate > "$out/scan.trace.json"
+python3 -B benchmarks/scan.py generate | cmp "$out/scan.trace.json" -
+python3 -B benchmarks/scan.py replay "$out/scan.trace.json" "$scan" --cpu "$cpu" \
+  > "$out/scan.run.json"
+python3 -B benchmarks/evaluate.py "$out/scan.trace.json" "$out/scan.run.json" \
+  > "$out/scan.summary.json"
+jq -e '.lost_records == 0 and .work.verified_scans > 0
+  and .work.verified_scans == .runtime_counts.delivered
+  and .work.bytes_read_per_scan == 16384 and .work.bytes_written_per_scan == 16384
+  and .overall.offered == (.overall.submitted + .overall.never_submitted)' \
+  "$out/scan.summary.json"
+```
+
+The standalone `benchmarks/scan` CMake project has no install rules. Its
+producer sleeps to absolute offsets in a separately generated ledger, makes
+one admission attempt per reached offer and stops submitting at the cutoff.
+The default workload reads and writes 4,096 contiguous floats per scan
+(16 KiB in each direction). The seed determines both the input values and the
+window positions. Each offer has its own output slice. After draining, the
+runner verifies every element of accepted scans against the same `2*x+1`
+arithmetic and checks that all other slices are unwritten. Reuse the same
+ledger bytes to replay equivalent work.
+
+The run JSON has one authoritative `status` row per scheduled ID, even for
+unsubmitted offers. It records producer submission and decision return,
+the runtime's acceptance or rejection, actual kernel start and end, runtime
+delivery, and callback entry (`finish_ns`) wherever each applies. The final
+runtime counters must agree with the admission and receiver records. The
+scorer uses callback entry for completion, runtime start/end for service,
+and acceptance/start for queue delay. Deadlines are scoring targets for
+this CPU fixture; they do not cancel queued or running scans.
+
+The observation cutoff remains fixed during drain. Late deliveries do not
+become in-window completions. Unfinished age is measured from the intended
+offer time; `unfinished_age_ns.max` is null for an empty observed cohort.
+`accepted_after_cutoff` counts decisions known to have accepted after the
+cutoff, and `cutoff_admission_unknown` counts cases where lost telemetry
+prevents that distinction. Missing runtime timestamps have separate loss
+counts and do not imply missing authoritative dispositions. A loss-free
+run can still fail the existing producer-lag gate. CPU and fault totals
+include drain and exclude setup and result verification; peak RSS includes
+setup, and payload bytes are allocated capacity rather than measured traffic.
+
+Exercise trace loss and scorer rejection of malformed evidence:
+
+```sh
+python3 -B -m unittest discover -s benchmarks
+python3 -B benchmarks/scan.py generate --count 128 --spacing-ns 0 \
+  > "$out/loss.trace.json"
+python3 -B benchmarks/scan.py replay "$out/loss.trace.json" "$scan" --cpu "$cpu" \
+  --defer-trace-drain > "$out/loss.run.json"
+python3 -B benchmarks/evaluate.py "$out/loss.trace.json" "$out/loss.run.json" \
+  > "$out/loss.summary.json"
+jq -e '.lost_records > 0 and .missing_trace_timestamps > 0
+  and (.capture_gate_pass | not) and .runtime_counts.rejected > 0
+  and .overall.offered == (.runtime_counts.offered + .overall.never_submitted)' \
+  "$out/loss.summary.json"
+jq '.events += [.events[0]]' "$out/scan.run.json" > "$out/bad.run.json"
+! python3 -B benchmarks/evaluate.py "$out/scan.trace.json" "$out/bad.run.json"
+```
+
 ## Measurement and decisions
 
 For each offered cohort and work class, report offered and submitted rates,

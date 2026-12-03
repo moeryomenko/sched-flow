@@ -20,7 +20,7 @@ def describe(samples):
     return result
 
 
-def summarize(offers, events, cutoff):
+def summarize(offers, events, cutoff, *, authoritative=False):
     """Classify all offers as observed at the common cutoff."""
     by_id = {event["id"]: event for event in events}
     metrics = dict.fromkeys(
@@ -52,6 +52,9 @@ def summarize(offers, events, cutoff):
             "unsubmitted_age_ns",
         )
     }
+    if authoritative:
+        metrics.update(accepted_after_cutoff=0, cutoff_admission_unknown=0)
+        samples["acceptance_ns"] = []
 
     for offer in offers:
         scheduled = offer["offer_ns"]
@@ -72,23 +75,48 @@ def summarize(offers, events, cutoff):
         metrics["submitted"] += 1
         samples["producer_lag_ns"].append(submitted_at - scheduled)
 
-        if "reject_ns" in event:
+        if "reject_ns" in event or event.get("status") == "rejected":
             metrics["rejected"] += 1
-            samples["reject_response_ns"].append(event["reject_ns"] - scheduled)
+            if "reject_ns" in event:
+                samples["reject_response_ns"].append(event["reject_ns"] - scheduled)
             continue
 
         metrics["accepted"] += 1
         metrics["accepted_due"] += due
         metrics["accepted_misses"] += due and not on_time
-        if "start_ns" in event:
-            samples["queue_ns"].append(event["start_ns"] - submitted_at)
+        accepted_at = event.get("accept_ns") if authoritative else submitted_at
+        start = event.get("start_ns", cutoff)
+        if accepted_at is not None and start < cutoff:
+            samples["queue_ns"].append(start - accepted_at)
+        if authoritative and accepted_at is not None:
+            samples["acceptance_ns"].append(accepted_at - submitted_at)
         if completed:
             metrics["completed"] += 1
             metrics["on_time"] += on_time
             samples["offer_to_finish_ns"].append(finished_at - scheduled)
-            samples["service_ns"].append(finished_at - event["start_ns"])
+            end = event.get("end_ns") if authoritative else finished_at
+            if "start_ns" in event and end is not None:
+                samples["service_ns"].append(end - start)
         elif "expire_ns" in event:
             metrics["expired"] += 1
+        elif authoritative and accepted_at is not None and accepted_at > cutoff:
+            metrics["accepted_after_cutoff"] += 1
+        elif (
+            authoritative
+            and accepted_at is None
+            and min(
+                event.get(key, cutoff + 1)
+                for key in (
+                    "decision_ns",
+                    "start_ns",
+                    "end_ns",
+                    "delivery_ns",
+                    "finish_ns",
+                )
+            )
+            > cutoff
+        ):
+            metrics["cutoff_admission_unknown"] += 1
         else:
             metrics["unfinished"] += 1
             samples["unfinished_age_ns"].append(cutoff - scheduled)
@@ -137,27 +165,145 @@ def validate_events(offers, events, cutoff):
             raise ValueError(f"invalid timestamps or outcomes for offer {job_id}")
 
 
+def read_json(data):
+    """Reject duplicate object members, which could silently replace evidence."""
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON member: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(data, object_pairs_hook=unique_object)
+
+
+def validate_accounted_run(offers, events, cutoff, lost_records):
+    """Require one authoritative disposition per offer and bound missing telemetry."""
+    if type(cutoff) is not int or cutoff <= 0:
+        raise ValueError("invalid cutoff")
+    if type(lost_records) is not int or lost_records < 0:
+        raise ValueError("invalid trace loss count")
+    by_id = {}
+    for offer in offers:
+        job_id, arrival, deadline = (
+            offer[key] for key in ("id", "offer_ns", "deadline_ns")
+        )
+        if not (
+            all(type(value) is int for value in (job_id, arrival, deadline))
+            and job_id >= 0
+            and job_id not in by_id
+            and 0 <= arrival < min(cutoff, deadline)
+            and isinstance(offer["kind"], str)
+        ):
+            raise ValueError(f"invalid or duplicate scheduled offer {job_id}")
+        by_id[job_id] = arrival
+
+    seen = set()
+    missing_trace = 0
+    lifecycle = ("accept_ns", "start_ns", "end_ns", "delivery_ns")
+    timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *lifecycle}
+    for event in events:
+        job_id = event["id"]
+        if type(job_id) is not int or job_id not in by_id or job_id in seen:
+            raise ValueError(f"duplicate or unknown disposition ID: {job_id}")
+        seen.add(job_id)
+        present = timestamps & event.keys()
+        if "expire_ns" in event:
+            raise ValueError(f"unexpected expiration for offer {job_id}")
+        if any(type(event[key]) is not int for key in present):
+            raise ValueError(f"non-integer timestamp for offer {job_id}")
+
+        match event["status"]:
+            case "unsubmitted":
+                valid = not present
+            case "completed" | "rejected":
+                submit, decision = (
+                    event.get("submit_ns", -1),
+                    event.get("decision_ns", -1),
+                )
+                valid = by_id[job_id] <= submit < cutoff and submit <= decision
+                if event["status"] == "completed":
+                    finish = event.get("finish_ns", -1)
+                    observed = [event[key] for key in lifecycle if key in event]
+                    chain = [submit, *observed, finish]
+                    valid &= chain == sorted(chain) and "reject_ns" not in present
+                    valid &= event.get("accept_ns", submit) <= decision
+                    missing_trace += len(lifecycle) - len(observed)
+                else:
+                    rejection = event.get("reject_ns", submit)
+                    valid &= submit <= rejection <= decision
+                    valid &= not present.intersection((*lifecycle, "finish_ns"))
+                    missing_trace += "reject_ns" not in present
+            case _:
+                valid = False
+        if not valid:
+            raise ValueError(f"invalid timestamps or disposition for offer {job_id}")
+
+    if seen != by_id.keys():
+        raise ValueError("missing authoritative offer dispositions")
+    if missing_trace > lost_records:
+        raise ValueError("missing telemetry is not covered by the trace loss count")
+    return missing_trace
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("run", type=Path)
     args = parser.parse_args()
-    trace_bytes = args.trace.read_bytes()
-    run = json.loads(args.run.read_bytes())
-    if run["trace_sha256"] != hashlib.sha256(trace_bytes).hexdigest():
-        parser.error("run trace hash does not match input")
-
-    trace = json.loads(trace_bytes)
-    offers = trace["offers"]
-    events = run["events"]
-    cutoff = trace["window_ns"]
-    validate_events(offers, events, cutoff)
-    overall = summarize(offers, events, cutoff)
+    try:
+        trace_bytes = args.trace.read_bytes()
+        run = read_json(args.run.read_bytes())
+        if run["trace_sha256"] != hashlib.sha256(trace_bytes).hexdigest():
+            raise ValueError("run trace hash does not match input")
+        trace = read_json(trace_bytes)
+        offers = trace["offers"]
+        events = run["events"]
+        cutoff = trace["window_ns"]
+        accounting = run.get("accounting")
+        authoritative = accounting == "authoritative-v1"
+        if authoritative:
+            missing_trace = validate_accounted_run(
+                offers, events, cutoff, run["lost_records"]
+            )
+            losses = run["trace_losses"]
+            if (
+                set(losses) != {"submission", "io", "cpu"}
+                or any(type(count) is not int or count < 0 for count in losses.values())
+                or sum(losses.values()) != run["lost_records"]
+            ):
+                raise ValueError("trace loss counters do not reconcile")
+            counts = {status: 0 for status in ("unsubmitted", "rejected", "completed")}
+            for event in events:
+                counts[event["status"]] += 1
+            accepted = counts["completed"]  # Exact final delivery, including drain.
+            expected_counts = {
+                "offered": accepted + counts["rejected"],
+                "accepted": accepted,
+                "rejected": counts["rejected"],
+                "delivered": accepted,
+            }
+            runtime_counts = run["runtime_counts"]
+            if runtime_counts != expected_counts or any(
+                type(count) is not int for count in runtime_counts.values()
+            ):
+                raise ValueError("dispositions do not match runtime counters")
+        elif accounting is None and trace.get("split") != "native-scan-dev":
+            validate_events(offers, events, cutoff)
+        else:
+            raise ValueError("unsupported or missing authoritative accounting format")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    overall = summarize(offers, events, cutoff, authoritative=authoritative)
     # p99 is suppressed for comparative claims below the sample floor. For
     # capture quality, count lags above the gate directly using integer ranks.
     scheduled_by_id = {offer["id"]: offer["offer_ns"] for offer in offers}
     late_offers = sum(
-        event["submit_ns"] - scheduled_by_id[event["id"]] > 250_000 for event in events
+        event["submit_ns"] - scheduled_by_id[event["id"]] > 250_000
+        for event in events
+        if "submit_ns" in event
     )
     capture_ok = (
         run["lost_records"] == 0
@@ -172,12 +318,20 @@ def main():
             class_offers,
             [event for event in events if event["id"] in class_ids],
             cutoff,
+            authoritative=authoritative,
         )
     resources = run["resources"]
     on_time = overall["on_time"]
     resources["cpu_seconds_per_on_time_completion"] = (
         resources["pre_serialization_cpu_ns"] / SECOND_NS / on_time if on_time else None
     )
+    provenance = {}
+    if authoritative:
+        provenance = {
+            key: run[key]
+            for key in ("accounting", "trace_losses", "runtime_counts", "work")
+        }
+        provenance["missing_trace_timestamps"] = missing_trace
     print(
         json.dumps(
             {
@@ -190,6 +344,7 @@ def main():
                 "overall": overall,
                 "by_class": by_class,
                 "resources": resources,
+                **provenance,
             },
             indent=2,
         )
