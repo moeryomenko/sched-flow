@@ -1349,8 +1349,37 @@ void verify_managed_metrics(sf::runtime &runtime,
   check(runtime.metrics().trace_losses == metrics.trace_losses);
 }
 
+struct managed_telemetry {
+  sf::runtime_hardware_sampler *sampler{};
+  std::size_t mapping_bytes{};
+};
+
+void check_managed_hardware(sf::runtime_hardware_metrics const &sample,
+                            std::size_t mapping_bytes) {
+  check(!sample.cpu_cycles && !sample.pmu_scaling && !sample.cache_events &&
+            !sample.cache_misses && !sample.last_level_read_misses &&
+            !sample.memory_traffic && !sample.reclaim_events &&
+            !sample.compaction_events,
+        "telemetry: unavailable PMU/host fields must be absent");
+  if (mapping_bytes == 0) {
+    check(!sample.page_faults && !sample.minor_page_faults &&
+              !sample.major_page_faults && !sample.mapped_bytes &&
+              !sample.resident_bytes,
+          "telemetry: no sampler must report no sample");
+  } else {
+    check(sample.page_faults && sample.minor_page_faults &&
+              sample.major_page_faults &&
+              *sample.page_faults ==
+                  *sample.minor_page_faults + *sample.major_page_faults &&
+              sample.mapped_bytes == mapping_bytes &&
+              sample.resident_bytes == 0,
+          "telemetry: process counts and measured zero must be available");
+  }
+}
+
 int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
-                   bool expired, std::optional<node_boundary> seal_at = {}) {
+                   bool expired, std::optional<node_boundary> seal_at = {},
+                   std::optional<managed_telemetry> telemetry = {}) {
   sf::memory::root_account root;
   sf::memory::reclamation_domain reclamation;
   check(root.configure(128, 64, 2).has_value());
@@ -1361,9 +1390,10 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
       .cpu = cpu,
       .authorized_threads =
           mode == sf::runtime_agent_mode::runtime_owned ? 3U : 0U,
-      .development_probe = true,
+      .development_probe = !telemetry,
       .storage = {.account = &root, .reclamation = &reclamation},
-      .control = &control};
+      .control = &control,
+      .hardware_sampler = telemetry ? telemetry->sampler : nullptr};
   const auto layout = sf::runtime_requirements(config);
   check(layout && layout->managed_frontier.nodes >= 5);
   void *allocation{};
@@ -1372,7 +1402,11 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
         0);
   config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
   const auto heap_before = allocations.load();
-  auto runtime = verify_startup(config);
+  // Use ordinary capability startup for the telemetry cases. The older
+  // scenarios separately exercise the development probe and rollback path.
+  auto runtime = telemetry ? sf::make_runtime(config) : verify_startup(config);
+  if (telemetry)
+    check(runtime.has_value(), "telemetry: capability-only startup failed");
   if (!runtime) {
     std::free(allocation);
     check(reclamation.finish().has_value());
@@ -1406,10 +1440,16 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   observed.cpu = cpu;
   const bool caller = mode == sf::runtime_agent_mode::caller_driven;
   observed.caller_driven = caller;
+  const bool observe_quiescence = seal_at.has_value() || telemetry.has_value();
   auto accepted = submit_shape(**runtime, failure, expired, files, promises,
-                               observed, seal_at.has_value());
+                               observed, observe_quiescence);
   check(accepted.has_value());
-  if (mode == sf::runtime_agent_mode::caller_driven) {
+  if (telemetry) {
+    const auto pending = (*runtime)->metrics();
+    check(pending.active_flows == 1 && pending.managed_slot_occupied &&
+          !pending.prefetch);
+    check_managed_hardware(pending.hardware, telemetry->mapping_bytes);
+  } else if (caller) {
     const auto pending = (*runtime)->metrics();
     const auto unfinished =
         pending.offers.unfinished.value_or(sf::runtime_unfinished_offer{});
@@ -1455,7 +1495,7 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
         ex::connect((*runtime)->when_quiescent(),
                     managed_quiescence_receiver{observed, *accepted, input,
                                                 output, quiescent});
-    if (seal_at) {
+    if (observe_quiescence) {
       // These cases drive both the flow and the observer on this coordinator.
       check(caller);
       ex::start(observer);
@@ -1471,7 +1511,7 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
     if (caller)
       drive_to_retirement(**runtime);
     check((*runtime)->join() == sf::runtime_join::joined);
-    if (seal_at) {
+    if (observe_quiescence) {
       const auto retired = (*runtime)->metrics();
       check(quiescent == 1, "quiescence: expected one terminal after join");
       check(retired.offers.delivered == 1 && !retired.offers.unfinished &&
@@ -1487,9 +1527,19 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
         (mode == sf::runtime_agent_mode::runtime_owned));
   check(::fcntl(input, F_GETFD) < 0 && errno == EBADF);
   check(::fcntl(output, F_GETFD) < 0 && errno == EBADF);
-  if (!seal_at)
+  if (telemetry) {
+    if (telemetry->sampler)
+      telemetry->sampler->collect();
+    const auto retired = (*runtime)->metrics();
+    check(!retired.prefetch);
+    check_managed_hardware(retired.hardware, telemetry->mapping_bytes);
+    const auto shutdown = (*runtime)->shutdown_status();
+    check(shutdown.requested && shutdown.execution_quiescent &&
+          !shutdown.callback_retirement_pending);
+  } else if (!seal_at) {
     verify_managed_metrics(**runtime, root, *accepted, caller, failure, expired,
                            observed.nodes[3]);
+  }
   runtime = std::unexpected(sf::initialization_error{});
   std::free(allocation);
   check(control.idle());
@@ -1526,6 +1576,31 @@ int managed_flight(sf::runtime_agent_mode mode, int cpu, bool failure,
   check(::close(result_fd) == 0);
   check(allocations.load() == heap_before);
   return 0;
+}
+
+int telemetry_flight(int cpu, std::string_view scenario) {
+  constexpr auto mode = sf::runtime_agent_mode::caller_driven;
+  if (scenario == "telemetry-none")
+    return managed_flight(mode, cpu, false, false, {}, managed_telemetry{});
+
+  // An untouched anonymous page has a measured residency of zero. This
+  // contrasts with absent samples from a disabled or denied source.
+  const auto page = ::sysconf(_SC_PAGESIZE);
+  check(page > 0);
+  const auto extent = static_cast<std::size_t>(page);
+  auto *mapping = ::mmap(nullptr, extent, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check(mapping != MAP_FAILED);
+  unsigned char page_status{};
+  sf::runtime_hardware_sampler sampler;
+  check(sampler.prepare({.mapping = {static_cast<std::byte *>(mapping), extent},
+                         .residency_scratch = {&page_status, 1},
+                         .sample_thread_pmu = scenario == "telemetry-denied"}));
+  sampler.collect();
+  const auto result = managed_flight(mode, cpu, false, false, {},
+                                     managed_telemetry{&sampler, extent});
+  check(::munmap(mapping, extent) == 0);
+  return result;
 }
 
 bool perf_available(perf_hw_id event) {
@@ -2326,6 +2401,11 @@ int main(int argc, char **argv) {
     return prefetch_flight(mode, cpu, scenario);
   if (scenario.starts_with("observation-"))
     return observation_flight(mode, cpu);
+  // Run telemetry-denied only where perf_event_open is known to be denied,
+  // e.g. with syscall fault injection scoped to the test process.
+  if (scenario == "telemetry-none" || scenario == "telemetry-opt-out" ||
+      scenario == "telemetry-denied")
+    return telemetry_flight(cpu, scenario);
   if (scenario == "seal-after-task")
     return managed_flight(mode, cpu, false, false, node_boundary{4, 3});
   if (scenario == "seal-after-read")

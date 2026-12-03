@@ -46,3 +46,10 @@ foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
   set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES
     LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 endforeach()
+
+foreach(scenario IN ITEMS telemetry-none telemetry-opt-out)
+  add_test(NAME "sched-flow.runtime-${scenario}"
+    COMMAND sched-flow-runtime-flight-test "${scenario}")
+  set_tests_properties("sched-flow.runtime-${scenario}" PROPERTIES
+    LABELS integration TIMEOUT 20)
+endforeach()
