@@ -33,6 +33,7 @@ class NativeScorerTests(unittest.TestCase):
                     "submit_ns": 12,
                     "reject_ns": 13,
                     "decision_ns": 14,
+                    "rejection_code": 1,
                 },
                 {"id": 2, "status": "unsubmitted"},
             ],
@@ -52,7 +53,10 @@ class NativeScorerTests(unittest.TestCase):
             },
             "lost_records": 0,
             "trace_losses": {"submission": 0, "cpu": 0, "io": 0},
-            "resources": {"pre_serialization_cpu_ns": 10},
+            "resources": {
+                "pre_serialization_cpu_ns": 10,
+                "resident_payload_capacity_bytes": (65536 + 3 * 32) * 4,
+            },
         }
 
     def evaluate(self):
@@ -103,6 +107,80 @@ class NativeScorerTests(unittest.TestCase):
                 self.run_data["work"] = work | {field: value}
                 self.assert_rejected("work metadata")
 
+    def test_payload_allocation_includes_every_output_slice(self):
+        resources = self.run_data["resources"]
+        for value in (0, (65536 + 32) * 4, True):
+            with self.subTest(value=value):
+                self.run_data["resources"] = resources | {
+                    "resident_payload_capacity_bytes": value
+                }
+                self.assert_rejected("payload capacity")
+
+    def test_only_rejected_attempts_have_an_allowed_rejection_code(self):
+        first, rejected, last = self.run_data["events"]
+        no_code = {
+            key: value for key, value in rejected.items() if key != "rejection_code"
+        }
+        invalid_runs = [
+            [first | {"rejection_code": 2}, rejected, last],
+            [first, rejected, last | {"rejection_code": None}],
+            [first, no_code, last],
+            *(
+                [first, rejected | {"rejection_code": code}, last]
+                for code in (2, True, 10.0)
+            ),
+        ]
+        for events in invalid_runs:
+            with self.subTest(events=events):
+                self.run_data["events"] = events
+                self.assert_rejected("rejection code")
+
+    def test_second_admission_cannot_precede_prior_callback(self):
+        first, _, last = self.run_data["events"]
+        first = first | {"finish_ns": 20}
+        second = first | {
+            "id": 1,
+            "submit_ns": 12,
+            "accept_ns": 18,
+            "decision_ns": 22,
+            "start_ns": 20,
+            "end_ns": 20,
+            "delivery_ns": 20,
+            "finish_ns": 20,
+        }
+        self.run_data.update(
+            events=[first, second, last],
+            runtime_counts={"offered": 2, "accepted": 2, "rejected": 0, "delivered": 2},
+        )
+        self.run_data["work"]["verified_scans"] = 2
+        self.assert_rejected("managed slot")
+        for hidden_bound in (
+            {"decision_ns": 19},
+            {"start_ns": 19},
+            {"end_ns": 19},
+            {"delivery_ns": 19, "finish_ns": 19},
+        ):
+            with self.subTest(hidden_bound=hidden_bound):
+                present = {
+                    "id": 1,
+                    "status": "completed",
+                    "submit_ns": 12,
+                    "decision_ns": 22,
+                    "finish_ns": 21,
+                }
+                self.run_data["events"][1] = present | hidden_bound
+                self.assert_rejected("managed slot")
+
+    def test_lanes_that_never_fill_cannot_have_lost_records(self):
+        for lane in ("submission", "cpu", "io"):
+            with self.subTest(lane=lane):
+                self.run_data.update(
+                    lost_records=1,
+                    trace_losses=dict.fromkeys(("submission", "cpu", "io"), 0)
+                    | {lane: 1},
+                )
+                self.assert_rejected(f"{lane} trace loss")
+
     def test_scorer_and_replay_reject_the_same_unreplayable_ledgers(self):
         trace = self.trace
         for fields in (
@@ -140,13 +218,6 @@ class NativeScorerTests(unittest.TestCase):
                 timestamp = event.pop(field)
                 self.run_data["lost_records"] = 1
                 losses = dict.fromkeys(("submission", "cpu", "io"), 0)
-                self.run_data["trace_losses"] = losses | {lane: 1}
-                result = self.evaluate()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                summary = json.loads(result.stdout)
-                self.assertFalse(summary["capture_gate_pass"])
-                self.assertEqual(summary["missing_trace_timestamps"], 1)
-                self.assertEqual(summary["overall"]["never_submitted"], 1)
                 self.run_data["trace_losses"] = losses | {other_lane: 1}
                 self.assert_rejected(f"{lane} trace loss")
                 event[field] = timestamp
@@ -179,6 +250,78 @@ class NativeScorerTests(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertEqual(summary["overall"]["rejected"], 1)
         self.assertEqual(summary["overall"]["never_submitted"], 1)
+
+    def test_callback_entry_does_not_prove_the_slot_is_free(self):
+        accepted, rejected, _ = self.run_data["events"]
+        rejected["rejection_code"] = 10
+        self.assertEqual(self.evaluate().returncode, 0)
+        accepted["finish_ns"] = 20
+        rejected["rejection_code"] = 1
+        self.assert_rejected("invalid timestamps or disposition")
+
+    def test_deferred_capture_keeps_exact_lane_prefixes_including_hidden_events(self):
+        self.trace = generate(count=19, spacing_ns=0, window_ns=140, elements=32)
+        accepted = []
+        for index in range(13):
+            time = 10 * index
+            row = {
+                "id": index + 5 if index else 0,
+                "status": "completed",
+                "submit_ns": time,
+                "decision_ns": time + 2,
+                "finish_ns": time + 10,
+            }
+            if index < 7:
+                row["accept_ns"] = time + 1
+            if index < 8:
+                row.update(start_ns=time + 3, end_ns=time + 4)
+            if index < 10:
+                row["delivery_ns"] = time + 5
+            accepted.append(row)
+        # Five distinct offers arrive while the first scan still holds the slot.
+        rejected = [
+            {
+                "id": index,
+                "status": "rejected",
+                "rejection_code": 10,
+                "submit_ns": index + 2,
+                "decision_ns": index + 2,
+                "reject_ns": index + 2,
+            }
+            for index in range(1, 6)
+        ]
+        self.run_data.update(
+            events=[
+                accepted[0],
+                *rejected,
+                *accepted[1:],
+                {"id": 18, "status": "unsubmitted"},
+            ],
+            runtime_counts={
+                "offered": 18,
+                "accepted": 13,
+                "rejected": 5,
+                "delivered": 13,
+            },
+            trace_losses={"submission": 17, "cpu": 20, "io": 7},
+            lost_records=44,
+        )
+        self.run_data["work"]["verified_scans"] = 13
+        self.run_data["resources"]["resident_payload_capacity_bytes"] = (
+            65536 + 19 * 32
+        ) * 4
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["capture_gate_pass"])
+        self.assertEqual(summary["missing_trace_timestamps"], 19)
+        self.assertEqual(summary["overall"]["never_submitted"], 1)
+        self.assertEqual(summary["overall"]["rejected"], 5)
+
+        # Preserve the totals while exchanging a retained and a lost stamp.
+        del accepted[6]["accept_ns"]
+        accepted[7]["accept_ns"] = 71
+        self.assert_rejected("submission trace retention")
 
 
 class ScanInputTests(unittest.TestCase):
@@ -231,12 +374,17 @@ class AuthoritativeAccountingTests(unittest.TestCase):
                 "submit_ns": 40,
                 "decision_ns": 45,
                 "reject_ns": 44,
+                "rejection_code": 1,
             },
             {
                 "id": 2,
                 "status": "completed",
                 "submit_ns": 45,
                 "decision_ns": 90,
+                "accept_ns": 80,
+                "start_ns": 85,
+                "end_ns": 95,
+                "delivery_ns": 101,
                 "finish_ns": 103,
             },
             {
@@ -254,8 +402,8 @@ class AuthoritativeAccountingTests(unittest.TestCase):
         ]
         self.run_data = {
             "events": self.events,
-            "trace_losses": {"submission": 1, "cpu": 2, "io": 1},
-            "lost_records": 4,
+            "trace_losses": {"submission": 0, "cpu": 0, "io": 0},
+            "lost_records": 0,
             "runtime_counts": {
                 "offered": 4,
                 "accepted": 3,
@@ -270,10 +418,11 @@ class AuthoritativeAccountingTests(unittest.TestCase):
                 "bytes_read_per_scan": 16384,
                 "bytes_written_per_scan": 16384,
             },
+            "resources": {"resident_payload_capacity_bytes": (65536 + 5 * 4096) * 4},
         }
 
-    def test_trace_loss_does_not_turn_accepted_work_into_unsubmitted(self):
-        self.assertEqual(validate_accounted_run(self.trace, self.run_data), 4)
+    def test_unfinished_work_retains_scheduled_age_after_drain(self):
+        self.assertEqual(validate_accounted_run(self.trace, self.run_data), 0)
         result = summarize(self.offers, self.events, 100, authoritative=True)
         self.assertEqual(result["offered"], 5)
         self.assertEqual(result["never_submitted"], 1)
@@ -282,7 +431,7 @@ class AuthoritativeAccountingTests(unittest.TestCase):
         self.assertEqual(result["unfinished"], 1)
         self.assertEqual(result["accepted_after_cutoff"], 1)
         self.assertEqual(result["unfinished_age_ns"]["max"], 90)
-        self.assertEqual(result["queue_ns"]["max"], 2)
+        self.assertEqual(result["queue_ns"]["max"], 5)
         self.assertEqual(result["service_ns"]["max"], 5)
         self.assertEqual(result["offer_to_finish_ns"]["max"], 12)
         self.assertEqual(result["all_offer_deadline_failures"], 4)
@@ -297,18 +446,6 @@ class AuthoritativeAccountingTests(unittest.TestCase):
             },
             self.events[4],
         ]
-        self.assertEqual(
-            validate_accounted_run(
-                self.trace,
-                self.run_data
-                | {
-                    "events": events,
-                    "trace_losses": {"submission": 2, "cpu": 4, "io": 2},
-                    "lost_records": 8,
-                },
-            ),
-            8,
-        )
         result = summarize(self.offers, events, 100, authoritative=True)
         self.assertEqual(result["cutoff_admission_unknown"], 1)
         self.assertEqual(result["unfinished"], 1)

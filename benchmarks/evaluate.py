@@ -8,6 +8,28 @@ from pathlib import Path
 from scan_ledger import NATIVE_SCAN_SPLIT, validate_ledger
 
 SECOND_NS = 1_000_000_000
+SCAN_TRACE_CAPACITY = 32
+# Order on each producer's ring. None represents an emitted transition
+# that the native runner drains but does not serialize.
+SCAN_TRACE_RECORDS = {
+    "submission": {
+        "completed": (None, "accept_ns", None),  # offered, accepted, dependency_ready
+        "rejected": (None, "reject_ns"),  # offered, rejected
+    },
+    "cpu": {
+        "completed": (None, None, "start_ns", "end_ns")
+    },  # eligible, dispatch, start, end
+    "io": {"completed": (None, None, "delivery_ns")},  # terminal, release, delivery
+}
+SCAN_LIFECYCLE = tuple(
+    field
+    for records in SCAN_TRACE_RECORDS.values()
+    for field in records["completed"]
+    if field is not None
+)
+# Numeric flow_error values serialized by scan.cpp.
+CONTENDED = 1
+FRONTIER_EXHAUSTED = 10
 
 
 def describe(samples):
@@ -181,6 +203,40 @@ def read_json(data):
     return json.loads(data, object_pairs_hook=unique_object)
 
 
+def validate_scan_capture(events, losses):
+    """Validate the native runner's two drain modes against each trace ring."""
+    # Per-attempt drains cannot overflow: one attempt can publish at most one
+    # new job, plus work from the previous job's tail. Deferred drain retains
+    # exactly the first buffer of events on each lane, including hidden ones.
+    deferred = any(losses.values())
+    streams = {
+        lane: [
+            (event, field)
+            for event in events
+            for field in records.get(event["status"], ())
+        ]
+        for lane, records in SCAN_TRACE_RECORDS.items()
+    }
+    missing_count = 0
+    for lane, emitted in streams.items():
+        missing = sum(
+            field is not None and field not in event for event, field in emitted
+        )
+        if missing > losses[lane]:
+            raise ValueError(f"{lane} trace loss does not cover missing timestamps")
+        missing_count += missing
+    for lane, emitted in streams.items():
+        retained = min(len(emitted), SCAN_TRACE_CAPACITY) if deferred else len(emitted)
+        if losses[lane] != len(emitted) - retained:
+            raise ValueError(f"{lane} trace loss does not match the emitted buffer")
+        for index, (event, field) in enumerate(emitted):
+            if field is not None and (field in event) != (index < retained):
+                raise ValueError(
+                    f"{lane} trace retention cannot explain {field} for offer {event['id']}"
+                )
+    return missing_count
+
+
 def validate_accounted_run(trace, run):
     """Reconcile the native fixture with admission, delivery and trace records."""
     validate_ledger(trace)
@@ -191,7 +247,7 @@ def validate_accounted_run(trace, run):
     if (
         type(lost_records) is not int
         or not isinstance(losses, dict)
-        or set(losses) != {"submission", "cpu", "io"}
+        or losses.keys() != SCAN_TRACE_RECORDS.keys()
         or any(type(count) is not int or count < 0 for count in losses.values())
         or sum(losses.values()) != lost_records
     ):
@@ -206,25 +262,27 @@ def validate_accounted_run(trace, run):
     if len(by_id) != len(offers):
         raise ValueError("missing authoritative offer dispositions")
 
-    missing_trace = dict.fromkeys(losses, 0)
-    lifecycle = {
-        "accept_ns": "submission",
-        "start_ns": "cpu",
-        "end_ns": "cpu",
-        "delivery_ns": "io",
-    }
-    timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *lifecycle}
+    events = [by_id[offer["id"]] for offer in offers]
+    timestamps = {"submit_ns", "decision_ns", "reject_ns", "finish_ns", *SCAN_LIFECYCLE}
     counts = dict.fromkeys(("unsubmitted", "completed", "rejected"), 0)
     previous_decision = 0
-    for offer in offers:
+    previous_finish = 0
+    for offer, event in zip(offers, events):
         job_id = offer["id"]
-        event = by_id[job_id]
         status = event["status"]
         present = timestamps & event.keys()
         if "expire_ns" in event:
             raise ValueError(f"unexpected expiration for offer {job_id}")
         if any(type(event[key]) is not int for key in present):
             raise ValueError(f"non-integer timestamp for offer {job_id}")
+        code = event.get("rejection_code")
+        if status == "rejected":
+            if type(code) is not int or code not in (CONTENDED, FRONTIER_EXHAUSTED):
+                raise ValueError(
+                    f"invalid or missing rejection code for offer {job_id}"
+                )
+        elif "rejection_code" in event:
+            raise ValueError(f"unexpected rejection code for offer {job_id}")
 
         match status:
             case "unsubmitted":
@@ -244,26 +302,36 @@ def validate_accounted_run(trace, run):
                 valid = offer["offer_ns"] <= submit < cutoff and submit <= decision
                 if status == "completed":
                     finish = event.get("finish_ns", -1)
-                    observed = [event[key] for key in lifecycle if key in event]
+                    observed = [event[key] for key in SCAN_LIFECYCLE if key in event]
                     chain = [submit, *observed, finish]
                     valid &= chain == sorted(chain) and "reject_ns" not in present
                     valid &= event.get("accept_ns", submit) <= decision
-                    for field, lane in lifecycle.items():
-                        missing_trace[lane] += field not in present
+                    # The prior callback starts before the slot is released.
+                    # Every upper bound on this acceptance must be at least
+                    # that late, even if acceptance and CPU timestamps were lost.
+                    if valid and min(decision, *observed, finish) < previous_finish:
+                        raise ValueError(
+                            f"managed slot still occupied at acceptance or execution of offer {job_id}"
+                        )
+                    previous_finish = finish
                 else:
                     rejection = event.get("reject_ns", submit)
                     valid &= submit <= rejection <= decision
-                    valid &= not present.intersection((*lifecycle, "finish_ns"))
-                    missing_trace["submission"] += "reject_ns" not in present
+                    valid &= not present.intersection((*SCAN_LIFECYCLE, "finish_ns"))
+                    # Frontier exhaustion means an earlier scan holds the
+                    # slot. Contention in FLOW validation occurs after the
+                    # slot was acquired; the rejection gives an upper bound.
+                    if code == FRONTIER_EXHAUSTED:
+                        valid &= counts["completed"] > 0
+                    else:
+                        valid &= previous_finish <= event.get("reject_ns", decision)
             case _:
                 valid = False
         if not valid:
             raise ValueError(f"invalid timestamps or disposition for offer {job_id}")
         counts[status] += 1
 
-    for lane, missing in missing_trace.items():
-        if missing > losses[lane]:
-            raise ValueError(f"{lane} trace loss does not cover missing timestamps")
+    missing_trace = validate_scan_capture(events, losses)
 
     delivered = counts["completed"]  # Exact final delivery, including drain.
     expected_counts = {
@@ -295,7 +363,21 @@ def validate_accounted_run(trace, run):
         raise ValueError(
             "native scan work metadata does not match fixture or deliveries"
         )
-    return sum(missing_trace.values())
+
+    resources = run.get("resources")
+    payload = (
+        resources.get("resident_payload_capacity_bytes")
+        if isinstance(resources, dict)
+        else None
+    )
+    if (
+        type(payload) is not int
+        or payload != trace["buffer_elements"] * 4 + len(offers) * scan_bytes
+    ):
+        raise ValueError(
+            "native scan payload capacity does not match fixture allocation"
+        )
+    return missing_trace
 
 
 def main():
