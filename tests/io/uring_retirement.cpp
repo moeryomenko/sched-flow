@@ -3,12 +3,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <latch>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -339,6 +343,160 @@ void shared_device_turn() {
   small_port.finish(small_owner, 3, 0);
   check(large_owner.quiescent() && small_owner.quiescent(),
         "preexisting cleanup failed without a waiter");
+}
+
+void file_admission_under_small_backlog() {
+  constexpr unsigned small_bytes = 4;
+  constexpr unsigned active_small = 3;
+  constexpr unsigned large_bytes = active_small * small_bytes;
+  constexpr unsigned bypass_limit = 3;
+  constexpr unsigned small_count =
+      active_small + 2 + bypass_limit + active_small + 1;
+  scripted_port port;
+  device_group::account account;
+  // Leave operation slots free: byte pressure makes the large read ineligible.
+  device_group device{{active_small + 1, large_bytes}, port, account};
+  native_service service{port, device, {.bypass_limit = bypass_limit}};
+  native_resource small_file, large_file;
+  check(service.attach(small_file, {52, descriptor_kind::ordinary},
+                       positional_file{large_bytes}) &&
+            service.attach(large_file, {53, descriptor_kind::ordinary},
+                           positional_file{large_bytes}),
+        "attach ordinary FILE admission fixtures");
+
+  std::array<std::array<std::byte, small_bytes>, small_count> small_buffers{};
+  std::array<observations, small_count> small_results{};
+  std::array<std::optional<native_transfer>, small_count> small_reads{};
+  std::array<std::byte, large_bytes> large_buffer{};
+  observations large_result;
+  native_transfer large_read{
+      large_file,    mutable_buffer{large_buffer},          0, transfer_done,
+      &large_result, {.traffic = traffic_class::background}};
+
+  unsigned posted = 0;
+  const auto post_small = [&] {
+    check(posted < small_count, "small FILE script exhausted");
+    auto &read = small_reads[posted].emplace(
+        small_file, mutable_buffer{small_buffers[posted]},
+        std::uint64_t{posted} * small_bytes, transfer_done,
+        &small_results[posted]);
+    check(service.post(read) == start_result::accepted, "post small FILE read");
+    adopt(port);
+    ++posted;
+  };
+  const auto finish_small = [&](unsigned sqe_index) {
+    const auto &sqe = port.entries[sqe_index];
+    const auto request = sqe.off / small_bytes;
+    check(sqe.opcode == IORING_OP_READ && sqe.fd == 52 &&
+              sqe.off % small_bytes == 0 && request < posted &&
+              sqe.len == small_bytes && !(sqe.flags & IOSQE_FIXED_FILE),
+          "small FILE SQE did not match a posted read");
+    check(!small_results[request].transfer,
+          "small FILE read already completed");
+    port.finish(service, sqe_index, small_bytes);
+    drain(service, phase::delivery);
+    check(outcome<transfer_result>(small_results[request].transfer).bytes ==
+              small_bytes,
+          "small FILE read did not complete");
+  };
+  const auto check_usage = [&](unsigned operations, unsigned bytes) {
+    const auto usage = account.usage();
+    check(usage.operations == operations && usage.bytes == bytes,
+          "FILE device operation/byte charges differ from active reads");
+  };
+
+  for (unsigned i = 0; i != active_small; ++i)
+    post_small();
+  drain(service, phase::admission);
+  check(port.prepared == active_small, "small FILE reads did not fill bytes");
+  port.submit(active_small);
+  check_usage(active_small, large_bytes);
+
+  check(service.post(large_read) == start_result::accepted,
+        "post large FILE read");
+  adopt(port);
+  post_small();
+  post_small();
+  drain(service, phase::admission);
+  check(port.prepared == active_small,
+        "large FILE read bypassed byte pressure");
+  check_usage(active_small, large_bytes);
+
+  // Before the bypass bound, each release admits one small read. Post
+  // another before every release so the ready backlog never runs dry.
+  for (unsigned i = 0; i != bypass_limit; ++i) {
+    post_small();
+    finish_small(i);
+    check_usage(active_small - 1, large_bytes - small_bytes);
+    drain(service, phase::admission);
+    check(port.prepared == active_small + i + 1,
+          "small FILE replacement did not admit before the bypass bound");
+    check_usage(active_small, large_bytes);
+    port.submit(1);
+  }
+
+  constexpr unsigned admitted_small = active_small + bypass_limit;
+  // The protected turn spans multiple releases. Younger reads could fit,
+  // but must wait; the account must equal only the remaining finite work.
+  for (unsigned remaining = active_small; remaining != 0; --remaining) {
+    post_small();
+    finish_small(admitted_small - remaining);
+    check_usage(remaining - 1, (remaining - 1) * small_bytes);
+    if (remaining > 1) {
+      drain(service, phase::admission);
+      check(port.prepared == admitted_small && !large_result.transfer,
+            "FILE turn admitted work before the large read fit");
+      check_usage(remaining - 1, (remaining - 1) * small_bytes);
+    }
+  }
+
+  drain(service, phase::admission);
+  const auto &large_sqe = port.entries[admitted_small];
+  check(port.prepared == admitted_small + 1 &&
+            large_sqe.opcode == IORING_OP_READ && large_sqe.fd == 53 &&
+            large_sqe.len == large_bytes &&
+            !(large_sqe.flags & IOSQE_FIXED_FILE),
+        "large FILE read missed its full capacity-release opportunity");
+  check_usage(1, large_bytes);
+  port.submit(1);
+  post_small();
+  drain(service, phase::admission);
+  check(port.prepared == admitted_small + 1,
+        "small FILE read admitted while the large read held all bytes");
+  port.finish(service, admitted_small, large_bytes);
+  drain(service, phase::delivery);
+  check(outcome<transfer_result>(large_result.transfer).bytes == large_bytes,
+        "large FILE read did not complete");
+  check_usage(0, 0);
+
+  for (unsigned retired = admitted_small; retired < posted;) {
+    const auto admitted = std::min(active_small, posted - retired);
+    drain(service, phase::admission);
+    check(port.prepared == retired + admitted + 1,
+          "younger FILE backlog did not resume after the large read");
+    check_usage(admitted, admitted * small_bytes);
+    port.submit(admitted);
+    for (unsigned remaining = admitted; remaining != 0; --remaining) {
+      finish_small(retired + 1);
+      ++retired;
+      check_usage(remaining - 1, (remaining - 1) * small_bytes);
+    }
+  }
+
+  service.request_cleanup(small_file);
+  service.request_cleanup(large_file);
+  drain(service, phase::control);
+  check(port.prepared == posted + 3 &&
+            port.entries[posted + 1].opcode == IORING_OP_CLOSE &&
+            port.entries[posted + 2].opcode == IORING_OP_CLOSE,
+        "FILE admission cleanup did not commit both closes");
+  port.submit(2);
+  port.finish(service, posted + 1, 0);
+  port.finish(service, posted + 2, 0);
+  check_usage(0, 0);
+  check(service.quiescent(), "FILE admission left native obligations");
+  std::puts("scripted ordinary FILE: sustained small backlog, protected large "
+            "admission, and complete permit retirement passed");
 }
 
 void precommit_deadline_and_close_recovery() {
@@ -1004,7 +1162,12 @@ __wrap_io_uring_clone_buffers(io_uring *dst, io_uring *src) noexcept {
   return 0;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view{argv[1]} == "file-admission") {
+    shared_device_turn();
+    file_admission_under_small_backlog();
+    return 0;
+  }
   callback_acknowledgement_uses_only_the_port();
   retirement_and_exhaustion();
   shared_device_turn();

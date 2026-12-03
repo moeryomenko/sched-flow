@@ -95,7 +95,10 @@ if(TARGET sched-flow-linux-uring)
     "LINKER:--wrap=io_uring_clone_buffers"
   )
   add_test(NAME sched-flow.uring-retirement COMMAND sched-flow-uring-retirement-test)
-  set_tests_properties(sched-flow.uring-retirement PROPERTIES LABELS unit TIMEOUT 20)
+  add_test(NAME sched-flow.uring-file-admission
+    COMMAND sched-flow-uring-retirement-test file-admission)
+  set_tests_properties(sched-flow.uring-retirement sched-flow.uring-file-admission
+    PROPERTIES LABELS unit TIMEOUT 20)
   list(APPEND io_test_targets sched-flow-uring-retirement-test)
   add_executable(sched-flow-uring-native-test uring_native.cpp)
   target_link_libraries(sched-flow-uring-native-test PRIVATE sched-flow-linux-uring Threads::Threads)
