@@ -20,10 +20,13 @@ queue=$(busybox cat /queue)
 [ "$queue" = 1 ]
 
 while IFS= read -r module; do
+    echo "Loading guest dependency $module"
     insmod "/modules/$module"
 done </modules/order
+echo "Loading guest driver schedflow_igb"
 insmod /modules/schedflow_igb.ko "queue=$queue"
 
+echo "Selecting fixture PCI function and RX queue $queue"
 for dev in /sys/class/net/*; do
     [ "$(busybox cat "$dev/address")" = '52:54:00:5a:50:01' ] || continue
     ip link set "${dev##*/}" name receiver
@@ -34,9 +37,11 @@ dev=/sys/class/net/receiver
 [ "$(busybox cat "$dev/device/device")" = 0x10c9 ]
 [ "$(busybox basename "$(busybox readlink "$dev/device/driver")")" = schedflow_igb ]
 [ "$(busybox cat /sys/module/schedflow_igb/parameters/queue)" = "$queue" ]
+echo "Bringing fixture interface up"
 ip link set receiver up
 [ -d "$dev/queues/rx-0" ] && [ -d "$dev/queues/rx-$queue" ]
-busybox timeout 10 /bin/register receiver "$queue"
+echo "Registering fixture RX queue $queue"
+timeout -k 2s 10s /bin/register receiver "$queue"
 
 # Ring close schedules kernel teardown. Leave the interface up until the
 # driver reports its transition back to the ordinary queue.
@@ -51,3 +56,5 @@ busybox grep -F 'fixture RX queue 1 start rc=0 posted=16' /queue-dmesg
 busybox grep -F 'fixture RX queue 1 start rc=0 posted=0' /queue-dmesg
 ip link set receiver down
 rmmod schedflow_igb
+[ ! -e /sys/module/schedflow_igb ]
+echo "Fixture interface down and module unloaded"

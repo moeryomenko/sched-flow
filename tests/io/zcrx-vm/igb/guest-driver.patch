@@ -112,7 +112,30 @@
  
  static int igb_setup_all_tx_resources(struct igb_adapter *);
  static int igb_setup_all_rx_resources(struct igb_adapter *);
-@@ -1995,7 +1978,27 @@
+@@ -948,7 +931,7 @@
+ 		if (err)
+ 			goto err_free;
+ 
+-		netif_napi_set_irq(&q_vector->napi,
++		netif_napi_set_irq_locked(&q_vector->napi,
+ 				   adapter->msix_entries[vector].vector);
+ 	}
+ 
+@@ -1395,6 +1378,13 @@
+ 	struct net_device *netdev = adapter->netdev;
+ 	struct pci_dev *pdev = adapter->pdev;
+ 	int err = 0;
++
++	/* Queue 1 requires MSI-X. Do not rebuild single-queue NAPI
++	 * state under the instance lock if MSI-X setup fails.
++	 */
++	if (netdev->queue_mgmt_ops)
++		return adapter->flags & IGB_FLAG_HAS_MSIX ?
++			igb_request_msix(adapter) : -EOPNOTSUPP;
+ 
+ 	if (adapter->flags & IGB_FLAG_HAS_MSIX) {
+ 		err = igb_request_msix(adapter);
+@@ -1995,7 +1985,27 @@
  	 */
  	for (i = 0; i < adapter->num_rx_queues; i++) {
  		struct igb_ring *ring = adapter->rx_ring[i];
@@ -141,7 +164,25 @@
  			igb_alloc_rx_buffers_zc(ring, ring->xsk_pool,
  						igb_desc_unused(ring));
  		else
-@@ -2942,6 +2945,9 @@
+@@ -2132,7 +2142,7 @@
+ 
+ 	for (i = 0; i < adapter->num_q_vectors; i++) {
+ 		napi = &adapter->q_vector[i]->napi;
+-		napi_enable(napi);
++		napi_enable_locked(napi);
+ 		igb_set_queue_napi(adapter, i, napi);
+ 	}
+ 
+@@ -2203,7 +2213,7 @@
+ 
+ 	for (i = 0; i < adapter->num_q_vectors; i++) {
+ 		if (adapter->q_vector[i]) {
+-			napi_disable(&adapter->q_vector[i]->napi);
++			napi_disable_locked(&adapter->q_vector[i]->napi);
+ 			igb_set_queue_napi(adapter, i, NULL);
+ 		}
+ 	}
+@@ -2942,6 +2952,9 @@
  {
  	struct igb_adapter *adapter = netdev_priv(dev);
  
@@ -151,11 +192,10 @@
  	switch (xdp->command) {
  	case XDP_SETUP_PROG:
  		return igb_xdp_setup(dev, xdp);
-@@ -3032,6 +3038,152 @@
- 
+@@ -3033,12 +3046,172 @@
  	return nxmit;
  }
-+
+ 
 +static struct device *schedflow_rx_dma_dev(struct net_device *dev, int idx)
 +{
 +	struct igb_adapter *adapter = netdev_priv(dev);
@@ -301,10 +341,32 @@
 +    .ndo_queue_start = schedflow_rx_start,
 +    .ndo_queue_get_dma_dev = schedflow_rx_dma_dev,
 +};
- 
++
++/* Preserve the stock unicast sync bookkeeping on the live address lists.
++ * The existing filter path is non-sleeping and can take the address lock
++ * from the ops-locked async callback.
++ */
++static int schedflow_set_rx_mode(struct net_device *dev,
++				struct netdev_hw_addr_list *uc,
++				struct netdev_hw_addr_list *mc)
++{
++	netif_addr_lock_bh(dev);
++	igb_set_rx_mode(dev);
++	netif_addr_unlock_bh(dev);
++	return 0;
++}
++
  static const struct net_device_ops igb_netdev_ops = {
  	.ndo_open		= igb_open,
-@@ -3213,6 +3365,12 @@
+ 	.ndo_stop		= igb_close,
+ 	.ndo_start_xmit		= igb_xmit_frame,
+ 	.ndo_get_stats64	= igb_get_stats64,
+-	.ndo_set_rx_mode	= igb_set_rx_mode,
++	.ndo_set_rx_mode_async	= schedflow_set_rx_mode,
+ 	.ndo_set_mac_address	= igb_set_mac,
+ 	.ndo_change_mtu		= igb_change_mtu,
+ 	.ndo_eth_ioctl		= igb_ioctl,
+@@ -3213,6 +3386,12 @@
  	u8 part_str[E1000_PBANUM_LENGTH];
  	int err;
  
@@ -317,7 +379,7 @@
  	/* Catch broken hardware that put the wrong VF device ID in
  	 * the PCIe SR-IOV capability.
  	 */
-@@ -3264,6 +3422,7 @@
+@@ -3264,6 +3443,7 @@
  	hw->hw_addr = adapter->io_addr;
  
  	netdev->netdev_ops = &igb_netdev_ops;
@@ -325,7 +387,7 @@
  	igb_set_ethtool_ops(netdev);
  	netdev->watchdog_timeo = 5 * HZ;
  
-@@ -3363,7 +3522,7 @@
+@@ -3363,7 +3543,7 @@
  
  	/* MTU range: 68 - 9216 */
  	netdev->min_mtu = ETH_MIN_MTU;
@@ -334,7 +396,7 @@
  
  	adapter->en_mng_pt = igb_enable_mng_pass_thru(hw);
  
-@@ -4151,6 +4310,9 @@
+@@ -4151,6 +4331,9 @@
  		return -EBUSY;
  	}
  
@@ -344,7 +406,16 @@
  	if (!resuming)
  		pm_runtime_get_sync(&pdev->dev);
  
-@@ -4757,6 +4919,10 @@
+@@ -4195,7 +4378,7 @@
+ 
+ 	for (i = 0; i < adapter->num_q_vectors; i++) {
+ 		napi = &adapter->q_vector[i]->napi;
+-		napi_enable(napi);
++		napi_enable_locked(napi);
+ 		igb_set_queue_napi(adapter, i, napi);
+ 	}
+ 
+@@ -4757,6 +4940,10 @@
  	srrctl = IGB_RX_HDR_LEN << E1000_SRRCTL_BSIZEHDRSIZE_SHIFT;
  	srrctl |= buf_size >> E1000_SRRCTL_BSIZEPKT_SHIFT;
  	srrctl |= E1000_SRRCTL_DESCTYPE_ADV_ONEBUF;
@@ -355,7 +426,7 @@
  	if (hw->mac.type >= e1000_82580)
  		srrctl |= E1000_SRRCTL_TIMESTAMP;
  	/* Only set Drop Enable if VFs allocated, or we are supporting multiple
-@@ -5023,6 +5189,8 @@
+@@ -5023,6 +5210,8 @@
  void igb_free_rx_resources(struct igb_ring *rx_ring)
  {
  	igb_clean_rx_ring(rx_ring);
@@ -364,7 +435,7 @@
  
  	rx_ring->xdp_prog = NULL;
  	xdp_rxq_info_unreg(&rx_ring->xdp_rxq);
-@@ -5074,6 +5242,9 @@
+@@ -5074,6 +5263,9 @@
  		igb_clean_rx_ring_zc(rx_ring);
  		goto skip_for_xsk;
  	}
@@ -374,7 +445,7 @@
  
  	/* Free all the Rx ring sk_buffs */
  	while (i != rx_ring->next_to_alloc) {
-@@ -6675,7 +6846,9 @@
+@@ -6675,7 +6867,9 @@
  
  	igb_dump(adapter);
  	netdev_err(adapter->netdev, "Reset adapter\n");
@@ -384,7 +455,7 @@
  	rtnl_unlock();
  }
  
-@@ -8291,7 +8464,7 @@
+@@ -8291,7 +8485,7 @@
  	if (q_vector->tx.ring)
  		clean_complete = igb_clean_tx_irq(q_vector, budget);
  
@@ -395,7 +466,16 @@
  		xsk_pool = READ_ONCE(q_vector->rx.ring->xsk_pool);
 --- a/igb_ethtool.c
 +++ b/igb_ethtool.c
-@@ -906,6 +906,9 @@
+@@ -15,6 +15,8 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/highmem.h>
+ #include <linux/mdio.h>
++
++#include <net/netdev_lock.h>
+ 
+ #include "igb.h"
+ 
+@@ -906,6 +908,9 @@
  		return 0;
  	}
  
@@ -405,7 +485,7 @@
  	while (test_and_set_bit(__IGB_RESETTING, &adapter->state))
  		usleep_range(1000, 2000);
  
-@@ -2018,6 +2021,11 @@
+@@ -2018,6 +2023,11 @@
  	u8 forced_speed_duplex, autoneg;
  	bool if_running = netif_running(netdev);
  
@@ -417,7 +497,16 @@
  	set_bit(__IGB_TESTING, &adapter->state);
  
  	/* can't do offline tests on media switching devices */
-@@ -3424,6 +3432,9 @@
+@@ -3031,7 +3041,7 @@
+ {
+ 	struct e1000_hw *hw = &adapter->hw;
+ 
+-	ASSERT_RTNL();
++	netdev_assert_locked_ops_compat(adapter->netdev);
+ 
+ 	for (int i = 0; i < IGB_RSS_KEY_SIZE / 4; i++) {
+ 		u32 val = get_unaligned_le32(&adapter->rss_key[i * 4]);
+@@ -3424,6 +3434,9 @@
  	unsigned int max_combined = 0;
  
  	/* Verify they are not requesting separate vectors */
@@ -427,7 +516,7 @@
  	if (!count || ch->rx_count || ch->tx_count)
  		return -EINVAL;
  
-@@ -3481,6 +3492,7 @@
+@@ -3481,6 +3494,7 @@
  }
  
  static const struct ethtool_ops igb_ethtool_ops = {

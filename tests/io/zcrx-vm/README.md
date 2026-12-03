@@ -12,9 +12,9 @@ a five-second termination grace period.
 
 The test needs QEMU 11.1.4 with KVM, the A3 `7.3.6-arch1-2` Arch kernel and
 its matching stock dependency modules, liburing 2.15, libmnl, a GNU C
-compiler, kmod, BusyBox, util-linux `mount`, iproute2 `ip`, cpio, gzip and
-zstd. Kbuild uses the signed prepared headers, GCC 16.2.1, GNU binutils 2.47,
-and `pahole` 1.32 for module BTF. The build leaves kernel and module checks
+compiler, kmod, BusyBox, GNU `timeout`, util-linux `mount`, iproute2 `ip`,
+cpio, gzip and zstd. Kbuild uses the signed prepared headers, GCC 16.2.1,
+GNU binutils 2.47, and `pahole` 1.32 for module BTF. The build leaves kernel and module checks
 enabled. Build with the authenticated private inputs documented in
 [igb/inputs.md](igb/inputs.md); the keyring must be independently trusted.
 Neither build nor launch requires host root.

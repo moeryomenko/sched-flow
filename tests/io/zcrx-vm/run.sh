@@ -59,6 +59,7 @@ copy_program "$(command -v mount)" /bin/mount
 copy_program "$(command -v insmod)" /bin/insmod
 copy_program "$(command -v rmmod)" /bin/rmmod
 copy_program "$(command -v ip)" /bin/ip
+copy_program "$(command -v timeout)" /bin/timeout
 
 install -m755 "$here/guest-init" "$root/init"
 install -m644 "$module" "$root/modules/schedflow_igb.ko"
@@ -97,6 +98,6 @@ timeout -k 5s 90s qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 
 	-netdev 'hubport,id=isolated,hubid=0' \
 	-device 'igb,netdev=isolated,mac=52:54:00:5a:50:01' \
 	-kernel "$kernel" -initrd "$work/initrd.gz" \
-	-append 'console=ttyS0 rdinit=/init loglevel=4 panic=-1' |
+	-append 'console=ttyS0 rdinit=/init loglevel=6 panic=-1' |
 	tr -d '\r' | tee "$work/console.log"
 grep -Fxq 'ZCRX_QUEUE_EXIT=0' "$work/console.log"
