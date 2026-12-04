@@ -200,6 +200,12 @@ def shutdown_checkpoint(point, submitted, owners, held_window, sealed, release, 
     ):
         raise ValueError("shutdown checkpoint claims execution without a live owner")
 
+    # The control task can only retire after it returns. If the task
+    # already entered at the sample clock, it is still blocked during
+    # both reads because the coordinator releases it after the checkpoint.
+    if held_window is not None and held_window[0] <= sample and not active:
+        raise ValueError("shutdown checkpoint lost the held active flow")
+
     if (unfinished is None) != (age is None):
         raise ValueError("shutdown checkpoint has incomplete unfinished offer evidence")
     if unfinished is None:

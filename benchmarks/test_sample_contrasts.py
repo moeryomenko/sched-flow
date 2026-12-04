@@ -108,6 +108,13 @@ class ContrastTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     shutdown_chronology(trace, changed)
 
+        for checkpoint in ("at_seal", "timeout"):
+            with self.subTest(checkpoint=checkpoint):
+                changed = deepcopy(raw)
+                changed[checkpoint]["active_flows"] = 0
+                with self.assertRaisesRegex(ValueError, "lost the held active flow"):
+                    shutdown_chronology(trace, changed)
+
         # The seal read can occur much later than its sample timestamp, but
         # it still precedes the timeout read for this same unfinished offer.
         changed = deepcopy(raw)
