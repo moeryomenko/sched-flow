@@ -126,3 +126,70 @@ are confirmed. Uncertain execution must keep its spent-input disposition;
 the real custodian must confirm that the previous process and its resources
 are safe before a reserve is used. The mock dispatches in process and has no
 child to drain. Do not connect this mock to a replay command line.
+
+## Synthetic whole-arm dispatch
+
+`dispatch-fake` connects custody to the existing [whole-arm
+scorer](../paired-score/whole-arms.md) using an in-process model. Use a
+fresh synthetic bundle and an independently prepared synthetic owner
+authorization. There is no authorization-issuing or release command.
+The model does not execute binaries, run commands, open sealed inputs or
+collect measurements.
+
+```sh
+python3 -B benchmarks/cohort-handoff/handoff.py init-mock --store "$store"
+python3 -B benchmarks/cohort-handoff/handoff.py dispatch-fake \
+  --store "$store" --bundle "$bundle" --authorization "$owner/authorization.json" \
+  > "$receipts"
+python3 -B benchmarks/paired-score/score.py "$bundle/score-plan.json" "$receipts" \
+  --plan-sha256 "$owner_score_plan_sha256"
+```
+
+Initialization is needed only for a new store. Use the same private
+filesystem and permissions described above. All input files are capped at
+1 MiB each. The authorization parent must be separate from the bundle.
+Hash file pins over exact bytes; hash descriptors and ledgers with
+`whole_arm_descriptor.commitment`. The following records have strict fields
+except the existing score plan, descriptor and ledger contracts:
+
+| File | Content |
+|---|---|
+| Owner `authorization.json` | `format: "cohort-fake-owner-authorization-v1"`, `store_id`, `request_sha256` (pins `dispatch.json`). Supply it out of band in the exercise; the request cannot authorize itself. This is a trusted-local simulation, with no signature or release authority. |
+| Bundle `dispatch.json` | `format: "cohort-fake-dispatch-v1"`, `cohort_id`, `reservation_id` (both `mock-…`), `reservation_sha256`, `build_sha256`, `score_plan_sha256`, and `trace_loss_arm` (`null` or a one-based dispatch ordinal for one simulated trace loss). |
+| `reservation.mock` | `format: "cohort-fake-reservation-v1"`, `id`, `not_before_ns`, `expires_ns` (Unix epoch nanoseconds, start inclusive and expiration exclusive). Must still match and be current just before each arm crosses the fake boundary. |
+| `build.mock` | `format: "cohort-fake-build-v1"`, `revision`, `tree` (stand-in 40- or 64-digit lowercase hex values), `manifest_sha256`, `fixed_binary_sha256`, `candidate_binary_sha256`. The two binary pins must match. |
+| `manifest.mock`, `fixed_binary.mock`, `candidate_binary.mock` | Text stand-ins: one line `fake-manifest:mock-<id>` or `fake-binary:mock-<id>`, respectively, terminated by LF. The tool checks their exact file hashes. |
+| `score-plan.json` | `paired-score-plan-v1`, adapter `synthetic-blocks`. Use the usual decision limits, alternating primaries and at most one reserve per arm order. Choose store-wide unique slot IDs. Synthetic descriptor build and binary fields retain their required `null` values; the separate stand-in identity is in dispatch provenance. |
+| `ledgers.json` | Object keyed by every planned slot ID, including reserves. Each value is the array of original synthetic ledger objects in zero-based block order. The tool rebuilds `describe` for every slot and rejects duplicate effective blocks. |
+
+The existing store claims all slots before any fake call, including unused
+reserves. A trace-loss injection finishes both arms and may consume the
+next same-order reserve; the scorer independently decides whether the
+substitution is eligible. `--pause-at N` is a test hook: it stops the process
+after the durable start of call `N`; `SIGCONT` continues, with a fresh
+reservation check before entering the model. An interrupted or killed
+dispatch cannot resume or retry. A `started` row after a kill means the
+arm may have run. Captures without a committed hash are incomplete even if
+a file exists.
+
+On completion, stdout is the normal `paired-score-receipts-v1` index with
+paths and SHA-256 pins for the raw arm streams in the store. A refused,
+interrupted, or exhausted dispatch exits `2` with no index. The adjacent
+`dispatch` member of each NDJSON block matches the `fake_arms.dispatch_json`
+record written before the call. Join `fake_arms.sequence` to `arms.sequence`
+to check provenance and `capture_sha256`. Provenance binds both ordered
+input commitments, the current arm and attempt, the original score plan
+(including limits and all fallback order), and the build and reservation.
+The scorer checks the underlying blocks and their hashes; it does not
+authenticate the custodian or audit the private store.
+
+The SQLite extension is additive: existing v1 claims and uniqueness checks
+stay in place. Fake attempts use their whole effective-work digest as
+`input_sha256`; `fake_effective_blocks` additionally prevents reuse of an
+individual block, including through relabelled slots or unstarted reserves.
+Old opaque mock pins retain their original meaning; the new tables cannot
+recover block identities from those commitments. Use the designated store
+for every destination and invocation.
+
+Reproduce the two-CLI exercise with
+`PYTHONPATH=benchmarks python3 -B -m unittest -v test_fake_dispatch`.

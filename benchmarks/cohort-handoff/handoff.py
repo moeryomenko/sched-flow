@@ -9,12 +9,22 @@ import signal
 import sqlite3
 import stat
 import sys
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
 from types import MappingProxyType
+
+from fake_capture import (
+    INVALID_CAPTURE_ERRORS,
+    UnsupportedAdapter,
+    canonical_bytes,
+    capture,
+    synthetic_plan,
+    validate_ledgers,
+)
 
 SCHEMA = "cohort-handoff-mock-v1"
 MAX_FILE_BYTES = 1024 * 1024
@@ -283,44 +293,71 @@ def _run_pair(
     return valid
 
 
-def _run(db: sqlite3.Connection, args: argparse.Namespace) -> None:
+def _store_id(db: sqlite3.Connection) -> str:
     store = db.execute("SELECT store_id FROM custody_store").fetchall()
     if len(store) != 1:
         raise Refused("invalid mock custody store identity")
-    store_id = _token(store[0][0], "[a-f0-9]{32}")
-    data, binding, pairs = _validate(args.bundle, args.pins, store_id)
+    return _token(store[0][0], "[a-f0-9]{32}")
+
+
+def _claim(db, data, cohort_id, cohort_sha, pairs, *, effective_blocks=None):
     plan_sha = _sha256(data)
-    if args.operation == "run-mock":
-        try:
-            with db:
+    try:
+        with db:
+            db.execute(
+                "INSERT INTO claims VALUES (?, ?, ?, ?, 'active')",
+                (plan_sha, cohort_id, cohort_sha, data.decode()),
+            )
+            db.executemany(
+                "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, 'unstarted')",
+                (
+                    (pin.input_id, pin.input_sha256, plan_sha, group, pair, attempt)
+                    for group, pair, attempt, pin in pairs
+                ),
+            )
+            if effective_blocks is not None:
+                # Additive extension to v1; all existing claim rows and uniqueness
+                # constraints remain authoritative for both workflows.
                 db.execute(
-                    "INSERT INTO claims VALUES (?, ?, ?, ?, 'active')",
-                    (
-                        plan_sha,
-                        binding["cohort_id"],
-                        binding["cohort_sha256"],
-                        data.decode(),
-                    ),
+                    "CREATE TABLE IF NOT EXISTS fake_effective_blocks ("
+                    "block_sha256 TEXT PRIMARY KEY NOT NULL, "
+                    "input_id TEXT NOT NULL REFERENCES attempts)"
                 )
                 db.executemany(
-                    "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, 'unstarted')",
+                    "INSERT INTO fake_effective_blocks VALUES (?, ?)",
                     (
-                        (
-                            pin.input_id,
-                            pin.input_sha256,
-                            plan_sha,
-                            pair.group_index,
-                            pair.pair_index,
-                            attempt_index,
-                        )
-                        for pair in pairs
-                        for attempt_index, pin in enumerate(pair.inputs)
+                        (digest, input_id)
+                        for input_id, digests in effective_blocks.items()
+                        for digest in digests
                     ),
                 )
-        except sqlite3.IntegrityError as exc:
-            raise Refused(
-                "cohort or input is already claimed, or the plan repeats input"
-            ) from exc
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS fake_arms ("
+                    "sequence INTEGER PRIMARY KEY REFERENCES arms, "
+                    "dispatch_json TEXT NOT NULL, capture_sha256 TEXT)"
+                )
+    except sqlite3.IntegrityError as exc:
+        raise Refused(
+            "cohort or input is already claimed, or the plan repeats input"
+        ) from exc
+    return plan_sha
+
+
+def _run(db: sqlite3.Connection, args: argparse.Namespace) -> None:
+    data, binding, pairs = _validate(args.bundle, args.pins, _store_id(db))
+    plan_sha = _sha256(data)
+    if args.operation == "run-mock":
+        _claim(
+            db,
+            data,
+            binding["cohort_id"],
+            binding["cohort_sha256"],
+            (
+                (pair.group_index, pair.pair_index, attempt, pin)
+                for pair in pairs
+                for attempt, pin in enumerate(pair.inputs)
+            ),
+        )
     else:
         claim = db.execute(
             "SELECT status FROM claims WHERE plan_sha256 = ?", (plan_sha,)
@@ -368,6 +405,322 @@ def _run(db: sqlite3.Connection, args: argparse.Namespace) -> None:
         )
 
 
+def _fake_reservation(bundle_fd, request):
+    data = _read_private(bundle_fd, "reservation.mock")
+    if _sha256(data) != _digest(request["reservation_sha256"]):
+        raise Refused("fake reservation pin mismatch")
+    reservation = _fields(_json(data), {"format", "id", "not_before_ns", "expires_ns"})
+    if (
+        reservation["format"] != "cohort-fake-reservation-v1"
+        or _mock_id(reservation["id"]) != request["reservation_id"]
+    ):
+        raise Refused("invalid fake reservation")
+    start, end = reservation["not_before_ns"], reservation["expires_ns"]
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= start <= time.time_ns() < end < 2**63
+    ):
+        raise Refused("fake reservation is not current")
+    return reservation
+
+
+def _prepare_fake(bundle_fd, authority, store_id):
+    # Check separate authorization before reading any plan or ledger.
+    if (
+        authority["format"] != "cohort-fake-owner-authorization-v1"
+        or authority["store_id"] != store_id
+    ):
+        raise Refused("fake owner authorization does not match the store")
+    data = _read_private(bundle_fd, "dispatch.json")
+    if _digest(authority["request_sha256"]) != _sha256(data):
+        raise Refused("fake owner authorization does not match the request")
+    request = _fields(
+        _json(data),
+        {
+            "format",
+            "cohort_id",
+            "reservation_id",
+            "reservation_sha256",
+            "build_sha256",
+            "score_plan_sha256",
+            "trace_loss_arm",
+        },
+    )
+    if request["format"] != "cohort-fake-dispatch-v1":
+        raise Refused("only synthetic dispatch requests are supported")
+    _mock_id(request["cohort_id"])
+    reservation = _fake_reservation(bundle_fd, request)
+    build_data = _read_private(bundle_fd, "build.mock")
+    if _sha256(build_data) != _digest(request["build_sha256"]):
+        raise Refused("fake build pin mismatch")
+    build = _fields(
+        _json(build_data),
+        {
+            "format",
+            "revision",
+            "tree",
+            "manifest_sha256",
+            "fixed_binary_sha256",
+            "candidate_binary_sha256",
+        },
+    )
+    if build["format"] != "cohort-fake-build-v1":
+        raise Refused("only synthetic build identities are supported")
+    for field in ("revision", "tree"):
+        _token(build[field], "[a-f0-9]{40}|[a-f0-9]{64}")
+    if build["fixed_binary_sha256"] != build["candidate_binary_sha256"]:
+        raise Refused("fake policy arms must use the same build")
+    for artifact, marker in (
+        ("manifest", b"fake-manifest:"),
+        ("fixed_binary", b"fake-binary:"),
+        ("candidate_binary", b"fake-binary:"),
+    ):
+        stand_in = _read_private(bundle_fd, f"{artifact}.mock")
+        if _sha256(stand_in) != _digest(
+            build[f"{artifact}_sha256"]
+        ) or not re.fullmatch(marker + rb"mock-[a-z0-9][a-z0-9-]{0,62}\n", stand_in):
+            raise Refused("fake build artifact mismatch")
+    plan_data = _read_private(bundle_fd, "score-plan.json")
+    if _sha256(plan_data) != _digest(request["score_plan_sha256"]):
+        raise Refused("fake score plan pin mismatch")
+    try:
+        plan = synthetic_plan(plan_data)
+        slots = plan["primary"] + plan["reserve"]
+        loss = request["trace_loss_arm"]
+        if loss is not None and (
+            type(loss) is not int or not 1 <= loss <= 2 * len(slots)
+        ):
+            raise Refused("invalid fake trace-loss selector")
+    except UnsupportedAdapter as exc:
+        raise Refused("only synthetic blocks are supported") from exc
+    except INVALID_CAPTURE_ERRORS as exc:
+        raise Refused("invalid frozen synthetic score plan") from exc
+    ledgers = _json(_read_private(bundle_fd, "ledgers.json"))
+    try:
+        blocks = validate_ledgers(plan, ledgers)
+    except INVALID_CAPTURE_ERRORS as exc:
+        raise Refused("invalid ordered ledger or duplicate effective block") from exc
+    return data, request, build, reservation, plan, ledgers, blocks
+
+
+def _capture_fake_pair(
+    db,
+    store_fd,
+    bundle_fd,
+    args,
+    request,
+    base,
+    slot,
+    ledgers,
+    ordinal,
+    calls,
+    *,
+    replaces=None,
+):
+    input_id = slot["id"]
+    first = slot["order"].removesuffix("-first")
+    second = "fixed" if first == "candidate" else "candidate"
+    receipt = {"order": slot["order"]}
+    valid = True
+    for position, arm in enumerate((first, second)):
+        _fake_reservation(bundle_fd, request)
+        calls += 1
+        with db:
+            if position == 0:
+                db.execute(
+                    "UPDATE attempts SET status = 'started' WHERE input_id = ?",
+                    (input_id,),
+                )
+            sequence = db.execute(
+                "INSERT INTO arms (input_id, arm, status) VALUES (?, ?, 'started')",
+                (input_id, arm),
+            ).lastrowid
+            provenance = base | {
+                "arm": arm,
+                "arm_position": position,
+                "sequence": sequence,
+                "dispatch_ordinal": calls,
+                "input_id": input_id,
+                "attempt_index": int(replaces is not None),
+                "descriptor_sha256": slot["ledger_sha256"],
+                "effective_work_sha256": slot["arm_descriptor"][
+                    "effective_work_sha256"
+                ],
+                "plan_slot_ordinal": ordinal,
+                "order": slot["order"],
+                "replaces": replaces,
+            }
+            db.execute(
+                "INSERT INTO fake_arms VALUES (?, ?, NULL)",
+                (sequence, canonical_bytes(provenance).decode("ascii")),
+            )
+        # A committed row always precedes the model, including interruption here.
+        if calls == args.pause_at:
+            signal.raise_signal(signal.SIGSTOP)
+        _fake_reservation(bundle_fd, request)
+        loss = request["trace_loss_arm"] == calls
+        try:
+            payload = capture(slot, ledgers, provenance, trace_loss=loss)
+        except ValueError as exc:
+            raise Refused("fake capture exceeds the scorer's record bounds") from exc
+        name = f"fake-{base['request_sha256']}-{sequence}.ndjson"
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=store_fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(store_fd)
+        digest = _sha256(payload)
+        valid = valid and not loss
+        with db:
+            db.execute(
+                "UPDATE fake_arms SET capture_sha256 = ? WHERE sequence = ?",
+                (digest, sequence),
+            )
+            db.execute(
+                "UPDATE arms SET status = ? WHERE sequence = ?",
+                ("invalid" if loss else "valid", sequence),
+            )
+            if position == 1:
+                db.execute(
+                    "UPDATE attempts SET status = ? WHERE input_id = ?",
+                    ("valid" if valid else "invalid", input_id),
+                )
+        receipt[arm] = {"path": str(args.store / name), "sha256": digest}
+    return valid, receipt, calls
+
+
+def _dispatch_fake(db, store_fd, args):
+    store_id = _store_id(db)
+    if args.authorization.name != "authorization.json":
+        raise Refused("fake owner authorization must be named authorization.json")
+    with (
+        _private_directory(args.authorization.parent) as owner_fd,
+        _private_directory(args.bundle) as bundle_fd,
+    ):
+        if os.path.samestat(os.fstat(owner_fd), os.fstat(bundle_fd)):
+            raise Refused("fake owner authorization requires a separate directory")
+        authority_data = _read_private(owner_fd, args.authorization.name)
+        authority = _fields(
+            _json(authority_data),
+            {"format", "store_id", "request_sha256"},
+        )
+        data, request, build, reservation, plan, ledgers, blocks = _prepare_fake(
+            bundle_fd, authority, store_id
+        )
+        ordered = [*plan["primary"], *plan["reserve"]]
+        primary_count = len(plan["primary"])
+        request_sha = _claim(
+            db,
+            data,
+            request["cohort_id"],
+            request["score_plan_sha256"],
+            (
+                (
+                    0,
+                    index,
+                    int(index >= primary_count),
+                    InputPin(
+                        slot["id"], slot["arm_descriptor"]["effective_work_sha256"]
+                    ),
+                )
+                for index, slot in enumerate(ordered)
+            ),
+            effective_blocks=blocks,
+        )
+        base = {
+            "format": "cohort-fake-capture-provenance-v1",
+            "store_id": store_id,
+            "authorization": "synthetic-only",
+            "authorization_sha256": _sha256(authority_data),
+            "request_sha256": request_sha,
+            "score_plan_sha256": request["score_plan_sha256"],
+            "cohort_id": request["cohort_id"],
+            "reservation": reservation,
+            "reservation_sha256": request["reservation_sha256"],
+            "build": build,
+            "build_sha256": request["build_sha256"],
+        }
+        receipts = {}
+        reserves = {
+            slot["order"]: (index, slot)
+            for index, slot in enumerate(plan["reserve"], start=primary_count)
+        }
+        calls = 0
+        status = "complete"
+        try:
+            for index, slot in enumerate(plan["primary"]):
+                input_id = slot["id"]
+                valid, receipts[input_id], calls = _capture_fake_pair(
+                    db,
+                    store_fd,
+                    bundle_fd,
+                    args,
+                    request,
+                    base,
+                    slot,
+                    ledgers[input_id],
+                    index,
+                    calls,
+                )
+                if valid:
+                    continue
+                reserve = reserves.pop(slot["order"], None)
+                if reserve is not None:
+                    ordinal, extra = reserve
+                    extra_id = extra["id"]
+                    valid, receipts[extra_id], calls = _capture_fake_pair(
+                        db,
+                        store_fd,
+                        bundle_fd,
+                        args,
+                        request,
+                        base,
+                        extra,
+                        ledgers[extra_id],
+                        ordinal,
+                        calls,
+                        replaces=input_id,
+                    )
+                if not valid:
+                    status = "exhausted"
+                    break
+        except (KeyboardInterrupt, Refused, OSError):
+            with db:
+                db.execute(
+                    "UPDATE arms SET status = 'interrupted' WHERE status = 'started'"
+                    " AND input_id IN (SELECT input_id FROM attempts WHERE plan_sha256 = ?)",
+                    (request_sha,),
+                )
+                db.execute(
+                    "UPDATE attempts SET status = 'interrupted'"
+                    " WHERE status = 'started' AND plan_sha256 = ?",
+                    (request_sha,),
+                )
+                db.execute(
+                    "UPDATE claims SET status = 'interrupted' WHERE plan_sha256 = ?",
+                    (request_sha,),
+                )
+            raise
+        with db:
+            db.execute(
+                "UPDATE claims SET status = ? WHERE plan_sha256 = ?",
+                (status, request_sha),
+            )
+        if status == "exhausted":
+            raise Refused("fake pair exhausted its predeclared inputs")
+        print(
+            canonical_bytes(
+                {
+                    "format": "paired-score-receipts-v1",
+                    "plan_sha256": request["score_plan_sha256"],
+                    "pairs": receipts,
+                }
+            ).decode("ascii")
+        )
+
+
 def _custody(args: argparse.Namespace) -> None:
     with _private_directory(args.store) as store_fd:
         try:
@@ -391,6 +744,8 @@ def _custody(args: argparse.Namespace) -> None:
                 os.fsync(store_fd)
             elif db.execute("PRAGMA user_version").fetchone() != (1,):
                 raise Refused("custody store is not initialized for this mock schema")
+            elif args.operation == "dispatch-fake":
+                _dispatch_fake(db, store_fd, args)
             else:
                 _run(db, args)
 
@@ -421,6 +776,11 @@ def main() -> int:
             mock.add_argument("--mock-invalid-all", action="store_true")
             mock.add_argument("--mock-invalid-at", type=_arm_number)
             mock.add_argument("--mock-pause-at", type=_arm_number)
+    fake = commands.add_parser("dispatch-fake", allow_abbrev=False)
+    fake.add_argument("--store", required=True, type=Path)
+    fake.add_argument("--bundle", required=True, type=Path)
+    fake.add_argument("--authorization", required=True, type=Path)
+    fake.add_argument("--pause-at", type=_arm_number)
     args = parser.parse_args()
     os.umask(0o077)
 
