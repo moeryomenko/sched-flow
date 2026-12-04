@@ -149,3 +149,34 @@ lag, loss, or omissions. An unexercised class or sibling mode is
 throughput and the unexercised adaptive controller return `unsupported`
 (exit 2) without a score. No PMU traffic, quiet-core isolation,
 or performance improvement is implied by a development receipt.
+
+## Integrated SMT development comparison
+
+Build the source-tree-only replay target with the native runtime and tests
+enabled. Choose an allowed SMT pair and a coordinator CPU on a separate
+physical core. CPU IDs below are examples.
+
+    cmake --preset gcc -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15
+    cmake --build --preset gcc --target sched-flow-smt-replay
+    python3 benchmarks/cpu-workloads/smt_trials.py run \
+      build/gcc/tests/runtime/sched-flow-smt-replay \
+      --cpu 0 --sibling-cpu 8 --coordinator-cpu 1 > pair.json
+    python3 benchmarks/cpu-workloads/smt_trials.py audit pair.json
+
+Both fresh processes use four runtime-owned agents and receive the same eight
+temporal AVX2 affine offers. The first dispatches wait at a common start gate
+while the coordinator queues the rest and samples the sole core account.
+The fixed arm must hold one permit. The candidate must hold two on distinct
+siblings. The coordinator releases the gate and the fixture checks every
+output and waits until all work and both workers retire.
+
+The pair receipt includes the binary digest, boot identity, effective CPU and
+cache topology, observed role placement, backing sizes, permit sample, and
+all offer, execution and drain clocks. The audit derives the contrast only
+when both arms exercise it and these inputs match. A valid audit yields
+"development-observed". This field is suitable for checking that the
+integrated fixture can exercise the requested contrast in development
+preflight. The start gate deliberately creates a short saturated episode.
+The receipt carries no release score, continuous-load claim, calibration
+result, or held-out cohort. The general CPU replay and release sample planner
+have separate input and support contracts.

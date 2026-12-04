@@ -30,6 +30,23 @@ add_test(NAME sched-flow.runtime-development-smt COMMAND sched-flow-runtime-smt-
 set_tests_properties(sched-flow.runtime-development-smt PROPERTIES
   LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 
+# The SMT development replay uses source-private runtime placement controls.
+add_executable(sched-flow-smt-replay
+  "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/smt.cpp")
+target_link_libraries(sched-flow-smt-replay
+  PRIVATE sched_flow::runtime sched-flow-operation-control
+          PkgConfig::SchedFlowLiburing)
+target_include_directories(sched-flow-smt-replay PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime"
+  "${PROJECT_SOURCE_DIR}/src/cpu/admission"
+  "${PROJECT_SOURCE_DIR}/src/cpu/workers"
+  "${PROJECT_SOURCE_DIR}/src/cpu/kernels"
+  "${PROJECT_SOURCE_DIR}/src/io/uring"
+  "${PROJECT_SOURCE_DIR}/src/io/files")
+set_target_properties(sched-flow-smt-replay PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-smt-replay PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(sched-flow-prefetch-test adaptive_prefetch.cpp)
 target_link_libraries(sched-flow-prefetch-test PRIVATE sched_flow::runtime)
 target_include_directories(sched-flow-prefetch-test PRIVATE
