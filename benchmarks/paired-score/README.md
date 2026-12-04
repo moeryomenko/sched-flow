@@ -47,7 +47,8 @@ captures; omit an arm when its capture is missing. Paths are relative to the
 receipts directory unless absolute. The optional CLI pin must be supplied
 from an independent record; a matching pin in the receipts index alone
 demonstrates internal consistency only. The report retains expected and
-observed file hashes, paths, and per-arm reasons.
+observed file hashes, paths, and per-arm reasons. A readable malformed file
+still has an observed hash; an unreadable file does not.
 
 Sixteen primary slots (eight per order) and two reserves (one per order) are
 one supported design. Sixteen pairs give an exact ≥95% two-sided interval
@@ -93,8 +94,9 @@ pair cannot be used for timing.
   single-class run has the same cost scope as its class; a multi-class run
   needs separate class-scoped evidence as well. Never distribute process
   CPU, RSS, or memory by counts or treat an unmeasured class as free. A
-  sampled lower bound may show that a hard limit was exceeded; it cannot
-  certify exact capacity or become an exact comparative peak.
+  known retention peak also bounds peak charge from below, even when exact
+  charge is unavailable. Sampled lower bounds can establish a hard violation
+  but cannot certify exact capacity or become exact comparative peaks.
 - Nearest ranks use completed observations in each arm, pair, and class.
   Suppress p99 below 10,000 observations, p99.99 below 1,000,000, and p99.999
   below 10,000,000. Do not pool processes or classes to meet a floor.
@@ -121,12 +123,18 @@ pair cannot be used for timing.
   absolute budget. In that case compare candidate values for the whole
   cohort in absolute units, rather than mixing ratios with absolute
   values. Missing evidence and tail-floor failures do not activate that
-  fallback. It does not replace the required relative objective.
+  fallback. It does not replace the required relative objective. For an
+  absolute comparison, `threshold_exact` records the actual decision value
+  as a rational string; the numeric `threshold` is for display.
 
 ## Accepted raw inputs and limits
 
 The scorer revalidates the raw captures referenced by the receipts. Embedded
-summary objects are ignored.
+summary objects are ignored. Scan and CPU reports retain the validated queue
+timing and sample count per class and overall. Scan service time measures
+execution start to end. CPU stage elapsed time and summed segment execution
+time are separate; an unsupported interval has no samples (`n: 0`, `max:
+null`), distinct from a measured zero-duration interval.
 
 | Adapter | Validation and effective settings | Availability |
 |---|---|---|

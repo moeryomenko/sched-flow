@@ -185,6 +185,18 @@ class NativeAdapters(unittest.TestCase):
         self.assertEqual(summarize(capture.rows, capture.cutoff)["completed"], 1)
         self.assertEqual(capture.resources["cpu_ns"], 10)
         self.assertNotIn("incremental_peak_rss_bytes", capture.resources)
+        report = arm_report(
+            capture,
+            dict(
+                classes=["scan"],
+                drain_budget_ns=50,
+                capacity_bytes=120,
+                progress_budget_ns={"scan": 1_000_000},
+            ),
+        )
+        scan = report["by_class"]["scan"]
+        self.assertEqual((scan["queue_ns"]["n"], scan["queue_ns"]["max"]), (1, 2))
+        self.assertEqual((scan["service_ns"]["n"], scan["service_ns"]["max"]), (1, 0))
         run["events"][2]["id"] = 1
         with self.assertRaisesRegex(ValueError, "duplicate"):
             adapt("native-scan", trace, "pin", run)
@@ -217,7 +229,7 @@ class NativeAdapters(unittest.TestCase):
                 )
             )
         )
-        graph, _, _ = cpu.cycle_reference(
+        graph, _, endpoints = cpu.cycle_reference(
             16, trace["seed"], 64, 2, (tuple(trace["offers"][0]["positions"]),)
         )
         first = {"siblings": [0, 1], "package": 0, "core": 0}
@@ -289,6 +301,66 @@ class NativeAdapters(unittest.TestCase):
         self.assertEqual(capture.effective_arm["load"], "parked")
         self.assertFalse(capture.contrast_observed)
         self.assertIn("requested sibling condition not observed", capture.limitations)
+        run["lost_records"] = run["trace_losses"]["cpu"] = 1
+        self.assertFalse(adapt("native-cpu", trace, "pin", run).contrast_observed)
+
+        run["events"] = [
+            dict(
+                id=0,
+                kind="ves",
+                status="completed",
+                submit_ns=0,
+                decision_ns=2,
+                accept_ns=1,
+                ready_ns=1,
+                start_ns=3,
+                end_ns=3,
+                terminal_ns=4,
+                release_ns=5,
+                delivery_ns=6,
+                finish_ns=7,
+                actual=list(endpoints[0]),
+                expected=list(endpoints[0]),
+                segments=[
+                    dict(
+                        eligible_ns=2,
+                        dispatch_ns=3,
+                        start_ns=3,
+                        end_ns=3,
+                        irregular=16,
+                        prefetch=0,
+                    )
+                ],
+            )
+        ]
+        run["runtime_counts"] = dict(offered=1, accepted=1, rejected=0, delivered=1)
+        capture = adapt("native-cpu", trace, "pin", run)
+        self.assertTrue(capture.contrast_observed)
+        plan = dict(
+            classes=["ves"],
+            drain_budget_ns=100,
+            capacity_bytes=120,
+            progress_budget_ns={"ves": 1_000_000},
+        )
+        under_loss = arm_report(capture, plan)["by_class"]["ves"]
+        self.assertEqual(
+            (
+                under_loss["segment_execution_sum_ns"]["n"],
+                under_loss["segment_execution_sum_ns"]["max"],
+            ),
+            (0, None),
+        )
+        run["lost_records"] = run["trace_losses"]["cpu"] = 0
+        complete = arm_report(adapt("native-cpu", trace, "pin", run), plan)["by_class"][
+            "ves"
+        ]
+        for key, value in (
+            ("queue_ns", 2),
+            ("stage_elapsed_ns", 0),
+            ("segment_execution_sum_ns", 0),
+        ):
+            self.assertEqual((complete[key]["n"], complete[key]["max"]), (1, value))
+        self.assertNotIn("service_ns", complete)
         run["placement"]["foreground"]["observed_migrations"] = 1
         with self.assertRaisesRegex(ValueError, "migration"):
             adapt("native-cpu", trace, "pin", run)
@@ -548,6 +620,70 @@ class ScoringCliTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertEqual(len(report["hard_failures"]), 3)
         self.assertNotIn("replaces", report["reserve"][0])
+
+    def test_exact_retention_proves_hard_violation_without_charge_peak(self):
+        def mutate(index, arm, run):
+            if index == 0 and arm == "candidate":
+                del run["resources"]["peak_charge_bytes"]
+                run["resources"]["peak_retained_bytes"] = 121
+
+        plan, receipts = self.fixture(mutate=mutate)
+        report = score(plan, receipts, self.directory)
+        self.assertEqual(report["status"], "fail")
+        self.assertIn("capacity", report["hard_failures"][0]["reason"])
+
+    def test_cli_absolute_threshold_preserves_exact_pinned_decimal(self):
+        def mutate(index, arm, run):
+            if index == 0 and arm == "fixed":
+                run["resources"]["peak_retained_bytes"] = 0
+
+        plan, receipts = self.fixture(mutate=mutate)
+        plan["absolute"] = {"@run": {"peak_retained_bytes": 100}}
+        raw = (
+            json.dumps(plan)
+            .replace(
+                '"peak_retained_bytes": 100',
+                '"peak_retained_bytes": 99.999999999999999',
+            )
+            .encode()
+        )
+        (self.directory / "plan.json").write_bytes(raw)
+        receipts["plan_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.write("receipts.json", receipts)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(CLI),
+                "plan.json",
+                "receipts.json",
+                "--plan-sha256",
+                receipts["plan_sha256"],
+            ],
+            cwd=self.directory,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        metric = json.loads(result.stdout)["comparisons"]["@run"]["peak_retained_bytes"]
+        self.assertEqual(metric["status"], "fail")
+        self.assertEqual(
+            Fraction(metric["threshold_exact"]), Fraction("99.999999999999999")
+        )
+
+    def test_malformed_ledger_and_capture_keep_observed_byte_hashes(self):
+        plan, receipts = self.fixture()
+        raw = b'{"a":1,"a":2}'
+        (self.directory / "0.ledger.json").write_bytes(raw)
+        (self.directory / "1.fixed.json").write_bytes(raw)
+        report = score(plan, receipts, self.directory)
+        ledger, capture = report["primary"][:2]
+        observed = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(ledger["observed_ledger_sha256"], observed)
+        self.assertNotEqual(ledger["ledger_sha256"], observed)
+        self.assertEqual(capture["arms"]["fixed"]["sha256"], observed)
+        self.assertNotEqual(capture["arms"]["fixed"]["expected_sha256"], observed)
+        for pair in (ledger, capture):
+            self.assertIn("duplicate JSON", pair["reasons"][0])
 
     def test_contradictions_and_missing_arms_do_not_become_measurements(self):
         def mutate(index, arm, run):

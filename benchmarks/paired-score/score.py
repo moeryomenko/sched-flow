@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from statistics import median
@@ -12,6 +13,7 @@ from captures import (
     SECOND,
     TAIL_FLOORS,
     adapt,
+    decode_json,
     natural,
     read_source,
     require,
@@ -88,6 +90,8 @@ def compare_metric(
         "interval": None,
         "median": median(effects) if effects else None,
     }
+    if mode.endswith("_absolute"):
+        report["threshold_exact"] = str(threshold)
     if len(effects) != len(pairs) or not effects:
         return report | {"reason": "one or more matched pairs lack a supported effect"}
     n = len(effects)
@@ -154,8 +158,10 @@ def arm_report(capture, plan):
     overall = summarize(
         capture.rows, capture.cutoff, success_known=capture.success_known
     )
+    overall.update(capture.stage_timings.get("@run", {}))
     populations = {
         kind: summarize(rows, capture.cutoff, success_known=capture.success_known)
+        | capture.stage_timings.get(kind, {})
         for kind, rows in grouped.items()
     }
     lags = {
@@ -188,10 +194,11 @@ def arm_report(capture, plan):
     sampled_charge = capture.resources.get("sampled_peak_charge_bytes")
     if charge is None:
         missing.append("exact peak capacity charge unavailable")
-    lower_bound = capture.resources.get("sampled_peak_retained_bytes")
+    retained = capture.resources.get("peak_retained_bytes")
+    sampled_retained = capture.resources.get("sampled_peak_retained_bytes")
     if any(
         value is not None and value > budget
-        for value in (charge, sampled_charge, lower_bound)
+        for value in (charge, sampled_charge, retained, sampled_retained)
     ):
         hard.append("capacity charge exceeded the fixture limit")
 
@@ -338,9 +345,16 @@ def validate_plan(plan):
         )
         for name, value in limits.items():
             require(
-                type(value) in (float, int) and math.isfinite(value) and value >= 0,
+                type(value) in (Decimal, float, int)
+                and math.isfinite(value)
+                and value >= 0,
                 f"invalid absolute limit for {name}",
             )
+            if isinstance(value, Decimal):
+                require(
+                    abs(value.as_tuple().exponent) <= 1024,
+                    f"unsupported decimal scale for {name}",
+                )
 
     primary, reserve = plan["primary"], plan["reserve"]
     require(
@@ -390,8 +404,9 @@ def load_pair(slot, receipt, plan, directory):
             receipt["order"] == slot["order"],
             "receipt arm order differs from frozen slot",
         )
-        ledger, ledger_hash = read_source(directory / receipt["ledger"])
+        ledger_bytes, ledger_hash = read_source(directory / receipt["ledger"])
         report["observed_ledger_sha256"] = ledger_hash
+        ledger = decode_json(ledger_bytes)
         require(
             ledger_hash == slot["ledger_sha256"], "ledger bytes differ from frozen slot"
         )
@@ -411,8 +426,9 @@ def load_pair(slot, receipt, plan, directory):
                 "expected_sha256": source["sha256"],
             }
             report["arms"][arm] = capture_report
-            raw, actual = read_source(directory / source["path"])
+            capture_bytes, actual = read_source(directory / source["path"])
             capture_report["sha256"] = actual
+            raw = decode_json(capture_bytes)
             require(
                 actual == digest(source["sha256"], "capture"),
                 "capture byte hash differs from receipt",
@@ -592,16 +608,21 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
-        plan, plan_hash = read_source(args.plan)
-        receipts, receipts_hash = read_source(args.receipts)
+        plan_bytes, plan_hash = read_source(args.plan)
+        receipts_bytes, receipts_hash = read_source(args.receipts)
+        plan = decode_json(plan_bytes)
+        receipts = decode_json(receipts_bytes)
         if args.plan_sha256 is not None:
             require(
                 plan_hash == digest(args.plan_sha256, "independent plan"),
                 "plan differs from independent pin",
             )
         require(receipts["plan_sha256"] == plan_hash, "receipts use a different plan")
+        # Preserve numeric field types elsewhere; only absolute decision
+        # limits need the exact decimal value from the pinned bytes.
+        plan["absolute"] = decode_json(plan_bytes, parse_float=Decimal)["absolute"]
         report = score(plan, receipts, args.receipts.resolve().parent)
-    except INVALID_CAPTURE_ERRORS + (OverflowError,) as error:
+    except INVALID_CAPTURE_ERRORS + (OverflowError, InvalidOperation) as error:
         parser.error(str(error))
     report["sources"] = {
         "plan": {

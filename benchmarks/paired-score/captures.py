@@ -15,6 +15,7 @@ from pathlib import Path
 BENCHMARKS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARKS))
 from evaluate import NATIVE_SIGNED_MAX, describe, validate_accounted_run
+from evaluate import summarize as summarize_native_timing
 
 SECOND = 1_000_000_000
 TAIL_FLOORS = {"p99": 10_000, "p99.99": 1_000_000, "p99.999": 10_000_000}
@@ -40,7 +41,10 @@ def same(actual, expected):
 
 def read_source(path):
     raw = path.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
 
+
+def decode_json(raw, *, parse_float=None):
     def unique_object(pairs):
         result = dict(pairs)
         require(len(result) == len(pairs), "duplicate JSON member")
@@ -54,13 +58,12 @@ def read_source(path):
         require(math.isfinite(parsed), "JSON number is outside finite float range")
         return parsed
 
-    data = json.loads(
+    return json.loads(
         raw,
         object_pairs_hook=unique_object,
         parse_constant=reject_constant,
-        parse_float=finite_float,
+        parse_float=parse_float or finite_float,
     )
-    return data, hashlib.sha256(raw).hexdigest()
 
 
 @lru_cache(maxsize=None)
@@ -106,6 +109,7 @@ class Capture:
     limitations: list[str] = field(default_factory=list)
     native_observations: dict = field(default_factory=dict)
     contrast_observed: bool = True
+    stage_timings: dict = field(default_factory=dict)
 
 
 def extreme_tails(ordered: Sequence[int]) -> dict[str, int | None]:
@@ -445,6 +449,11 @@ def _cpu(trace, run, *, scan):
             run["accounting"] == "authoritative-v1", "expected native scan accounting"
         )
         observations["missing_trace_timestamps"] = validate_accounted_run(trace, run)
+        timing = summarize_native_timing(
+            trace["offers"], run["events"], trace["window_ns"], authoritative=True
+        )
+        native_summary = {"overall": timing, "by_class": {"scan": timing}}
+        timing_keys = ("acceptance_ns", "queue_ns", "service_ns")
         effective = run["work"]["kind"]
         settings = run["accounting"]
         limitations = [
@@ -452,19 +461,48 @@ def _cpu(trace, run, *, scan):
         ]
     else:
         cpu = fixture_module("cpu-workloads/cpu_workloads.py")
-        summary = cpu.reconcile(trace, run)
-        contrast_observed = (
-            summary.get("reason") != "requested sibling condition not observed"
+        native_summary = cpu.reconcile(trace, run)
+        timing_keys = (
+            "acceptance_ns",
+            "queue_ns",
+            "stage_elapsed_ns",
+            "segment_execution_sum_ns",
         )
-        observations["sibling_segments"] = summary["sibling_segments"]
+        coverage = native_summary["sibling_segments"]
+        observations["sibling_segments"] = coverage
+        contrast_observed = coverage is None
+        if coverage is not None:
+            # The validator's top-level reason prioritizes trace loss. Check the
+            # validated placement, coverage and sibling activity independently.
+            sibling = run["sibling"]
+            duration = sibling["end_ns"] - sibling["start_ns"]
+            if run["modes"]["load"] == "sibling-ts":
+                occupied = (
+                    sibling["checked_hops"] > 0
+                    and 5 * sibling["cpu_ns"] >= 4 * duration
+                )
+            else:
+                occupied = (
+                    sibling["checked_hops"] == 0 and 20 * sibling["cpu_ns"] <= duration
+                )
+            contrast_observed = (
+                occupied and 0 < coverage["covered"] == coverage["observed"]
+            )
         effective = run["modes"]
         settings = {name: run[name] for name in ("topology", "controls", "threads")}
         settings["work"] = {
             key: value for key, value in run["work"].items() if key != "graph_hash_u64"
         }
         limitations = ["CPU capture does not time the end of drain"]
-        if summary.get("reason") and not run["lost_records"]:
-            limitations.append(summary["reason"])
+        if not contrast_observed:
+            limitations.append("requested sibling condition not observed")
+        elif native_summary.get("reason") and not run["lost_records"]:
+            limitations.append(native_summary["reason"])
+    stage_timings = {
+        kind: {key: values[key] for key in timing_keys}
+        for kind, values in native_summary["by_class"].items()
+    }
+    stage_timings["@run"] = {key: native_summary["overall"][key] for key in timing_keys}
     events = {event["id"]: event for event in run["events"]}
     rows = []
     for offer in trace["offers"]:
@@ -507,6 +545,7 @@ def _cpu(trace, run, *, scan):
         limitations=limitations,
         native_observations=observations,
         contrast_observed=contrast_observed,
+        stage_timings=stage_timings,
     )
 
 
