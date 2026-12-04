@@ -313,11 +313,21 @@ class ScanAuditTests(unittest.TestCase):
 
             for path, saved in zip(files, captures, strict=True):
                 receipt = json.loads(saved)
-                for key in ("deferred_trace_drain", "cache_preparation", "llc"):
+                for key in (
+                    "deferred_trace_drain",
+                    "cache_preparation",
+                    "llc",
+                    "policy",
+                ):
                     del receipt["raw"][key]
-                for key in ("defer_trace_drain", "target_llc_bytes"):
+                for key in (
+                    "defer_trace_drain",
+                    "target_llc_bytes",
+                    "policy_evidence_version",
+                ):
                     del receipt["control"][key]
                 receipt.pop("effective")
+                receipt["resources"].pop("resource_limits")
                 path.write_text(json.dumps(receipt) + "\n")
             legacy = command(
                 "native_blocks.py", "audit", "scan", "nominal", *files, *flags

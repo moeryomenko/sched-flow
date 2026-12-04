@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <sys/mman.h>
@@ -201,7 +202,7 @@ void emit_trace(std::vector<observation> const &records, fixture const &input,
 }
 } // namespace
 
-void file(fixture &input) {
+void file(fixture &input, bool wait_for_offer) {
   descriptor source(::memfd_create("sched-flow-file-source", MFD_CLOEXEC));
   descriptor sink(::memfd_create("sched-flow-file-sink", MFD_CLOEXEC));
   const auto extent = static_cast<off_t>(input.offers.size() * block_bytes);
@@ -256,6 +257,9 @@ void file(fixture &input) {
   std::size_t peak_retained{};
   std::atomic<std::size_t> slot{empty};
   std::atomic<bool> producer_done{false};
+  // One notification per occupied slot, plus an end-of-input notification.
+  std::counting_semaphore<2> ready{0};
+  std::size_t mailbox_acquires{}, mailbox_yields{};
   input.origin = clock::now() + 10ms;
   std::jthread producer([&] {
     produce(input, [&](std::size_t id, offer &item) {
@@ -264,16 +268,28 @@ void file(fixture &input) {
                                         std::memory_order_release)) {
         item.error = EBUSY;
         item.reject = input.now();
+      } else if (wait_for_offer) {
+        ready.release();
       }
     });
     producer_done.store(true, std::memory_order_release);
+    if (wait_for_offer)
+      ready.release();
   });
   for (;;) {
+    if (wait_for_offer) {
+      require(ready.try_acquire_until(input.limit()),
+              "FILE mailbox notification exceeded its drain bound");
+      ++mailbox_acquires;
+    }
     const bool done = producer_done.load(std::memory_order_acquire);
     const auto id = slot.load(std::memory_order_acquire);
     if (id == empty) {
       if (done)
         break;
+      require(clock::now() < input.limit(),
+              "FILE mailbox exceeded its drain bound");
+      ++mailbox_yields;
       std::this_thread::yield();
       continue;
     }
@@ -428,6 +444,11 @@ void file(fixture &input) {
           "FILE runtime counts did not reconcile with the independent ledger");
 
   std::cout << ",\"backend\":\"managed-buffered-file-avx2\""
+            << ",\"policy\":{\"setting\":\""
+            << (wait_for_offer ? "wait-for-offer" : "yield-poll")
+            << "\",\"acquires\":" << mailbox_acquires
+            << ",\"yields\":" << mailbox_yields << '}'
+            << ",\"mailbox_slots\":1,\"runtime_threads\":" << layout->threads
             << ",\"runtime_backing_bytes\":" << layout->bytes
             << ",\"scratch_file_bytes\":" << extent * 2
             << ",\"max_fixture_descriptors\":4,\"max_active_flows\":1"

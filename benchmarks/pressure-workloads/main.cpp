@@ -131,6 +131,8 @@ session::session(sf::runtime_config config) {
   config.control = &control_;
   const auto layout = sf::runtime_requirements(config);
   require(layout.has_value(), "invalid pressure runtime configuration");
+  runtime_bytes_ = layout->bytes;
+  runtime_threads_ = layout->threads;
   void *allocation{};
   require(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0,
           "could not allocate runtime backing");
@@ -147,6 +149,11 @@ session::session(sf::runtime_config config) {
         " provider_stage=" + std::to_string(error.provider_stage));
   }
   owner_.emplace(std::move(*owner));
+}
+
+void session::write_runtime_limits() const {
+  std::cout << ",\"runtime_backing_bytes\":" << runtime_bytes_
+            << ",\"runtime_threads\":" << runtime_threads_;
 }
 
 session::~session() {
@@ -349,7 +356,8 @@ void write_rows(input const &fixture) {
 int main(int argc, char **argv) {
   using namespace pressure;
   try {
-    require(argc == 2, "usage: sched-flow-pressure CPU < native-input");
+    require(argc == 2 || argc == 3,
+            "usage: sched-flow-pressure CPU [POLICY] < native-input");
     const std::string_view argument{argv[1]};
     int cpu{};
     const auto parsed = std::from_chars(argument.data(),
@@ -358,6 +366,14 @@ int main(int argc, char **argv) {
                 cpu >= 0,
             "invalid CPU number");
     auto fixture = read_input();
+    if (argc == 3) {
+      const std::string_view policy{argv[2]};
+      fixture.alternate_policy =
+          (fixture.mode == "cancel" && policy == "retirement-first") ||
+          (fixture.mode == "memory" && policy == "keep-pages") ||
+          (fixture.mode == "shutdown" && policy == "poll-quiescence");
+      require(fixture.alternate_policy, "invalid pressure workload policy");
+    }
     std::cout << std::boolalpha;
     if (fixture.mode == "cancel")
       cancellation(fixture, cpu);

@@ -44,6 +44,7 @@ struct input {
   tick spacing{};
   bool timeout_control{};
   bool no_observers{};
+  bool alternate_policy{};
   std::vector<row> rows;
 };
 
@@ -86,11 +87,14 @@ public:
   }
   void join();
   void destroy();
+  void write_runtime_limits() const;
 
 private:
   sf::runtime_control control_;
   std::unique_ptr<void, decltype(&std::free)> backing_{nullptr, &std::free};
   std::optional<sf::runtime_owner> owner_;
+  std::size_t runtime_bytes_{};
+  unsigned runtime_threads_{};
   bool joined_{};
 };
 

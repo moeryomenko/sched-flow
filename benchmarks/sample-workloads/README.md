@@ -95,7 +95,7 @@ observations, audit keeps the authoritative dispositions and reports
 |---|---|
 | Scan, chase, mixed affine/chase | Registered temporal AVX2 split-mode kernels and explicit startup preparation. `background` is one checked dependent load in one registered probe segment (one chain, one hop, no prefetch). It has a distinct population; the public product routes it through normal CPU class 0, so no claim is made about a dedicated background service policy. |
 | Mixed TS/VES, SMT | TS and VES are distinct classes in the existing adapter. Integrated SMT pairing/explicit throughput are unsupported. The external sibling control does not substitute. |
-| FILE, TCP | Buffered memfd FILE remains A/A, with no release policy contrast selected here. Ordinary TCP must report the requested actual backend; fallback invalidates the block. The effect byte field is confirmed sink bytes for FILE and bytes confirmed by local send for TCP. Uncertain FILE effects stay unknown; do not infer them from an error code or missing readback. |
+| FILE, TCP | Buffered memfd FILE compares notification at the fixture's single-slot intake mailbox, on the same managed buffered FILE backend. Ordinary TCP must report the requested actual backend; fallback invalidates the block. The effect byte field is confirmed sink bytes for FILE and bytes confirmed by local send for TCP. Uncertain FILE effects stay unknown; do not infer them from an error code or missing readback. |
 | Cancel, memory, shutdown | Three explicit spacings each. Cancel and memory publish intended arrivals from an independent bounded producer and distinguish publication from serialized admission, exposing backlog even when the previous item, sample, or frame delays admission. Cancellation retains independent stop offsets, actual stop stage and readback/effects. Shutdown's producer continues through the seal and preserves open, overlap, and sealed observations separately. |
 
 Memory pressure is a private 4 MiB mapping and a 3 MiB root charge cap.
@@ -114,6 +114,29 @@ process-lifetime values. Incremental RSS outside the memory sampler and
 unexposed TCP per-CQE/retirement clocks remain unavailable. These adapters
 do not establish quiet-core or cgroup isolation, storage durability, or
 hardware NET.
+
+### Policy evidence consumed by the block audit
+
+| Fixture | `--mode` baseline → candidate | Effective field and native witness |
+|---|---|---|
+| Scan | `fixed` → `observe` | `effective.admission`: installed fixed CPU admission vs observe, corroborated by the startup root token credits. Both use the same temporal split AVX2 kernel and runtime-owned roles. |
+| FILE | `fixed` → `wait-for-offer` | `effective.mailbox`: `yield-poll` vs `wait-for-offer`, with counted yields or semaphore acquires. `effective.backend` stays `managed-buffered-file-avx2`. `repeat` remains an alias for the A/A control. |
+| Cancel | `cancel` → `retirement-first` | `effective.retirement_order`: `io-first` vs `retirement-first`, counted on caller-driven turns after queued or committed stop. Commit, stop scheduling, the CPU drive position, and the final drain path stay the same. |
+| Memory | `memory` → `keep-pages` | `effective.page_release`: `discard-on-return` vs `keep-pages`, with successful discard counts reconciled against actual lease returns. Both return each logical charge immediately; the latter leaves private pages in the fixture mapping until unmap. |
+| Shutdown | `shutdown` → `poll-quiescence` | `effective.quiescence_wait`: `park-quiescence` vs `poll-quiescence`, with wait calls counted after releasing the held callback. Both seal and drain once, with the same hold and recovery deadline. |
+
+These receipts have `control.policy_evidence_version: 1`. The audit checks
+`raw.policy` against the requested mode and derives `effective` and
+`resources.resource_limits`; the latter separates fixed capacities and role
+placement from sampled use. A pair must match these limits, the native binary
+hash, workload ledger and unrelated controls. The audit reports those limits
+per arm, including the scan LLC descriptor (even without `--llc-bytes`) and
+the shutdown arena's one-page obligation through join. The audit can derive
+these limits from earlier receipts that carry the underlying raw evidence.
+Historical receipts without policy observations retain their outcomes but
+cannot supply policy evidence. An unexercised policy remains auditable as
+`policy-not-exercised`; native failures and unavailable capabilities remain
+separate `invalid-block` and `unsupported` outcomes.
 
 ## Reproduce a development block
 

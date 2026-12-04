@@ -36,6 +36,8 @@ constexpr auto max_elements = 4096U;
 // 128 MiB source plus at most 64 MiB of independently verified output.
 constexpr auto max_buffer = 32U * 1024U * 1024U;
 constexpr sf::cpu::dispatch_options affine{2.0F, 1.0F};
+constexpr sf::runtime_fixed_cpu_profile fixed_profile{
+    {1'000'000, 1'000'000, 1'000'000, 1'000'000}, {514, 257, 64, 64}};
 constexpr float unwritten = std::numeric_limits<float>::lowest();
 
 void require(bool ok, char const *message) {
@@ -132,10 +134,13 @@ struct capture {
   rusage after{};
   unsigned verified{};
   std::optional<std::uint64_t> prime_sum;
+  std::array<std::uint64_t, 4> startup_credits{};
+  std::size_t runtime_bytes{};
+  std::size_t runtime_threads{};
 };
 
 auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
-            std::size_t line_bytes) -> capture {
+            std::size_t line_bytes, bool fixed) -> capture {
   std::vector<float> source(input.buffer);
   std::vector<float> output(input.offers.size() * input.elements, unwritten);
   for (std::size_t index = 0; index != source.size(); ++index) {
@@ -169,7 +174,9 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
       .authorized_threads = 3,
       .storage = {.account = &account, .reclamation = &cleanup.domain},
       .control = &control};
-  const auto layout = sf::runtime_requirements(config);
+  const auto layout =
+      fixed ? sf::runtime_requirements_fixed_cpu(config, fixed_profile)
+            : sf::runtime_requirements(config);
   require(layout.has_value(), "invalid scan runtime configuration");
   void *allocation{};
   require(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0,
@@ -177,7 +184,8 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
   const std::unique_ptr<void, decltype(&std::free)> backing(allocation,
                                                             &std::free);
   config.backing = {static_cast<std::byte *>(backing.get()), layout->bytes};
-  auto owner = sf::make_runtime(config);
+  auto owner = fixed ? sf::make_runtime_fixed_cpu(config, fixed_profile)
+                     : sf::make_runtime(config);
   if (!owner) {
     const auto error = owner.error();
     throw std::runtime_error(
@@ -189,8 +197,14 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
   }
   auto &runtime = **owner;
   const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
-  const auto generation = runtime.metrics().owner_generation;
+  const auto startup = runtime.metrics();
+  const auto generation = startup.owner_generation;
   capture result;
+  if (!startup.cpu)
+    throw std::runtime_error("missing scan startup CPU budget");
+  result.startup_credits = startup.cpu->root_token_credits;
+  result.runtime_bytes = layout->bytes;
+  result.runtime_threads = layout->threads;
   if (cache != "legacy")
     result.prime_sum = cpu_fixture::prepare_cache(std::span{source},
                                                   cache == "cold", line_bytes);
@@ -327,7 +341,7 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
 }
 
 void write_run(fixture const &input, int cpu, capture const &result,
-               std::string_view cache, bool defer_trace) {
+               std::string_view cache, bool defer_trace, bool fixed) {
   const auto &losses = result.metrics.trace_losses;
   const auto &totals = result.metrics.offers;
   const auto cpu_time = [](rusage const &usage) {
@@ -357,6 +371,21 @@ void write_run(fixture const &input, int cpu, capture const &result,
       << ",\"bytes_read_per_scan\":" << input.elements * sizeof(float)
       << ",\"bytes_written_per_scan\":" << input.elements * sizeof(float)
       << ",\"verified_scans\":" << result.verified << '}';
+  std::cout << ",\"policy\":{\"setting\":\"" << (fixed ? "fixed" : "observe")
+            << "\",\"root_rate\":";
+  if (fixed) {
+    const auto &rate = fixed_profile.rate;
+    std::cout << '[' << rate.read_lines << ',' << rate.write_work << ','
+              << rate.irregular_accesses << ',' << rate.prefetch_requests
+              << ']';
+  } else {
+    std::cout << "null";
+  }
+  std::cout << ",\"startup_root_credits\":[";
+  for (std::size_t i = 0; i < result.startup_credits.size(); ++i)
+    std::cout << (i == 0 ? "" : ",") << result.startup_credits[i];
+  std::cout << "]},\"runtime_backing_bytes\":" << result.runtime_bytes
+            << ",\"runtime_threads\":" << result.runtime_threads;
   if (result.prime_sum)
     std::cout << ",\"cache_preparation\":{\"mode\":\"" << cache
               << "\",\"prime_sum\":" << *result.prime_sum << '}';
@@ -400,14 +429,22 @@ int main(int argc, char **argv) {
                 << ",\"max_buffer_elements\":" << max_buffer << "}\n";
       return std::cout ? 0 : 1;
     }
-    const bool defer_trace =
-        (argc == 3 && std::string_view{argv[2]} == "--defer-trace-drain") ||
-        (argc == 5 && std::string_view{argv[4]} == "--defer-trace-drain");
-    const std::string_view cache = argc >= 4 ? argv[2] : "legacy";
-    require(argc == 2 || defer_trace ||
-                (argc == 4 && (cache == "cold" || cache == "warm")),
-            "usage: sched-flow-scan CPU [cold/warm LINE_BYTES] "
-            "[--defer-trace-drain]");
+    require(argc >= 2, "usage: sched-flow-scan CPU [cold/warm LINE_BYTES] "
+                       "[--defer-trace-drain] [--fixed-admission]");
+    const bool has_cache = argc >= 3 && (std::string_view{argv[2]} == "cold" ||
+                                         std::string_view{argv[2]} == "warm");
+    require(!has_cache || argc >= 4, "missing scan cache line size");
+    const std::string_view cache = has_cache ? argv[2] : "legacy";
+    bool defer_trace{}, fixed{};
+    for (int i = has_cache ? 4 : 2; i < argc; ++i) {
+      const std::string_view flag{argv[i]};
+      if (flag == "--defer-trace-drain" && !defer_trace)
+        defer_trace = true;
+      else if (flag == "--fixed-admission" && !fixed)
+        fixed = true;
+      else
+        throw std::runtime_error("invalid scan option");
+    }
     const std::string_view argument{argv[1]};
     int cpu{};
     const auto parsed = std::from_chars(argument.data(),
@@ -416,8 +453,7 @@ int main(int argc, char **argv) {
                 cpu >= 0,
             "invalid CPU number");
     unsigned line_bytes{};
-    if (argc >= 4) {
-      require(cache == "cold" || cache == "warm", "invalid scan cache mode");
+    if (has_cache) {
       const std::string_view line{argv[3]};
       const auto end = std::to_address(line.end());
       const auto size =
@@ -429,8 +465,9 @@ int main(int argc, char **argv) {
       require(placement.pin(cpu), "unable to pin scan cache preparation");
     }
     auto input = read_fixture();
-    const auto result = replay(input, cpu, defer_trace, cache, line_bytes);
-    write_run(input, cpu, result, cache, defer_trace);
+    const auto result =
+        replay(input, cpu, defer_trace, cache, line_bytes, fixed);
+    write_run(input, cpu, result, cache, defer_trace, fixed);
   } catch (std::exception const &error) {
     std::cerr << "sched-flow-scan: " << error.what() << '\n';
     return 1;

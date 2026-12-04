@@ -19,7 +19,8 @@ int main(int argc, char **argv) {
   using namespace replay;
   require(argc == 4, "usage: sched-flow-io-workloads FILE_OR_TCP ARM CPU");
   const std::string_view kind{argv[1]}, arm{argv[2]}, cpu{argv[3]};
-  require((kind == "file" && (arm == "fixed" || arm == "repeat")) ||
+  require((kind == "file" &&
+           (arm == "fixed" || arm == "repeat" || arm == "wait-for-offer")) ||
               (kind == "tcp" && (arm == "one-shot" || arm == "multishot")),
           "invalid workload arm");
   fixture input;
@@ -58,7 +59,7 @@ int main(int argc, char **argv) {
   std::cout << "{\"workload\":\"" << kind << "\",\"arm\":\"" << arm
             << "\",\"cpu\":" << input.cpu;
   if (kind == "file")
-    file(input);
+    file(input, arm == "wait-for-offer");
   else
     tcp(input, arm == "multishot");
   const auto micros = [](timeval time) {

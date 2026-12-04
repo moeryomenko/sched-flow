@@ -53,9 +53,12 @@ struct target {
   std::optional<sf::io::stop_reason> terminal_stop;
 };
 
-void drive(sf::runtime &runtime, captured_trace &trace) {
-  for (auto lane : {sf::runtime_lane::io, sf::runtime_lane::retirement,
-                    sf::runtime_lane::cpu})
+void drive(sf::runtime &runtime, captured_trace &trace,
+           bool retirement_first = false) {
+  using enum sf::runtime_lane;
+  const std::array lanes = retirement_first ? std::array{retirement, io, cpu}
+                                            : std::array{io, retirement, cpu};
+  for (auto lane : lanes)
     require(runtime.drive(lane, 1) != sf::runtime_progress::wrong_agent,
             "fixture lost its caller-driven lane");
   trace.collect(runtime, io_lane);
@@ -192,11 +195,15 @@ void cancellation(input &fixture, int cpu) {
       return false;
     return arrivals.reached(item) && elapsed(origin) < fixture.cutoff;
   };
-  const auto settle = [&] {
+  std::size_t post_stop_io_first{}, post_stop_retirement_first{};
+  const auto settle = [&](bool after_stop) {
     const auto deadline = clock::now() + 250ms;
     while (runtime.metrics().managed_slot_occupied) {
       require(clock::now() < deadline, "managed work did not settle");
-      drive(runtime, trace);
+      const bool retirement_first = after_stop && fixture.alternate_policy;
+      drive(runtime, trace, retirement_first);
+      if (after_stop)
+        ++(retirement_first ? post_stop_retirement_first : post_stop_io_first);
     }
   };
   for (std::size_t frame = 0; frame < targets.size(); ++frame) {
@@ -267,7 +274,7 @@ void cancellation(input &fixture, int cpu) {
       }
     }
     if (item.handle && item.argument == 0)
-      settle();
+      settle(false);
     if (item.handle && item.argument == 2) {
       // Progress only to the owner's SQ commitment. Do not reap target CQEs
       // again until after the scheduled stop has been issued.
@@ -301,7 +308,7 @@ void cancellation(input &fixture, int cpu) {
     if (item.argument != 0 &&
         (item.handle || item.planned_stop < fixture.cutoff))
       stop();
-    settle();
+    settle(item.argument != 0 && state.stopped.has_value());
     if (background.handle) {
       auto const &completed = backgrounds[frame];
       require(completed.calls.load() == 1 &&
@@ -340,7 +347,13 @@ void cancellation(input &fixture, int cpu) {
 
   std::cout << "{\"workload\":\"cancel\",\"native_cancel_ack_available\":false,"
                "\"cpu\":"
-            << cpu << ",\"phase_counts\":{\"idle\":" << reached[0]
+            << cpu << ",\"policy\":{\"setting\":\""
+            << (fixture.alternate_policy ? "retirement-first" : "io-first")
+            << "\",\"io_first_turns\":" << post_stop_io_first
+            << ",\"retirement_first_turns\":" << post_stop_retirement_first
+            << '}';
+  session.write_runtime_limits();
+  std::cout << ",\"phase_counts\":{\"idle\":" << reached[0]
             << ",\"queued\":" << reached[1] << ",\"committed\":" << reached[2]
             << "},\"stops\":[";
   for (std::size_t frame = 0; frame < targets.size(); ++frame) {

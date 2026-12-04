@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -12,11 +13,18 @@ import time
 from types import SimpleNamespace
 
 from sample_accounting import digest, encode, match_pair, ns, records
+from native_policy import (
+    POLICIES,
+    SHUTDOWN_ARENA_BYTES,
+    inspect_policy,
+    shutdown_chronology,
+)
 from sample_design import (
     COUNTS,
     LOADS,
     MAX_RECORD_BYTES,
     PRESSURE,
+    QUOTAS,
     block_seeds,
     cache_geometry,
     geometry,
@@ -52,19 +60,8 @@ def native(binary, arguments, script):
     )
     if result.returncode:
         detail = result.stderr.strip()
-        if result.returncode == 2 or any(
-            tag in detail
-            for tag in (
-                "native_status=1 ",
-                "native_status=13 ",
-                "native_status=38 ",
-                "native=1 ",
-                "native=13 ",
-                "native=38 ",
-                "not supported",
-                "Operation not permitted",
-                "unsupported scan",
-            )
+        if re.search(
+            r"\bcause=(?:6\b|7 .*?\bnative(?:_status)?=(?:1|13|38)\b)", detail
         ):
             raise Unsupported(detail)
         raise ValueError(f"native replay failed: {detail}")
@@ -246,11 +243,11 @@ def pressure_resources(fixture, raw):
     if raw["timeout"] is not None:
         checkpoints.append(raw["timeout"])
     if (
-        not 0 < joined <= 64 * 1024
+        joined != SHUTDOWN_ARENA_BYTES
         or reclaimed != 0
         or any(ns(point["retained_bytes"]) != joined for point in checkpoints)
     ):
-        raise ValueError("shutdown arena cap or release mismatch")
+        raise ValueError("shutdown arena must retain one base page through join")
     return {
         "retained_peak_exact_bytes": joined,
         "retained_after_reclaim_bytes": reclaimed,
@@ -339,7 +336,7 @@ def prepare(args, adapter, area, seed, pair_seed):
         spacing_ns=spacing,
         deadline_ns=args.deadline_ns,
     )
-    return trace, None
+    return trace, adapter["native_input"](trace) if fixture == "file" else None
 
 
 def inspect_capture(fixture, adapter, trace, raw, controls, requested):
@@ -392,16 +389,13 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
     elif fixture == "scan":
         validate_accounted_run(trace, raw)
         effective = {"admission": "observe"}
-        if (
-            type(raw["cpu"]) is not int
-            or raw["cpu"] != controls["cpu"]
-            or mode != "observe"
-        ):
+        if type(raw["cpu"]) is not int or raw["cpu"] != controls["cpu"]:
             raise ValueError("effective scan mode or CPU contradicts the requested arm")
         current = (
             "deferred_trace_drain" in raw
             or "defer_trace_drain" in controls
             or "target_llc_bytes" in controls
+            or "policy_evidence_version" in controls
         )
         if current and (
             type(controls.get("defer_trace_drain")) is not bool
@@ -440,6 +434,7 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
                 or llc["level"] < 1
                 or not isinstance(shared, list)
                 or any(type(cpu) is not int or cpu < 0 for cpu in shared)
+                or shared != sorted(set(shared))
                 or raw["cpu"] not in shared
             ):
                 raise ValueError("invalid scan LLC line size or CPU placement evidence")
@@ -449,6 +444,8 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
                 llc.get("bytes"),
                 trace["buffer_elements"],
             )
+            if llc["bytes"] % line:
+                raise ValueError("scan LLC capacity is not cache-line aligned")
             if controls.get("target_llc_bytes") not in (None, llc["bytes"]):
                 raise ValueError("effective scan LLC differs from the declared target")
             if cache["mode"] == "warm" and prime != warm_prime_sum(trace, line):
@@ -460,7 +457,6 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
         adapter["reconcile"](trace, raw)
         if (
             raw["workload"] != fixture
-            or mode != fixture
             or ("cpu" in raw and raw["cpu"] != controls["cpu"])
             or (
                 fixture == "memory"
@@ -483,8 +479,11 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
         resources = pressure_resources(fixture, raw) | {
             "process_lifetime_usage": raw["process_lifetime_usage"]
         }
-        if fixture == "shutdown" and raw["timed_out"]:
-            status = "partial-shutdown"
+        if fixture == "shutdown":
+            # Lifecycle evidence predates the optional policy witness.
+            shutdown_chronology(trace, raw)
+            if raw["timed_out"]:
+                status = "partial-shutdown"
         if fixture == "memory" and (
             controls["no_observers"]
             or resources["resident_peak_sampled_bytes"] is None
@@ -511,6 +510,22 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
             status = "backend-fallback"
     if raw.get("lost_records") not in (0, None):
         status = "trace-loss"
+    if fixture in POLICIES:
+        policy, limits, exercised = inspect_policy(fixture, trace, raw, controls, mode)
+        if policy:
+            effective.update(policy)
+            resources["resource_limits"] = limits
+            if fixture == "cancel":
+                background = sum(
+                    offer["kind"] == "background"
+                    and event.get("finish_ns", trace["cutoff_ns"] + 1)
+                    <= trace["cutoff_ns"]
+                    for offer, event in zip(trace["offers"], raw["events"], strict=True)
+                )
+                load_index = LOADS.index(trace["geometry"])
+                exercised &= background >= QUOTAS["cancel"]["background"][load_index]
+            if status == "captured" and not exercised:
+                status = "policy-not-exercised"
     if fixture in PRESSURE or fixture in ("file", "tcp"):
         usage = raw["process_lifetime_usage"]
         for field in (
@@ -549,11 +564,18 @@ def replay(args, adapter, trace, script):
         options = [args.cpu, args.cache, llc["line_bytes"]]
         if args.defer_trace_drain:
             options.append("--defer-trace-drain")
+        if args.mode == "fixed":
+            options.append("--fixed-admission")
         raw = native(args.binary, options, script)
         raw["llc"] = llc
         return raw
     if fixture in PRESSURE:
-        return native(args.binary, (args.cpu,), script)
+        options = [args.cpu]
+        if args.mode != fixture:
+            options.append(args.mode)
+        return native(args.binary, options, script)
+    if fixture == "file":
+        return native(args.binary, (fixture, args.mode, args.cpu), script)
     return adapter["replay"](encode(trace).encode(), args.binary, args.mode, args.cpu)
 
 
@@ -594,10 +616,8 @@ def development(args):
                 or args.producer_cpu is None
             )
         )
-        or (fixture == "scan" and args.mode != "observe")
-        or (fixture == "file" and args.mode not in ("fixed", "repeat"))
+        or (fixture in POLICIES and args.mode not in POLICIES[fixture][1])
         or (fixture == "tcp" and args.mode not in ("one-shot", "multishot"))
-        or (fixture in PRESSURE and args.mode != fixture)
         or (
             not cpu
             and (
@@ -657,6 +677,10 @@ def development(args):
             },
             "requested": {"mode": args.mode, "prefetch": args.prefetch},
         }
+        if fixture in POLICIES:
+            receipt["control"]["policy_evidence_version"] = 1
+        if fixture == "shutdown":
+            receipt["control"]["caller_affinity"] = sorted(os.sched_getaffinity(0))
         receipt["started_monotonic_ns"] = time.monotonic_ns()
         try:
             raw = replay(args, adapter, trace, script)
@@ -797,9 +821,23 @@ def verified_rows(fixture, stream, area, master, pair, llc_bytes=None):
         )
         if receipt["status"] != status:
             raise ValueError("receipt status contradicts native capture")
+        if "resource_limits" in resources and "effective" not in receipt:
+            raise ValueError("receipt omits its effective native policy")
         if "effective" in receipt and encode(receipt["effective"]) != encode(effective):
             raise ValueError("derived effective mode contradicts native capture")
-        if encode(receipt["resources"]) != encode(resources):
+        published_resources = receipt["resources"]
+        added_limit = {"scan": "llc", "shutdown": "held_arena_bytes"}.get(fixture)
+        if added_limit and added_limit in resources.get("resource_limits", {}):
+            # Earlier receipts have the raw witness but no detached limit.
+            # Always compare the rederived value between arms.
+            published_limits = published_resources["resource_limits"]
+            published_resources = published_resources | {
+                "resource_limits": {
+                    added_limit: resources["resource_limits"][added_limit],
+                    **published_limits,
+                }
+            }
+        if encode(published_resources) != encode(resources):
             if status != "trace-loss":
                 raise ValueError("derived resource summary contradicts native capture")
             # Keep authoritative outcomes from a lossy block even if its

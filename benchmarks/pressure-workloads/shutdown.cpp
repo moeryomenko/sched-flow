@@ -1,6 +1,7 @@
 #include "workloads.hpp"
 
 #include <array>
+#include <sched.h>
 #include <semaphore>
 #include <thread>
 #include <unistd.h>
@@ -97,6 +98,11 @@ void write_checkpoint(checkpoint const &point) {
 } // namespace
 
 void shutdown(input &fixture, int cpu) {
+  cpu_set_t caller_affinity;
+  CPU_ZERO(&caller_affinity);
+  require(::sched_getaffinity(0, sizeof(caller_affinity), &caller_affinity) ==
+              0,
+          "could not observe shutdown coordinator affinity");
   const auto page = ::sysconf(_SC_PAGESIZE);
   require(page > 0 && page <= 64L * 1024, "unsupported arena page size");
   const auto extent = static_cast<std::size_t>(page);
@@ -134,6 +140,7 @@ void shutdown(input &fixture, int cpu) {
   std::optional<tick> observation_deadline;
   checkpoint sealed;
   std::optional<checkpoint> incomplete;
+  std::size_t blocking_waits{}, polling_attempts{};
   {
     namespace ex = sf::execution;
     auto observer = ex::connect(runtime.when_quiescent(),
@@ -197,9 +204,22 @@ void shutdown(input &fixture, int cpu) {
     callback_release =
         std::chrono::duration_cast<ns>(release_time - origin).count();
     held.release.release();
-    if (!observed &&
-        !quiescence.completed.try_acquire_until(release_time + 500ms))
-      fail_live("shutdown recovery deadline elapsed; retaining live backing");
+    if (!observed) {
+      const auto deadline = release_time + 500ms;
+      if (fixture.alternate_policy) {
+        do {
+          ++polling_attempts;
+          observed = quiescence.completed.try_acquire();
+          if (!observed)
+            std::this_thread::yield();
+        } while (!observed && clock::now() < deadline);
+      } else {
+        ++blocking_waits;
+        observed = quiescence.completed.try_acquire_until(deadline);
+      }
+      if (!observed)
+        fail_live("shutdown recovery deadline elapsed; retaining live backing");
+    }
     producer.join();
     session.join();
     joined = elapsed(origin);
@@ -288,7 +308,22 @@ void shutdown(input &fixture, int cpu) {
             << ",\"pre_seal_rejected\":" << pre_rejected
             << ",\"post_seal_rejected\":" << post_rejected
             << ",\"seal_boundary_offers\":" << boundary
-            << ",\"timed_out\":" << incomplete.has_value();
+            << ",\"timed_out\":" << incomplete.has_value()
+            << ",\"policy\":{\"setting\":\""
+            << (fixture.alternate_policy ? "poll-quiescence"
+                                         : "park-quiescence")
+            << "\",\"blocking_waits\":" << blocking_waits
+            << ",\"polling_attempts\":" << polling_attempts << '}';
+  session.write_runtime_limits();
+  std::cout << ",\"caller_affinity\":[";
+  bool first = true;
+  for (int index = 0; index < CPU_SETSIZE; ++index) {
+    if (CPU_ISSET(index, &caller_affinity)) {
+      std::cout << (first ? "" : ",") << index;
+      first = false;
+    }
+  }
+  std::cout << ']';
   field("observation_deadline_ns", observation_deadline);
   field("held_callback_entered_ns",
         entered ? std::optional{held.entered_ns} : std::nullopt);

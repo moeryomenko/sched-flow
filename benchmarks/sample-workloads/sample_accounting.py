@@ -239,10 +239,18 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
     quarters = ([Counter() for _ in range(4)], [Counter() for _ in range(4)])
     controls = [None, None]
     effective_modes = [None, None]
+    resource_limits = [None, None]
     starts = [None, None]
     ends = [None, None]
     all_ledgers = hashlib.sha256()
     position = 0
+    policy_fixture = geometry["fixture"] in (
+        "scan",
+        "file",
+        "cancel",
+        "memory",
+        "shutdown",
+    )
     expected_order = ["fixed", "candidate"] if pair % 2 == 0 else ["candidate", "fixed"]
     for position, (seed, left, right) in enumerate(
         zip(block_seeds(master, pair, blocks), fixed, candidate, strict=True), start=1
@@ -265,6 +273,12 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
                 )
             record_size = len(encode(receipt)) + 1
             binary = receipt["binary_sha256"]
+            if receipt["control"].get("policy_evidence_version") == 1 and (
+                not isinstance(binary, str)
+                or len(binary) != 64
+                or any(letter not in "0123456789abcdef" for letter in binary)
+            ):
+                raise ValueError(f"{arm} has invalid native binary provenance")
             if binaries[side] not in (None, binary):
                 raise ValueError(f"{arm} changed native binary within a paired arm")
             binaries[side] = binary
@@ -273,7 +287,21 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
                 raise ValueError(f"{arm} changed fixture controls within a paired arm")
             controls[side] = settings
             effective = receipt.get("effective")
-            if effective is not None and receipt["status"] != "backend-fallback":
+            policy_limits = receipt.get("resources", {}).get("resource_limits")
+            if policy_limits is not None:
+                if resource_limits[side] not in (None, policy_limits):
+                    raise ValueError(
+                        f"{arm} changed native resource limits within its arm"
+                    )
+                resource_limits[side] = policy_limits
+            valid_mode = receipt["status"] != "backend-fallback"
+            if policy_fixture:
+                valid_mode = (
+                    receipt["status"] == "captured" and policy_limits is not None
+                )
+                if receipt["status"] == "captured" and policy_limits is None:
+                    problems[side]["legacy-native-policy-unavailable"] += 1
+            if effective is not None and valid_mode:
                 if effective_modes[side] not in (None, effective):
                     raise ValueError(
                         f"{arm} changed effective mode within the paired arm"
@@ -393,6 +421,15 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
             or left["control"] != right["control"]
         ):
             raise ValueError(f"unmatched paired block inputs at {position - 1}")
+        if left["control"].get("policy_evidence_version") == 1:
+            if left["binary_sha256"] != right["binary_sha256"]:
+                raise ValueError("paired policies used different native binaries")
+            if all(limits is not None for limits in resource_limits) and (
+                resource_limits[0] != resource_limits[1]
+            ):
+                raise ValueError(
+                    "paired policies changed unrelated native resource limits"
+                )
         all_ledgers.update(bytes.fromhex(left["ledger_sha256"]))
     if position != blocks:
         raise ValueError("incomplete sample block stream")
@@ -471,6 +508,9 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
         "ledger_sequence_sha256": all_ledgers.hexdigest(),
         "effective_modes": dict(
             zip(("fixed", "candidate"), effective_modes, strict=True)
+        ),
+        "resource_limits": dict(
+            zip(("fixed", "candidate"), resource_limits, strict=True)
         ),
         "contrast": contrast,
         "comparison_reason": comparison_reason,

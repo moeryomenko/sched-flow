@@ -14,7 +14,7 @@ from evaluate import describe, read_json
 from scan_ledger import MAX_WINDOW_NS
 
 MAX_OFFERS = 64
-ARMS = {"file": ("fixed", "repeat"), "tcp": ("one-shot", "multishot")}
+ARMS = {"file": ("fixed", "repeat", "wait-for-offer"), "tcp": ("one-shot", "multishot")}
 FILE_BLOCK_BYTES = 4096
 TCP_FRAME_BYTES = 257
 TCP_CHUNK_BYTES = 4096
@@ -554,22 +554,25 @@ def tcp_delays(result):
     }
 
 
-def replay(trace_bytes, binary, arm, cpu):
-    trace = read_json(trace_bytes)
+def native_input(trace):
     validate_ledger(trace)
-    if arm not in ARMS[trace["kind"]]:
-        raise ValueError("arm is not valid for this workload")
     offers = trace["offers"]
-    schedule = (
+    return (
         "\n".join(
             [f"{trace['window_ns']} {trace['seed']} {len(offers)}"]
             + ["{id} {offer_ns} {deadline_ns}".format_map(offer) for offer in offers]
         )
         + "\n"
     )
+
+
+def replay(trace_bytes, binary, arm, cpu):
+    trace = read_json(trace_bytes)
+    if arm not in ARMS[trace["kind"]]:
+        raise ValueError("arm is not valid for this workload")
     capture = subprocess.run(
         [str(binary.resolve()), trace["kind"], arm, str(cpu)],
-        input=schedule,
+        input=native_input(trace),
         text=True,
         stdout=subprocess.PIPE,
         timeout=15,

@@ -134,6 +134,7 @@ void memory_ramp(input &fixture, int cpu) {
   collect(std::nullopt, std::nullopt);
   std::size_t peak_retained{}, peak_reserved{}, peak_charge{};
   unsigned capacity_rejections{};
+  std::size_t discarded_units{};
   for (auto &item : fixture.rows) {
     if (item.planned >= fixture.cutoff)
       break;
@@ -190,8 +191,11 @@ void memory_ramp(input &fixture, int cpu) {
       held[index].reset();
       expected_held -= unit_bytes;
       require(slots[index]->idle(), "returned unit remains in use");
-      require(::madvise(block.data(), block.size(), MADV_DONTNEED) == 0,
-              "could not discard returned private pages");
+      if (!fixture.alternate_policy) {
+        require(::madvise(block.data(), block.size(), MADV_DONTNEED) == 0,
+                "could not discard returned private pages");
+        ++discarded_units;
+      }
       item.finish = elapsed(origin);
     }
     collect(item.id, reserved_bytes);
@@ -218,6 +222,9 @@ void memory_ramp(input &fixture, int cpu) {
     incremental_rss = peak - *baseline;
   }
   std::cout << "{\"workload\":\"memory\",\"cpu\":" << cpu
+            << ",\"policy\":{\"setting\":\""
+            << (fixture.alternate_policy ? "keep-pages" : "discard-on-return")
+            << "\",\"discarded_units\":" << discarded_units << '}'
             << ",\"observers_enabled\":" << !fixture.no_observers
             << ",\"unit_bytes\":" << unit_bytes
             << ",\"mapping_cap_bytes\":" << mapped_bytes
