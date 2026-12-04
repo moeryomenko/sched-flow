@@ -26,6 +26,7 @@ from sample_design import (
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from evaluate import read_json, validate_accounted_run
+from scan_prime import warm_prime_sum
 
 CPU_CASES = ("chase", "mixed", "affine-chase")
 ADAPTERS = {
@@ -450,6 +451,10 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
             )
             if controls.get("target_llc_bytes") not in (None, llc["bytes"]):
                 raise ValueError("effective scan LLC differs from the declared target")
+            if cache["mode"] == "warm" and prime != warm_prime_sum(trace, line):
+                raise ValueError(
+                    "scan cache-preparation prime sum disagrees with the ledger"
+                )
         resources = raw["resources"] | {"incremental_rss_bytes": None}
     elif fixture in PRESSURE:
         adapter["reconcile"](trace, raw)

@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from scan_prime import warm_prime_sum
 
 
 ROOT = Path(__file__).parent / "sample-workloads"
@@ -72,10 +75,99 @@ class PlanTests(unittest.TestCase):
         self.assertIn("does not satisfy", result.stderr)
 
 
+def reference_prime(size, seed, line_bytes):
+    """Scalar binary32 oracle; no materialized work buffer."""
+    wide = size > 1 << 24
+    mask = 0x1FFFFFF if wide else 0xFFFFFF
+    bias = 0x1000000 if wide else 0x800000
+
+    def word(index):
+        source = ((index * 0x9E3779 + seed) & mask) - bias
+        if wide:
+            source *= 0.5
+        return struct.unpack("<I", struct.pack("<f", source))[0]
+
+    return sum(map(word, range(0, size, line_bytes // 4))) + word(size - 1)
+
+
+class ScanPrimeTests(unittest.TestCase):
+    def test_integer_and_half_integer_recipes_match_scalar_binary32(self):
+        for size, line in (
+            (1, 4),
+            (16, 64),
+            (17, 64),
+            (4096, 4),
+            (4097, 32),
+            (4113, 128),
+            (1 << 24, 1024),
+            ((1 << 24) + 1, 1024),
+            (1 << 25, 1024),
+        ):
+            for seed in (0, 43, 0x1000000, 0xFFFFFFFF):
+                with self.subTest(size=size, line=line, seed=seed):
+                    self.assertEqual(
+                        warm_prime_sum({"buffer_elements": size, "seed": seed}, line),
+                        reference_prime(size, seed, line),
+                    )
+
+
 @unittest.skipUnless(
     os.environ.get("SCHED_FLOW_SCAN_BINARY"), "requires native scan binary"
 )
 class ScanAuditTests(unittest.TestCase):
+    def test_warm_prime_audit_with_alternate_seeds_and_partial_last_lines(self):
+        cpu = min(os.sched_getaffinity(0))
+        with tempfile.TemporaryDirectory() as output:
+            files = [Path(output) / f"{arm}.ndjson" for arm in ("fixed", "candidate")]
+            for seed, size in ((0, 4097), (0xFFFFFFFF, 4113)):
+                flags = (
+                    "--blocks",
+                    1,
+                    "--pair",
+                    0,
+                    "--master",
+                    seed,
+                    "--cache",
+                    "warm",
+                    "--working-set",
+                    "fits-llc",
+                )
+                for path, arm in zip(files, ("fixed", "candidate"), strict=True):
+                    result = command(
+                        "native_blocks.py",
+                        "development",
+                        "scan",
+                        "nominal",
+                        os.environ["SCHED_FLOW_SCAN_BINARY"],
+                        "--arm",
+                        arm,
+                        "--mode",
+                        "observe",
+                        "--cpu",
+                        cpu,
+                        "--deadline-ns",
+                        4_000_000,
+                        "--count",
+                        4,
+                        "--cutoff-ns",
+                        10_000_000,
+                        "--elements",
+                        size,
+                        *flags,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    raw = json.loads(result.stdout)["raw"]
+                    self.assertEqual(
+                        raw["cache_preparation"]["prime_sum"],
+                        reference_prime(size, seed, raw["llc"]["line_bytes"]),
+                    )
+                    path.write_text(result.stdout)
+                result = command(
+                    "native_blocks.py", "audit", "scan", "nominal", *files, *flags
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "inconclusive")
+
     def test_native_parser_accepts_named_above_llc_ledger_without_allocating_buffer(
         self,
     ):
@@ -185,6 +277,8 @@ class ScanAuditTests(unittest.TestCase):
                 ("control flag omitted", "drain"),
                 ("flags disagree", "drain"),
                 ("invalid warm sum", "invalid"),
+                ("zero warm sum", "prime sum"),
+                ("wrong positive warm sum", "prime sum"),
             ):
                 with self.subTest(label=label):
                     for path, saved in zip(files, captures, strict=True):
@@ -204,8 +298,12 @@ class ScanAuditTests(unittest.TestCase):
                             del control["defer_trace_drain"]
                         elif label == "flags disagree":
                             control["defer_trace_drain"] = False
-                        else:
+                        elif label == "invalid warm sum":
                             raw["cache_preparation"]["prime_sum"] = -1
+                        elif label == "zero warm sum":
+                            raw["cache_preparation"]["prime_sum"] = 0
+                        else:
+                            raw["cache_preparation"]["prime_sum"] += 1
                         path.write_text(json.dumps(receipt) + "\n")
                     invalid = command(
                         "native_blocks.py", "audit", "scan", "nominal", *files, *flags

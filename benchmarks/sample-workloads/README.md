@@ -80,7 +80,10 @@ A current scan receipt records the native drain setting and the requested
 setting separately. Per-attempt draining cannot overflow; deferred draining
 must preserve exactly each trace ring's prefix. Startup cache preparation
 and LLC metadata are recorded outside the rings and remain required even
-when trace timestamps were lost. Historical receipts without drain evidence
+when trace timestamps were lost. Audit recomputes the warm prime sum from
+the seeded binary32 input at the reported stride, including the native final
+element read, without allocating or walking the working set. Historical
+receipts without drain evidence
 can establish only that the retained prefix and counters are compatible with
 a drain scheme. If an older sample receipt also lacks both cache and LLC
 observations, audit keeps the authoritative dispositions and reports
