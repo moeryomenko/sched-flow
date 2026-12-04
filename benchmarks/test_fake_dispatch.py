@@ -46,17 +46,7 @@ class FakeDispatchTests(unittest.TestCase):
             db.execute(
                 "INSERT INTO claims VALUES ('legacy', 'mock-legacy', 'old', '{}', 'complete')"
             )
-        plan, index = fixture(self.root, count=2, repeats=5, reserves=1)
-        self.plan = plan
-        self.ledgers = {
-            slot: [
-                json.loads(line)["ledger"]
-                for line in (self.root / receipt["fixed"]["path"])
-                .read_bytes()
-                .splitlines()
-            ]
-            for slot, receipt in index["pairs"].items()
-        }
+        self.plan, self.ledgers = self.score_fixture(reserves=1)
         now = time.time_ns()
         self.reservation = {
             "format": "cohort-fake-reservation-v1",
@@ -97,6 +87,19 @@ class FakeDispatchTests(unittest.TestCase):
         self.write(self.bundle / "reservation.mock", self.reservation)
         self.write(self.bundle / "build.mock", self.build)
         self.authorize()
+
+    def score_fixture(self, *, reserves):
+        plan, index = fixture(self.root, count=2, repeats=5, reserves=reserves)
+        ledgers = {
+            slot: [
+                json.loads(line)["ledger"]
+                for line in (self.root / receipt["fixed"]["path"])
+                .read_bytes()
+                .splitlines()
+            ]
+            for slot, receipt in index["pairs"].items()
+        }
+        return plan, ledgers
 
     def write(self, path, value):
         path.write_bytes(canonical_bytes(value))
@@ -165,6 +168,49 @@ class FakeDispatchTests(unittest.TestCase):
             self.assertIsNone(process.poll())
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
+
+    def test_trace_loss_selector_cannot_spend_a_claim_after_the_last_primary_arm(self):
+        self.plan, self.ledgers = self.score_fixture(reserves=2)
+        self.request["score_plan_sha256"] = commitment(self.plan)
+        self.write(self.bundle / "score-plan.json", self.plan)
+        self.write(self.bundle / "ledgers.json", self.ledgers)
+        database = self.store / "claims.sqlite3"
+        unspent = database.read_bytes()
+
+        for invalid in (11, 12, 14, 15, 0, True, 10.0, "10"):
+            with self.subTest(selector=invalid):
+                self.request["trace_loss_arm"] = invalid
+                self.authorize()
+                self.assert_refused(self.dispatch(), "trace-loss selector")
+                self.assertEqual(list(self.store.iterdir()), [database])
+                self.assertEqual(database.read_bytes(), unspent)
+
+        self.request["trace_loss_arm"] = 10
+        self.write(self.bundle / "dispatch.json", self.request)
+        self.assert_refused(self.dispatch(), "authorization does not match the request")
+        self.assertEqual(database.read_bytes(), unspent)
+        self.authorize()
+        result = self.dispatch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = json.loads(result.stdout)
+        self.assertEqual(set(index["pairs"]), {"p0", "p1", "p2", "p3", "p4", "p6"})
+        self.assertEqual(
+            self.query(
+                "SELECT sequence, input_id, arm FROM arms WHERE status='invalid'"
+            ),
+            [(10, "p4", "candidate")],
+        )
+        self.assertEqual(
+            self.query(
+                "SELECT input_id, arm FROM arms WHERE sequence > 10 ORDER BY sequence"
+            ),
+            [("p6", "fixed"), ("p6", "candidate")],
+        )
+        report = self.score(index)
+        self.assertIn("candidate: trace-loss", report["primary"][4]["reasons"])
+        self.assertEqual(report["reserve"][1]["replaces"], "p4")
+        self.assertEqual(report["release_status"], "inconclusive")
+        self.assert_refused(self.dispatch(), "already claimed")
 
     def test_receipts_bind_build_limits_attempts_and_same_order_reserve(self):
         self.request["trace_loss_arm"] = 3  # p1 and its reserve are candidate-first.

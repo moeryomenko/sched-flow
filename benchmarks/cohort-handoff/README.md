@@ -155,12 +155,17 @@ except the existing score plan, descriptor and ledger contracts:
 | File | Content |
 |---|---|
 | Owner `authorization.json` | `format: "cohort-fake-owner-authorization-v1"`, `store_id`, `request_sha256` (pins `dispatch.json`). Supply it out of band in the exercise; the request cannot authorize itself. This is a trusted-local simulation, with no signature or release authority. |
-| Bundle `dispatch.json` | `format: "cohort-fake-dispatch-v1"`, `cohort_id`, `reservation_id` (both `mock-…`), `reservation_sha256`, `build_sha256`, `score_plan_sha256`, and `trace_loss_arm` (`null` or a one-based dispatch ordinal for one simulated trace loss). |
+| Bundle `dispatch.json` | `format: "cohort-fake-dispatch-v1"`, `cohort_id`, `reservation_id` (both `mock-…`), `reservation_sha256`, `build_sha256`, `score_plan_sha256`, and `trace_loss_arm` (`null` for no loss, or a one-based primary-arm ordinal for one simulated trace loss). |
 | `reservation.mock` | `format: "cohort-fake-reservation-v1"`, `id`, `not_before_ns`, `expires_ns` (Unix epoch nanoseconds, start inclusive and expiration exclusive). Must still match and be current just before each arm crosses the fake boundary. |
 | `build.mock` | `format: "cohort-fake-build-v1"`, `revision`, `tree` (stand-in 40- or 64-digit lowercase hex values), `manifest_sha256`, `fixed_binary_sha256`, `candidate_binary_sha256`. The two binary pins must match. |
 | `manifest.mock`, `fixed_binary.mock`, `candidate_binary.mock` | Text stand-ins: one line `fake-manifest:mock-<id>` or `fake-binary:mock-<id>`, respectively, terminated by LF. The tool checks their exact file hashes. |
 | `score-plan.json` | `paired-score-plan-v1`, adapter `synthetic-blocks`. Use the usual decision limits, alternating primaries and at most one reserve per arm order. Choose store-wide unique slot IDs. Synthetic descriptor build and binary fields retain their required `null` values; the separate stand-in identity is in dispatch provenance. |
 | `ledgers.json` | Object keyed by every planned slot ID, including reserves. Each value is the array of original synthetic ledger objects in zero-based block order. The tool rebuilds `describe` for every slot and rejects duplicate effective blocks. |
+
+The selector counts both arms of each primary in frozen execution order.
+The CLI rejects values outside `1` through `2 * len(primary)` before claiming
+any input. A reserve can run only after the single injected loss, so it
+cannot be selected for injection.
 
 The existing store claims all slots before any fake call, including unused
 reserves. A trace-loss injection finishes both arms and may consume the

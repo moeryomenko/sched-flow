@@ -486,12 +486,13 @@ def _prepare_fake(bundle_fd, authority, store_id):
         raise Refused("fake score plan pin mismatch")
     try:
         plan = synthetic_plan(plan_data)
-        slots = plan["primary"] + plan["reserve"]
         loss = request["trace_loss_arm"]
+        # A reserve can only run after the single injected loss is spent.
+        primary_arms = 2 * len(plan["primary"])
         if loss is not None and (
-            type(loss) is not int or not 1 <= loss <= 2 * len(slots)
+            type(loss) is not int or not 1 <= loss <= primary_arms
         ):
-            raise Refused("invalid fake trace-loss selector")
+            raise Refused("fake trace-loss selector must name a primary arm")
     except UnsupportedAdapter as exc:
         raise Refused("only synthetic blocks are supported") from exc
     except INVALID_CAPTURE_ERRORS as exc:
