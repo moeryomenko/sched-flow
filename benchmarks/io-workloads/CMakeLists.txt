@@ -14,3 +14,6 @@ set_target_properties(sched-flow-io-workloads PROPERTIES
   COMPILE_WARNING_AS_ERROR ON
 )
 target_compile_options(sched-flow-io-workloads PRIVATE -Wall -Wextra -Wpedantic)
+
+include(../adapter-identity.cmake)
+sched_flow_bench_identity(sched-flow-io-workloads)

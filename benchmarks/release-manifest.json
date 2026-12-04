@@ -1,0 +1,242 @@
+{
+  "version": 2,
+  "spec_sha256": "0c038819e8c6e2d7168b0d6738990747d8459da4a85bd7ca069423eb1c6cdafb",
+  "methodology_sha256": "754c2f1dd08f5fb8ba90f02fe83dd3d509ca5b3c3568ecb6bc4a97de1e0de05a",
+  "interfaces": {
+    "sample_plan": "sample-workloads/sample_design.py",
+    "sample_blocks": "sample-workloads/native_blocks.py",
+    "score": "paired-score/score.py",
+    "score_plan_schema": "paired-score-plan-v1",
+    "score_receipts_schema": "paired-score-receipts-v1",
+    "handoff": "cohort-handoff/handoff.py",
+    "handoff_schema": "cohort-handoff-mock-v1",
+    "handoff_scope": "synthetic-only",
+    "sample_to_score": "native-blocks",
+    "release_execution": null,
+    "whole_arm_descriptor": "paired-score/whole_arm_descriptor.py",
+    "whole_arm_schema": "paired-score-whole-arm-v1",
+    "synthetic_dispatch": "dispatch-fake",
+    "smt_trials": "cpu-workloads/smt_trials.py"
+  },
+  "quality": {
+    "calibration_pairs": 6,
+    "held_out_pairs": 16,
+    "replacement_pairs": 2,
+    "maximum_trace_loss": 0,
+    "maximum_unsubmitted": 0,
+    "maximum_producer_lag_p99_ns": 250000,
+    "minimum_completed_per_p99": 10000,
+    "minimum_completed_per_p99_99": 1000000,
+    "minimum_completed_per_p99_999": 10000000,
+    "maximum_rejection_increase_pp": 0.5,
+    "maximum_all_offer_deadline_failure_increase_pp": 0.5,
+    "maximum_unfinished_increase_pp": 0.5,
+    "maximum_oldest_unfinished_age_increase_ns": 1000000,
+    "minimum_goodput_ratio": 0.98,
+    "minimum_completion_rate_ratio": 0.98,
+    "maximum_cpu_per_on_time_ratio": 1.05,
+    "maximum_peak_retained_ratio": 1.05,
+    "maximum_incremental_peak_rss_ratio": 1.05,
+    "maximum_completed_p99_ratio": 1.05,
+    "maximum_objective_ratio": 0.9
+  },
+  "lab": {
+    "kernel_release": "7.3.6-arch1-2",
+    "kernel_build": "#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000",
+    "cpu_model": "AMD Ryzen 7 7800X3D 8-Core Processor",
+    "logical_cpus": {
+      "foreground": 0,
+      "producer": 1,
+      "sibling": 8,
+      "producer_sibling": 9
+    },
+    "effective_llc_bytes": 100663296,
+    "memory_max_bytes": 536870912,
+    "memory_swap_max_bytes": 0,
+    "scratch_max_bytes": 536870912,
+    "file_fixture_max_bytes": 524288,
+    "transport": "private-netns-ipv4-loopback",
+    "liburing": "2.15"
+  },
+  "workloads": [
+    {
+      "family": "scan",
+      "sample_family": "sequential-scan",
+      "fixture": "scan",
+      "binary": "sched-flow-scan",
+      "deadline_ns": 3000000,
+      "fixed": [
+        "--mode",
+        "fixed"
+      ],
+      "candidate": [
+        "--mode",
+        "observe"
+      ],
+      "remaining": [
+        "Incremental RSS is unavailable"
+      ],
+      "development_dimension": "admission"
+    },
+    {
+      "family": "chase",
+      "sample_family": "dependent-chase",
+      "fixture": "chase",
+      "additional_fixtures": [
+        "affine-chase"
+      ],
+      "binary": "sched-flow-cpu-workloads",
+      "deadline_ns": 4000000,
+      "fixed": [
+        "--mode",
+        "fixed",
+        "--prefetch",
+        "demand"
+      ],
+      "candidate": [
+        "--mode",
+        "fixed",
+        "--prefetch",
+        "next"
+      ],
+      "remaining": [
+        "Background in affine-chase is one chain, one hop, no prefetch; all work uses product CPU class 0",
+        "Incremental RSS and class-attributed resource cost are unavailable"
+      ],
+      "development_dimension": "prefetch"
+    },
+    {
+      "family": "mixed-ts-ves",
+      "sample_family": "mixed-ts-ves",
+      "fixture": "mixed",
+      "binary": "sched-flow-cpu-workloads",
+      "deadline_ns": 4000000,
+      "fixed": [
+        "--mode",
+        "fixed",
+        "--prefetch",
+        "demand"
+      ],
+      "candidate": [
+        "--mode",
+        "fixed",
+        "--prefetch",
+        "next"
+      ],
+      "remaining": [
+        "Separate one-hop background exists in affine-chase; it is not a third class of mixed TS/VES",
+        "Incremental RSS and class-attributed resource cost are unavailable"
+      ],
+      "development_dimension": "prefetch"
+    },
+    {
+      "family": "saturated-smt",
+      "sample_family": "saturated-smt",
+      "fixture": null,
+      "binary": "sched-flow-smt-replay",
+      "deadline_ns": 4000000,
+      "fixed": null,
+      "candidate": null,
+      "remaining": [
+        "Bounded integrated sibling trial only; no release block geometry, qualified throughput profile or sample population"
+      ],
+      "development_dimension": "core_permits"
+    },
+    {
+      "family": "file",
+      "sample_family": "file-pipeline",
+      "fixture": "file",
+      "binary": "sched-flow-io-workloads",
+      "deadline_ns": 15000000,
+      "fixed": [
+        "--mode",
+        "fixed"
+      ],
+      "candidate": [
+        "--mode",
+        "wait-for-offer"
+      ],
+      "remaining": [
+        "Buffered memfd only; no durability or backing-storage claim; incremental RSS is unavailable"
+      ],
+      "development_dimension": "mailbox"
+    },
+    {
+      "family": "ordinary-tcp",
+      "sample_family": "persistent-receive",
+      "fixture": "tcp",
+      "binary": "sched-flow-io-workloads",
+      "deadline_ns": 15000000,
+      "fixed": [
+        "--mode",
+        "one-shot"
+      ],
+      "candidate": [
+        "--mode",
+        "multishot"
+      ],
+      "remaining": [
+        "Requires effective non-fallback ordinary multishot on the approved private namespace",
+        "Native CQE, cancel acknowledgement, retirement clock, exact retained peak and incremental RSS are unavailable"
+      ],
+      "development_dimension": "backend"
+    },
+    {
+      "family": "cancel",
+      "sample_family": "cancellation-storm",
+      "fixture": "cancel",
+      "binary": "sched-flow-pressure",
+      "deadline_ns": 10000000,
+      "fixed": [
+        "--mode",
+        "cancel"
+      ],
+      "candidate": [
+        "--mode",
+        "retirement-first"
+      ],
+      "remaining": [
+        "Exact retained peak, incremental RSS and native cancel acknowledgement are unavailable"
+      ],
+      "development_dimension": "retirement_order"
+    },
+    {
+      "family": "memory",
+      "sample_family": "memory-pressure",
+      "fixture": "memory",
+      "binary": "sched-flow-pressure",
+      "deadline_ns": 10000000,
+      "fixed": [
+        "--mode",
+        "memory"
+      ],
+      "candidate": [
+        "--mode",
+        "keep-pages"
+      ],
+      "remaining": [
+        "Private 4 MiB mapping and 3 MiB root charge cap; observed residency, sampled RSS and optional counters are separate"
+      ],
+      "development_dimension": "page_release"
+    },
+    {
+      "family": "shutdown",
+      "sample_family": "shutdown-under-load",
+      "fixture": "shutdown",
+      "binary": "sched-flow-pressure",
+      "deadline_ns": 10000000,
+      "fixed": [
+        "--mode",
+        "shutdown"
+      ],
+      "candidate": [
+        "--mode",
+        "poll-quiescence"
+      ],
+      "remaining": [
+        "Post-seal rejects have no completion population; overlap stays separately classified"
+      ],
+      "development_dimension": "quiescence_wait"
+    }
+  ]
+}

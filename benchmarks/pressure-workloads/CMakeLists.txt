@@ -12,3 +12,6 @@ set_target_properties(sched-flow-pressure PROPERTIES
   COMPILE_WARNING_AS_ERROR ON
 )
 target_compile_options(sched-flow-pressure PRIVATE -Wall -Wextra -Wpedantic)
+
+include(../adapter-identity.cmake)
+sched_flow_bench_identity(sched-flow-pressure)

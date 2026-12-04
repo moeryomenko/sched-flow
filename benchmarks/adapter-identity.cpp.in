@@ -1,0 +1,4 @@
+// A build identity for static inspection. This file executes no code.
+[[gnu::used, gnu::section(".schedflow.bench")]]
+static constexpr char identity[] =
+    "sched-flow-bench-v1:@adapter_role@:@SCHED_FLOW_BENCH_BINDING@";
