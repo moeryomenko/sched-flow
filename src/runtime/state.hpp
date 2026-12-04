@@ -1,5 +1,6 @@
 #pragma once
 
+#include "development_smt.hpp"
 #include "file_provider.hpp"
 #include "kernels.hpp"
 #include "metrics/metrics.hpp"
@@ -163,6 +164,16 @@ struct agent {
   bool started{};
 };
 
+struct development_smt_backing {
+  unsigned permit_limit;
+  int sibling_cpu;
+  std::array<workers::lane, 2> lanes{{{0, true}, {0, true}}};
+  agent sibling{nullptr, runtime_lane::cpu};
+  kernels::capabilities capabilities{};
+  std::atomic<bool> ready{};
+  std::atomic<bool> retired{};
+};
+
 struct managed_flow {
   managed_flow(flow::root_gate &gate,
                std::atomic<unsigned> const &shutdown_gate) noexcept
@@ -243,10 +254,16 @@ struct managed_flow {
 
 struct state {
   explicit state(runtime_config const &, runtime_control &,
-                 admission::configuration_policy const &) noexcept;
+                 admission::configuration_policy const &,
+                 development_smt_backing *) noexcept;
   static auto make(runtime_config const &,
-                   admission::configuration_policy const &) noexcept
+                   admission::configuration_policy const &,
+                   std::optional<development_smt_config> = {}) noexcept
       -> std::expected<runtime_owner, initialization_error>;
+  static auto inspect_smt(runtime_owner const &) noexcept
+      -> std::optional<development_smt_usage>;
+  auto smt() const noexcept -> development_smt_backing *;
+  static void destroy(state *) noexcept;
   ~state() = default;
 
   static auto submit_pool(void *, ex::detail::fixed_pool_work &, bool) noexcept

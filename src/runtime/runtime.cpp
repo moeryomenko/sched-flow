@@ -1,14 +1,75 @@
 #include "state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <sched.h>
+#include <string_view>
 
 namespace sched_flow {
 namespace {
 using namespace runtime_detail;
+
+constexpr auto development_thread_count = agent_count + 1;
+static_assert(alignof(state) >= alignof(development_smt_backing));
+
+auto read_siblings(int cpu) noexcept -> std::optional<cpu_set_t> {
+  std::array<char, 80> path{};
+  const auto length = std::snprintf(
+      path.data(), path.size(),
+      "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+  if (length <= 0 || static_cast<std::size_t>(length) >= path.size())
+    return {};
+  const auto close = [](std::FILE *file) { std::fclose(file); };
+  const std::unique_ptr<std::FILE, decltype(close)> source{
+      std::fopen(path.data(), "r"), close};
+  std::array<char, CPU_SETSIZE * 6U> line{};
+  if (!source || !std::fgets(line.data(), line.size(), source.get()))
+    return {};
+  const std::string_view input{line.data()};
+  if (input.empty() || input.back() != '\n')
+    return {};
+
+  cpu_set_t result{};
+  const auto end = input.data() + input.size() - 1;
+  for (auto cursor = input.data(); cursor != end;) {
+    int first{};
+    const auto start = std::from_chars(cursor, end, first);
+    if (start.ec != std::errc{} || first < 0 || first >= CPU_SETSIZE)
+      return {};
+    cursor = start.ptr;
+    auto last = first;
+    if (cursor != end && *cursor == '-') {
+      const auto finish = std::from_chars(cursor + 1, end, last);
+      if (finish.ec != std::errc{} || last < first || last >= CPU_SETSIZE)
+        return {};
+      cursor = finish.ptr;
+    }
+    for (auto item = first; item <= last; ++item)
+      CPU_SET(item, &result);
+    if (cursor != end) {
+      if (*cursor != ',' || cursor + 1 == end)
+        return {};
+      ++cursor;
+    }
+  }
+  return result;
+}
+
+bool certified_siblings(int primary, int peer) noexcept {
+  cpu_set_t allowed{};
+  if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
+      !CPU_ISSET(primary, &allowed) || !CPU_ISSET(peer, &allowed))
+    return false;
+  const auto left = read_siblings(primary);
+  const auto right = read_siblings(peer);
+  return left && right && CPU_EQUAL(&*left, &*right) &&
+         CPU_ISSET(primary, &*left) && CPU_ISSET(peer, &*left);
+}
 
 struct agent_context {
   explicit agent_context(runtime_control &control) noexcept
@@ -86,12 +147,47 @@ provider::provider(native::native_callback_retirement &callbacks,
               records, callbacks) {}
 
 state::state(runtime_config const &cfg, runtime_control &identity,
-             admission::configuration_policy const &policy) noexcept
+             admission::configuration_policy const &policy,
+             development_smt_backing *development) noexcept
     : control(identity), facade(control), config(cfg),
       generation(native::next_context_generation()),
-      fabric(workers::fabric::checked{}, cpu_slots, cores, lanes, policy,
-             kernels::maximum_charge, 1, {}, {}, {}, 1, true) {
+      cores{admission::core_state{development ? development->permit_limit : 1}},
+      fabric(workers::fabric::checked{}, cpu_slots, cores,
+             development ? std::span<workers::lane const>{development->lanes}
+                         : std::span<workers::lane const>{lanes},
+             policy, kernels::maximum_charge, development ? 2 : 1, {}, {}, {},
+             1, true) {
   control.offers_.generation = generation;
+}
+
+auto state::smt() const noexcept -> development_smt_backing * {
+  if (config.authorized_threads != development_thread_count)
+    return nullptr;
+  return std::launder(reinterpret_cast<development_smt_backing *>(
+      config.backing.data() + sizeof(state)));
+}
+
+void state::destroy(state *self) noexcept {
+  auto *development = self->smt();
+  std::destroy_at(self);
+  if (development)
+    std::destroy_at(development);
+}
+
+auto state::inspect_smt(runtime_owner const &owner) noexcept
+    -> std::optional<development_smt_usage> {
+  if (!owner.state_)
+    return {};
+  auto const &self = *owner.state_;
+  const auto *development = self.smt();
+  if (!development)
+    return {};
+  const auto usage = self.fabric.try_usage();
+  if (!usage)
+    return {};
+  return development_smt_usage{self.config.cpu, development->sibling_cpu,
+                               development->permit_limit,
+                               usage->permits_and_tokens.active};
 }
 
 auto state::publish_pool(void *context, workers::work const &command) noexcept
@@ -227,6 +323,22 @@ auto state::initialize() noexcept -> std::expected<void, initialization_error> {
         if (!cpu_domain.avx2)
           return std::unexpected(
               initialization_error{fail::unsupported, runtime_field::cpu});
+        if (auto *development = smt()) {
+          auto &sibling = development->sibling;
+          sibling.owner = this;
+          const auto sibling_status =
+              ::pthread_create(&sibling.handle, nullptr, entry, &sibling);
+          if (sibling_status)
+            return std::unexpected(initialization_error{
+                fail::native_failure, runtime_field::cpu, sibling_status});
+          sibling.started = true;
+          development->ready.wait(false, std::memory_order_acquire);
+          cpu_domain =
+              kernels::intersect(cpu_domain, development->capabilities);
+          if (!cpu_domain.avx2)
+            return std::unexpected(
+                initialization_error{fail::unsupported, runtime_field::cpu});
+        }
       }
     }
     prepared.wait(false, std::memory_order_acquire);
@@ -269,7 +381,14 @@ void *state::entry(void *argument) noexcept {
   auto &thread = *static_cast<agent *>(argument);
   auto &self = *thread.owner;
   agent_context execution{self.control};
-  if (thread.role == runtime_lane::cpu) {
+  auto *development = self.smt();
+  const bool sibling = development && &thread == &development->sibling;
+  if (sibling) {
+    development->capabilities = kernels::pin_worker(development->sibling_cpu)
+                                    .value_or(kernels::capabilities{});
+    development->ready.store(true, std::memory_order_release);
+    development->ready.notify_one();
+  } else if (thread.role == runtime_lane::cpu) {
     self.cpu_domain =
         kernels::pin_worker(self.config.cpu).value_or(kernels::capabilities{});
     self.cpu_ready.store(true, std::memory_order_release);
@@ -286,8 +405,9 @@ void *state::entry(void *argument) noexcept {
     return nullptr;
   }
   if (thread.role == runtime_lane::cpu) {
-    self.fabric.run(0);
-    self.cpu_retired.store(true, std::memory_order_release);
+    self.fabric.run(sibling ? 1 : 0);
+    auto &retired = sibling ? development->retired : self.cpu_retired;
+    retired.store(true, std::memory_order_release);
   } else {
     for (;;) {
       auto const result = thread.role == runtime_lane::io
@@ -308,13 +428,17 @@ void *state::entry(void *argument) noexcept {
 }
 
 void state::join_agents() noexcept {
-  for (auto iter = agents.rbegin(); iter != agents.rend(); ++iter) {
-    if (iter->started) {
-      if (::pthread_join(iter->handle, nullptr) != 0)
+  const auto join = [](agent &worker) {
+    if (worker.started) {
+      if (::pthread_join(worker.handle, nullptr) != 0)
         std::terminate();
-      iter->started = false;
+      worker.started = false;
     }
-  }
+  };
+  for (auto iter = agents.rbegin(); iter != agents.rend(); ++iter)
+    join(*iter);
+  if (auto *development = smt())
+    join(development->sibling);
 }
 
 void state::close_provider() noexcept {
@@ -499,7 +623,9 @@ auto state::io_turn() noexcept -> runtime_progress {
     no_more_callbacks.store(true, std::memory_order_release);
     progress = true;
   }
+  const auto *development = smt();
   if (!cpu_retired.load(std::memory_order_acquire) ||
+      (development && !development->retired.load(std::memory_order_acquire)) ||
       !retirement_retired.load(std::memory_order_acquire)) {
     last_io_obligation.store(lane_retirement, std::memory_order_release);
     return progress ? runtime_progress::progress : runtime_progress::idle;
@@ -715,7 +841,7 @@ runtime_owner::~runtime_owner() {
     std::terminate();
   auto &control = state_->control;
   control.state_ = nullptr;
-  std::destroy_at(state_);
+  state::destroy(state_);
   control.release();
 }
 
@@ -723,14 +849,17 @@ auto runtime_owner::operator->() const noexcept -> runtime * {
   return &state_->facade;
 }
 
-auto runtime_requirements(runtime_config const &config) noexcept
+namespace {
+auto layout_for(runtime_config const &config, bool development = false) noexcept
     -> std::expected<runtime_layout, initialization_error> {
   using fail = initialization_failure;
-  if ((config.agent_mode != runtime_agent_mode::caller_driven &&
-       config.agent_mode != runtime_agent_mode::runtime_owned) ||
-      config.authorized_threads !=
-          (config.agent_mode == runtime_agent_mode::runtime_owned ? agent_count
-                                                                  : 0U))
+  const bool owned = config.agent_mode == runtime_agent_mode::runtime_owned;
+  const auto threads = development ? development_thread_count
+                       : owned     ? agent_count
+                                   : 0U;
+  if ((!owned && (development ||
+                  config.agent_mode != runtime_agent_mode::caller_driven)) ||
+      config.authorized_threads != threads)
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::agent_mode});
   if (config.cpu < 0 || config.cpu >= CPU_SETSIZE)
@@ -744,7 +873,9 @@ auto runtime_requirements(runtime_config const &config) noexcept
       !prefetch_controller::valid(*config.adaptive_prefetch))
     return std::unexpected(initialization_error{
         fail::invalid_configuration, runtime_field::adaptive_prefetch});
-  return runtime_layout{.bytes = sizeof(state),
+  return runtime_layout{.bytes =
+                            sizeof(state) +
+                            (development ? sizeof(development_smt_backing) : 0),
                         .alignment = alignof(state),
                         .control_bytes = sizeof(runtime_control),
                         .control_alignment = alignof(runtime_control),
@@ -756,6 +887,42 @@ auto runtime_requirements(runtime_config const &config) noexcept
                         .io_application_slots = queue_capacity,
                         .quiescence_slots = 8,
                         .managed_frontier = managed_limits};
+}
+} // namespace
+
+auto runtime_requirements(runtime_config const &config) noexcept
+    -> std::expected<runtime_layout, initialization_error> {
+  return layout_for(config);
+}
+
+auto runtime_detail::development_smt_requirements(
+    runtime_config const &config, development_smt_config smt) noexcept
+    -> std::expected<runtime_layout, initialization_error> {
+  using fail = initialization_failure;
+  auto layout = layout_for(config, true);
+  if (!layout)
+    return layout;
+  if (!config.development_probe || smt.sibling_cpu < 0 ||
+      smt.sibling_cpu >= CPU_SETSIZE || smt.sibling_cpu == config.cpu ||
+      (smt.permits != 1 && smt.permits != 2))
+    return std::unexpected(
+        initialization_error{fail::invalid_configuration, runtime_field::cpu});
+  if (!certified_siblings(config.cpu, smt.sibling_cpu))
+    return std::unexpected(
+        initialization_error{fail::unsupported, runtime_field::cpu});
+  return layout;
+}
+
+auto runtime_detail::make_development_smt_runtime(
+    runtime_config const &config, development_smt_config smt) noexcept
+    -> std::expected<runtime_owner, initialization_error> {
+  return state::make(config, {admission::mode::observe, {}, {}}, smt);
+}
+
+auto runtime_detail::observe_development_smt(
+    runtime_owner const &owner) noexcept
+    -> std::optional<development_smt_usage> {
+  return state::inspect_smt(owner);
 }
 
 auto make_runtime(runtime_config const &config) noexcept
@@ -781,11 +948,13 @@ auto make_runtime_fixed_cpu(runtime_config const &config,
 }
 
 auto runtime_detail::state::make(
-    runtime_config const &config,
-    admission::configuration_policy const &policy) noexcept
+    runtime_config const &config, admission::configuration_policy const &policy,
+    std::optional<development_smt_config> development) noexcept
     -> std::expected<runtime_owner, initialization_error> {
   using fail = initialization_failure;
-  auto const layout = runtime_requirements(config);
+  auto const layout = development
+                          ? development_smt_requirements(config, *development)
+                          : runtime_requirements(config);
   if (!layout)
     return std::unexpected(layout.error());
   if (!config.control)
@@ -842,12 +1011,18 @@ auto runtime_detail::state::make(
       state::submit_pool,
       state::capabilities,
       state::publish_pool};
+  development_smt_backing *smt = nullptr;
+  if (development) {
+    smt = std::construct_at(reinterpret_cast<development_smt_backing *>(
+                                backing.data() + sizeof(state)),
+                            development->permits, development->sibling_cpu);
+  }
   control.state_ = std::construct_at(reinterpret_cast<state *>(backing.data()),
-                                     config, control, policy);
+                                     config, control, policy, smt);
   auto const status = control.state_->initialize();
   if (!status) {
     control.state_->unwind();
-    std::destroy_at(std::exchange(control.state_, nullptr));
+    destroy(std::exchange(control.state_, nullptr));
     control.release();
     return std::unexpected(status.error());
   }

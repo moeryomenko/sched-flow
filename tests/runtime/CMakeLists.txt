@@ -1,11 +1,34 @@
 add_executable(sched-flow-runtime-test contract.cpp)
 target_link_libraries(sched-flow-runtime-test PRIVATE sched_flow::runtime)
+target_include_directories(sched-flow-runtime-test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime")
 set_target_properties(sched-flow-runtime-test PROPERTIES
   CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
 target_compile_options(sched-flow-runtime-test PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions)
 add_test(NAME sched-flow.runtime COMMAND sched-flow-runtime-test)
 set_tests_properties(sched-flow.runtime PROPERTIES LABELS integration TIMEOUT 20)
+
+add_executable(sched-flow-runtime-smt-test smt.cpp)
+target_link_libraries(sched-flow-runtime-smt-test
+  PRIVATE sched_flow::runtime sched-flow-operation-control
+          PkgConfig::SchedFlowLiburing)
+target_include_directories(sched-flow-runtime-smt-test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime"
+  "${PROJECT_SOURCE_DIR}/src/cpu/admission"
+  "${PROJECT_SOURCE_DIR}/src/cpu/workers"
+  "${PROJECT_SOURCE_DIR}/src/cpu/kernels"
+  "${PROJECT_SOURCE_DIR}/src/io/uring"
+  "${PROJECT_SOURCE_DIR}/src/io/files")
+set_target_properties(sched-flow-runtime-smt-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-runtime-smt-test PRIVATE
+  -Wall -Wextra -Wpedantic -fno-exceptions)
+target_link_options(sched-flow-runtime-smt-test PRIVATE
+  LINKER:--wrap=pthread_create LINKER:--wrap=pthread_join)
+add_test(NAME sched-flow.runtime-development-smt COMMAND sched-flow-runtime-smt-test)
+set_tests_properties(sched-flow.runtime-development-smt PROPERTIES
+  LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 
 add_executable(sched-flow-prefetch-test adaptive_prefetch.cpp)
 target_link_libraries(sched-flow-prefetch-test PRIVATE sched_flow::runtime)

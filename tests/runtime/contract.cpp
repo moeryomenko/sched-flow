@@ -1,10 +1,14 @@
+#include "development_smt.hpp"
+
 #include <sched-flow/runtime.hpp>
 
 #include <cstdlib>
 #include <limits>
+#include <sched.h>
 #include <type_traits>
 
 namespace sf = sched_flow;
+namespace dev = sf::runtime_detail;
 
 int main() {
   static_assert(noexcept(std::declval<sf::runtime &>().try_submit(
@@ -67,4 +71,29 @@ int main() {
   mismatch = sf::runtime_requirements(config);
   if (mismatch || mismatch.error().field != sf::runtime_field::provider)
     std::abort();
+
+  sf::runtime_config smt{.agent_mode = sf::runtime_agent_mode::runtime_owned,
+                         .cpu = 0,
+                         .authorized_threads = 4,
+                         .development_probe = true};
+  if (sf::runtime_requirements(smt) ||
+      dev::development_smt_requirements(smt, {0, 1}) ||
+      dev::development_smt_requirements(smt, {1, 0}) ||
+      dev::development_smt_requirements(smt, {1, 3}) ||
+      dev::development_smt_requirements(smt, {-1, 1}))
+    std::abort();
+  auto ordinary_config = smt;
+  ordinary_config.authorized_threads = 3;
+  const auto ordinary = sf::runtime_requirements(ordinary_config);
+  if (!ordinary)
+    std::abort();
+  for (int peer = 1; peer != CPU_SETSIZE; ++peer) {
+    if (const auto one = dev::development_smt_requirements(smt, {peer, 1})) {
+      const auto two = dev::development_smt_requirements(smt, {peer, 2});
+      if (!two || one->bytes != two->bytes || one->bytes <= ordinary->bytes ||
+          one->threads != 4)
+        std::abort();
+      break;
+    }
+  }
 }
