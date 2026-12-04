@@ -345,7 +345,9 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
                         raise ValueError("observed work scheduled outside the cutoff")
                     continue
                 name = row["population"]
-                if name not in geometry["populations"] and name != "unknown/work":
+                if name not in geometry["populations"] and not (
+                    geometry["fixture"] == "shutdown" and name == "unknown/work"
+                ):
                     raise ValueError(f"unplanned population: {name}")
                 observed = row.get("arrival", row.get("submit"))
                 if observed is not None:

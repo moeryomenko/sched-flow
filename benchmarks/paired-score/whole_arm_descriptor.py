@@ -6,6 +6,30 @@ import json
 
 FORMAT = "paired-score-whole-arm-v1"
 
+# These fields affect the replay, or define the observations of the synthetic
+# model. Native deadlines used only by the scorer still bind the exact ledger.
+WORK_FIELDS = {
+    "synthetic": ("window_ns",),
+    "scan": ("window_ns", "elements", "buffer_elements"),
+    **dict.fromkeys(
+        ("chase", "mixed", "affine-chase"),
+        ("window_ns", "table_elements", "chains", "hops", "seed"),
+    ),
+    **dict.fromkeys(("file", "tcp"), ("window_ns",)),
+    **dict.fromkeys(("cancel", "memory"), ("cutoff_ns",)),
+    "shutdown": ("cutoff_ns", "seal_ns", "timeout_control"),
+}
+OFFER_FIELDS = {
+    "synthetic": ("kind", "deadline_ns"),
+    "scan": ("start_index",),
+    **dict.fromkeys(("chase", "mixed", "affine-chase"), ("kind", "positions")),
+    "file": ("deadline_ns",),
+    "tcp": (),
+    "cancel": ("kind",),
+    "memory": ("kind", "unit"),
+    "shutdown": (),
+}
+
 
 def canonical_bytes(value):
     """Encode the descriptor and ledger protocol's canonical JSON."""
@@ -20,21 +44,24 @@ def commitment(descriptor):
 
 
 def effective_ledger(ledger, fixture):
-    """Remove labels and canonicalize seeds where the native input wraps."""
-    work = {
-        key: value
-        for key, value in ledger.items()
-        if key
-        not in ("split", "repeat", "version", "geometry", "mix_seed", "seed", "format")
-    }
+    """Project replay inputs; arbitrary ledger annotations cannot vary work."""
+    if fixture not in WORK_FIELDS:
+        raise ValueError(f"unknown whole-arm fixture: {fixture}")
+    work = {key: ledger[key] for key in WORK_FIELDS[fixture]}
+    offers = []
+    for offer in ledger["offers"]:
+        fields = OFFER_FIELDS[fixture]
+        if fixture == "cancel" and offer["kind"] == "target":
+            fields += ("target_phase", "stop_ns", "pattern")
+        offers.append({key: offer[key] for key in ("id", "offer_ns", *fields)})
+    work["offers"] = offers
     if fixture in ("scan", "file"):
-        width = 25 if ledger.get("buffer_elements", 0) > 0x1000000 else 24
+        width = (
+            25 if fixture == "scan" and ledger["buffer_elements"] > 0x1000000 else 24
+        )
         work["seed"] = ledger["seed"] % (1 << width)
     elif fixture == "tcp":
         work["seed"] = ledger["seed"] % 256
-    elif fixture in ("mixed", "chase", "affine-chase"):
-        # The seed determines the native graph independently of the offers.
-        work["seed"] = ledger["seed"]
     return work
 
 
@@ -47,11 +74,10 @@ class LedgerSequence:
         self.effective = []
 
     def append(self, ledger):
-        self.ordered.update(bytes.fromhex(commitment(ledger)))
-        # Observation-only settings cannot create a new workload.
-        work = effective_ledger(ledger, self.fixture)
-        work.pop("no_observers", None)
-        self.effective.append(bytes.fromhex(commitment(work)))
+        exact = bytes.fromhex(commitment(ledger))
+        effective = bytes.fromhex(commitment(effective_ledger(ledger, self.fixture)))
+        self.ordered.update(exact)
+        self.effective.append(effective)
 
     def digests(self):
         return (

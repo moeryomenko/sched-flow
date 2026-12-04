@@ -550,6 +550,16 @@ def score(plan, receipts, directory):
     whole_arms = plan["adapter"] in BLOCK_ADAPTERS
     fixture = None
     if whole_arms:
+
+        def exclude(pair, reason, *, independence=False):
+            pair["reasons"].append(reason)
+            if independence:
+                pair["independence"] = "unsupported"
+            if pair["status"] != "missing":
+                pair["replaceable"] = False
+            if pair["status"] == "observed":
+                pair["status"] = "unqualified"
+
         fixture = plan["primary"][0]["arm_descriptor"]["geometry"]["fixture"]
         effective = {}
         observed_settings = {}
@@ -596,30 +606,24 @@ def score(plan, receipts, directory):
         for group in effective.values():
             if len(group) > 1:
                 for pair in group:
-                    pair["reasons"].append(
-                        "duplicate effective work across preregistered pairs"
+                    exclude(
+                        pair,
+                        "duplicate effective work across preregistered pairs",
+                        independence=True,
                     )
-                    pair["independence"] = "unsupported"
-                    if pair["status"] != "missing":
-                        pair.update(status="unqualified", replaceable=False)
         for pair in primary + reserve:
             if pair["id"] in simultaneous:
-                pair["reasons"].append("pair execution intervals overlap")
-                pair.update(
-                    status="unqualified", replaceable=False, independence="unsupported"
-                )
+                exclude(pair, "pair execution intervals overlap", independence=True)
             if pair["id"] in overlapping:
-                pair["reasons"].append("an effective block was reused across pairs")
-                pair["independence"] = "unsupported"
-                if pair["status"] != "missing":
-                    pair.update(status="unqualified", replaceable=False)
+                exclude(
+                    pair,
+                    "an effective block was reused across pairs",
+                    independence=True,
+                )
         if len(observed_settings) > 1:
             for pair in primary + reserve:
                 if pair["status"] != "missing":
-                    pair["reasons"].append(
-                        "effective native settings changed across pairs"
-                    )
-                    pair.update(status="unqualified", replaceable=False)
+                    exclude(pair, "effective native settings changed across pairs")
     selected = primary.copy()
     for extra in reserve:
         if extra["status"] == "missing":

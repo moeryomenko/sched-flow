@@ -133,6 +133,10 @@ def expected_geometry(descriptor, classes):
 
 def validate_descriptor(slot, plan):
     """Validate a frozen descriptor before opening any captures."""
+    require(
+        "unknown/work" not in plan["classes"],
+        "unknown/work is reserved for unclassified shutdown offers",
+    )
     descriptor = slot["arm_descriptor"]
     require(
         descriptor.keys() == DESCRIPTOR_KEYS and descriptor["format"] == FORMAT,
@@ -488,6 +492,7 @@ class ArmEvidence:
         self.file_bytes = 0
         self.block_index = 0
         self.complete = False
+        self.observed_effective_work_sha256 = None
         self.started_ns = None
         self.finished_ns = None
         self.timing = defaultdict(lambda: defaultdict(Distribution))
@@ -621,13 +626,15 @@ class ArmEvidence:
             self.block_index == self.geometry["blocks"],
             "incomplete sample block stream",
         )
+        ordered, effective = self.sequence.digests()
+        self.observed_effective_work_sha256 = effective
         require(
-            self.sequence.digests()
-            == (
-                self.descriptor["ledger_sequence_sha256"],
-                self.descriptor["effective_work_sha256"],
-            ),
+            ordered == self.descriptor["ledger_sequence_sha256"],
             "whole-arm ledger sequence differs from the frozen descriptor",
+        )
+        require(
+            effective == self.descriptor["effective_work_sha256"],
+            "whole-arm effective work differs from the frozen descriptor",
         )
         require(
             self.hasher.hexdigest() == self.source["sha256"],
@@ -777,8 +784,6 @@ class ArmEvidence:
         if self.losses["observed_blocks"] != count:
             unavailable.append("trace loss count unavailable for one or more blocks")
             unusable.add("trace-loss gate unavailable")
-        if self.losses["total"]:
-            quality.add("trace-loss")
         if self.drains["drain"] != count or self.drains["outstanding"] != count:
             unavailable.append(
                 "bounded drain or exact end-of-drain obligations unavailable"
@@ -788,27 +793,34 @@ class ArmEvidence:
         populations = audited["classes"]
         metrics = {}
         scheduled = {kind: stats["offered"] for kind, stats in populations.items()}
-        if not audited["uncaptured_offers"]:
+        planned = self.plan["offers_per_class"]
+        allowed = set(planned)
+        if fixture == "shutdown":
+            allowed.add("unknown/work")
+        require(scheduled.keys() <= allowed, "unexpected classes in audited ledger")
+        uncaptured = audited["uncaptured_offers"]
+        unclassified = scheduled.get("unknown/work", 0)
+        require(
+            sum(scheduled.values()) + uncaptured == audited["scheduled_offers"],
+            "audited class counts do not account for all scheduled offers",
+        )
+        require(
+            audited["scheduled_offers"] == sum(planned.values()),
+            "in-window ledger offer count differs from plan",
+        )
+        if fixture != "shutdown":
             require(
-                scheduled.keys() <= set(self.plan["classes"]) | {"unknown/work"},
-                "unexpected classes in audited ledger",
+                all(
+                    0 <= limit - scheduled.get(kind, 0) <= uncaptured
+                    for kind, limit in planned.items()
+                ),
+                "in-window class offer counts differ from plan",
             )
-            if fixture != "shutdown":
-                actual = {kind: scheduled.get(kind, 0) for kind in self.plan["classes"]}
-                require(
-                    actual == self.plan["offers_per_class"],
-                    "in-window class offer counts differ from plan",
-                )
-            else:
-                # Shutdown classes describe observed seal phase; matching a
-                # per-phase count across arms would discard valid outcomes.
-                require(
-                    sum(scheduled.values())
-                    == sum(self.plan["offers_per_class"].values()),
-                    "shutdown in-window ledger count differs from plan",
-                )
-                if scheduled.get("unknown/work"):
-                    unavailable.append("shutdown phase unavailable for some offers")
+        if unclassified:
+            reason = "shutdown phase unavailable for some offers"
+            unavailable.append(reason)
+            unusable.add(reason)
+        full_coverage = not (uncaptured or unclassified)
         resources = {
             scope: {
                 name: self.resources[scope][name]
@@ -895,9 +907,9 @@ class ArmEvidence:
             if lifecycle["p99"] is None:
                 unavailable.append("insufficient shutdown-to-quiescence observations")
             metrics["@lifecycle"] = {"p99": lifecycle["p99"]}
-        known_deadlines = not any(self.deadlines_missing.values())
+        known_deadlines = full_coverage and not any(self.deadlines_missing.values())
         total_on_time = (
-            sum(pop.get("on_time", 0) for pop in populations.values())
+            sum(populations[kind].get("on_time", 0) for kind in planned)
             if known_deadlines
             else None
         )
@@ -912,7 +924,8 @@ class ArmEvidence:
                     and metric in COSTS
                 ):
                     state = "inapplicable"
-                elif audited["uncaptured_offers"]:
+                elif not full_coverage:
+                    values[metric] = None
                     state = "missing"
                 elif value is not None:
                     state = "observed"
@@ -956,6 +969,7 @@ class ArmEvidence:
             "started_monotonic_ns": self.started_ns,
             "finished_monotonic_ns": self.finished_ns,
             "observed_ledger_sequence_sha256": self.sequence.ordered.hexdigest(),
+            "observed_effective_work_sha256": self.observed_effective_work_sha256,
             "block_status_counts": dict(self.block_counts),
             "noncaptured_blocks": self.invalid_blocks,
         }

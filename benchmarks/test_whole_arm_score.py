@@ -2,18 +2,22 @@
 
 import hashlib
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 CLI = Path(__file__).with_name("paired-score") / "score.py"
 sys.path.insert(0, str(CLI.parent))
 
 from whole_arm_descriptor import canonical_bytes, commitment, describe
-from whole_arms import block_seeds
+from whole_arms import ArmEvidence, block_seeds
+from native_blocks import ADAPTERS, CPU_CASES, prepare
+from sample_design import PRESSURE, geometry
 
 
 def fixture(
@@ -26,6 +30,7 @@ def fixture(
     reserves=0,
     mixed=False,
     vary=True,
+    ledger_change=None,
 ):
     settings = {"cpus": [0]}
     arms = {
@@ -83,6 +88,9 @@ def fixture(
             )
             for block in range(2)
         ]
+        if ledger_change is not None:
+            for block, ledger in enumerate(ledgers):
+                ledger_change(ledger, pair, block)
         descriptor = describe(
             adapter=plan["adapter"],
             case=plan["case"],
@@ -216,7 +224,14 @@ class WholeArmTests(unittest.TestCase):
 
     def test_pressure_labels_and_reordered_effective_blocks(self):
         def pressure_ledgers(seeds):
-            return [dict(seed=seed, offers=[dict(id=0, unit=0)]) for seed in seeds]
+            return [
+                dict(
+                    seed=seed,
+                    cutoff_ns=9,
+                    offers=[dict(id=0, kind="demand", unit=0, offer_ns=0)],
+                )
+                for seed in seeds
+            ]
 
         common = dict(
             adapter="native-blocks",
@@ -352,3 +367,161 @@ class WholeArmTests(unittest.TestCase):
             self.assertIn(
                 "pair execution intervals overlap", result["primary"][index]["reasons"]
             )
+
+    def test_undeclared_unknown_work_is_rejected(self):
+        def insert_undeclared_class(ledger, _pair, _block):
+            ledger["offers"][-1]["kind"] = "unknown/work"
+
+        code, result = self.run_case(count=2, ledger_change=insert_undeclared_class)
+        self.assertEqual(code, 3)
+        self.assertEqual(
+            result["comparisons"]["@run"]["cpu_seconds_per_on_time"]["observed_pairs"],
+            0,
+        )
+        for pair in result["primary"]:
+            self.assertEqual(pair["status"], "invalid")
+            self.assertIn("unplanned population: unknown/work", pair["reasons"])
+
+    def test_metadata_labels_do_not_make_repeats_independent(self):
+        def add_labels(ledger, pair, _block):
+            ledger["display_label"] = f"pair {pair}"
+            ledger["offers"][0]["display"] = {"pair": pair}
+
+        code, result = self.run_case(count=2, vary=False, ledger_change=add_labels)
+        self.assertEqual(code, 3)
+        attempts = result["qualification"]["attempts"]
+        self.assertEqual(
+            len({entry["ordered_ledgers_sha256"] for entry in attempts}), len(attempts)
+        )
+        self.assertEqual(len({entry["effective_work_sha256"] for entry in attempts}), 1)
+        self.assertEqual(
+            result["comparisons"]["work"]["throughput"]["observed_pairs"], 0
+        )
+
+    def test_exact_ratio_boundary_passes(self):
+        def set_supported_boundary(record):
+            delay = 8000 if record["arm"] == "fixed" else 8400
+            for event in record["raw"]["events"]:
+                event["terminal_ns"] = event["submit_ns"] + delay
+                event["retire_ns"] = event["terminal_ns"] + 1
+
+        code, result = self.run_case(side_change=set_supported_boundary)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["comparisons"]["work"]["p99"]["interval"], [1.05, 1.05])
+
+    def test_native_descriptor_hashes_project_actual_generator_shapes(self):
+        changes = {
+            "scan": ("start_index", 7),
+            "chase": ("positions", [7] * 8),
+            "mixed": ("positions", [7] * 8),
+            "affine-chase": ("positions", [7] * 8),
+            "file": ("deadline_ns", 4_000_001),
+            "tcp": ("offer_ns", 1),
+            "cancel": ("pattern", 1),
+            "memory": ("unit", 7),
+            "shutdown": ("offer_ns", 1),
+        }
+        for fixture, (field, value) in changes.items():
+            with self.subTest(fixture=fixture):
+                adapter = runpy.run_path(str(CLI.parents[1] / ADAPTERS[fixture]))
+                cached = fixture in (*CPU_CASES, "scan")
+                area = geometry(
+                    fixture,
+                    "nominal",
+                    "warm" if cached else None,
+                    "fits-llc" if cached else None,
+                )
+                args = SimpleNamespace(
+                    fixture=fixture,
+                    count=None if fixture in PRESSURE else 6,
+                    cutoff_ns=None,
+                    elements=8192,
+                    deadline_ns=4_000_000,
+                    load="nominal",
+                    timeout_control=False,
+                    no_observers=False,
+                )
+                ledger, _ = prepare(args, adapter, area, 42, 42)
+                common = dict(
+                    adapter="native-blocks",
+                    case=fixture,
+                    load="nominal",
+                    pair=0,
+                    order="fixed-first",
+                    master=42,
+                    geometry={"fixture": fixture, "blocks": 1},
+                    controls={},
+                    build={},
+                    arms={},
+                )
+                original = describe(**common, ledgers=[ledger])
+                annotated = deepcopy(ledger)
+                annotated["display"] = {"unread": 1}
+                annotated["offers"][0]["display"] = {"unread": 2}
+                if fixture in ("scan", *CPU_CASES, "tcp", "memory", "shutdown"):
+                    annotated["offers"][0]["deadline_ns"] += 1
+                if fixture == "file":
+                    annotated["buffer_elements"] = 1 << 25  # Not FILE geometry.
+                note = describe(**common, ledgers=[annotated])
+                self.assertNotEqual(commitment(original), commitment(note))
+                self.assertEqual(
+                    original["effective_work_sha256"], note["effective_work_sha256"]
+                )
+                changed = deepcopy(ledger)
+                changed["offers"][0][field] = value
+                different = describe(**common, ledgers=[changed])
+                self.assertNotEqual(
+                    original["effective_work_sha256"],
+                    different["effective_work_sha256"],
+                )
+
+    def test_unclassified_shutdown_offers_make_applicable_observations_missing(self):
+        arm = ArmEvidence(
+            None,
+            {"path": "unused", "sha256": "unused"},
+            {
+                "geometry": {"fixture": "shutdown", "blocks": 1},
+                "arms": {"fixed": {"effective": {}}},
+            },
+            "fixed",
+            {},
+            {
+                "classes": ["open/work", "sealed/work", "overlap/work"],
+                "offers_per_class": {
+                    "open/work": 1,
+                    "sealed/work": 1,
+                    "overlap/work": 0,
+                },
+            },
+        )
+        arm.losses["observed_blocks"] = 1
+        arm.resources["@run"]["cpu_ns"] = 100
+        arm.resource_counts["@run"]["cpu_ns"] = 1
+        audit = {
+            "problems": {},
+            "uncaptured_offers": 0,
+            "scheduled_offers": 2,
+            "duration_ns": 10,
+            "classes": {
+                "open/work": {
+                    "offered": 1,
+                    "on_time": 1,
+                    "deadline_failures": 0,
+                    "due": 1,
+                },
+                "unknown/work": {"offered": 1, "on_time": 1},
+            },
+        }
+        result = arm.report(audit)
+        self.assertIn(
+            "shutdown phase unavailable for some offers",
+            result["nonreplaceable_reasons"],
+        )
+        self.assertEqual(result["audit"]["classes"]["unknown/work"]["offered"], 1)
+        self.assertIsNone(result["metrics"]["@run"]["cpu_seconds_per_on_time"])
+        self.assertEqual(
+            result["metric_observations"]["open/work"]["rejection"], "missing"
+        )
+        self.assertEqual(
+            result["metric_observations"]["sealed/work"]["p99"], "inapplicable"
+        )

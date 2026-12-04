@@ -42,7 +42,27 @@ separators `,` and `:`, no trailing newline, JSON escapes for non-ASCII and
 no non-finite numbers. Objects have no positional field order; arrays
 retain their original order. `effective_work_sha256` is additional to the
 ordered commitment. It removes metadata labels and canonicalizes known
-native seed aliases. The scorer excludes duplicate effective work, including
+native seed aliases. Only replay inputs contribute to effective work:
+
+| Fixture | Inputs in addition to offer IDs and scheduled arrivals |
+|---|---|
+| Synthetic | Observation window, class and modeled deadline. |
+| Scan | Window, tile and buffer extents, effective data seed and initial offset. |
+| Chase, affine/chase, mixed TS/VES | Window, graph seed, table, chains and hops, class and start positions. |
+| FILE | Window, effective data seed and native offer deadline. |
+| TCP | Window and effective packet seed. |
+| Cancellation | Cutoff, work class, and each target's stop phase, offset and pattern. |
+| Memory | Cutoff, demand/return action and unit. |
+| Shutdown | Cutoff, seal offset and timeout control. |
+
+Other fields, including annotations on individual offers, remain in the
+exact ordered ledger pin. Label or score-only native deadline changes
+cannot establish independent work. Native validators still reject ledgers
+that differ from their canonical generator. The descriptor API and fields
+are unchanged; regenerate drafts that used an earlier effective-work
+projection before pinning them. No legacy projection is accepted.
+
+The scorer excludes duplicate effective work, including
 an audited effective block appearing in two repeats. Pair execution intervals
 must not overlap; place all captures on one host and boot clock. The scorer
 does not certify independence from digest uniqueness. Within a
@@ -58,7 +78,10 @@ block adapters it uses `contrast.field` for the one changed member of
 `offers_per_class` specifies whole-arm scheduled in-window counts. For
 shutdown its entries identify the required classes and their sum pins the
 scheduled count; the audit classifies phases from actual seal observations
-instead of assuming the planned phase assignment. The signed plan should
+instead of assuming the planned phase assignment. Unclassified shutdown
+offers remain in the audit as `unknown/work` and make the arm ineligible
+for inference or a quality reserve. Other fixtures reject undeclared
+classes, including `unknown/work`. The signed plan should
 retain the separate geometry and observation/qualification documents.
 
 Each `paired-score-receipts-v1` attempt has `order` and `fixed` and
