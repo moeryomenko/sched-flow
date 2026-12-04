@@ -19,6 +19,31 @@ from evaluate import summarize as summarize_native_timing
 
 SECOND = 1_000_000_000
 TAIL_FLOORS = {"p99": 10_000, "p99.99": 1_000_000, "p99.999": 10_000_000}
+COSTS = ("cpu_seconds_per_on_time", "peak_retained_bytes", "incremental_peak_rss_bytes")
+UNDEFINED_DENOMINATOR = "undefined-denominator"
+
+
+def fraction(numerator, denominator):
+    return (
+        Fraction(numerator, denominator)
+        if numerator is not None and denominator
+        else None
+    )
+
+
+def resource_metrics(resources, on_time):
+    """Only observed CPU can yield an undefined (zero) completion denominator."""
+    cpu = resources.get("cpu_ns")
+    if on_time == 0 and cpu is not None:
+        cpu_per_completion = UNDEFINED_DENOMINATOR
+    else:
+        cpu_per_completion = (
+            fraction(cpu, SECOND * on_time) if on_time is not None else None
+        )
+    return {
+        "cpu_seconds_per_on_time": cpu_per_completion,
+        **{name: resources.get(name) for name in COSTS[1:]},
+    }
 
 
 def require(condition, message):

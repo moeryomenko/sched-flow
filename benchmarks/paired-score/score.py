@@ -10,16 +10,20 @@ from pathlib import Path
 from statistics import median
 
 from captures import (
-    SECOND,
+    COSTS,
     TAIL_FLOORS,
+    UNDEFINED_DENOMINATOR,
     adapt,
     decode_json,
     natural,
     read_source,
     require,
+    resource_metrics,
     same,
     summarize,
 )
+from whole_arms import ADAPTERS as BLOCK_ADAPTERS
+from whole_arms import applicable, load_whole_pair, validate_descriptor
 
 ORDERS = ("fixed-first", "candidate-first")
 ARMS = ("fixed", "candidate")
@@ -36,8 +40,6 @@ GUARDRAILS = {
     "peak_retained_bytes": ("maximum_ratio", Fraction(105, 100)),
     "incremental_peak_rss_bytes": ("maximum_ratio", Fraction(105, 100)),
 }
-COSTS = ("cpu_seconds_per_on_time", "peak_retained_bytes", "incremental_peak_rss_bytes")
-UNDEFINED_DENOMINATOR = "undefined-denominator"
 CLASS_METRICS = tuple(metric for metric in GUARDRAILS if metric not in COSTS)
 INVALID_CAPTURE_ERRORS = (
     OSError,
@@ -47,14 +49,6 @@ INVALID_CAPTURE_ERRORS = (
     IndexError,
     AttributeError,
 )
-
-
-def fraction(numerator, denominator):
-    return (
-        Fraction(numerator, denominator)
-        if numerator is not None and denominator
-        else None
-    )
 
 
 def compare_metric(
@@ -134,20 +128,6 @@ def class_metrics(population):
         "throughput": population["completed_per_second"],
         "goodput": population["on_time_per_second"],
         "p99": population["offer_to_completion_ns"]["p99"],
-    }
-
-
-def resource_metrics(resources, on_time):
-    cpu = resources.get("cpu_ns")
-    if on_time == 0 and cpu is not None:
-        cpu_per_completion = UNDEFINED_DENOMINATOR
-    else:
-        cpu_per_completion = (
-            fraction(cpu, SECOND * on_time) if on_time is not None else None
-        )
-    return {
-        "cpu_seconds_per_on_time": cpu_per_completion,
-        **{name: resources.get(name) for name in COSTS[1:]},
     }
 
 
@@ -279,7 +259,14 @@ def validate_plan(plan):
         identifier(plan[name], name)
     require(
         plan["adapter"]
-        in ("synthetic", "native-scan", "native-cpu", "native-io", "native-pressure"),
+        in (
+            "synthetic",
+            "native-scan",
+            "native-cpu",
+            "native-io",
+            "native-pressure",
+            *BLOCK_ADAPTERS,
+        ),
         "unknown capture adapter",
     )
     classes = plan["classes"]
@@ -290,7 +277,11 @@ def validate_plan(plan):
     )
     for name in ("drain_budget_ns", "capacity_bytes"):
         natural(plan[name], name)
-    require(natural(plan["window_ns"], "window_ns") > 0, "window_ns must be positive")
+    whole_arms = plan["adapter"] in BLOCK_ADAPTERS
+    if not whole_arms:
+        require(
+            natural(plan["window_ns"], "window_ns") > 0, "window_ns must be positive"
+        )
     counts = plan["offers_per_class"]
     require(counts.keys() == set(classes), "declare the offer count for every class")
     for kind, count in counts.items():
@@ -317,6 +308,8 @@ def validate_plan(plan):
             contrast.get("field") in ("admission", "prefetch", "cache", "load"),
             "unknown CPU contrast",
         )
+    elif whole_arms:
+        identifier(contrast["field"], "effective contrast field")
     else:
         require(
             "field" not in contrast, "scalar arm adapter does not take a contrast field"
@@ -369,6 +362,7 @@ def validate_plan(plan):
     )
     require(isinstance(reserve, list), "reserve must be a list")
     ids, seeds, traces = set(), set(), set()
+    descriptors = []
     for slot in primary + reserve:
         slot_id = identifier(slot["id"], "pair ID")
         seed = natural(slot["seed"], "seed")
@@ -381,6 +375,35 @@ def validate_plan(plan):
         ids.add(slot_id)
         seeds.add(seed)
         traces.add(trace)
+        if whole_arms:
+            descriptors.append(validate_descriptor(slot, plan))
+    if descriptors:
+        common = ("geometry", "controls", "build", "arms")
+        require(
+            all(
+                all(same(item[key], descriptors[0][key]) for key in common)
+                for item in descriptors
+            ),
+            "whole-arm slots change frozen geometry, controls, build or arms",
+        )
+        require(
+            len({item["pair"] for item in descriptors}) == len(descriptors),
+            "repeated whole-arm pair coordinate",
+        )
+        fixture = descriptors[0]["geometry"]["fixture"]
+        require(
+            all(
+                applicable(fixture, scope, metric)
+                for scope, limits in plan["absolute"].items()
+                for metric in limits
+            ),
+            "inapplicable absolute limit",
+        )
+        require(
+            objective["kind"] != "latency"
+            or all(applicable(fixture, scope, "p99") for scope in targets),
+            "inapplicable latency objective",
+        )
     require(
         all(a["order"] != b["order"] for a, b in zip(primary, primary[1:])),
         "primary arm order must alternate",
@@ -401,6 +424,15 @@ def load_pair(slot, receipt, plan, directory):
         "reasons": [],
         "arms": {},
     }
+    if plan["adapter"] in BLOCK_ADAPTERS:
+        return load_whole_pair(
+            report,
+            slot["arm_descriptor"],
+            receipt,
+            plan,
+            directory,
+            INVALID_CAPTURE_ERRORS,
+        )
     if receipt is None:
         report["reasons"].append("no receipt for planned slot")
         return report
@@ -515,6 +547,79 @@ def score(plan, receipts, directory):
         ]
         for group in ("primary", "reserve")
     ]
+    whole_arms = plan["adapter"] in BLOCK_ADAPTERS
+    fixture = None
+    if whole_arms:
+        fixture = plan["primary"][0]["arm_descriptor"]["geometry"]["fixture"]
+        effective = {}
+        observed_settings = {}
+        owners = {}
+        overlapping = set()
+        execution = []
+        for pair in primary + reserve:
+            work = pair["arm_descriptor"]["effective_work_sha256"]
+            effective.setdefault(work, []).append(pair)
+            for block in pair.pop("_effective_blocks", ()):
+                previous = owners.setdefault(block, pair["id"])
+                if previous != pair["id"]:
+                    overlapping.update((previous, pair["id"]))
+            for arm in pair["arms"].values():
+                if (
+                    arm.get("matched")
+                    and arm.get("invariant_native_settings") is not None
+                ):
+                    observed_settings.setdefault(
+                        json.dumps(arm["invariant_native_settings"], sort_keys=True), []
+                    ).append(pair)
+            if len(pair["arms"]) == 2 and all(
+                arm.get("matched") for arm in pair["arms"].values()
+            ):
+                execution.append(
+                    (
+                        min(
+                            arm["started_monotonic_ns"] for arm in pair["arms"].values()
+                        ),
+                        max(
+                            arm["finished_monotonic_ns"]
+                            for arm in pair["arms"].values()
+                        ),
+                        pair["id"],
+                    )
+                )
+        simultaneous = set()
+        frontier, owner = 0, None
+        for start, end, slot_id in sorted(execution):
+            if start < frontier:
+                simultaneous.update((owner, slot_id))
+            if end > frontier:
+                frontier, owner = end, slot_id
+        for group in effective.values():
+            if len(group) > 1:
+                for pair in group:
+                    pair["reasons"].append(
+                        "duplicate effective work across preregistered pairs"
+                    )
+                    pair["independence"] = "unsupported"
+                    if pair["status"] != "missing":
+                        pair.update(status="unqualified", replaceable=False)
+        for pair in primary + reserve:
+            if pair["id"] in simultaneous:
+                pair["reasons"].append("pair execution intervals overlap")
+                pair.update(
+                    status="unqualified", replaceable=False, independence="unsupported"
+                )
+            if pair["id"] in overlapping:
+                pair["reasons"].append("an effective block was reused across pairs")
+                pair["independence"] = "unsupported"
+                if pair["status"] != "missing":
+                    pair.update(status="unqualified", replaceable=False)
+        if len(observed_settings) > 1:
+            for pair in primary + reserve:
+                if pair["status"] != "missing":
+                    pair["reasons"].append(
+                        "effective native settings changed across pairs"
+                    )
+                    pair.update(status="unqualified", replaceable=False)
     selected = primary.copy()
     for extra in reserve:
         if extra["status"] == "missing":
@@ -539,6 +644,11 @@ def score(plan, receipts, directory):
     ]
 
     def compare(scope, metric, *, objective=False, alpha=Fraction(1, 20)):
+        if whole_arms and not applicable(fixture, scope, metric):
+            return {
+                "status": "inapplicable",
+                "reason": "metric does not apply to this fixture population",
+            }
         values = [
             tuple(
                 pair["arms"][arm]["metrics"].get(scope, {}).get(metric) for arm in ARMS
@@ -564,6 +674,8 @@ def score(plan, receipts, directory):
         for scope, metrics in [(kind, class_guards) for kind in plan["classes"]]
         + [("@run", COSTS)]
     }
+    if fixture == "shutdown":
+        comparisons["@lifecycle"] = {"p99": compare("@lifecycle", "p99")}
     goal = plan["objective"]
     objectives = {}
     if goal["targets"]:
@@ -574,7 +686,10 @@ def score(plan, receipts, directory):
             )
             objectives[target] = compare(scope, metric, objective=True, alpha=alpha)
     guards = {
-        item["status"] for metrics in comparisons.values() for item in metrics.values()
+        item["status"]
+        for metrics in comparisons.values()
+        for item in metrics.values()
+        if item["status"] != "inapplicable"
     }
     goals = {item["status"] for item in objectives.values()}
     incomplete = any(
@@ -587,7 +702,7 @@ def score(plan, receipts, directory):
         status = "fail"
     elif guards == {"pass"} and (not objectives or "pass" in goals) and not incomplete:
         status = "pass"
-    return {
+    result = {
         "format": "paired-score-report-v1",
         "case": plan["case"],
         "load": plan["load"],
@@ -603,6 +718,47 @@ def score(plan, receipts, directory):
         "comparisons": comparisons,
         "objective": goal | {"comparisons": objectives},
     }
+    if whole_arms:
+        result["qualification"] = {
+            "format": "paired-score-cell-qualification-v1",
+            "case": plan["case"],
+            "load": plan["load"],
+            "geometry": plan["primary"][0]["arm_descriptor"]["geometry"],
+            "build": plan["primary"][0]["arm_descriptor"]["build"],
+            "comparison_status": status,
+            "release_status": "inconclusive",
+            "evidence_kind": "native-development"
+            if plan["adapter"] == "native-blocks"
+            else "synthetic",
+            "required_release_evidence": [
+                "owner-authorized reservation and calibrated operating point",
+                "independently authenticated clean candidate build and fresh full-arm cohorts",
+                "custodied native dispatch and capture provenance",
+            ],
+            "attempts": [
+                {
+                    "id": pair["id"],
+                    "descriptor_sha256": pair["ledger_sha256"],
+                    "ordered_ledgers_sha256": pair["arm_descriptor"][
+                        "ledger_sequence_sha256"
+                    ],
+                    "effective_work_sha256": pair["arm_descriptor"][
+                        "effective_work_sha256"
+                    ],
+                    "order": pair["order"],
+                    "status": pair["status"],
+                    "arms": {
+                        arm: {
+                            "sha256": observation.get("sha256"),
+                            "observations": observation.get("metric_observations"),
+                        }
+                        for arm, observation in pair["arms"].items()
+                    },
+                }
+                for pair in primary + reserve
+            ],
+        }
+    return result
 
 
 def main(argv=None):
@@ -638,6 +794,8 @@ def main(argv=None):
         },
         "receipts": {"path": str(args.receipts), "sha256": receipts_hash},
     }
+    if "qualification" in report:
+        report["qualification"]["sources"] = report["sources"]
     print(json.dumps(report, indent=2, allow_nan=False, default=float))
     return {"pass": 0, "fail": 1, "inconclusive": 3}[report["status"]]
 

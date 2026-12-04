@@ -101,9 +101,9 @@ pair cannot be used for timing.
 - Nearest ranks use completed observations in each arm, pair, and class.
   Suppress p99 below 10,000 observations, p99.99 below 1,000,000, and p99.999
   below 10,000,000. Do not pool processes or classes to meet a floor.
-  Extreme percentiles are descriptive only. The current reader loads each
-  capture as a JSON document; it does not implement a streaming or within-
-  pair block capture protocol.
+  Extreme percentiles are descriptive only. The single-capture adapters
+  read JSON documents; the [whole-arm adapters](whole-arms.md) read and audit
+  bounded NDJSON streams and compute exact ranks within an arm.
 - Each selected pair contributes one candidate-minus-fixed effect for
   fraction and age budgets or one candidate/fixed ratio otherwise. The
   scorer reports an exact distribution-free sign interval for the median
@@ -147,6 +147,7 @@ do not qualify a timing comparison when the trace-loss gate fails.
 | `native-cpu` | `cpu_workloads.reconcile`; settings object with `topology`, `controls`, `threads`, `work` excluding seed-dependent `graph_hash_u64`, and `invariant_modes` containing the mode keys other than the changed field. | Validates mode, placement, endpoints, and external sibling coverage. No measured bounded drain or integrated SMT throughput arm. |
 | `native-io` | `replay.validate_ledger`, `check_native_offers`, `reconcile`, and `file_delays` or `tcp_delays`. Settings are `cpu` and `binary_sha256` plus FILE `backend` and `arena_capacity_bytes` or TCP `socket_capacity_bytes`. | FILE `fixed` and `repeat` use the same path in the accepted fixture; the effective arm is the backend. TCP uses `actual_backend` and distinguishes fallback from an observed multishot arm. Lifetime CPU/RSS and sampled retention are labelled separately. The TCP receipt does not establish a trace-loss count. |
 | `native-pressure` | Canonical `workloads.native_input` and `reconcile` plus mapped sample and observed retirement checks. The effective arm is the workload mode; settings are the recorded CPU when present. | No matched comparison arm or deadline/success population. A settled cancellation or memory return is not assumed to be useful work. Sampled memory/RSS and a reclaimed byte count do not prove exact capacity or outstanding obligations. |
+| `native-blocks`, `synthetic-blocks` | [Whole-arm descriptors and receipts](whole-arms.md), with one bounded audited block at a time. | Raw native development evidence or synthetic boundary controls; each independent pair must have two complete arms. |
 | `synthetic` | Raw ledger and raw per-ID lifecycle rows plus independent counters, described below. | Deterministic controls of pass, fail, incompleteness, and uncertainty. Never release evidence. |
 
 For synthetic controls, the ledger object has
