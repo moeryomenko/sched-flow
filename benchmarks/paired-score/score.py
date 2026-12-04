@@ -190,15 +190,21 @@ def arm_report(capture, plan):
     if capture.outstanding_after_drain:
         hard.append("accepted obligations remained after drain")
     budget = plan["capacity_bytes"]
-    charge = capture.resources.get("peak_charge_bytes")
-    sampled_charge = capture.resources.get("sampled_peak_charge_bytes")
-    if charge is None:
+    if capture.resources.get("peak_charge_bytes") is None:
         missing.append("exact peak capacity charge unavailable")
-    retained = capture.resources.get("peak_retained_bytes")
-    sampled_retained = capture.resources.get("sampled_peak_retained_bytes")
+    # Each scoped peak bounds global charge on its own. Peaks need not be
+    # concurrent, and cannot be substituted for exact comparative counters.
+    scopes = (capture.resources, *capture.resources.get("by_class", {}).values())
     if any(
-        value is not None and value > budget
-        for value in (charge, sampled_charge, retained, sampled_retained)
+        value > budget
+        for scope in scopes
+        for key in (
+            "peak_charge_bytes",
+            "sampled_peak_charge_bytes",
+            "peak_retained_bytes",
+            "sampled_peak_retained_bytes",
+        )
+        if (value := scope.get(key)) is not None
     ):
         hard.append("capacity charge exceeded the fixture limit")
 

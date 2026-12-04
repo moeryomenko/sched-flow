@@ -756,16 +756,30 @@ def reconcile(trace, run):
         # The shared evaluator's service uses first start to final end. Keep
         # that stage span distinct from actual per-segment execution time.
         counts["stage_elapsed_ns"] = counts.pop("service_ns")
-        counts["segment_execution_sum_ns"] = describe(
-            [
-                sum(
-                    segment["end_ns"] - segment["start_ns"]
-                    for segment in event["segments"]
+        totals = []
+        partial = absent = 0
+        # A dropped record elsewhere does not invalidate a complete set of
+        # validated execution intervals. Never sum an observed prefix as if
+        # it covered the entire offer.
+        for event in class_events:
+            if event.get("finish_ns", cutoff + 1) > cutoff:
+                continue
+            segments = event["segments"]
+            expected = expected_segments if event["kind"] == "ves" else 1
+            if len(segments) == expected and all(
+                "start_ns" in segment and "end_ns" in segment for segment in segments
+            ):
+                totals.append(
+                    sum(segment["end_ns"] - segment["start_ns"] for segment in segments)
                 )
-                for event in class_events
-                if not losses and event.get("finish_ns", cutoff + 1) <= cutoff
-            ]
-        )
+            elif segments:
+                partial += 1
+            else:
+                absent += 1
+        counts["segment_execution_sum_ns"] = describe(totals) | {
+            "partial": partial,
+            "missing": absent,
+        }
         return counts
 
     by_class = {

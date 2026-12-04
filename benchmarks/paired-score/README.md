@@ -94,9 +94,10 @@ pair cannot be used for timing.
   single-class run has the same cost scope as its class; a multi-class run
   needs separate class-scoped evidence as well. Never distribute process
   CPU, RSS, or memory by counts or treat an unmeasured class as free. A
-  known retention peak also bounds peak charge from below, even when exact
-  charge is unavailable. Sampled lower bounds can establish a hard violation
-  but cannot certify exact capacity or become exact comparative peaks.
+  known retention or charge peak in any class bounds global peak charge
+  from below, even when exact global charge is unavailable. Do not sum
+  class peaks. Sampled lower bounds can establish a hard violation but
+  cannot certify exact capacity or become exact comparative peaks.
 - Nearest ranks use completed observations in each arm, pair, and class.
   Suppress p99 below 10,000 observations, p99.99 below 1,000,000, and p99.999
   below 10,000,000. Do not pool processes or classes to meet a floor.
@@ -133,8 +134,12 @@ The scorer revalidates the raw captures referenced by the receipts. Embedded
 summary objects are ignored. Scan and CPU reports retain the validated queue
 timing and sample count per class and overall. Scan service time measures
 execution start to end. CPU stage elapsed time and summed segment execution
-time are separate; an unsupported interval has no samples (`n: 0`, `max:
-null`), distinct from a measured zero-duration interval.
+time are separate. The segment sum uses each in-window completion with all
+expected segment start and end timestamps, even if a separate trace record
+was lost. `n` counts complete totals (including measured zero), `partial`
+counts completions with some segment evidence but no complete total, and
+`missing` counts completions without segment evidence. These diagnostics
+do not qualify a timing comparison when the trace-loss gate fails.
 
 | Adapter | Validation and effective settings | Availability |
 |---|---|---|

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,6 +304,7 @@ class NativeAdapters(unittest.TestCase):
         self.assertIn("requested sibling condition not observed", capture.limitations)
         run["lost_records"] = run["trace_losses"]["cpu"] = 1
         self.assertFalse(adapt("native-cpu", trace, "pin", run).contrast_observed)
+        run["trace_losses"].update(cpu=0, io=1)
 
         run["events"] = [
             dict(
@@ -348,9 +350,9 @@ class NativeAdapters(unittest.TestCase):
                 under_loss["segment_execution_sum_ns"]["n"],
                 under_loss["segment_execution_sum_ns"]["max"],
             ),
-            (0, None),
+            (1, 0),
         )
-        run["lost_records"] = run["trace_losses"]["cpu"] = 0
+        run["lost_records"] = run["trace_losses"]["io"] = 0
         complete = arm_report(adapt("native-cpu", trace, "pin", run), plan)["by_class"][
             "ves"
         ]
@@ -364,6 +366,125 @@ class NativeAdapters(unittest.TestCase):
         run["placement"]["foreground"]["observed_migrations"] = 1
         with self.assertRaisesRegex(ValueError, "migration"):
             adapt("native-cpu", trace, "pin", run)
+
+        mixed = cpu.generate(
+            SimpleNamespace(
+                **(
+                    cpu.DEFAULTS
+                    | {
+                        "workload": "mixed",
+                        "count": 4,
+                        "spacing_ns": 20,
+                        "window_ns": 100,
+                        "table_elements": 16,
+                        "chains": 1,
+                        "hops": 9,
+                    }
+                )
+            )
+        )
+        graph, _, endpoints = cpu.cycle_reference(
+            16,
+            mixed["seed"],
+            64,
+            9,
+            tuple(tuple(offer["positions"]) for offer in mixed["offers"]),
+        )
+        run["placement"]["foreground"]["observed_migrations"] = 0
+        run["work"].update(graph_hash_u64=graph, hops_per_chain=9)
+        run["controls"]["hold_after"] = 4
+        run["runtime_counts"] = dict(offered=4, accepted=4, rejected=0, delivered=4)
+        run["lost_records"] = run["trace_losses"]["cpu"] = 2
+        run["events"] = []
+        for index, (offer, endpoint) in enumerate(
+            zip(mixed["offers"], endpoints, strict=True)
+        ):
+            arrival, kind = offer["offer_ns"], offer["kind"]
+            duration = 2 if index == 3 else 0
+            segments = []
+            if index != 2:
+                segments.append(
+                    dict(
+                        eligible_ns=arrival + 2,
+                        dispatch_ns=arrival + 3,
+                        start_ns=arrival + 3,
+                        end_ns=arrival + 3,
+                        irregular=64 if kind == "ves" else 0,
+                        prefetch=0,
+                    )
+                )
+            if duration:
+                segments.append(
+                    dict(
+                        eligible_ns=arrival + 4,
+                        dispatch_ns=arrival + 5,
+                        start_ns=arrival + 5,
+                        end_ns=arrival + 5 + duration,
+                        irregular=64,
+                        prefetch=0,
+                    )
+                )
+            event = dict(
+                id=index,
+                kind=kind,
+                status="completed",
+                submit_ns=arrival,
+                decision_ns=arrival + 2,
+                accept_ns=arrival + 1,
+                ready_ns=arrival + 1,
+                terminal_ns=arrival + 8,
+                release_ns=arrival + 9,
+                delivery_ns=arrival + 10,
+                finish_ns=arrival + 11,
+                actual=list(endpoint),
+                expected=list(endpoint),
+                segments=segments,
+            )
+            if kind == "ts":
+                event["task_permit_sampled"] = True
+            if segments:
+                event.update(
+                    start_ns=segments[0]["start_ns"], end_ns=segments[-1]["end_ns"]
+                )
+            run["events"].append(event)
+        summary = cpu.reconcile(mixed, run)
+        self.assertFalse(summary["capture_gate_pass"])
+        mixed_plan = plan | {
+            "classes": ["ts", "ves"],
+            "progress_budget_ns": {"ts": 100, "ves": 100},
+        }
+        mixed_report = arm_report(adapt("native-cpu", mixed, "pin", run), mixed_plan)
+        for scope, observed in (
+            (mixed_report["overall"], (2, 1, 1, 2)),
+            (mixed_report["by_class"]["ts"], (1, 0, 1, 0)),
+            (mixed_report["by_class"]["ves"], (1, 1, 0, 2)),
+        ):
+            segment = scope["segment_execution_sum_ns"]
+            self.assertEqual(
+                tuple(segment[key] for key in ("n", "partial", "missing", "max")),
+                observed,
+            )
+        self.assertIn("trace lost records", mixed_report["quality_reasons"])
+        self.assertEqual(run["events"][3]["end_ns"] - run["events"][3]["start_ns"], 4)
+
+        # A present segment without its end is partial, even if it is the
+        # last expected segment. Neither its prefix nor its stage is a total.
+        partial = deepcopy(run)
+        partial["lost_records"] = partial["trace_losses"]["cpu"] = 3
+        del partial["events"][3]["segments"][-1]["end_ns"]
+        del partial["events"][3]["end_ns"]
+        incomplete = cpu.reconcile(mixed, partial)["by_class"]["ves"][
+            "segment_execution_sum_ns"
+        ]
+        self.assertEqual(
+            (
+                incomplete["n"],
+                incomplete["partial"],
+                incomplete["missing"],
+                incomplete["max"],
+            ),
+            (0, 2, 0, None),
+        )
 
     def test_pressure_returns_do_not_become_success_or_peak_rss(self):
         pressure = fixture_module("pressure-workloads/workloads.py")
@@ -445,19 +566,22 @@ class ScoringCliTests(unittest.TestCase):
         (self.directory / name).write_bytes(raw)
         return hashlib.sha256(raw).hexdigest()
 
-    def fixture(self, *, count=1, primaries=6, reserves=0, mutate=None):
+    def fixture(
+        self, *, count=1, primaries=6, reserves=0, mutate=None, classes=("work",)
+    ):
+        kinds = [classes[i % len(classes)] for i in range(count)]
         plan = dict(
             format="paired-score-plan-v1",
             case="synthetic",
             load="test",
             adapter="synthetic",
-            classes=["work"],
-            offers_per_class={"work": count},
+            classes=list(classes),
+            offers_per_class={kind: kinds.count(kind) for kind in classes},
             window_ns=1_000_000,
             settings={"workers": 1},
             drain_budget_ns=50,
             capacity_bytes=120,
-            progress_budget_ns={"work": 1_000_000},
+            progress_budget_ns=dict.fromkeys(classes, 1_000_000),
             contrast={"fixed": "fifo", "candidate": "trial"},
             objective={"kind": "latency", "targets": ["work"]},
             absolute={},
@@ -466,8 +590,8 @@ class ScoringCliTests(unittest.TestCase):
         )
         receipts = {"format": "paired-score-receipts-v1", "pairs": {}}
         offers = [
-            dict(id=i, kind="work", offer_ns=i, deadline_ns=i + 500_000)
-            for i in range(count)
+            dict(id=i, kind=kind, offer_ns=i, deadline_ns=i + 500_000)
+            for i, kind in enumerate(kinds)
         ]
         for index in range(primaries + reserves):
             slot_id, order = str(index), ORDERS[index % 2]
@@ -631,6 +755,32 @@ class ScoringCliTests(unittest.TestCase):
         report = score(plan, receipts, self.directory)
         self.assertEqual(report["status"], "fail")
         self.assertIn("capacity", report["hard_failures"][0]["reason"])
+
+    def test_class_peaks_bound_global_charge_without_adding_peaks(self):
+        for field in ("peak_retained_bytes", "peak_charge_bytes"):
+            for peak, status in ((120, "inconclusive"), (121, "fail")):
+                with self.subTest(field=field, peak=peak):
+
+                    def mutate(index, arm, run):
+                        if index == 0 and arm == "candidate":
+                            run["resources"] = {
+                                "by_class": {
+                                    "work": {field: peak},
+                                    "background": {field: 100},
+                                }
+                            }
+
+                    plan, receipts = self.fixture(
+                        count=2, classes=("work", "background"), mutate=mutate
+                    )
+                    report = score(plan, receipts, self.directory)
+                    candidate = report["primary"][0]["arms"]["candidate"]
+                    self.assertIsNone(candidate["resources"]["peak_charge_bytes"])
+                    self.assertIsNone(
+                        candidate["metrics"]["@run"]["peak_retained_bytes"]
+                    )
+                    self.assertEqual(report["status"], status)
+                    self.assertEqual(bool(report["hard_failures"]), status == "fail")
 
     def test_cli_absolute_threshold_preserves_exact_pinned_decimal(self):
         def mutate(index, arm, run):
