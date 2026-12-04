@@ -153,6 +153,9 @@ do not qualify a timing comparison when the trace-loss gate fails.
 For synthetic controls, the ledger object has
 `format: "paired-score-synthetic-ledger-v1"`, `seed`, `window_ns`, and
 `offers` (`id`, `kind`, `offer_ns`, `deadline_ns`; deadline can be null).
+The plan and ledger `window_ns` must agree. Optional `cutoff_ns` fields
+and optional window or cutoff fields in the capture must agree with that
+same integer window.
 The capture object has `format: "paired-score-synthetic-capture-v1"`,
 `trace_sha256`, `arm`, `settings`, `lost_records`, `drain_end_ns`,
 `outstanding_after_drain`, `resources`, `runtime_counts`, and `events`.

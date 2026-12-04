@@ -103,6 +103,14 @@ capture formats. The raw synthetic `arm` contains the effective mode
 object and its `settings` must match the plan. Native and synthetic
 capture formats cannot substitute for each other.
 
+Synthetic ledgers require `window_ns`, which must equal the frozen
+`geometry.cutoff_ns`. An optional ledger `cutoff_ns` must be the same
+integer. Optional cutoff or window fields on the stream record, raw
+capture, or top-level plan must agree with the same window. Offer
+eligibility, scheduled time, and drain elapsed time all use this window.
+An equal alias affects the exact ledger pin and leaves the effective-work
+pin unchanged.
+
 Run CPU is summed from the measured CPU scope of each block; peaks are
 maxima over complete observations for the same scope. A missing block
 observation leaves the comparative metric missing. Diagnostic RSS and

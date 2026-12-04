@@ -16,6 +16,7 @@ sys.path.insert(0, str(CLI.parent))
 
 from whole_arm_descriptor import canonical_bytes, commitment, describe
 from whole_arms import ArmEvidence, block_seeds
+from captures import adapt
 from native_blocks import ADAPTERS, CPU_CASES, prepare
 from sample_design import PRESSURE, geometry
 
@@ -408,6 +409,125 @@ class WholeArmTests(unittest.TestCase):
         code, result = self.run_case(side_change=set_supported_boundary)
         self.assertEqual(code, 0)
         self.assertEqual(result["comparisons"]["work"]["p99"]["interval"], [1.05, 1.05])
+
+    def test_conflicting_cutoffs_do_not_reach_independence_or_drain_scoring(self):
+        def split_cutoff(record):
+            ledger, raw = record["ledger"], record["raw"]
+            ledger["cutoff_ns"] = ledger["window_ns"]
+            ledger["window_ns"] += (record["pair"] + 1) * 1000
+            raw["drain_end_ns"] = ledger["window_ns"]
+            record["ledger_sha256"] = raw["trace_sha256"] = commitment(ledger)
+
+        code, result = self.run_case(count=2, vary=False, side_change=split_cutoff)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["hard_failures"], [])
+        for pair in result["primary"]:
+            self.assertEqual(pair["status"], "invalid")
+            self.assertTrue(
+                any(
+                    "conflicting synthetic window" in reason
+                    for reason in pair["reasons"]
+                )
+            )
+
+    def test_descriptor_uses_the_same_cutoff_as_geometry_and_audit(self):
+        with tempfile.TemporaryDirectory() as path:
+            directory = Path(path)
+            plan, _ = fixture(directory, count=2)
+            original = plan["primary"][0]["arm_descriptor"]
+            blocks = (directory / "p0.fixed.ndjson").read_bytes().splitlines()
+            ledgers = [json.loads(line)["ledger"] for line in blocks]
+        common = {
+            key: value
+            for key, value in original.items()
+            if key not in {"format", "effective_work_sha256", "ledger_sequence_sha256"}
+        }
+        equal = [{**ledger, "cutoff_ns": 50_000} for ledger in ledgers]
+        alternate = describe(**common, ledgers=equal)
+        self.assertNotEqual(commitment(original), commitment(alternate))
+        self.assertEqual(
+            original["effective_work_sha256"], alternate["effective_work_sha256"]
+        )
+        different_geometry = common | {
+            "geometry": common["geometry"] | {"cutoff_ns": 50_001}
+        }
+        longer = describe(
+            **different_geometry,
+            ledgers=[ledger | {"window_ns": 50_001} for ledger in ledgers],
+        )
+        self.assertNotEqual(
+            original["effective_work_sha256"], longer["effective_work_sha256"]
+        )
+        for conflict in (
+            ledgers[0] | {"cutoff_ns": 50_001},
+            ledgers[0] | {"cutoff_ns": 50_000.0},
+            ledgers[0] | {"window_ns": 50_001},
+        ):
+            with self.assertRaisesRegex(ValueError, "synthetic window"):
+                describe(**common, ledgers=[conflict, ledgers[1]])
+
+    def test_equal_cutoff_alias_preserves_drain_budget_boundary(self):
+        def equal_cutoff(ledger, _pair, _block):
+            ledger["cutoff_ns"] = ledger["window_ns"]
+
+        for excess, expected in ((50, 0), (51, 1)):
+            with self.subTest(drain_ns=excess):
+
+                def set_drain(record):
+                    if record["pair"] == 0 and record["arm"] == "candidate":
+                        record["raw"]["drain_end_ns"] = (
+                            record["ledger"]["window_ns"] + excess
+                        )
+
+                code, result = self.run_case(
+                    ledger_change=equal_cutoff, side_change=set_drain
+                )
+                self.assertEqual(code, expected)
+                self.assertEqual(
+                    result["primary"][0]["arms"]["candidate"]["drain"]["drain_max"],
+                    excess,
+                )
+                self.assertEqual(result["release_status"], "inconclusive")
+
+    def test_equal_cutoff_alias_does_not_make_work_independent(self):
+        def sometimes_add_alias(ledger, pair, _block):
+            if pair % 2:
+                ledger["cutoff_ns"] = ledger["window_ns"]
+
+        code, result = self.run_case(
+            count=2, vary=False, ledger_change=sometimes_add_alias
+        )
+        self.assertEqual(code, 3)
+        self.assertTrue(
+            all(pair["independence"] == "unsupported" for pair in result["primary"])
+        )
+        self.assertEqual(
+            result["comparisons"]["work"]["throughput"]["observed_pairs"], 0
+        )
+
+    def test_single_capture_uses_same_window_validation(self):
+        with tempfile.TemporaryDirectory() as path:
+            directory = Path(path)
+            fixture(directory, count=2)
+            record = json.loads(
+                (directory / "p0.fixed.ndjson").read_bytes().splitlines()[0]
+            )
+        ledger, raw = record["ledger"], record["raw"]
+        cutoff = ledger["window_ns"]
+        raw["drain_end_ns"] += 50
+        ledger["cutoff_ns"] = raw["window_ns"] = cutoff
+        raw["trace_sha256"] = commitment(ledger)
+        self.assertEqual(
+            adapt("synthetic", ledger, raw["trace_sha256"], raw).drain_ns, 50
+        )
+        for field in ("cutoff_ns", "window_ns"):
+            conflicting = raw | {field: cutoff + 1}
+            with self.assertRaisesRegex(ValueError, "conflicting synthetic window"):
+                adapt("synthetic", ledger, raw["trace_sha256"], conflicting)
+        ledger["cutoff_ns"] = cutoff + 1
+        raw["trace_sha256"] = commitment(ledger)
+        with self.assertRaisesRegex(ValueError, "conflicting synthetic window"):
+            adapt("synthetic", ledger, raw["trace_sha256"], raw)
 
     def test_native_descriptor_hashes_project_actual_generator_shapes(self):
         changes = {

@@ -12,6 +12,8 @@ from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
+from whole_arm_descriptor import synthetic_window
+
 BENCHMARKS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARKS))
 from evaluate import NATIVE_SIGNED_MAX, describe, validate_accounted_run
@@ -333,8 +335,8 @@ def _synthetic(trace, run):
         run["format"] == "paired-score-synthetic-capture-v1",
         "invalid synthetic capture",
     )
-    cutoff = natural(trace["window_ns"], "window_ns")
-    require(cutoff > 0, "window_ns must be positive")
+    cutoff = synthetic_window(trace)
+    synthetic_window(run, expected=cutoff)
     rows = []
     counts = Counter(offered=0, accepted=0, rejected=0, delivered=0, retired=0)
     previous = 0

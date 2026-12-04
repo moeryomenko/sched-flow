@@ -24,6 +24,7 @@ from captures import (
 )
 from whole_arms import ADAPTERS as BLOCK_ADAPTERS
 from whole_arms import applicable, load_whole_pair, validate_descriptor
+from whole_arm_descriptor import synthetic_window
 
 ORDERS = ("fixed-first", "candidate-first")
 ARMS = ("fixed", "candidate")
@@ -278,7 +279,9 @@ def validate_plan(plan):
     for name in ("drain_budget_ns", "capacity_bytes"):
         natural(plan[name], name)
     whole_arms = plan["adapter"] in BLOCK_ADAPTERS
-    if not whole_arms:
+    if plan["adapter"] == "synthetic":
+        synthetic_window(plan)
+    elif not whole_arms:
         require(
             natural(plan["window_ns"], "window_ns") > 0, "window_ns must be positive"
         )

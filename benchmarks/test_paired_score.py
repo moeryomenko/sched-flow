@@ -699,6 +699,29 @@ class ScoringCliTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["status"], expected)
 
+    def test_single_capture_cli_validates_plan_and_receipt_cutoff_aliases(self):
+        def capture_alias(index, arm, run):
+            run["cutoff_ns"] = 1_000_000 + int(index == 0 and arm == "candidate")
+
+        plan, receipts = self.fixture(mutate=capture_alias)
+        plan["cutoff_ns"] = plan["window_ns"]
+        argv = [sys.executable, "-B", str(CLI), "plan.json", "receipts.json"]
+        for expected in (3, 2):
+            receipts["plan_sha256"] = self.write("plan.json", plan)
+            self.write("receipts.json", receipts)
+            result = subprocess.run(argv, cwd=self.directory, capture_output=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            if expected == 3:
+                report = json.loads(result.stdout)
+                self.assertEqual(report["primary"][0]["status"], "invalid")
+                self.assertIn(
+                    "conflicting synthetic window", report["primary"][0]["reasons"][0]
+                )
+                self.assertEqual(report["primary"][1]["arms"]["fixed"]["drain_ns"], 50)
+                plan["cutoff_ns"] += 1
+            else:
+                self.assertIn(b"conflicting synthetic window", result.stderr)
+
     def test_class_without_population_is_not_pooled_with_foreground(self):
         plan, receipts = self.fixture()
         plan["classes"].append("background")

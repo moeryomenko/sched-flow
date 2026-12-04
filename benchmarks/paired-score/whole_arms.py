@@ -18,7 +18,7 @@ from captures import (
     resource_metrics,
     same,
 )
-from whole_arm_descriptor import FORMAT, LedgerSequence, commitment
+from whole_arm_descriptor import FORMAT, LedgerSequence, commitment, synthetic_window
 
 sys.path.insert(0, str(BENCHMARKS / "sample-workloads"))
 from native_blocks import CPU_CASES, verified_rows
@@ -177,6 +177,7 @@ def validate_descriptor(slot, plan):
         )
     native = plan["adapter"] == "native-blocks"
     if not native:
+        synthetic_window(plan, expected=design["cutoff_ns"])
         require(
             design["blocks"] <= MAX_BLOCKS
             and design["offers_per_block"] <= 8192
@@ -407,6 +408,7 @@ def native_observations(block):
 def synthetic_rows(stream, descriptor, arm):
     """Normalize synthetic raw lifecycle records through the existing validator."""
     design = descriptor["arms"][arm]
+    cutoff = descriptor["geometry"]["cutoff_ns"]
     for block in records(stream):
         raw, ledger = block["raw"], block["ledger"]
         require(
@@ -414,6 +416,10 @@ def synthetic_rows(stream, descriptor, arm):
             "synthetic ledger seed differs from block",
         )
         capture = adapt("synthetic", ledger, block["ledger_sha256"], raw)
+        require(
+            capture.cutoff == cutoff, "synthetic window differs from whole-arm geometry"
+        )
+        synthetic_window(block, expected=cutoff)
         require(
             same(capture.matched_settings, descriptor["controls"]),
             "synthetic settings mismatch",
@@ -581,9 +587,12 @@ class ArmEvidence:
                     )
                 ledger = block["ledger"]
                 require(
-                    same(
-                        ledger.get("cutoff_ns", ledger["window_ns"]),
-                        self.geometry["cutoff_ns"],
+                    (
+                        not native
+                        or same(
+                            ledger.get("cutoff_ns", ledger["window_ns"]),
+                            self.geometry["cutoff_ns"],
+                        )
                     )
                     and len(ledger["offers"]) == self.geometry["offers_per_block"]
                     and same(

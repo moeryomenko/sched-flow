@@ -9,7 +9,7 @@ FORMAT = "paired-score-whole-arm-v1"
 # These fields affect the replay, or define the observations of the synthetic
 # model. Native deadlines used only by the scorer still bind the exact ledger.
 WORK_FIELDS = {
-    "synthetic": ("window_ns",),
+    "synthetic": (),
     "scan": ("window_ns", "elements", "buffer_elements"),
     **dict.fromkeys(
         ("chase", "mixed", "affine-chase"),
@@ -43,11 +43,31 @@ def commitment(descriptor):
     return hashlib.sha256(canonical_bytes(descriptor)).hexdigest()
 
 
+def synthetic_window(record, *, expected=None, field="window_ns"):
+    """Validate the synthetic schema's required window and any aliases."""
+    if expected is None:
+        expected = record.get(field)
+    if type(expected) is not int or not 0 < expected < 2**63:
+        raise ValueError(f"invalid synthetic window in {field}")
+    for name in ("window_ns", "cutoff_ns"):
+        if name in record:
+            value = record[name]
+            if type(value) is not int or value != expected:
+                raise ValueError(
+                    f"conflicting synthetic window: {name} must equal {expected}"
+                )
+    return expected
+
+
 def effective_ledger(ledger, fixture):
     """Project replay inputs; arbitrary ledger annotations cannot vary work."""
     if fixture not in WORK_FIELDS:
         raise ValueError(f"unknown whole-arm fixture: {fixture}")
-    work = {key: ledger[key] for key in WORK_FIELDS[fixture]}
+    work = (
+        {"window_ns": synthetic_window(ledger)}
+        if fixture == "synthetic"
+        else {key: ledger[key] for key in WORK_FIELDS[fixture]}
+    )
     offers = []
     for offer in ledger["offers"]:
         fields = OFFER_FIELDS[fixture]
@@ -105,9 +125,16 @@ def describe(
     count = geometry["blocks"]
     if type(count) is not int or count < 1:
         raise ValueError("whole-arm geometry requires a positive block count")
+    cutoff = (
+        synthetic_window(geometry, field="cutoff_ns")
+        if sequence.fixture == "synthetic"
+        else None
+    )
     for index, ledger in enumerate(ledgers):
         if index >= count:
             raise ValueError("extra ledger after whole-arm geometry")
+        if cutoff is not None and synthetic_window(ledger) != cutoff:
+            raise ValueError("synthetic window differs from whole-arm geometry")
         sequence.append(ledger)
     if len(sequence.effective) != count:
         raise ValueError("ledger count differs from whole-arm geometry")
