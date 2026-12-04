@@ -5,6 +5,7 @@ import json
 from collections import Counter
 
 from sample_design import MAX_RECORD_BYTES, P99_FLOOR, block_seeds
+from evaluate import read_json
 
 
 def encode(value):
@@ -20,7 +21,10 @@ def records(file):
     while line := file.readline(MAX_RECORD_BYTES + 1):
         if len(line) > MAX_RECORD_BYTES or not line.endswith(b"\n"):
             raise ValueError("oversized or partial sample block")
-        yield json.loads(line)
+        receipt = read_json(line, strict_numbers=True)
+        if not isinstance(receipt, dict):
+            raise ValueError("sample block must be a JSON object")
+        yield receipt
 
 
 def ns(value):
@@ -73,6 +77,9 @@ class Population:
                     "accepted_deadline_misses",
                     "accepted",
                     "accepted_after_cutoff",
+                    "acceptance_timestamp_missing",
+                    "acceptance_established_by_terminal",
+                    "acceptance_established_by_other_boundary",
                     "cutoff_admission_unknown",
                     "decision_pending_at_cutoff",
                     "unfinished",
@@ -156,8 +163,25 @@ class Population:
                 raise ValueError("invalid stop-to-payload-return chronology")
             if returned <= cutoff:
                 self.latency["stop_to_payload_return"].add(returned - stopped)
-        accepted = accept is not None and accept <= cutoff
+        acceptance_observed = accept is not None and accept <= cutoff
+        terminal_proves_acceptance = outcome not in ("pending", "rejected") and (
+            terminal is not None and terminal <= cutoff
+        )
+        upper = row.get("acceptance_upper_bound")
+        other_proves_acceptance = (
+            acceptance_lost and upper is not None and ns(upper) <= cutoff
+        )
+        accepted = (
+            acceptance_observed or terminal_proves_acceptance or other_proves_acceptance
+        )
         counts["accepted"] += accepted
+        counts["acceptance_timestamp_missing"] += acceptance_lost
+        counts["acceptance_established_by_terminal"] += (
+            terminal_proves_acceptance and not acceptance_observed
+        )
+        counts["acceptance_established_by_other_boundary"] += (
+            other_proves_acceptance and not terminal_proves_acceptance
+        )
         counts["accepted_after_cutoff"] += accept is not None and not accepted
         counts["due_accepted"] += due and accepted
         counts["accepted_deadline_misses"] += (
@@ -214,6 +238,7 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
     lag_counts = ({}, {})
     quarters = ([Counter() for _ in range(4)], [Counter() for _ in range(4)])
     controls = [None, None]
+    effective_modes = [None, None]
     starts = [None, None]
     ends = [None, None]
     all_ledgers = hashlib.sha256()
@@ -247,6 +272,13 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
             if controls[side] not in (None, settings):
                 raise ValueError(f"{arm} changed fixture controls within a paired arm")
             controls[side] = settings
+            effective = receipt.get("effective")
+            if effective is not None and receipt["status"] != "backend-fallback":
+                if effective_modes[side] not in (None, effective):
+                    raise ValueError(
+                        f"{arm} changed effective mode within the paired arm"
+                    )
+                effective_modes[side] = effective
             start = receipt.get("started_monotonic_ns")
             end = receipt.get("finished_monotonic_ns")
             if start is not None:
@@ -285,6 +317,8 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
                 if not rows:
                     uncaptured_offers[side] += scheduled
                     continue
+            if receipt.get("resource_summary_mismatch") is True:
+                problems[side]["resource-summary-mismatch"] += 1
             lags = []
             admission_lags = []
             stop_lags = []
@@ -408,13 +442,32 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
             "scheduled_offers": scheduled_offers[side],
             "uncaptured_offers": uncaptured_offers[side],
         }
+    if all(mode is not None for mode in effective_modes):
+        fixed_mode, candidate_mode = effective_modes
+        if fixed_mode.keys() != candidate_mode.keys():
+            raise ValueError("effective arm settings have different dimensions")
+        changes = [
+            key for key, value in fixed_mode.items() if candidate_mode[key] != value
+        ]
+        if len(changes) > 1:
+            raise ValueError("comparison changes more than one effective mode")
+        contrast = changes[0] if changes else None
+        comparison_reason = None if changes else "arms have no effective contrast"
+    else:
+        contrast = None
+        comparison_reason = "effective arm evidence is incomplete"
     return {
         "pair": pair,
         "order": expected_order,
         "blocks_per_arm": blocks,
         "ledger_sequence_sha256": all_ledgers.hexdigest(),
+        "effective_modes": dict(
+            zip(("fixed", "candidate"), effective_modes, strict=True)
+        ),
+        "contrast": contrast,
+        "comparison_reason": comparison_reason,
         "status": "inconclusive"
-        if any(problems) or blocks != geometry["blocks_per_arm"]
+        if comparison_reason or any(problems) or blocks != geometry["blocks_per_arm"]
         else "observed-unqualified",
         "arms": result,
     }

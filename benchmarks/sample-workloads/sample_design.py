@@ -2,6 +2,15 @@
 
 import argparse
 import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scan_ledger import MAX_BUFFER_ELEMENTS, MAX_ELEMENTS as SCAN_TILE_ELEMENTS
+
+# The CPU driver uses this same limit when it validates the input ledger.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cpu-workloads"))
+from cpu_workloads import MAX_ELEMENTS as MAX_CPU_ELEMENTS
 
 
 P99_FLOOR = 10_000
@@ -110,7 +119,39 @@ def geometry(fixture, load, cache, working_set):
     }
 
 
-def designs():
+def cache_geometry(fixture, working_set, llc_bytes, elements=None):
+    """Validate buffer extent separately from any claim about cache residency."""
+    if type(llc_bytes) is not int or not 0 < llc_bytes < 2**63:
+        raise ValueError("specify positive target LLC bytes")
+    maximum = MAX_BUFFER_ELEMENTS if fixture == "scan" else MAX_CPU_ELEMENTS
+    minimum = SCAN_TILE_ELEMENTS if fixture in ("scan", "affine-chase") else 2
+    combined_bytes = 8 if fixture == "affine-chase" else 4
+    if working_set not in ("fits-llc", "exceeds-llc"):
+        raise ValueError("specify a working-set class")
+    fits = working_set == "fits-llc"
+    lower = minimum if fits else max(minimum, llc_bytes // 4 + 1)
+    upper = min(maximum, llc_bytes // combined_bytes) if fits else maximum
+    if lower > upper:
+        raise ValueError(
+            f"{working_set} is unsupported for {fixture} at LLC {llc_bytes}: "
+            f"adapter input bound is {minimum}..{maximum} elements per input"
+        )
+    if elements is None:
+        elements = min(upper, max(lower, 16_384))
+    if type(elements) is not int or not lower <= elements <= upper:
+        raise ValueError(
+            f"{elements} elements does not satisfy {working_set} at LLC {llc_bytes}: "
+            f"allowed {lower}..{upper} elements per input"
+        )
+    return {
+        "target_llc_bytes": llc_bytes,
+        "elements": elements,
+        "input_bytes": elements * combined_bytes,
+        "max_elements_per_input": maximum,
+    }
+
+
+def designs(llc_bytes=None):
     result = {}
     cases = {
         "sequential-scan": ("scan",),
@@ -144,9 +185,21 @@ def designs():
                 else ((None, None),)
             )
             for cache, size in variants:
-                geometries.extend(
-                    geometry(fixture, load, cache, size) for load in LOADS
-                )
+                for load in LOADS:
+                    entry = geometry(fixture, load, cache, size)
+                    entry["status"] = "planned-unqualified"
+                    if size is not None:
+                        try:
+                            entry.update(cache_geometry(fixture, size, llc_bytes))
+                        except ValueError as error:
+                            entry.update(
+                                status="target-required"
+                                if llc_bytes is None
+                                else "unsupported",
+                                target_llc_bytes=llc_bytes,
+                                reason=str(error),
+                            )
+                    geometries.append(entry)
         result[case] = {
             "status": "planned-unqualified",
             "geometries": geometries,
@@ -215,11 +268,20 @@ def validate():
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--llc-bytes", type=int)
+    args = parser.parse_args()
+    if args.llc_bytes is not None and not 0 < args.llc_bytes < 2**63:
+        parser.error("target LLC bytes must be positive")
     validate()
     print(
         json.dumps(
-            {"format": 1, "qualification": "unmeasured", "cases": designs()}, indent=2
+            {
+                "format": 1,
+                "qualification": "unmeasured",
+                "cases": designs(args.llc_bytes),
+            },
+            indent=2,
         )
     )
 

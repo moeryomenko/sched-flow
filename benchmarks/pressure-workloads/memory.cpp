@@ -217,7 +217,9 @@ void memory_ramp(input &fixture, int cpu) {
         peak = std::max(peak, *result.rss);
     incremental_rss = peak - *baseline;
   }
-  std::cout << "{\"workload\":\"memory\",\"unit_bytes\":" << unit_bytes
+  std::cout << "{\"workload\":\"memory\",\"cpu\":" << cpu
+            << ",\"observers_enabled\":" << !fixture.no_observers
+            << ",\"unit_bytes\":" << unit_bytes
             << ",\"mapping_cap_bytes\":" << mapped_bytes
             << ",\"retention_cap_bytes\":" << retention_cap
             << ",\"peak_retained_bytes\":" << peak_retained

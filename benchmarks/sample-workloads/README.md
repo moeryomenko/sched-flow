@@ -1,11 +1,20 @@
 # Bounded native benchmark samples
 
-`sample_design.py` prints the planned per-case, per-load block counts,
+`sample_design.py --llc-bytes BYTES` prints the planned per-case, per-load block counts,
 per-class observation allowances and hard budgets. The load names are input
 geometries. Calibration must establish whether the names describe the actual
 operating points. The allowance is a hypothesis about observations that could
 be collected, not an admission estimate, a measured count, or permission to
 run the fixture.
+
+The target LLC is an explicit planning input, independent of the host running
+the planner. Without it, cache cells are `target-required`; cells outside an
+adapter's hard bounds are `unsupported`. The plan records the required element
+count and input extent for each feasible cache cell. The scan adapter allows a
+128 MiB source plus up to 64 MiB of independently verified output, so a
+96 MiB target has feasible above-LLC scan cells. At 128 MiB or above those scan
+cells are unavailable. The size classes describe the input-buffer geometry;
+the number of unique bytes actually accessed in a block can be smaller.
 
 ## What one pair measures
 
@@ -43,9 +52,12 @@ pre-seal job completes per shutdown block, and post-seal jobs have no
 completion population. Apply the floor to **actual** observations; do not
 pool classes, arms, different geometries or independent repeats.
 
-`audit` streams one bounded receipt per side, checks matching ledgers, ordinal
-continuity, one native binary and controls per arm, and actual monotonic arm
-order. Use one host and boot for both arm clocks. It recomputes normalized
+`audit` streams one bounded receipt per side, rejects duplicate JSON members,
+and checks matching ledgers, ordinal continuity, one native binary and
+controls per arm, and actual monotonic arm order. Use one host and boot for
+both arm clocks. It derives effective settings, capacity, and resource
+availability from native evidence. It requires exactly one effective mode
+change for a contrast; A/A remains a diagnostic. It recomputes normalized
 outcomes from native rows and reports the denominators at cutoff, including
 unsubmitted work, accepted unfinished work, pending admission, rejection,
 expiration, effects, and late drain. Use the same declared deadline inputs;
@@ -55,7 +67,11 @@ with relative bucket width at most 1/1024 thereafter. It is not a confidence
 interval. Keep invalid blocks and their reasons. Loss, unavailable required
 observations, fallback, partial shutdown, missed offers and lag failures
 yield an inconclusive pair, never a shorter supposedly valid pair. Audit
-reports sequential quarter counts to expose gross drift; compare the block
+counts authoritative terminal outcomes at cutoff as evidence of acceptance,
+but leaves lost admission timestamps missing. A successful admission return
+or an observed execution start before cutoff can also prove acceptance.
+With no such upper bound at cutoff, admission stays unknown. Audit reports
+sequential quarter counts to expose gross drift; compare the block
 sequence and class metrics for phase changes and dependence before accepting
 the design. Inference uses paired run-level estimates; it does not treat the
 individual observations as independent or replace a missing pair.
@@ -97,10 +113,10 @@ separate physical producer core for the CPU adapter.
 
 ```sh
 samples=benchmarks/sample-workloads/native_blocks.py
-python3 -B benchmarks/sample-workloads/sample_design.py
+python3 -B benchmarks/sample-workloads/sample_design.py --llc-bytes "$llc_bytes"
 python3 -B "$samples" ledgers affine-chase nominal --master 43 --pair 0 \
   --start 0 --blocks 2 --cache warm --working-set fits-llc \
-  --elements 4096 --deadline-ns 4000000
+  --llc-bytes "$llc_bytes" --elements 4096 --deadline-ns 4000000
 python3 -B "$samples" development affine-chase nominal "$cpu_binary" \
   --master 43 --pair 0 --arm fixed --blocks 1 --mode observe --prefetch demand \
   --cpu "$cpu" --producer-cpu "$producer" --cache warm --working-set fits-llc \
@@ -119,7 +135,10 @@ python3 -B -m unittest discover -s benchmarks -p test_sample_workloads.py
 
 The scaled audit remains inconclusive. To inspect partial runs, use a short
 pressure cutoff (retains omissions/late results), `--timeout-control` with
-shutdown, or `--no-observers` with memory. The `ledgers` command only
+shutdown, `--no-observers` with memory, or `--defer-trace-drain` with scan.
+The scan binary's `--validate-input` checks the native ledger grammar and
+bounds without allocating the working set or running the workload.
+The `ledgers` command only
 materializes the deterministic geometry in bounded batches. The release
 runner must bind the predeclared ledger hashes, enforce the aggregate arm
 wall and storage budgets, and preserve the original block receipts rather

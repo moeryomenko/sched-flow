@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from scan_ledger import NATIVE_SCAN_SPLIT, validate_ledger
@@ -190,8 +191,8 @@ def validate_events(offers, events, cutoff):
             raise ValueError(f"invalid timestamps or outcomes for offer {job_id}")
 
 
-def read_json(data):
-    """Reject duplicate object members, which could silently replace evidence."""
+def read_json(data, *, strict_numbers=False):
+    """Reject duplicate members and, when requested, non-finite numbers."""
 
     def unique_object(pairs):
         result = {}
@@ -201,7 +202,23 @@ def read_json(data):
             result[key] = value
         return result
 
-    return json.loads(data, object_pairs_hook=unique_object)
+    def reject_constant(value):
+        raise ValueError(f"non-finite JSON number: {value}")
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            reject_constant(value)
+        return result
+
+    if not strict_numbers:
+        return json.loads(data, object_pairs_hook=unique_object)
+    return json.loads(
+        data,
+        object_pairs_hook=unique_object,
+        parse_constant=reject_constant,
+        parse_float=finite_float,
+    )
 
 
 def validate_scan_capture(events, losses):

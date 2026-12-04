@@ -33,9 +33,10 @@ using ns = std::chrono::nanoseconds;
 constexpr auto max_window = 5'000'000'000LL;
 constexpr auto max_offers = 4096U;
 constexpr auto max_elements = 4096U;
-constexpr auto max_buffer = 16U * 1024U * 1024U;
+// 128 MiB source plus at most 64 MiB of independently verified output.
+constexpr auto max_buffer = 32U * 1024U * 1024U;
 constexpr sf::cpu::dispatch_options affine{2.0F, 1.0F};
-constexpr float unwritten = -4096.0F;
+constexpr float unwritten = std::numeric_limits<float>::lowest();
 
 void require(bool ok, char const *message) {
   if (!ok)
@@ -138,11 +139,17 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
   std::vector<float> source(input.buffer);
   std::vector<float> output(input.offers.size() * input.elements, unwritten);
   for (std::size_t index = 0; index != source.size(); ++index) {
-    // An odd multiplier permutes 24-bit values, giving each index a distinct
-    // exactly representable input. The output 2*x+1 remains exact in binary32.
-    const auto value =
-        static_cast<int>((index * 0x9E3779ULL + input.seed) & 0xFFFFFFU);
-    source[index] = static_cast<float>(value - 0x800000);
+    // Keep the historical 24-bit input recipe for existing ledgers. Above
+    // that bound use 25-bit half-integers: the inputs stay distinct and
+    // 2*x+1 is an exactly representable binary32 integer.
+    const auto word = index * 0x9E3779ULL + input.seed;
+    if (input.buffer <= 0x1000000U)
+      source[index] =
+          static_cast<float>(static_cast<int>(word & 0xFFFFFFU) - 0x800000);
+    else
+      source[index] =
+          0.5F *
+          static_cast<float>(static_cast<int>(word & 0x1FFFFFFU) - 0x1000000);
   }
   const auto payload_bytes = (source.size() + output.size()) * sizeof(float);
   mem::root_account account;
@@ -320,7 +327,7 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
 }
 
 void write_run(fixture const &input, int cpu, capture const &result,
-               std::string_view cache) {
+               std::string_view cache, bool defer_trace) {
   const auto &losses = result.metrics.trace_losses;
   const auto &totals = result.metrics.offers;
   const auto cpu_time = [](rusage const &usage) {
@@ -353,7 +360,8 @@ void write_run(fixture const &input, int cpu, capture const &result,
   if (result.prime_sum)
     std::cout << ",\"cache_preparation\":{\"mode\":\"" << cache
               << "\",\"prime_sum\":" << *result.prime_sum << '}';
-  std::cout << ",\"events\":[";
+  std::cout << ",\"deferred_trace_drain\":" << (defer_trace ? "true" : "false")
+            << ",\"events\":[";
   for (std::size_t id = 0; id != input.offers.size(); ++id) {
     const auto &item = input.offers[id];
     if (id != 0)
@@ -386,13 +394,20 @@ void write_run(fixture const &input, int cpu, capture const &result,
 
 int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string_view{argv[1]} == "--validate-input") {
+      const auto input = read_fixture();
+      std::cout << "{\"buffer_elements\":" << input.buffer
+                << ",\"max_buffer_elements\":" << max_buffer << "}\n";
+      return std::cout ? 0 : 1;
+    }
     const bool defer_trace =
-        argc == 3 && std::string_view{argv[2]} == "--defer-trace-drain";
-    const std::string_view cache = argc == 4 ? argv[2] : "legacy";
+        (argc == 3 && std::string_view{argv[2]} == "--defer-trace-drain") ||
+        (argc == 5 && std::string_view{argv[4]} == "--defer-trace-drain");
+    const std::string_view cache = argc >= 4 ? argv[2] : "legacy";
     require(argc == 2 || defer_trace ||
                 (argc == 4 && (cache == "cold" || cache == "warm")),
-            "usage: sched-flow-scan CPU [--defer-trace-drain | cold/warm "
-            "LINE_BYTES]");
+            "usage: sched-flow-scan CPU [cold/warm LINE_BYTES] "
+            "[--defer-trace-drain]");
     const std::string_view argument{argv[1]};
     int cpu{};
     const auto parsed = std::from_chars(argument.data(),
@@ -401,7 +416,8 @@ int main(int argc, char **argv) {
                 cpu >= 0,
             "invalid CPU number");
     unsigned line_bytes{};
-    if (argc == 4) {
+    if (argc >= 4) {
+      require(cache == "cold" || cache == "warm", "invalid scan cache mode");
       const std::string_view line{argv[3]};
       const auto end = std::to_address(line.end());
       const auto size =
@@ -414,7 +430,7 @@ int main(int argc, char **argv) {
     }
     auto input = read_fixture();
     const auto result = replay(input, cpu, defer_trace, cache, line_bytes);
-    write_run(input, cpu, result, cache);
+    write_run(input, cpu, result, cache, defer_trace);
   } catch (std::exception const &error) {
     std::cerr << "sched-flow-scan: " << error.what() << '\n';
     return 1;

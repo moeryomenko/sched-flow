@@ -4,7 +4,7 @@ NATIVE_SCAN_SPLIT = "native-scan-dev"
 MAX_OFFERS = 4096
 MAX_ELEMENTS = 4096  # One registered affine segment.
 MAX_WINDOW_NS = 5_000_000_000
-MAX_BUFFER_ELEMENTS = 16 * 1024**2
+MAX_BUFFER_ELEMENTS = 32 * 1024**2
 
 
 def validate_ledger(trace):

@@ -11,13 +11,14 @@ import sys
 import time
 from types import SimpleNamespace
 
-from sample_accounting import digest, encode, match_pair, records
+from sample_accounting import digest, encode, match_pair, ns, records
 from sample_design import (
     COUNTS,
     LOADS,
     MAX_RECORD_BYTES,
     PRESSURE,
     block_seeds,
+    cache_geometry,
     geometry,
 )
 
@@ -68,7 +69,7 @@ def native(binary, arguments, script):
         raise ValueError(f"native replay failed: {detail}")
     if len(result.stdout) > MAX_RECORD_BYTES:
         raise ValueError("native block exceeds the capture bound")
-    return read_json(result.stdout)
+    return read_json(result.stdout, strict_numbers=True)
 
 
 def normalize(fixture, ledger, raw):
@@ -154,52 +155,104 @@ def normalize(fixture, ledger, raw):
 def pressure_resources(fixture, raw):
     if fixture == "memory":
         samples = raw["samples"]
-        cap = raw["retention_cap_bytes"]
-        mapped = raw["mapping_cap_bytes"]
+        unit = 512 * 1024
+        cap = 6 * unit
+        mapped = 8 * unit
+        exact_fields = (
+            "peak_charge_bytes",
+            "peak_retained_bytes",
+            "peak_reserved_bytes",
+            "retained_before_cleanup_bytes",
+        )
         if (
-            raw["peak_charge_bytes"] > cap
+            (
+                ns(raw["unit_bytes"]),
+                ns(raw["retention_cap_bytes"]),
+                ns(raw["mapping_cap_bytes"]),
+            )
+            != (unit, cap, mapped)
+            or len(samples) < 2
+            or any(ns(raw[field]) > cap for field in exact_fields)
+            or samples[0]["mapped_bytes"] != mapped
             or samples[-1]["retained_bytes"]
+            or samples[-1]["reserved_bytes"]
             or samples[-1]["mapped_bytes"]
             or any(
-                row["retained_bytes"] + row["reserved_bytes"] > cap
-                or not 0 <= row["mapped_bytes"] <= mapped
+                ns(row["retained_bytes"]) + ns(row["reserved_bytes"]) > cap
+                or ns(row["mapped_bytes"]) not in (0, mapped)
+                or (
+                    row["reserved_before_materialize_bytes"] is not None
+                    and ns(row["reserved_before_materialize_bytes"]) != unit
+                )
                 or (
                     row["resident_bytes"] is not None
-                    and not 0 <= row["resident_bytes"] <= row["mapped_bytes"]
+                    and ns(row["resident_bytes"]) > row["mapped_bytes"]
                 )
                 for row in samples
             )
         ):
             raise ValueError("memory sample exceeds budget or leaks a lease/mapping")
+        observed_retained = max(row["retained_bytes"] for row in samples)
+        if (
+            raw["peak_retained_bytes"] != observed_retained
+            or raw["peak_charge_bytes"] != observed_retained
+            or raw["peak_reserved_bytes"]
+            != max(
+                (
+                    row["reserved_before_materialize_bytes"]
+                    for row in samples
+                    if row["reserved_before_materialize_bytes"] is not None
+                ),
+                default=0,
+            )
+            or raw["retained_before_cleanup_bytes"] != samples[-2]["retained_bytes"]
+        ):
+            raise ValueError("memory charge peaks disagree with exact native samples")
+        resident = [row["resident_bytes"] for row in samples if row["mapped_bytes"]]
+        rss = [row["process_rss_bytes"] for row in samples]
+        incremental = None
+        if all(value is not None for value in rss):
+            incremental = max(map(ns, rss)) - rss[0]
+            if incremental != raw["incremental_sampled_process_rss_bytes"]:
+                raise ValueError(
+                    "memory RSS summary disagrees with native observations"
+                )
         return {
             "retained_peak_exact_bytes": raw["peak_retained_bytes"],
             "mapping_exact_bytes": mapped,
-            "resident_peak_sampled_bytes": max(
-                (
-                    r["resident_bytes"]
-                    for r in samples
-                    if r["resident_bytes"] is not None
-                ),
-                default=None,
-            ),
-            "rss_incremental_sampled_bytes": raw[
-                "incremental_sampled_process_rss_bytes"
-            ],
+            "resident_peak_sampled_bytes": max(resident)
+            if all(value is not None for value in resident)
+            else None,
+            "rss_incremental_sampled_bytes": incremental,
             "reclaim_compaction_scope": "host-read-only-context",
             "pmu_scope": "sampler-thread; missing counters stay null",
             "actual_dram_traffic_bytes": None,
         }
     if fixture == "cancel":
+        stops = [item for item in raw["stops"] if item.get("stop_ns") is not None]
+        retained = [ns(item["retained_at_stop_bytes"]) for item in stops]
+        if any(value > 64 for value in retained) or any(
+            ns(item["owned_native_at_stop"]) > 1 for item in stops
+        ):
+            raise ValueError("cancel stop exceeds retained payload cap")
         return {
-            "retained_at_stop_peak_sampled_bytes": max(
-                (item.get("retained_at_stop_bytes", 0) for item in raw["stops"]),
-                default=0,
-            ),
+            "retained_at_stop_peak_sampled_bytes": max(retained, default=None),
             "cancel_acknowledgement_ns": None,
         }
+    joined = ns(raw["reclamation"]["bytes_after_join"])
+    reclaimed = ns(raw["reclamation"]["bytes_after_reclaim"])
+    checkpoints = [raw["at_seal"]]
+    if raw["timeout"] is not None:
+        checkpoints.append(raw["timeout"])
+    if (
+        not 0 < joined <= 64 * 1024
+        or reclaimed != 0
+        or any(ns(point["retained_bytes"]) != joined for point in checkpoints)
+    ):
+        raise ValueError("shutdown arena cap or release mismatch")
     return {
-        "retained_peak_exact_bytes": raw["reclamation"]["bytes_after_join"],
-        "retained_after_reclaim_bytes": raw["reclamation"]["bytes_after_reclaim"],
+        "retained_peak_exact_bytes": joined,
+        "retained_after_reclaim_bytes": reclaimed,
     }
 
 
@@ -288,10 +341,154 @@ def prepare(args, adapter, area, seed, pair_seed):
     return trace, None
 
 
+def inspect_capture(fixture, adapter, trace, raw, controls, requested):
+    """Reconcile the same effective evidence during capture and offline audit."""
+    mode, prefetch = requested["mode"], requested["prefetch"]
+    status = "captured"
+    if fixture not in CPU_CASES and prefetch is not None:
+        raise ValueError("prefetch mode is inapplicable to this fixture")
+    if fixture in CPU_CASES:
+        adapter["reconcile"](trace, raw)
+        effective = {key: raw["modes"][key] for key in ("admission", "prefetch")}
+        if (
+            effective != {"admission": mode, "prefetch": prefetch}
+            or raw["modes"]["cache"] != controls["cache"]
+            or raw["modes"]["load"] != "none"
+            or raw["topology"]["foreground_cpu"] != controls["cpu"]
+            or raw["topology"]["producer_cpu"] != controls["producer_cpu"]
+            or raw["controls"]["pause_cpu_until_ns"] != controls["pause_ns"]
+            or raw["controls"]["hold_after"] != len(trace["offers"])
+            or raw["controls"]["size"] != controls["working_set"]
+        ):
+            raise ValueError(
+                "effective CPU mode or controls contradict the requested arm"
+            )
+        dimension = cache_geometry(
+            fixture,
+            controls["working_set"],
+            raw["topology"]["llc"]["bytes"],
+            trace["table_elements"],
+        )
+        if controls.get("target_llc_bytes") not in (
+            None,
+            dimension["target_llc_bytes"],
+        ):
+            raise ValueError("effective CPU LLC differs from the declared target")
+        count = len(trace["offers"])
+        payload = dimension["input_bytes"] + 8 * trace["chains"] * count
+        if fixture == "affine-chase":
+            payload += 4 * adapter["AFFINE_ELEMENTS"] * count
+        resources = raw["resources"] | {"incremental_rss_bytes": None}
+        if ns(resources["managed_payload_capacity_bytes"]) != payload:
+            raise ValueError("CPU payload capacity disagrees with the ledger")
+        for field in (
+            "pre_serialization_cpu_ns",
+            "peak_process_rss_bytes",
+            "measurement_minor_faults",
+            "measurement_major_faults",
+        ):
+            ns(resources[field])
+    elif fixture == "scan":
+        validate_accounted_run(trace, raw)
+        effective = {"admission": "observe"}
+        cache = raw.get("cache_preparation")
+        if (
+            raw["cpu"] != controls["cpu"]
+            or mode != "observe"
+            or (cache is None and raw["lost_records"] == 0)
+            or (cache is not None and cache["mode"] != controls["cache"])
+            or (
+                "defer_trace_drain" in controls
+                and (
+                    raw.get("deferred_trace_drain") is not controls["defer_trace_drain"]
+                )
+            )
+        ):
+            raise ValueError(
+                "effective scan mode or controls contradict the requested arm"
+            )
+        if cache is not None:
+            cache_geometry(
+                fixture,
+                controls["working_set"],
+                raw["llc"]["bytes"],
+                trace["buffer_elements"],
+            )
+            if controls["cache"] == "cold" and ns(cache["prime_sum"]) != 0:
+                raise ValueError("cold scan has a nonzero warm-prime receipt")
+            if controls.get("target_llc_bytes") not in (None, raw["llc"]["bytes"]):
+                raise ValueError("effective scan LLC differs from the declared target")
+        resources = raw["resources"] | {"incremental_rss_bytes": None}
+    elif fixture in PRESSURE:
+        adapter["reconcile"](trace, raw)
+        if (
+            raw["workload"] != fixture
+            or mode != fixture
+            or ("cpu" in raw and raw["cpu"] != controls["cpu"])
+            or (
+                fixture == "memory"
+                and raw.get("observers_enabled", not controls["no_observers"])
+                is not (not controls["no_observers"])
+            )
+            or (
+                fixture == "shutdown"
+                and (
+                    raw["shutdown_mode"] != "drain"
+                    or (raw.get("observation_deadline_ns") is not None)
+                    != controls["timeout_control"]
+                )
+            )
+        ):
+            raise ValueError(
+                "effective pressure mode or controls contradict the requested arm"
+            )
+        effective = {"mode": fixture}
+        resources = pressure_resources(fixture, raw) | {
+            "process_lifetime_usage": raw["process_lifetime_usage"]
+        }
+        if fixture == "shutdown" and raw["timed_out"]:
+            status = "partial-shutdown"
+        if fixture == "memory" and (
+            controls["no_observers"]
+            or resources["resident_peak_sampled_bytes"] is None
+            or resources["rss_incremental_sampled_bytes"] is None
+        ):
+            status = "required-observations-unavailable"
+    else:
+        adapter["check_native_offers"](trace, raw["offers"])
+        adapter["reconcile"](trace, raw["offers"])
+        adapter[f"{fixture}_delays"](raw)
+        if (
+            raw["workload"] != fixture
+            or raw["arm"] != mode
+            or raw["cpu"] != controls["cpu"]
+        ):
+            raise ValueError(
+                "effective I/O request or controls contradict the requested arm"
+            )
+        effective = {
+            "backend": raw["actual_backend"] if fixture == "tcp" else raw["backend"]
+        }
+        resources = raw["process_lifetime_usage"] | {"incremental_rss_bytes": None}
+        if fixture == "tcp" and raw["fallback"]:
+            status = "backend-fallback"
+    if raw.get("lost_records") not in (0, None):
+        status = "trace-loss"
+    if fixture in PRESSURE or fixture in ("file", "tcp"):
+        usage = raw["process_lifetime_usage"]
+        for field in (
+            "user_us",
+            "system_us",
+            "peak_rss_bytes",
+            "minor_faults",
+            "major_faults",
+        ):
+            ns(usage[field])
+    return resources, status, effective
+
+
 def replay(args, adapter, trace, script):
     fixture = args.fixture
-    resources = {}
-    status = "captured"
     if fixture in CPU_CASES:
         native_args = SimpleNamespace(
             binary=args.binary,
@@ -307,48 +504,20 @@ def replay(args, adapter, trace, script):
             hold_after=None,
         )
         try:
-            raw = adapter["replay"](native_args, trace)
+            return adapter["replay"](native_args, trace)
         except adapter["Unsupported"] as error:
             raise Unsupported(str(error)) from error
-        adapter["reconcile"](trace, raw)
-        resources = raw["resources"] | {"incremental_rss_bytes": None}
-    elif fixture == "scan":
+    if fixture == "scan":
         llc = scan_placement(args.cpu, args.working_set, 4 * args.elements)
-        raw = native(args.binary, (args.cpu, args.cache, llc["line_bytes"]), script)
-        validate_accounted_run(trace, raw)
-        if raw["cache_preparation"]["mode"] != args.cache:
-            raise ValueError("scan did not exercise the requested cache preparation")
+        options = [args.cpu, args.cache, llc["line_bytes"]]
+        if args.defer_trace_drain:
+            options.append("--defer-trace-drain")
+        raw = native(args.binary, options, script)
         raw["llc"] = llc
-        resources = raw["resources"] | {"incremental_rss_bytes": None}
-    elif fixture in PRESSURE:
-        raw = native(args.binary, (args.cpu,), script)
-        adapter["reconcile"](trace, raw)
-        resources = pressure_resources(fixture, raw) | {
-            "process_lifetime_usage": raw["process_lifetime_usage"]
-        }
-        if raw.get("timed_out"):
-            status = "partial-shutdown"
-        if args.no_observers or (
-            fixture == "memory"
-            and any(
-                resources[name] is None
-                for name in (
-                    "resident_peak_sampled_bytes",
-                    "rss_incremental_sampled_bytes",
-                )
-            )
-        ):
-            status = "required-observations-unavailable"
-    else:
-        raw = adapter["replay"](
-            encode(trace).encode(), args.binary, args.mode, args.cpu
-        )
-        resources = raw["process_lifetime_usage"] | {"incremental_rss_bytes": None}
-        if fixture == "tcp" and raw["fallback"]:
-            status = "backend-fallback"
-    if raw.get("lost_records") not in (0, None):
-        status = "trace-loss"
-    return raw, resources, status
+        return raw
+    if fixture in PRESSURE:
+        return native(args.binary, (args.cpu,), script)
+    return adapter["replay"](encode(trace).encode(), args.binary, args.mode, args.cpu)
 
 
 def development(args):
@@ -402,6 +571,7 @@ def development(args):
         )
         or (args.timeout_control and fixture != "shutdown")
         or (args.no_observers and fixture != "memory")
+        or (args.defer_trace_drain and fixture != "scan")
     ):
         raise Unsupported(
             "requested fixture/mode or development control is unavailable"
@@ -410,6 +580,10 @@ def development(args):
     # above-LLC runs may be unsupported on this development-only command.
     if needs_geometry and (not 2 <= args.elements <= 1 << 20):
         raise Unsupported("development working set exceeds the small fixture bound")
+    if args.llc_bytes is not None:
+        if not needs_geometry:
+            raise ValueError("target LLC applies only to CPU fixtures")
+        cache_geometry(fixture, args.working_set, args.llc_bytes, args.elements)
     adapter = runpy.run_path(str(ROOT / ADAPTERS[fixture]))
     area = geometry(fixture, args.load, args.cache, args.working_set)
     order = ["fixed", "candidate"] if args.pair % 2 == 0 else ["candidate", "fixed"]
@@ -441,15 +615,27 @@ def development(args):
                 "no_observers": args.no_observers,
                 "timeout_control": args.timeout_control,
                 "deadline_ns": args.deadline_ns,
+                "target_llc_bytes": args.llc_bytes,
+                "defer_trace_drain": args.defer_trace_drain,
             },
             "requested": {"mode": args.mode, "prefetch": args.prefetch},
         }
         receipt["started_monotonic_ns"] = time.monotonic_ns()
         try:
-            raw, resources, status = replay(args, adapter, trace, script)
+            raw = replay(args, adapter, trace, script)
             receipt["raw"] = raw
+            resources, status, effective = inspect_capture(
+                fixture,
+                adapter,
+                trace,
+                raw,
+                receipt["control"],
+                receipt["requested"],
+            )
             rows = normalize(fixture, trace, raw)
-            receipt.update(rows=rows, resources=resources, status=status)
+            receipt.update(
+                rows=rows, resources=resources, status=status, effective=effective
+            )
             if fixture == "shutdown" and not raw["timed_out"]:
                 receipt["quiescence_ns"] = raw["quiescent_ns"] - raw["seal_start_ns"]
         except Unsupported as error:
@@ -475,19 +661,26 @@ def ledger_stream(args):
     if uses_cache != (
         args.cache is not None
         and args.working_set is not None
-        and args.elements is not None
+        and args.llc_bytes is not None
     ):
         raise ValueError(
             "planned CPU ledgers require explicit cache and working-set geometry"
         )
     if not uses_cache and any(
-        value is not None for value in (args.cache, args.working_set, args.elements)
+        value is not None
+        for value in (args.cache, args.working_set, args.elements, args.llc_bytes)
     ):
         raise ValueError("cache and working-set geometry do not apply to this fixture")
     if not 0 <= args.pair < 16 or not 0 < args.deadline_ns <= 250_000_000:
         raise ValueError("pair or deadline is outside the planned bounds")
     adapter = runpy.run_path(str(ROOT / ADAPTERS[fixture]))
     area = geometry(fixture, args.load, args.cache, args.working_set)
+    dimensions = (
+        cache_geometry(fixture, args.working_set, args.llc_bytes, args.elements)
+        if uses_cache
+        else {}
+    )
+    args.elements = dimensions.get("elements")
     if not 0 <= args.start < args.start + args.blocks <= area["blocks_per_arm"]:
         raise ValueError("ledger batch would exceed the predeclared arm")
     pair_seed = next(block_seeds(args.master, args.pair, 1))
@@ -507,10 +700,11 @@ def ledger_stream(args):
             "seed": seed,
             "ledger": trace,
             "ledger_sha256": digest(trace),
+            **dimensions,
         }
 
 
-def verified_rows(fixture, stream, area, master, pair):
+def verified_rows(fixture, stream, area, master, pair, llc_bytes=None):
     """Verify that published normalized rows still match the native capture."""
     adapter = runpy.run_path(str(ROOT / ADAPTERS[fixture]))
     pair_seed = next(block_seeds(master, pair, 1))
@@ -540,31 +734,55 @@ def verified_rows(fixture, stream, area, master, pair):
             raise ValueError(
                 "native ledger differs from its deterministic sample geometry"
             )
+        if llc_bytes is not None:
+            cache_geometry(fixture, area["working_set"], llc_bytes, args.elements)
+            if controls.get("target_llc_bytes") != llc_bytes:
+                raise ValueError("receipt does not bind the requested target LLC")
         raw = receipt.get("raw")
         if receipt["status"] == "invalid-block" and not receipt["rows"]:
             yield receipt
             continue
         if raw is None:
-            if receipt["status"] == "captured" or receipt["rows"]:
+            if (
+                receipt["status"] not in ("unsupported", "invalid-block")
+                or receipt["rows"]
+            ):
                 raise ValueError("block claims outcomes without a native capture")
             yield receipt
             continue
-        if fixture in CPU_CASES or fixture in PRESSURE:
-            adapter["reconcile"](trace, raw)
-        elif fixture == "scan":
-            validate_accounted_run(trace, raw)
-        else:
-            adapter["check_native_offers"](trace, raw["offers"])
-            adapter["reconcile"](trace, raw["offers"])
-            adapter[f"{fixture}_delays"](raw)
+        resources, status, effective = inspect_capture(
+            fixture,
+            adapter,
+            trace,
+            raw,
+            controls,
+            receipt["requested"],
+        )
+        if receipt["status"] != status:
+            raise ValueError("receipt status contradicts native capture")
+        if "effective" in receipt and encode(receipt["effective"]) != encode(effective):
+            raise ValueError("derived effective mode contradicts native capture")
+        if encode(receipt["resources"]) != encode(resources):
+            if status != "trace-loss":
+                raise ValueError("derived resource summary contradicts native capture")
+            # Keep authoritative outcomes from a lossy block even if its
+            # detached summary came from a different capture. Only the
+            # rederived resource observations are usable.
+            receipt["resource_summary_mismatch"] = True
+        receipt["resources"] = resources
+        receipt["effective"] = effective
         if receipt["rows"] != normalize(fixture, trace, raw):
             raise ValueError("normalized block outcomes do not match native capture")
-        if receipt["status"] == "captured" and (
-            raw.get("lost_records") not in (0, None)
-            or raw.get("fallback") is True
-            or raw.get("timed_out") is True
-        ):
-            raise ValueError("native loss, fallback or timeout marked as a valid block")
+        # A successful native admission return (or any later runtime stage)
+        # bounds the acceptance time, even when the acceptance stamp was lost.
+        if fixture == "scan" or fixture in CPU_CASES:
+            for row, event in zip(receipt["rows"], raw["events"], strict=True):
+                if row["acceptance_lost"]:
+                    row["acceptance_upper_bound"] = min(
+                        event[key]
+                        for key in ("decision_ns", "start_ns", "finish_ns")
+                        if event.get(key) is not None
+                    )
         if fixture == "shutdown":
             expected = (
                 None if raw["timed_out"] else raw["quiescent_ns"] - raw["seal_start_ns"]
@@ -590,6 +808,7 @@ def main():
         command.add_argument("--blocks", type=int, required=True)
         command.add_argument("--cache", choices=("cold", "warm"))
         command.add_argument("--working-set", choices=("fits-llc", "exceeds-llc"))
+        command.add_argument("--llc-bytes", type=int)
     dev.add_argument("binary", type=lambda value: Path(value).resolve())
     dev.add_argument("--cpu", type=int, required=True)
     dev.add_argument("--producer-cpu", type=int)
@@ -603,6 +822,7 @@ def main():
     dev.add_argument("--pause-ns", type=int, default=0)
     dev.add_argument("--timeout-control", action="store_true")
     dev.add_argument("--no-observers", action="store_true")
+    dev.add_argument("--defer-trace-drain", action="store_true")
     audit.add_argument("fixed", type=Path)
     audit.add_argument("candidate", type=Path)
     ledgers.add_argument("--elements", type=int)
@@ -629,10 +849,20 @@ def main():
                 encode(
                     match_pair(
                         verified_rows(
-                            args.fixture, fixed, area, args.master, args.pair
+                            args.fixture,
+                            fixed,
+                            area,
+                            args.master,
+                            args.pair,
+                            args.llc_bytes,
                         ),
                         verified_rows(
-                            args.fixture, candidate, area, args.master, args.pair
+                            args.fixture,
+                            candidate,
+                            area,
+                            args.master,
+                            args.pair,
+                            args.llc_bytes,
                         ),
                         area,
                         args.master,
