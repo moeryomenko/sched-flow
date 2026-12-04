@@ -168,6 +168,7 @@ void shutdown(input &fixture, int cpu) {
         const auto at = elapsed(origin);
         if (at >= fixture.cutoff)
           break;
+        item.arrival = at;
         item.submit = at;
         item.attempt = ++submitted;
         submit_result(item, origin,

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import random
+import struct
 import subprocess
 import sys
 from array import array
@@ -27,6 +28,10 @@ SPLIT = "native-cpu-dev"
 MAX_WINDOW_NS = 250_000_000
 MAX_OFFERS = 256
 MAX_ELEMENTS = 1 << 25
+AFFINE_ELEMENTS = 4096
+AFFINE_WORDS = tuple(
+    struct.unpack("=I", struct.pack("=f", value))[0] for value in range(1024)
+)
 SYS_CPU = Path("/sys/devices/system/cpu")
 DEFAULTS = {
     "seed": 29,
@@ -50,7 +55,28 @@ def check(condition, message):
 
 
 def classes(workload):
-    return {"chase": ("ves",), "mixed": ("ts", "ves")}[workload]
+    return {
+        "chase": ("ves",),
+        "mixed": ("ts", "ves"),
+        "affine-chase": ("affine", "ves", "background"),
+    }[workload]
+
+
+def input_bytes(trace):
+    return trace["table_elements"] * (8 if trace["workload"] == "affine-chase" else 4)
+
+
+def class_order(kinds, count, seed):
+    if seed is None:
+        return [kinds[index % len(kinds)] for index in range(count)]
+    check(type(seed) is int and 0 <= seed < 2**32, "invalid mix seed")
+    rng = random.Random(seed)
+    order = []
+    for _ in range(0, count, len(kinds)):
+        group = list(kinds)
+        rng.shuffle(group)
+        order.extend(group)
+    return order[:count]
 
 
 def validate_ledger(trace):
@@ -67,6 +93,7 @@ def validate_ledger(trace):
     check(
         all(type(value) is int for value in (size, chains, hops, seed, window))
         and 2 <= size <= MAX_ELEMENTS
+        and (trace["workload"] != "affine-chase" or size >= AFFINE_ELEMENTS)
         and 1 <= chains <= 8
         and 1 <= hops <= 64
         and 0 <= seed < 2**32
@@ -76,12 +103,13 @@ def validate_ledger(trace):
         "invalid fixture bounds",
     )
     previous = 0
-    for index, offer in enumerate(trace["offers"]):
+    order = class_order(kinds, len(trace["offers"]), trace.get("mix_seed"))
+    for index, (offer, kind) in enumerate(zip(trace["offers"], order, strict=True)):
         begin, deadline = offer["offer_ns"], offer["deadline_ns"]
         check(
             type(offer["id"]) is int
             and offer["id"] == index
-            and offer["kind"] == kinds[index % len(kinds)]
+            and offer["kind"] == kind
             and type(begin) is int
             and type(deadline) is int
             and previous <= begin < window
@@ -91,6 +119,10 @@ def validate_ledger(trace):
             and all(type(pos) is int and 0 <= pos < size for pos in offer["positions"]),
             f"invalid independent offer {index}",
         )
+        if offer["kind"] == "affine":
+            check(
+                offer["positions"][0] <= size - AFFINE_ELEMENTS, "invalid affine window"
+            )
         previous = begin
 
 
@@ -100,9 +132,21 @@ def generate(args):
     check(1 <= args.chains <= 8 and 0 <= args.spacing_ns, "invalid fixture geometry")
     rng = random.Random(args.seed)
     kinds = classes(args.workload)
+    mix_seed = getattr(args, "mix_seed", None)
+    order = class_order(kinds, args.count, mix_seed)
+    if "affine" in kinds:
+        check(args.table_elements >= AFFINE_ELEMENTS, "table too small for affine work")
+
+    def positions(kind):
+        bounds = [args.table_elements] * args.chains
+        if kind == "affine":
+            bounds[0] -= AFFINE_ELEMENTS - 1
+        return [rng.randrange(bound) for bound in bounds]
+
     trace = {
         "version": 1,
         "split": SPLIT,
+        **({"mix_seed": mix_seed} if mix_seed is not None else {}),
         **{
             key: getattr(args, key)
             for key in (
@@ -119,12 +163,10 @@ def generate(args):
                 "id": index,
                 "offer_ns": index * args.spacing_ns,
                 "deadline_ns": index * args.spacing_ns + args.deadline_ns,
-                "kind": kinds[index % len(kinds)],
-                "positions": [
-                    rng.randrange(args.table_elements) for _ in range(args.chains)
-                ],
+                "kind": kind,
+                "positions": positions(kind),
             }
-            for index in range(args.count)
+            for index, kind in enumerate(order)
         ],
     }
     validate_ledger(trace)
@@ -232,9 +274,13 @@ def replay(args, trace):
         args.load in ("parked", "sibling-ts"),
     )
     llc = placement["llc"]
-    actual_size = (
-        "fits-llc" if trace["table_elements"] * 4 <= llc["bytes"] else "exceeds-llc"
-    )
+    actual_size = "fits-llc" if input_bytes(trace) <= llc["bytes"] else "exceeds-llc"
+    if (
+        trace["workload"] == "affine-chase"
+        and actual_size == "exceeds-llc"
+        and trace["table_elements"] * 4 <= llc["bytes"]
+    ):
+        raise Unsupported("above-LLC mixed work requires each input to exceed LLC")
     if args.size != actual_size:
         raise Unsupported(f"table class is {actual_size}; requested {args.size}")
     check(
@@ -331,7 +377,7 @@ def timestamps(event, fields, context):
 
 
 @lru_cache(maxsize=1)
-def cycle_reference(size, seed, line_bytes, hops, positions):
+def cycle_table(size, seed, line_bytes):
     """Rebuild the fixture permutation, using no second successor table."""
     order = array("I", range(size))
     for count in range(size, 1, -1):
@@ -352,9 +398,15 @@ def cycle_reference(size, seed, line_bytes, hops, positions):
         if previous == last_index:
             prime_sum += vertex  # prepare_cache also reads table.back().
         previous = vertex
+    return order, graph_hash, prime_sum
+
+
+def cycle_reference(size, seed, line_bytes, hops, positions, *, per_offer_hops=None):
+    order, graph_hash, prime_sum = cycle_table(size, seed, line_bytes)
+    lengths = (hops,) * len(positions) if per_offer_hops is None else per_offer_hops
     endpoints = tuple(
-        tuple(order[(position + hops) % size] for position in starts)
-        for starts in positions
+        tuple(order[(position + length) % size] for position in starts)
+        for starts, length in zip(positions, lengths, strict=True)
     )
     return graph_hash, prime_sum, endpoints
 
@@ -372,8 +424,13 @@ def validate_cache(trace, run):
         and run["topology"]["foreground_cpu"] in llc["shared_cpus"],
         "invalid cache geometry for native preparation",
     )
-    size_class = "fits-llc" if size * 4 <= capacity else "exceeds-llc"
+    size_class = "fits-llc" if input_bytes(trace) <= capacity else "exceeds-llc"
     check(run["controls"]["size"] == size_class, "table size classification mismatch")
+    mixed = trace["workload"] == "affine-chase"
+    check(
+        not mixed or size_class == "fits-llc" or size * 4 > capacity,
+        "mixed inputs do not individually exceed LLC",
+    )
 
     work = run["work"]
     dimensions = {
@@ -393,18 +450,50 @@ def validate_cache(trace, run):
     cold = run["modes"]["cache"] == "cold"
     check(
         isinstance(prime, dict)
-        and prime.keys() == {"prime_sum"}
+        and prime.keys()
+        == ({"prime_sum", "affine_prime_sum"} if mixed else {"prime_sum"})
         and type(prime["prime_sum"]) is int
         and prime["prime_sum"] >= 0
         and (not cold or prime["prime_sum"] == 0),
         "invalid cache preparation receipt",
     )
+    if mixed:
+        stride = line_bytes // 4
+        rounds, tail = divmod((size - 1) // stride + 1, 1024 // stride)
+        line_words = AFFINE_WORDS[trace["seed"] % stride :: stride]
+        start = (trace["seed"] % 1024) // stride
+        tail_words = (line_words[start:] + line_words[:start])[:tail]
+        expected = (
+            0
+            if cold
+            else (
+                rounds * sum(line_words)
+                + sum(tail_words)
+                + AFFINE_WORDS[(size - 1 + trace["seed"]) % 1024]
+            )
+        )
+        check(
+            type(prime["affine_prime_sum"]) is int
+            and prime["affine_prime_sum"] == expected,
+            "affine cache preparation does not match the reference",
+        )
     graph_hash, warm_prime, endpoints = cycle_reference(
         size,
         trace["seed"],
         line_bytes,
         trace["hops"],
-        tuple(tuple(offer["positions"]) for offer in trace["offers"]),
+        tuple(
+            tuple(
+                offer["positions"][:1]
+                if offer["kind"] == "background"
+                else offer["positions"]
+            )
+            for offer in trace["offers"]
+        ),
+        per_offer_hops=tuple(
+            1 if offer["kind"] == "background" else trace["hops"]
+            for offer in trace["offers"]
+        ),
     )
     check(
         type(work["graph_hash_u64"]) is int and work["graph_hash_u64"] == graph_hash,
@@ -565,8 +654,14 @@ def reconcile(trace, run):
                 )
             missing["submission"] += "reject_ns" not in event
             continue
-        is_vector = offer["kind"] == "ves"
-        required = ATTEMPT_FIELDS | {"finish_ns", "actual", "expected", "segments"}
+        is_vector = offer["kind"] != "ts"
+        is_affine = offer["kind"] == "affine"
+        is_background = offer["kind"] == "background"
+        required = (
+            ATTEMPT_FIELDS
+            | {"finish_ns", "segments"}
+            | ({"affine_sum"} if is_affine else {"actual", "expected"})
+        )
         if not is_vector:
             required |= {"task_permit_sampled"}
         check(
@@ -578,15 +673,21 @@ def reconcile(trace, run):
         )
         counts["accepted"] += 1
         counts["delivered"] += 1
-        check(
-            all(
-                isinstance(values, list)
-                and all(type(value) is int for value in values)
-                and tuple(values) == endpoints[index]
-                for values in (event["actual"], event["expected"])
-            ),
-            f"wrong endpoint evidence for offer {index}",
-        )
+        if is_affine:
+            check(
+                type(event["affine_sum"]) is int and event["affine_sum"] == 4_194_304,
+                f"wrong affine output evidence for offer {index}",
+            )
+        else:
+            check(
+                all(
+                    isinstance(values, list)
+                    and all(type(value) is int for value in values)
+                    and tuple(values) == endpoints[index]
+                    for values in (event["actual"], event["expected"])
+                ),
+                f"wrong endpoint evidence for offer {index}",
+            )
         chain = timestamps(
             event,
             (
@@ -622,7 +723,7 @@ def reconcile(trace, run):
             is_vector or event["task_permit_sampled"] is True,
             f"missing runtime permit sample for TS offer {index}",
         )
-        expected_count = expected_segments if is_vector else 1
+        expected_count = expected_segments if offer["kind"] == "ves" else 1
         check(
             isinstance(segments, list) and len(segments) <= expected_count,
             f"unexpected segments for {index}",
@@ -636,13 +737,16 @@ def reconcile(trace, run):
             "terminal_ns",
             event.get("release_ns", event.get("delivery_ns", event["finish_ns"])),
         )
-        units = rounds * 8 if is_vector else 0
+        units = {"ts": 0, "ves": rounds * 8, "affine": 0, "background": 8}[
+            offer["kind"]
+        ]
+        charge_fields = {"read_lines", "write_work"} if is_affine else set()
         for segment_index, segment in enumerate(segments):
             check(
                 isinstance(segment, dict)
-                and {"irregular", "prefetch", "eligible_ns"}
+                and {"irregular", "prefetch", "eligible_ns"} | charge_fields
                 <= segment.keys()
-                <= SEGMENT_FIELDS
+                <= SEGMENT_FIELDS | charge_fields
                 and (segment_index == len(segments) - 1 or "end_ns" in segment),
                 f"invalid CPU segment for {index}",
             )
@@ -665,9 +769,19 @@ def reconcile(trace, run):
                 and segment["irregular"] == charged
                 and type(segment["prefetch"]) is int
                 and segment["prefetch"]
-                == (charged if modes["prefetch"] == "next" else 0),
+                == (
+                    charged
+                    if offer["kind"] == "ves" and modes["prefetch"] == "next"
+                    else 0
+                ),
                 f"dispatch did not exercise the requested probe mode for {index}",
             )
+            if is_affine:
+                check(
+                    (segment["read_lines"], segment["write_work"])
+                    == ((514, 257) if "dispatch_ns" in segment else (0, 0)),
+                    f"invalid affine dispatch charge for {index}",
+                )
         check(
             event.get("start_ns") == (segments[0].get("start_ns") if segments else None)
             and event.get("end_ns")
@@ -834,14 +948,14 @@ def compare(trace, left, right):
 
     def completed(run):
         return {
-            event["id"]: event["actual"]
+            event["id"]: event.get("actual", event.get("affine_sum"))
             for event in run["events"]
             if event["status"] == "completed"
         }
 
     def at_cutoff(run):
         return {
-            event["id"]: event["actual"]
+            event["id"]: event.get("actual", event.get("affine_sum"))
             for event in run["events"]
             if event["status"] == "completed"
             and event["finish_ns"] <= trace["window_ns"]
@@ -863,7 +977,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     generate_parser = commands.add_parser("generate")
     generate_parser.add_argument(
-        "--workload", choices=("chase", "mixed"), default="chase"
+        "--workload", choices=("chase", "mixed", "affine-chase"), default="chase"
     )
     for key, value in DEFAULTS.items():
         generate_parser.add_argument(

@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace pressure {
@@ -29,6 +30,7 @@ struct row {
   unsigned pattern{};
   std::optional<tick> submit, decision, accept, rejected, delivery, finish,
       retire;
+  std::optional<tick> arrival;
   std::optional<unsigned> rejection;
   char const *seal_phase{};
   std::size_t attempt{};
@@ -39,6 +41,7 @@ struct input {
   std::string mode;
   tick cutoff{};
   tick seal{};
+  tick spacing{};
   bool timeout_control{};
   bool no_observers{};
   std::vector<row> rows;
@@ -47,6 +50,20 @@ struct input {
 void require(bool ok, char const *message);
 [[noreturn]] void fail_live(char const *message) noexcept;
 auto elapsed(clock::time_point origin) noexcept -> tick;
+
+// Each ledger entry has a preallocated mailbox. The producer publishes on
+// the absolute schedule even while the consumer is settling the prior row.
+// The published prefix also makes every missed admission visible after join.
+class offer_schedule {
+public:
+  offer_schedule(input &fixture, clock::time_point origin);
+  auto reached(row const &item) const noexcept -> bool;
+  void join() { producer_.join(); }
+
+private:
+  std::atomic<std::size_t> published_{};
+  std::jthread producer_;
+};
 
 template <typename T> void field(char const *key, std::optional<T> value) {
   std::cout << ",\"" << key << "\":";
@@ -102,6 +119,6 @@ void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
 void write_counts(sf::runtime_metrics const &metrics);
 void write_rows(input const &fixture);
 void cancellation(input &fixture, int cpu);
-void memory_ramp(input &fixture);
+void memory_ramp(input &fixture, int cpu);
 void shutdown(input &fixture, int cpu);
 } // namespace pressure

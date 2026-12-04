@@ -17,16 +17,27 @@ MS = 1_000_000
 PHASES = ("idle", "queued", "committed")
 SEALS = (12 * MS, 21 * MS, 30 * MS)
 WINDOWS = {"cancel": 180 * MS, "memory": 54 * MS, "shutdown": 72 * MS}
+RATES = {
+    "cancel": (20 * MS, 12 * MS, 9 * MS),
+    "memory": (3 * MS, 1_500_000, 750_000),
+    "shutdown": (3 * MS, 1_500_000, 750_000),
+}
+GEOMETRIES = ("nominal", "near-knee", "overload")
 
 
-def generate(mode, seed, cutoff_ns, seal_ns, timeout_control, no_observers):
-    window = WINDOWS[mode]
+def generate(
+    mode, seed, cutoff_ns, seal_ns, timeout_control, no_observers, geometry=None
+):
+    scaled = geometry is not None
+    rate = RATES[mode][GEOMETRIES.index(geometry) if scaled else 0]
+    window = (9 if mode == "cancel" else 18 if mode == "memory" else 24) * rate
+    seals = tuple(rate * offers for offers in (4, 7, 10))
     if not (
         type(seed) is int
-        and 2000 <= seed <= 2099
+        and (0 <= seed < 2**32 if scaled else 2000 <= seed <= 2099)
         and type(cutoff_ns) is int
         and 0 < cutoff_ns <= window <= MAX_WINDOW_NS
-        and seal_ns in (SEALS if mode == "shutdown" else (None,))
+        and seal_ns in (seals if mode == "shutdown" else (None,))
         and type(timeout_control) is bool
         and (not timeout_control or mode == "shutdown")
         and type(no_observers) is bool
@@ -39,7 +50,7 @@ def generate(mode, seed, cutoff_ns, seal_ns, timeout_control, no_observers):
         rng.shuffle(phases)
         offers = []
         for frame, phase in enumerate(phases):
-            start = frame * 20 * MS
+            start = frame * rate
             jitter = rng.randrange(0, MS)
             offers.extend(
                 (
@@ -60,16 +71,16 @@ def generate(mode, seed, cutoff_ns, seal_ns, timeout_control, no_observers):
             dict(
                 kind="demand" if unit > 0 else "return",
                 unit=abs(unit) - 1,
-                offer_ns=index * 3 * MS,
+                offer_ns=index * rate,
             )
             for index, unit in enumerate(
                 (1, 2, 3, 4, 5, 6, 7, 8, -1, -2, 7, 8, -3, -4, -5, -6, -7, -8)
             )
         ]
     else:
-        offers = [dict(kind="work", offer_ns=index * 3 * MS) for index in range(24)]
+        offers = [dict(kind="work", offer_ns=index * rate) for index in range(24)]
     return dict(
-        version=1,
+        version=2 if scaled else 1,
         split="native-pressure-dev",
         repeat=0,
         mode=mode,
@@ -79,13 +90,14 @@ def generate(mode, seed, cutoff_ns, seal_ns, timeout_control, no_observers):
         seal_ns=seal_ns,
         timeout_control=timeout_control,
         no_observers=no_observers,
+        **({"geometry": geometry} if scaled else {}),
         offers=[dict(id=index, **offer) for index, offer in enumerate(offers)],
     )
 
 
 def native_input(trace):
     keys = ("mode", "seed", "cutoff_ns", "seal_ns", "timeout_control", "no_observers")
-    canonical = generate(*(trace[key] for key in keys))
+    canonical = generate(*(trace[key] for key in keys), geometry=trace.get("geometry"))
     # Compare JSON encodings so booleans cannot replace integer fields.
     if len(canonical["offers"]) > MAX_OFFERS or json.dumps(
         trace, sort_keys=True
@@ -128,14 +140,22 @@ def reconcile(trace, capture):
         accepted=0,
         settled_by_cutoff=0,
         decisions_after_cutoff=0,
+        arrived=0,
+        queued_unsubmitted=0,
     )
     for offer, event in zip(offers, events, strict=True):
         if type(event["id"]) is not int or event["id"] != offer["id"]:
             raise ValueError("duplicate or misordered authoritative disposition")
         intended = offer["offer_ns"]
+        arrival = event.get("arrival_ns")
+        if arrival is not None:
+            if type(arrival) is not int or not intended <= arrival < cutoff:
+                raise ValueError("published arrival crossed a ledger boundary")
+            counts["arrived"] += 1
         status = event["status"]
         if status == "unsubmitted":
             counts["unsubmitted"] += 1
+            counts["queued_unsubmitted"] += arrival is not None
             if any(key in event for key in ("submit_ns", "decision_ns", "finish_ns")):
                 raise ValueError("unsubmitted row claims a runtime attempt")
             continue
@@ -144,6 +164,8 @@ def reconcile(trace, capture):
             type(submit) is not int
             or type(decision) is not int
             or not intended <= submit < cutoff
+            or (arrival is not None and arrival > submit)
+            or (trace["version"] == 2 and arrival is None)
             or decision < submit
         ):
             raise ValueError("offer submission/decision crossed a ledger boundary")
@@ -161,9 +183,9 @@ def reconcile(trace, capture):
                 or not submit <= accepted <= min(finish, decision)
             ):
                 raise ValueError("invalid accepted/finished chronology")
-            if finish < cutoff:
+            if finish <= cutoff:
                 counts["settled_by_cutoff"] += 1
-            elif accepted < cutoff:
+            elif accepted <= cutoff:
                 ages.append(cutoff - intended)
         elif (
             "finish_ns" in event
@@ -194,7 +216,8 @@ def main():
     fixture.add_argument("mode", choices=WINDOWS)
     fixture.add_argument("--seed", type=int, default=2021)
     fixture.add_argument("--cutoff-ns", type=int)
-    fixture.add_argument("--seal-ns", type=int, choices=SEALS)
+    fixture.add_argument("--seal-ns", type=int)
+    fixture.add_argument("--geometry", choices=GEOMETRIES)
     fixture.add_argument("--timeout-control", action="store_true")
     fixture.add_argument("--no-observers", action="store_true")
     replay = commands.add_parser("replay")
@@ -205,9 +228,13 @@ def main():
     try:
         if args.command == "generate":
             seal = args.seal_ns
+            rate = RATES[args.mode][
+                GEOMETRIES.index(args.geometry) if args.geometry else 0
+            ]
             if args.mode == "shutdown" and seal is None:
-                seal = SEALS[1]
-            cutoff = WINDOWS[args.mode] if args.cutoff_ns is None else args.cutoff_ns
+                seal = rate * 7
+            window = (WINDOWS[args.mode] // RATES[args.mode][0]) * rate
+            cutoff = window if args.cutoff_ns is None else args.cutoff_ns
             result = generate(
                 args.mode,
                 args.seed,
@@ -215,6 +242,7 @@ def main():
                 seal,
                 args.timeout_control,
                 args.no_observers,
+                args.geometry,
             )
         else:
             trace_bytes = args.trace.read_bytes()

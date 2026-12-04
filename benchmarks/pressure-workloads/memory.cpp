@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <sched.h>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
@@ -60,7 +61,13 @@ void pmu(char const *name, std::optional<sf::runtime_pmu_count> counter) {
 }
 } // namespace
 
-void memory_ramp(input &fixture) {
+void memory_ramp(input &fixture, int cpu) {
+  require(cpu >= 0 && cpu < CPU_SETSIZE, "invalid memory fixture CPU");
+  cpu_set_t affinity;
+  CPU_ZERO(&affinity);
+  CPU_SET(cpu, &affinity);
+  require(::sched_setaffinity(0, sizeof(affinity), &affinity) == 0,
+          "memory fixture CPU is outside the available affinity");
   const auto page_size = ::sysconf(_SC_PAGESIZE);
   require(page_size > 0 &&
               unit_bytes % static_cast<std::size_t>(page_size) == 0,
@@ -91,6 +98,7 @@ void memory_ramp(input &fixture) {
   std::vector<sample> samples;
   samples.reserve(fixture.rows.size() + 2);
   const auto origin = clock::now() + 2ms;
+  offer_schedule arrivals(fixture, origin);
   std::size_t expected_held = 0;
   const auto usage = [&] {
     const auto now = root.try_usage();
@@ -129,7 +137,8 @@ void memory_ramp(input &fixture) {
   for (auto &item : fixture.rows) {
     if (item.planned >= fixture.cutoff)
       break;
-    std::this_thread::sleep_until(origin + ns{item.planned});
+    if (!arrivals.reached(item))
+      break;
     const auto submitted = elapsed(origin);
     if (submitted >= fixture.cutoff)
       break;
@@ -188,6 +197,7 @@ void memory_ramp(input &fixture) {
     collect(item.id, reserved_bytes);
     peak_retained = std::max(peak_retained, samples.back().usage.retained);
   }
+  arrivals.join();
   const auto retained_at_end = usage().retained;
   for (auto &lease : held)
     lease.reset();

@@ -1,7 +1,10 @@
+#include "../cpu-workloads/fixture.hpp"
+
 #include <sched-flow/runtime.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -127,9 +130,11 @@ struct capture {
   rusage before{};
   rusage after{};
   unsigned verified{};
+  std::optional<std::uint64_t> prime_sum;
 };
 
-auto replay(fixture &input, int cpu, bool defer_trace) -> capture {
+auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
+            std::size_t line_bytes) -> capture {
   std::vector<float> source(input.buffer);
   std::vector<float> output(input.offers.size() * input.elements, unwritten);
   for (std::size_t index = 0; index != source.size(); ++index) {
@@ -179,6 +184,9 @@ auto replay(fixture &input, int cpu, bool defer_trace) -> capture {
   const auto kernel = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
   const auto generation = runtime.metrics().owner_generation;
   capture result;
+  if (cache != "legacy")
+    result.prime_sum = cpu_fixture::prepare_cache(std::span{source},
+                                                  cache == "cold", line_bytes);
   const bool usage_ok = ::getrusage(RUSAGE_SELF, &result.before) == 0;
   const auto origin = clock::now();
   const auto bytes = input.elements * sizeof(float);
@@ -311,7 +319,8 @@ auto replay(fixture &input, int cpu, bool defer_trace) -> capture {
   return result;
 }
 
-void write_run(fixture const &input, int cpu, capture const &result) {
+void write_run(fixture const &input, int cpu, capture const &result,
+               std::string_view cache) {
   const auto &losses = result.metrics.trace_losses;
   const auto &totals = result.metrics.offers;
   const auto cpu_time = [](rusage const &usage) {
@@ -340,7 +349,11 @@ void write_run(fixture const &input, int cpu, capture const &result) {
       << "},\"work\":{\"kind\":\"split-avx2-affine-f32\",\"scale\":2,\"bias\":1"
       << ",\"bytes_read_per_scan\":" << input.elements * sizeof(float)
       << ",\"bytes_written_per_scan\":" << input.elements * sizeof(float)
-      << ",\"verified_scans\":" << result.verified << "},\"events\":[";
+      << ",\"verified_scans\":" << result.verified << '}';
+  if (result.prime_sum)
+    std::cout << ",\"cache_preparation\":{\"mode\":\"" << cache
+              << "\",\"prime_sum\":" << *result.prime_sum << '}';
+  std::cout << ",\"events\":[";
   for (std::size_t id = 0; id != input.offers.size(); ++id) {
     const auto &item = input.offers[id];
     if (id != 0)
@@ -375,8 +388,11 @@ int main(int argc, char **argv) {
   try {
     const bool defer_trace =
         argc == 3 && std::string_view{argv[2]} == "--defer-trace-drain";
-    require(argc == 2 || defer_trace,
-            "usage: sched-flow-scan CPU [--defer-trace-drain]");
+    const std::string_view cache = argc == 4 ? argv[2] : "legacy";
+    require(argc == 2 || defer_trace ||
+                (argc == 4 && (cache == "cold" || cache == "warm")),
+            "usage: sched-flow-scan CPU [--defer-trace-drain | cold/warm "
+            "LINE_BYTES]");
     const std::string_view argument{argv[1]};
     int cpu{};
     const auto parsed = std::from_chars(argument.data(),
@@ -384,9 +400,21 @@ int main(int argc, char **argv) {
     require(parsed.ec == std::errc{} && parsed.ptr == argument.end() &&
                 cpu >= 0,
             "invalid CPU number");
+    unsigned line_bytes{};
+    if (argc == 4) {
+      const std::string_view line{argv[3]};
+      const auto end = std::to_address(line.end());
+      const auto size =
+          std::from_chars(std::to_address(line.begin()), end, line_bytes);
+      require(size.ec == std::errc{} && size.ptr == end && line_bytes >= 4 &&
+                  line_bytes <= 1024 && std::has_single_bit(line_bytes),
+              "invalid scan cache line size");
+      cpu_fixture::observations placement;
+      require(placement.pin(cpu), "unable to pin scan cache preparation");
+    }
     auto input = read_fixture();
-    const auto result = replay(input, cpu, defer_trace);
-    write_run(input, cpu, result);
+    const auto result = replay(input, cpu, defer_trace, cache, line_bytes);
+    write_run(input, cpu, result, cache);
   } catch (std::exception const &error) {
     std::cerr << "sched-flow-scan: " << error.what() << '\n';
     return 1;

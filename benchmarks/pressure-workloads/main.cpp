@@ -6,6 +6,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <sys/resource.h>
 
 namespace pressure {
 void require(bool ok, char const *message) {
@@ -22,6 +23,33 @@ auto elapsed(clock::time_point origin) noexcept -> tick {
   return std::chrono::duration_cast<ns>(clock::now() - origin).count();
 }
 
+offer_schedule::offer_schedule(input &fixture, clock::time_point origin)
+    : producer_([this, &fixture, origin] {
+        std::size_t count{};
+        for (auto &item : fixture.rows) {
+          if (item.planned >= fixture.cutoff)
+            break;
+          std::this_thread::sleep_until(origin + ns{item.planned});
+          const auto now = elapsed(origin);
+          if (now >= fixture.cutoff)
+            break;
+          item.arrival = now;
+          published_.store(++count, std::memory_order_release);
+          published_.notify_one();
+        }
+        // A terminal watermark also wakes a consumer waiting beyond the
+        // published prefix; the row still has no arrival in that case.
+        published_.store(fixture.rows.size(), std::memory_order_release);
+        published_.notify_one();
+      }) {}
+
+auto offer_schedule::reached(row const &item) const noexcept -> bool {
+  for (auto count = published_.load(std::memory_order_acquire);
+       count <= item.id; count = published_.load(std::memory_order_acquire))
+    published_.wait(count, std::memory_order_acquire);
+  return item.arrival.has_value();
+}
+
 auto read_input() -> input {
   input fixture;
   unsigned timeout{}, no_observers{};
@@ -32,14 +60,15 @@ auto read_input() -> input {
   const bool cancel = fixture.mode == "cancel";
   const bool memory = fixture.mode == "memory";
   const bool shutdown = fixture.mode == "shutdown";
-  const auto window = cancel ? 180ms : memory ? 54ms : 72ms;
+  const auto maximum_spacing = cancel ? 20ms : 3ms;
   require((cancel || memory || shutdown) && fixture.cutoff > 0 &&
-              ns{fixture.cutoff} <= window && timeout <= unsigned{shutdown} &&
+              ns{fixture.cutoff} <= (cancel     ? 180ms
+                                     : shutdown ? 72ms
+                                                : 54ms) &&
+              timeout <= unsigned{shutdown} &&
               no_observers <= unsigned{memory} &&
               count == (shutdown ? 24 : 18) &&
-              (shutdown ? (ns{fixture.seal} == 12ms ||
-                           ns{fixture.seal} == 21ms || ns{fixture.seal} == 30ms)
-                        : fixture.seal == 0),
+              (shutdown ? fixture.seal > 0 : fixture.seal == 0),
           "pressure header exceeds the development bounds");
   fixture.timeout_control = timeout != 0;
   fixture.no_observers = no_observers != 0;
@@ -50,9 +79,27 @@ auto read_input() -> input {
                               item.pattern),
             "invalid pressure offer row");
     const auto index = static_cast<std::size_t>(&item - fixture.rows.data());
-    require(item.id == index, "missing or duplicated offer ID");
+    require(item.id == index && item.planned >= 0 && ns{item.planned} < 180ms,
+            "pressure offer ID or offset is outside the block");
+  }
+  fixture.spacing =
+      cancel ? fixture.rows[2].planned - 1'000'000 : fixture.rows[1].planned;
+  const auto spacing = ns{fixture.spacing};
+  require(spacing == maximum_spacing ||
+              (cancel ? spacing == 12ms || spacing == 9ms
+                      : spacing == 1500us || spacing == 750us),
+          "unsupported pressure arrival geometry");
+  require(ns{fixture.cutoff} <= spacing * (cancel ? 9 : count) &&
+              (!shutdown || ns{fixture.seal} == spacing * 4 ||
+               ns{fixture.seal} == spacing * 7 ||
+               ns{fixture.seal} == spacing * 10),
+          "cutoff or seal exceeds the pressure geometry");
+  constexpr std::array<int, 18> ramp{1,  2, 3, 4,  5,  6,  7,  8,  -1,
+                                     -2, 7, 8, -3, -4, -5, -6, -7, -8};
+  for (std::size_t index = 0; index != count; ++index) {
+    const auto &item = fixture.rows[index];
     if (cancel && index % 2 == 0) {
-      const auto frame = ns{static_cast<tick>(index / 2)} * 20'000'000;
+      const auto frame = spacing * static_cast<tick>(index / 2);
       const auto stop_base = frame + (item.argument == 0 ? 0ms : 7ms);
       require(item.kind == "target" && item.argument < 3 &&
                   ns{item.planned} == frame + 1ms &&
@@ -61,15 +108,18 @@ auto read_input() -> input {
                   item.pattern <= 255,
               "invalid cancellation target row");
     } else {
-      const auto expected =
-          cancel ? (index / 2 * 20 + 4) * 1'000'000 : index * 3'000'000;
-      require(item.planned == static_cast<tick>(expected) &&
-                  item.planned_stop == 0 && item.pattern == 0 &&
-                  (memory ? ((item.kind == "demand" || item.kind == "return") &&
-                             item.argument < 8)
-                          : (item.kind == (cancel ? "background" : "work") &&
-                             item.argument == 0)),
-              "invalid pressure offer row bounds");
+      const auto expected = cancel
+                                ? spacing * static_cast<tick>(index / 2) + 4ms
+                                : spacing * static_cast<tick>(index);
+      require(
+          ns{item.planned} == expected && item.planned_stop == 0 &&
+              item.pattern == 0 &&
+              (memory ? (item.kind == (ramp[index] > 0 ? "demand" : "return") &&
+                         item.argument == static_cast<std::size_t>(
+                                              std::abs(ramp[index]) - 1))
+                      : (item.kind == (cancel ? "background" : "work") &&
+                         item.argument == 0)),
+          "invalid pressure offer row bounds");
     }
   }
   std::string extra;
@@ -248,7 +298,18 @@ void write_counts(sf::runtime_metrics const &metrics) {
 }
 
 void write_rows(input const &fixture) {
-  std::cout << ",\"events\":[";
+  rusage usage{};
+  require(::getrusage(RUSAGE_SELF, &usage) == 0,
+          "could not sample pressure process usage");
+  const auto micros = [](timeval time) {
+    return time.tv_sec * 1'000'000LL + time.tv_usec;
+  };
+  std::cout << ",\"process_lifetime_usage\":{\"user_us\":"
+            << micros(usage.ru_utime)
+            << ",\"system_us\":" << micros(usage.ru_stime)
+            << ",\"peak_rss_bytes\":" << usage.ru_maxrss * 1024LL
+            << ",\"minor_faults\":" << usage.ru_minflt
+            << ",\"major_faults\":" << usage.ru_majflt << "},\"events\":[";
   for (const auto &item : fixture.rows) {
     if (item.id != 0)
       std::cout << ',';
@@ -261,6 +322,8 @@ void write_rows(input const &fixture) {
       field("submit_ns", item.submit);
       field("decision_ns", item.decision);
     }
+    if (item.arrival)
+      field("arrival_ns", item.arrival);
     if (item.rejection)
       field("rejection_code", item.rejection);
     if (item.rejected)
@@ -299,7 +362,7 @@ int main(int argc, char **argv) {
     if (fixture.mode == "cancel")
       cancellation(fixture, cpu);
     else if (fixture.mode == "memory")
-      memory_ramp(fixture);
+      memory_ramp(fixture, cpu);
     else
       shutdown(fixture, cpu);
   } catch (std::exception const &error) {

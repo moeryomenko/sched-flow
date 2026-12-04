@@ -23,6 +23,7 @@ using namespace std::chrono_literals;
 
 constexpr auto max_elements = 1U << 25U;
 constexpr auto max_offers = 256U;
+constexpr std::size_t affine_elements = 4096;
 constexpr auto fixed_profile = sf::runtime_fixed_cpu_profile{
     {1'000'000, 1'000'000, 1'000'000, 1'000'000}, {514, 257, 64, 64}};
 
@@ -116,11 +117,16 @@ auto read_ledger() -> ledger {
     require(static_cast<bool>(std::cin >> id >> item.planned >> item.kind) &&
                 id == index && previous <= item.planned &&
                 item.planned < input.window &&
-                (item.kind == "ts" || item.kind == "ves"),
+                (item.kind == "ts" || item.kind == "ves" ||
+                 item.kind == "affine" || item.kind == "background"),
             "invalid offer row");
     for (auto &position : std::span{item.positions}.first(input.chains))
       require(static_cast<bool>(std::cin >> position) && position < input.size,
               "invalid start position");
+    require(item.kind != "affine" ||
+                (input.size >= affine_elements &&
+                 item.positions.front() <= input.size - affine_elements),
+            "invalid affine window");
     previous = item.planned;
   }
   std::string extra;
@@ -329,29 +335,53 @@ struct capture {
   std::uint32_t peak_permits{};
   std::size_t submitted{}, payload_bytes{};
   std::vector<word> output;
+  std::vector<float> affine_output;
+  std::uint64_t affine_prime{};
   rusage before{}, after{};
 };
 
+struct registered_kernels {
+  sf::cpu::kernel_handle chase;
+  std::optional<sf::cpu::kernel_handle> affine, background;
+};
+
 void submit_offers(ledger &input, configuration const &config, capture &result,
-                   sf::runtime &runtime, sf::cpu::kernel_handle const &kernel,
+                   sf::runtime &runtime, registered_kernels const &kernels,
                    std::span<fl::binding const> bindings,
                    std::span<task_input> tasks, clock::time_point origin) {
   if (!result.producer.pin(config.producer))
     return;
-  const auto bytes = input.chains * sizeof(word);
   for (std::size_t index = 0; index != input.hold; ++index) {
     auto &item = input.offers[index];
-    const auto offset = index * bytes;
+    const auto stride = input.chains * sizeof(word);
+    const auto offset = index * stride;
+    const auto bytes = item.kind == "background" ? sizeof(word) : stride;
     const std::array ranges{
         fl::access{0, 0, input.size * sizeof(word)},
         fl::access{1, offset, bytes},
         fl::access{2, offset, bytes, mem::access_mode::read_write}};
-    const std::array nodes{fl::node{{fl::domain::cpu, 0, 0}, ranges}};
-    const std::array stages{
-        item.kind == "ts"
-            ? sf::runtime_stage{sf::runtime_task_stage{&tasks[index],
-                                                       execute_task}}
-            : sf::runtime_stage{sf::runtime_vector_stage{kernel, 0, 2, 1}}};
+    constexpr auto affine_bytes = affine_elements * sizeof(float);
+    const std::array affine_ranges{
+        fl::access{0, item.positions.front() * sizeof(float), affine_bytes},
+        fl::access{1, index * affine_bytes, affine_bytes,
+                   mem::access_mode::read_write}};
+    const bool affine = item.kind == "affine";
+    const auto accesses = affine ? std::span<fl::access const>{affine_ranges}
+                                 : std::span<fl::access const>{ranges};
+    const std::array nodes{fl::node{{fl::domain::cpu, 0, 0}, accesses}};
+    sf::runtime_stage stage = sf::runtime_vector_stage{kernels.chase, 0, 2, 1};
+    if (item.kind == "ts")
+      stage = sf::runtime_task_stage{&tasks[index], execute_task};
+    else if (affine) {
+      if (!kernels.affine)
+        std::abort(); // Replay cannot start before registration succeeds.
+      stage = sf::runtime_vector_stage{*kernels.affine, 0, 1, {}, {2.0F, 1.0F}};
+    } else if (item.kind == "background") {
+      if (!kernels.background)
+        std::abort();
+      stage = sf::runtime_vector_stage{*kernels.background, 0, 2, 1};
+    }
+    const std::array stages{stage};
     const sf::runtime_flow_completion completion{
         &item, +[](void *context, sf::runtime_flow_result completed) noexcept {
           auto &job = *static_cast<offer *>(context);
@@ -367,8 +397,9 @@ void submit_offers(ledger &input, configuration const &config, capture &result,
       break;
     item.submit = submitted;
     item.origin = origin;
-    const auto answer =
-        runtime.try_submit({nodes, {}, bindings, {}}, stages, {}, completion);
+    const auto answer = runtime.try_submit(
+        {nodes, {}, affine ? bindings.subspan(3) : bindings.first(3), {}},
+        stages, {}, completion);
     item.decision = since(origin);
     if (answer)
       item.accepted = *answer;
@@ -385,6 +416,10 @@ auto replay(ledger &input, configuration const &config) -> capture {
   capture result;
   cycle graph({.elements = input.size, .seed = input.seed});
   result.graph_hash = graph.hash;
+  const bool has_affine = std::ranges::any_of(
+      input.offers, [](auto const &item) { return item.kind == "affine"; });
+  const bool has_background = std::ranges::any_of(
+      input.offers, [](auto const &item) { return item.kind == "background"; });
   std::vector<word> starts(input.offers.size() * input.chains);
   result.output.assign(starts.size(), unwritten);
   for (std::size_t index = 0; index != input.offers.size(); ++index) {
@@ -392,31 +427,47 @@ auto replay(ledger &input, configuration const &config) -> capture {
     for (std::size_t chain = 0; chain != input.chains; ++chain) {
       const auto position = item.positions[chain];
       starts[index * input.chains + chain] = graph.order[position];
-      item.expected[chain] = graph.order[(position + input.hops) % input.size];
+      const auto hops = item.kind == "background" ? 1 : input.hops;
+      item.expected[chain] = graph.order[(position + hops) % input.size];
     }
   }
   std::vector<word>{}.swap(graph.order);
+  std::vector<float> affine_input(has_affine ? input.size : 0);
+  for (std::size_t index = 0; index != affine_input.size(); ++index)
+    affine_input[index] = static_cast<float>((index + input.seed) % 1024);
+  result.affine_output.assign(
+      has_affine ? input.offers.size() * affine_elements : 0, -1.0F);
   const cycle peer({.elements = 4093, .seed = input.seed});
-  result.payload_bytes = (input.size + 2 * starts.size()) * sizeof(word);
+  result.payload_bytes =
+      (input.size + 2 * starts.size()) * sizeof(word) +
+      (affine_input.size() + result.affine_output.size()) * sizeof(float);
   mem::root_account account;
-  require(account.configure(result.payload_bytes, 1, 3).has_value(),
+  const std::size_t binding_count = has_affine ? 5 : 3;
+  require(account.configure(result.payload_bytes, 1, binding_count).has_value(),
           "could not configure payload account");
   mem::unit_slot table_slot(account), starts_slot(account), out_slot(account);
-  const auto request = [](mem::unit_slot &slot, std::span<word> words) {
-    auto bytes = std::as_writable_bytes(words);
-    return mem::reserve_request{&slot, bytes, bytes.size(), alignof(word)};
+  mem::unit_slot affine_in_slot(account), affine_out_slot(account);
+  const auto request = []<typename T>(mem::unit_slot &slot,
+                                      std::vector<T> &data) {
+    auto bytes = std::as_writable_bytes(std::span{data});
+    return mem::reserve_request{&slot, bytes, bytes.size(), alignof(T)};
   };
-  const std::array requests{request(table_slot, graph.next),
-                            request(starts_slot, starts),
-                            request(out_slot, result.output)};
+  const std::array requests{
+      request(table_slot, graph.next), request(starts_slot, starts),
+      request(out_slot, result.output), request(affine_in_slot, affine_input),
+      request(affine_out_slot, result.affine_output)};
   std::array<mem::reservation, requests.size()> reserved{};
-  require(account.try_reserve(requests, reserved).has_value(),
+  require(account
+              .try_reserve(std::span{requests}.first(binding_count),
+                           std::span{reserved}.first(binding_count))
+              .has_value(),
           "could not reserve fixture payload");
-  std::array retained{reserved[0].materialize(), reserved[1].materialize(),
-                      reserved[2].materialize()};
-  const std::array bindings{fl::binding{&retained[0], retained[0].identity()},
-                            fl::binding{&retained[1], retained[1].identity()},
-                            fl::binding{&retained[2], retained[2].identity()}};
+  std::array<mem::lease, requests.size()> retained;
+  std::array<fl::binding, requests.size()> bindings{};
+  for (std::size_t index = 0; index != binding_count; ++index) {
+    retained[index] = reserved[index].materialize();
+    bindings[index] = {&retained[index], retained[index].identity()};
+  }
   reclamation cleanup;
   sf::runtime_control control;
   sf::runtime_config runtime_config{
@@ -444,7 +495,7 @@ auto replay(ledger &input, configuration const &config) -> capture {
   // they wait for the pinned caller-driven runtime and cache preparation.
   struct launch {
     sf::runtime *runtime{};
-    std::optional<sf::cpu::kernel_handle> kernel;
+    std::optional<registered_kernels> kernels;
     clock::time_point origin{};
     std::atomic<bool> ready{};
     std::jthread producer, sibling;
@@ -465,8 +516,9 @@ auto replay(ledger &input, configuration const &config) -> capture {
   gate.producer = std::jthread([&] {
     gate.ready.wait(false);
     if (gate.runtime)
-      submit_offers(input, config, result, *gate.runtime, *gate.kernel,
-                    bindings, tasks, gate.origin);
+      submit_offers(input, config, result, *gate.runtime, *gate.kernels,
+                    std::span{bindings}.first(binding_count), tasks,
+                    gate.origin);
   });
   if (config.sibling >= 0) {
     gate.sibling = std::jthread([&] {
@@ -515,6 +567,21 @@ auto replay(ledger &input, configuration const &config) -> capture {
   if (!kernel && kernel.error() == sf::cpu::kernel_error::unsupported)
     throw unsupported("runtime did not certify AVX2 with OS XMM/YMM support");
   require(kernel.has_value(), "invalid registered probe manifest");
+  registered_kernels kernels{.chase = *kernel, .affine = {}, .background = {}};
+  if (has_affine) {
+    const auto affine =
+        sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+    require(affine.has_value(), "cannot register affine workload");
+    kernels.affine = *affine;
+  }
+  if (has_background) {
+    const auto background = sf::cpu::register_kernel(
+        runtime.vector_scheduler(), {.kind = sf::cpu::kernel_kind::probe_u32,
+                                     .probe_hops = 1,
+                                     .probe_rounds_per_segment = 1});
+    require(background.has_value(), "cannot register minimum background probe");
+    kernels.background = *background;
+  }
   if (const auto cpu = runtime.metrics().cpu)
     result.startup_credits = cpu->root_token_credits;
   else
@@ -523,13 +590,16 @@ auto replay(ledger &input, configuration const &config) -> capture {
     tasks[index] = {&input.offers[index], &runtime, input.hops};
   std::vector<sf::runtime_trace_event> events;
   events.reserve(input.offers.size() * 48);
-  result.warm_sum =
-      prepare_cache(graph.next, config.cache == "cold", config.line_bytes);
+  result.warm_sum = prepare_cache(std::span{graph.next}, config.cache == "cold",
+                                  config.line_bytes);
+  if (has_affine)
+    result.affine_prime = prepare_cache(
+        std::span{affine_input}, config.cache == "cold", config.line_bytes);
   require(::getrusage(RUSAGE_SELF, &result.before) == 0,
           "could not sample process resource use");
   const auto origin = clock::now() + 3ms;
   gate.origin = origin;
-  gate.kernel = *kernel;
+  gate.kernels = kernels;
   gate.runtime = &runtime;
   gate.ready.store(true);
   gate.ready.notify_all();
@@ -577,8 +647,22 @@ auto replay(ledger &input, configuration const &config) -> capture {
             "offer did not produce its exact terminal disposition");
     for (std::size_t chain = 0; chain != input.chains; ++chain)
       require(result.output[index * input.chains + chain] ==
-                  (item.accepted ? item.expected[chain] : unwritten),
+                  (item.accepted && item.kind != "affine" &&
+                           (item.kind != "background" || chain == 0)
+                       ? item.expected[chain]
+                       : unwritten),
               "dependent output differs from the cycle-order reference");
+    if (has_affine) {
+      for (std::size_t element = 0; element != affine_elements; ++element) {
+        const auto expected =
+            item.accepted && item.kind == "affine"
+                ? 2.0F * affine_input[item.positions.front() + element] + 1.0F
+                : -1.0F;
+        require(result.affine_output[index * affine_elements + element] ==
+                    expected,
+                "affine output differs from the independent reference");
+      }
+    }
     delivered += item.accepted.has_value();
     rejected += item.rejected.has_value();
     if (item.task_permit_sampled)
@@ -631,11 +715,19 @@ void write_events(ledger const &input, capture const &result) {
         for (std::size_t index = 0; index != values.size(); ++index)
           std::cout << (index == 0 ? "" : ",") << values[index];
       };
-      std::cout << ",\"actual\":[";
-      array(std::span{result.output}.subspan(id * input.chains, input.chains));
-      std::cout << "],\"expected\":[";
-      array(std::span{item.expected}.first(input.chains));
-      std::cout << ']';
+      if (item.kind == "affine") {
+        const auto output = std::span{result.affine_output}.subspan(
+            id * affine_elements, affine_elements);
+        const auto sum = std::accumulate(output.begin(), output.end(), 0.0F);
+        std::cout << ",\"affine_sum\":" << static_cast<unsigned>(sum);
+      } else {
+        const auto count = item.kind == "background" ? 1 : input.chains;
+        std::cout << ",\"actual\":[";
+        array(std::span{result.output}.subspan(id * input.chains, count));
+        std::cout << "],\"expected\":[";
+        array(std::span{item.expected}.first(count));
+        std::cout << ']';
+      }
       if (item.segment_count) {
         field("start_ns", item.segments.front().start);
         field("end_ns", item.segments[item.segment_count - 1].end);
@@ -646,6 +738,9 @@ void write_events(ledger const &input, capture const &result) {
         std::cout << (index == 0 ? "" : ",")
                   << "{\"irregular\":" << slice.charge.irregular_accesses
                   << ",\"prefetch\":" << slice.charge.prefetch_requests;
+        if (item.kind == "affine")
+          std::cout << ",\"read_lines\":" << slice.charge.read_lines
+                    << ",\"write_work\":" << slice.charge.write_work;
         field("eligible_ns", slice.eligible);
         field("dispatch_ns", slice.dispatch);
         field("start_ns", slice.start);
@@ -729,8 +824,10 @@ void write_run(ledger const &input, configuration const &config,
             << ",\"table_bytes\":" << input.size * sizeof(word)
             << ",\"hops_per_chain\":" << input.hops
             << ",\"chains_per_offer\":" << input.chains
-            << "},\"cache_preparation\":{\"prime_sum\":" << result.warm_sum
-            << "},\"resources\":{\"pre_serialization_cpu_ns\":"
+            << "},\"cache_preparation\":{\"prime_sum\":" << result.warm_sum;
+  if (!result.affine_output.empty())
+    std::cout << ",\"affine_prime_sum\":" << result.affine_prime;
+  std::cout << "},\"resources\":{\"pre_serialization_cpu_ns\":"
             << cpu_time(result.after) - cpu_time(result.before)
             << ",\"peak_process_rss_bytes\":" << result.after.ru_maxrss * 1024
             << ",\"managed_payload_capacity_bytes\":" << result.payload_bytes

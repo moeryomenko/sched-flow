@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cpuid.h>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <time.h>
+#include <type_traits>
 #include <vector>
 
 namespace cpu_fixture {
@@ -134,8 +136,9 @@ struct cycle {
   }
 };
 
-inline auto prepare_cache(std::span<word const> table, bool cold,
-                          std::size_t line_bytes) -> std::uint64_t {
+template <typename T>
+auto prepare_cache(std::span<T> table, bool cold, std::size_t line_bytes)
+    -> std::uint64_t {
   if (cold) {
     unsigned eax{}, ebx{}, ecx{}, edx{};
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(edx & (1U << 19U)) ||
@@ -143,19 +146,25 @@ inline auto prepare_cache(std::span<word const> table, bool cold,
       throw unsupported("cold preparation requires matching CLFLUSH support");
   }
   const auto stride = line_bytes / sizeof(word);
+  const auto bits = [](T value) {
+    if constexpr (std::is_floating_point_v<T>)
+      return std::bit_cast<word>(value);
+    else
+      return value;
+  };
   std::uint64_t sum{};
   for (std::size_t index = 0; index < table.size(); index += stride) {
     if (cold)
       _mm_clflush(&table[index]);
     else
-      sum += table[index];
+      sum += bits(table[index]);
   }
   // The vector's first word need not start a cache line.
   if (cold) {
     _mm_clflush(&table.back());
     _mm_mfence();
   } else {
-    sum += table.back();
+    sum += bits(table.back());
   }
   return sum;
 }

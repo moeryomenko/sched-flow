@@ -181,6 +181,7 @@ void cancellation(input &fixture, int cpu) {
        .storage = {.account = &root, .reclamation = &cleanup.domain}}};
   auto &runtime = session.runtime();
   const auto origin = clock::now() + 2ms;
+  offer_schedule arrivals(fixture, origin);
   std::size_t submitted = 0;
   std::array<unsigned, 3> reached{};
   const auto sleep = [&](tick offset) {
@@ -189,8 +190,7 @@ void cancellation(input &fixture, int cpu) {
   const auto reached_offer = [&](row const &item) {
     if (item.planned >= fixture.cutoff)
       return false;
-    sleep(item.planned);
-    return elapsed(origin) < fixture.cutoff;
+    return arrivals.reached(item) && elapsed(origin) < fixture.cutoff;
   };
   const auto settle = [&] {
     const auto deadline = clock::now() + 250ms;
@@ -326,6 +326,7 @@ void cancellation(input &fixture, int cpu) {
       state.returned = elapsed(origin);
     }
   }
+  arrivals.join();
   runtime.request_shutdown(sf::shutdown_mode::drain);
   const auto deadline = clock::now() + 1s;
   while (!runtime.shutdown_status().execution_quiescent) {
