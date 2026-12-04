@@ -391,32 +391,64 @@ def inspect_capture(fixture, adapter, trace, raw, controls, requested):
     elif fixture == "scan":
         validate_accounted_run(trace, raw)
         effective = {"admission": "observe"}
-        cache = raw.get("cache_preparation")
         if (
-            raw["cpu"] != controls["cpu"]
+            type(raw["cpu"]) is not int
+            or raw["cpu"] != controls["cpu"]
             or mode != "observe"
-            or (cache is None and raw["lost_records"] == 0)
-            or (cache is not None and cache["mode"] != controls["cache"])
-            or (
-                "defer_trace_drain" in controls
-                and (
-                    raw.get("deferred_trace_drain") is not controls["defer_trace_drain"]
-                )
-            )
+        ):
+            raise ValueError("effective scan mode or CPU contradicts the requested arm")
+        current = (
+            "deferred_trace_drain" in raw
+            or "defer_trace_drain" in controls
+            or "target_llc_bytes" in controls
+        )
+        if current and (
+            type(controls.get("defer_trace_drain")) is not bool
+            or raw.get("deferred_trace_drain") is not controls["defer_trace_drain"]
         ):
             raise ValueError(
-                "effective scan mode or controls contradict the requested arm"
+                "scan trace drain setting is missing or contradicts the requested control"
             )
-        if cache is not None:
+        if current or "cache_preparation" in raw or "llc" in raw:
+            cache, llc = raw.get("cache_preparation"), raw.get("llc")
+            if not isinstance(cache, dict):
+                raise ValueError("missing or invalid scan cache-preparation evidence")
+            if not isinstance(llc, dict):
+                raise ValueError("missing or invalid scan LLC evidence")
+            if cache.get("mode") != controls["cache"] or cache["mode"] not in (
+                "warm",
+                "cold",
+            ):
+                raise ValueError(
+                    "scan cache preparation contradicts the requested control"
+                )
+            prime = cache.get("prime_sum")
+            if (
+                type(prime) is not int
+                or not 0 <= prime < 2**63
+                or (cache["mode"] == "cold" and prime != 0)
+            ):
+                raise ValueError("invalid scan cache-preparation prime sum")
+            line = llc.get("line_bytes")
+            shared = llc.get("shared_cpus")
+            if (
+                type(line) is not int
+                or not 4 <= line <= 1024
+                or line & (line - 1)
+                or type(llc.get("level")) is not int
+                or llc["level"] < 1
+                or not isinstance(shared, list)
+                or any(type(cpu) is not int or cpu < 0 for cpu in shared)
+                or raw["cpu"] not in shared
+            ):
+                raise ValueError("invalid scan LLC line size or CPU placement evidence")
             cache_geometry(
                 fixture,
                 controls["working_set"],
-                raw["llc"]["bytes"],
+                llc.get("bytes"),
                 trace["buffer_elements"],
             )
-            if controls["cache"] == "cold" and ns(cache["prime_sum"]) != 0:
-                raise ValueError("cold scan has a nonzero warm-prime receipt")
-            if controls.get("target_llc_bytes") not in (None, raw["llc"]["bytes"]):
+            if controls.get("target_llc_bytes") not in (None, llc["bytes"]):
                 raise ValueError("effective scan LLC differs from the declared target")
         resources = raw["resources"] | {"incremental_rss_bytes": None}
     elif fixture in PRESSURE:

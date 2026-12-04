@@ -221,12 +221,11 @@ def read_json(data, *, strict_numbers=False):
     )
 
 
-def validate_scan_capture(events, losses):
+def validate_scan_capture(events, losses, *, deferred):
     """Validate the native runner's two drain modes against each trace ring."""
     # Per-attempt drains cannot overflow: one attempt can publish at most one
     # new job, plus work from the previous job's tail. Deferred drain retains
     # exactly the first buffer of events on each lane, including hidden ones.
-    deferred = any(losses.values())
     streams = {
         lane: [
             (event, field)
@@ -235,6 +234,8 @@ def validate_scan_capture(events, losses):
         ]
         for lane, records in SCAN_TRACE_RECORDS.items()
     }
+    if deferred is False and any(losses.values()):
+        raise ValueError("per-attempt scan draining cannot lose trace records")
     missing_count = 0
     for lane, emitted in streams.items():
         missing = sum(
@@ -244,9 +245,12 @@ def validate_scan_capture(events, losses):
             raise ValueError(f"{lane} trace loss does not cover missing timestamps")
         missing_count += missing
     for lane, emitted in streams.items():
-        retained = min(len(emitted), SCAN_TRACE_CAPACITY) if deferred else len(emitted)
-        if losses[lane] != len(emitted) - retained:
-            raise ValueError(f"{lane} trace loss does not match the emitted buffer")
+        # Older binaries did not record their drain setting. Their loss
+        # vector must fit either scheme; it does not certify the setting.
+        if deferred is True or (deferred is None and any(losses.values())):
+            if losses[lane] != max(0, len(emitted) - SCAN_TRACE_CAPACITY):
+                raise ValueError(f"{lane} trace loss does not match the emitted buffer")
+        retained = len(emitted) - losses[lane]
         for index, (event, field) in enumerate(emitted):
             if field is not None and (field in event) != (index < retained):
                 raise ValueError(
@@ -387,7 +391,10 @@ def validate_accounted_run(trace, run):
             raise ValueError(f"invalid timestamps or disposition for offer {job_id}")
         counts[status] += 1
 
-    missing_trace = validate_scan_capture(events, losses)
+    drain_field = "deferred_trace_drain"
+    if drain_field in run and type(run[drain_field]) is not bool:
+        raise ValueError("invalid native scan trace drain setting")
+    missing_trace = validate_scan_capture(events, losses, deferred=run.get(drain_field))
 
     delivered = counts["completed"]  # Exact final delivery, including drain.
     expected_counts = {

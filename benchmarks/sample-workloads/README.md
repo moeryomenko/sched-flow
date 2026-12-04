@@ -76,6 +76,16 @@ sequence and class metrics for phase changes and dependence before accepting
 the design. Inference uses paired run-level estimates; it does not treat the
 individual observations as independent or replace a missing pair.
 
+A current scan receipt records the native drain setting and the requested
+setting separately. Per-attempt draining cannot overflow; deferred draining
+must preserve exactly each trace ring's prefix. Startup cache preparation
+and LLC metadata are recorded outside the rings and remain required even
+when trace timestamps were lost. Historical receipts without drain evidence
+can establish only that the retained prefix and counters are compatible with
+a drain scheme. If an older sample receipt also lacks both cache and LLC
+observations, audit keeps the authoritative dispositions and reports
+`legacy-scan-cache-unavailable`; that receipt does not support a cache claim.
+
 ## Adapter coverage and resource scopes
 
 | Fixture | Native support and limits |

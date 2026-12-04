@@ -176,6 +176,59 @@ class ScanAuditTests(unittest.TestCase):
                 self.assertGreaterEqual(scan["accepted"], scan["completed"])
                 self.assertEqual(arm["problems"]["trace-loss"], 1)
 
+            captures = [path.read_text() for path in files]
+            for label, diagnostic in (
+                ("per-attempt", "per-attempt"),
+                ("cache omitted", "cache"),
+                ("LLC omitted", "LLC"),
+                ("raw flag omitted", "drain"),
+                ("control flag omitted", "drain"),
+                ("flags disagree", "drain"),
+                ("invalid warm sum", "invalid"),
+            ):
+                with self.subTest(label=label):
+                    for path, saved in zip(files, captures, strict=True):
+                        receipt = json.loads(saved)
+                        raw, control = receipt["raw"], receipt["control"]
+                        if label == "per-attempt":
+                            raw["deferred_trace_drain"] = control[
+                                "defer_trace_drain"
+                            ] = False
+                        elif label == "cache omitted":
+                            del raw["cache_preparation"]
+                        elif label == "LLC omitted":
+                            del raw["llc"]
+                        elif label == "raw flag omitted":
+                            del raw["deferred_trace_drain"]
+                        elif label == "control flag omitted":
+                            del control["defer_trace_drain"]
+                        elif label == "flags disagree":
+                            control["defer_trace_drain"] = False
+                        else:
+                            raw["cache_preparation"]["prime_sum"] = -1
+                        path.write_text(json.dumps(receipt) + "\n")
+                    invalid = command(
+                        "native_blocks.py", "audit", "scan", "nominal", *files, *flags
+                    )
+                    self.assertEqual(invalid.returncode, 2, invalid.stdout)
+                    self.assertIn(diagnostic, invalid.stderr)
+
+            for path, saved in zip(files, captures, strict=True):
+                receipt = json.loads(saved)
+                for key in ("deferred_trace_drain", "cache_preparation", "llc"):
+                    del receipt["raw"][key]
+                for key in ("defer_trace_drain", "target_llc_bytes"):
+                    del receipt["control"][key]
+                receipt.pop("effective")
+                path.write_text(json.dumps(receipt) + "\n")
+            legacy = command(
+                "native_blocks.py", "audit", "scan", "nominal", *files, *flags
+            )
+            self.assertEqual(legacy.returncode, 0, legacy.stderr)
+            for name, arm in json.loads(legacy.stdout)["arms"].items():
+                self.assertEqual(arm["classes"], summary["arms"][name]["classes"])
+                self.assertEqual(arm["problems"]["legacy-scan-cache-unavailable"], 1)
+
 
 @unittest.skipUnless(
     os.environ.get("SCHED_FLOW_CPU_WORKLOADS_BINARY"), "requires native CPU binary"

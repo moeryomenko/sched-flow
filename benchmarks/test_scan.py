@@ -416,6 +416,15 @@ class NativeScorerTests(unittest.TestCase):
         self.assertEqual(summary["overall"]["never_submitted"], 1)
         self.assertEqual(summary["overall"]["rejected"], 5)
 
+        self.run_data["deferred_trace_drain"] = False
+        self.assert_rejected("per-attempt")
+        self.run_data["deferred_trace_drain"] = None
+        self.assert_rejected("invalid native scan trace drain setting")
+        self.run_data["deferred_trace_drain"] = True
+        result = self.evaluate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), summary)
+
         # Preserve the totals while exchanging a retained and a lost stamp.
         del accepted[6]["accept_ns"]
         accepted[7]["accept_ns"] = 71

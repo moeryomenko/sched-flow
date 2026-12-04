@@ -319,6 +319,12 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
                     continue
             if receipt.get("resource_summary_mismatch") is True:
                 problems[side]["resource-summary-mismatch"] += 1
+            if (
+                geometry["fixture"] == "scan"
+                and "raw" in receipt
+                and ("cache_preparation" not in receipt["raw"])
+            ):
+                problems[side]["legacy-scan-cache-unavailable"] += 1
             lags = []
             admission_lags = []
             stop_lags = []
