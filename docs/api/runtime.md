@@ -46,6 +46,46 @@ and domain alive through independent reclamation.
 | `caller_driven` | Declare `authorized_threads = 0`. Bind all three lanes to the startup thread, whose affinity must already consist of exactly `cpu`. Startup initializes the ring on that thread and does not invoke external progress or create any thread. | The starter calls `drive(io, limit)`, `drive(cpu, limit)`, and `drive(retirement, limit)` regularly, including during shutdown. Drives are exclusive and may not reenter. `retired` permanently detaches the lane; stop driving it. `idle` means no eligible work in the sampled turn; call again because of external submissions, time, or native completions. A zero limit does no work. All lanes must stay eligible to progress. An external coordinator can wait concurrently; the starter may join only after all lanes retire. |
 | `runtime_owned` | Declare `authorized_threads = 3` and an allowed CPU. The runtime starts exactly one pinned CPU worker, one independent callback-retirement agent, and one I/O owner. The retirement and I/O threads inherit the starter's affinity mask. No agent starts useful work before the startup gate opens. | The CPU agent parks via the fabric. The I/O owner uses the ring notifier and periodic steady-clock progress; the retirement agent polls its reserved lane. `drive` rejects external calls. External `join` joins those three handles only. |
 
+### CPU placement
+
+`runtime_config::cpu_policy` selects worker placement at startup. The default,
+`runtime_cpu_policy::single_cpu`, uses the explicitly selected CPU and the
+agent counts above. The other policies require `runtime_owned` mode.
+
+- `one_worker_per_core` takes one logical CPU from each selected physical
+  core. It prefers `cpu` for its core and then the lowest selected CPU
+  number on each other core.
+- `one_worker_per_logical_cpu` starts a worker on each selected logical CPU.
+  Siblings share one active-work permit per physical core in both policies.
+  Workers on distinct cores can execute concurrently.
+
+An empty `allowed_worker_cpus` uses the intersection of online CPUs and
+the caller's effective affinity. An explicit set must contain `cpu` and
+contain unique CPU IDs from that intersection. The span is borrowed only
+during each requirements or startup call. Keep the affinity and topology
+consistent between the two calls and through join. The runtime rejects
+unavailable sibling or last-level cache information and supports up to 256
+selected workers. Set `authorized_threads` to the selected worker count plus
+the two existing I/O and callback-retirement agents. With either opt-in
+policy, use the backing size and alignment returned by
+`runtime_requirements` or `runtime_requirements_fixed_cpu`. The layout reports
+the eligible logical CPU count before worker selection and the number of
+distinct last-level cache-sharing groups represented by the workers.
+
+Runtime-owned mode accepts optional `io_cpu` and `retirement_cpu` placements.
+Each specified CPU must be online and in the starter's effective affinity.
+The returned layout identifies requested pins, which startup confirms against
+the threads' effective affinity before publication. An empty field leaves
+the corresponding agent with inherited affinity. A rejected CPU or native
+placement error identifies the affected agent in `initialization_error`.
+
+Both startup paths validate topology before publishing the runtime. In
+runtime-owned mode, each CPU worker is pinned and checked before any starts
+work. The kernel capability certificate uses the intersection of the workers'
+supported instruction sets. Startup failure joins every started agent before
+returning. Shutdown waits for every CPU worker to retire before publishing
+quiescence.
+
 `make_runtime(config) noexcept` validates mode, topology, provider, backing
 extent/alignment/overlap, and prepared arena binding. It then binds typed
 records in place and performs native setup. Use exclusive, nonoverlapping

@@ -27,7 +27,10 @@ target_compile_options(sched-flow-runtime-smt-test PRIVATE
 target_link_options(sched-flow-runtime-smt-test PRIVATE
   LINKER:--wrap=pthread_create LINKER:--wrap=pthread_join)
 add_test(NAME sched-flow.runtime-development-smt COMMAND sched-flow-runtime-smt-test)
-set_tests_properties(sched-flow.runtime-development-smt PROPERTIES
+add_test(NAME sched-flow.runtime-topology COMMAND sched-flow-runtime-smt-test production)
+add_test(NAME sched-flow.runtime-distinct-cores COMMAND sched-flow-runtime-smt-test distinct)
+set_tests_properties(sched-flow.runtime-development-smt sched-flow.runtime-topology
+  sched-flow.runtime-distinct-cores PROPERTIES
   LABELS integration TIMEOUT 20 SKIP_RETURN_CODE 77)
 
 # The SMT development replay uses source-private runtime placement controls.

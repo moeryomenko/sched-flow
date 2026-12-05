@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add [CPU placement policies](docs/api/runtime.md#cpu-placement) for the
+  managed Linux runtime. Callers can select one worker per physical core or
+  per logical CPU, with one active-work permit shared by each core's siblings.
+  Report online eligibility and last-level cache groups, and accept optional
+  I/O and callback-retirement CPU pins.
+
 - Export the `cpu` package component as `sched_flow::cpu`, sharing the
   hosted CPU backend. List the supported STATIC profile and its revision
   in the installed feature manifest.

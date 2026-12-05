@@ -337,6 +337,12 @@ struct runtime_layout {
   std::size_t io_application_slots{};
   std::size_t quiescence_slots{};
   flow::frontier_limits managed_frontier{};
+  // Discovery counts are populated for topology-based worker policies.
+  std::size_t eligible_worker_cpus{};
+  std::size_t worker_cache_groups{};
+  // A successful startup pins these agents to the reported CPU.
+  std::optional<int> io_cpu{};
+  std::optional<int> retirement_cpu{};
 };
 
 class runtime;
@@ -620,6 +626,12 @@ enum class runtime_startup_step : std::uint8_t {
   ready_io,
 };
 
+enum class runtime_cpu_policy : std::uint8_t {
+  single_cpu,
+  one_worker_per_core,
+  one_worker_per_logical_cpu,
+};
+
 struct runtime_config {
   runtime_agent_mode agent_mode{};
   int cpu{-1};
@@ -638,6 +650,13 @@ struct runtime_config {
   int (*checkpoint)(void *, runtime_startup_step) noexcept {};
   runtime_hardware_sampler const *hardware_sampler{};
   std::optional<runtime_prefetch_config> adaptive_prefetch{};
+  // Topology policies require runtime_owned mode. An empty set uses the
+  // starter's effective affinity. A supplied set must include cpu.
+  runtime_cpu_policy cpu_policy{};
+  std::span<int const> allowed_worker_cpus{};
+  // An empty placement inherits the starter's affinity.
+  std::optional<int> io_cpu{};
+  std::optional<int> retirement_cpu{};
 };
 
 // Startup-only normal-class and root budget. Rate is in modeled units/second;

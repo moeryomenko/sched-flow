@@ -2,6 +2,7 @@
 
 #include <sched-flow/runtime.hpp>
 
+#include <array>
 #include <cstdlib>
 #include <limits>
 #include <sched.h>
@@ -95,5 +96,65 @@ int main() {
         std::abort();
       break;
     }
+  }
+  cpu_set_t allowed{};
+  if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+    std::abort();
+  for (int primary = 0; primary != CPU_SETSIZE; ++primary) {
+    if (!CPU_ISSET(primary, &allowed))
+      continue;
+    const std::array one_cpu{primary};
+    sf::runtime_config topology{
+        .agent_mode = sf::runtime_agent_mode::runtime_owned,
+        .cpu = primary,
+        .authorized_threads = 3,
+        .cpu_policy = sf::runtime_cpu_policy::one_worker_per_core,
+        .allowed_worker_cpus = one_cpu};
+    const auto single = sf::runtime_requirements(topology);
+    if (!single &&
+        single.error().cause == sf::initialization_failure::unsupported)
+      break;
+    if (!single || single->threads != 3 || single->eligible_worker_cpus != 1 ||
+        single->worker_cache_groups != 1)
+      std::abort();
+    topology.cpu_policy = sf::runtime_cpu_policy::one_worker_per_logical_cpu;
+    if (!sf::runtime_requirements_fixed_cpu(topology, fixed))
+      std::abort();
+    topology.io_cpu = CPU_SETSIZE;
+    auto io_rejected = sf::runtime_requirements(topology);
+    if (io_rejected ||
+        io_rejected.error().field != sf::runtime_field::native_io)
+      std::abort();
+    topology.io_cpu.reset();
+    topology.retirement_cpu = -1;
+    auto retirement_rejected = sf::runtime_requirements(topology);
+    if (retirement_rejected ||
+        retirement_rejected.error().field != sf::runtime_field::retirement)
+      std::abort();
+    topology.retirement_cpu.reset();
+    const std::array repeated{primary, primary};
+    topology.allowed_worker_cpus = repeated;
+    if (sf::runtime_requirements(topology))
+      std::abort();
+    const std::array invalid_cpus{primary, CPU_SETSIZE};
+    topology.allowed_worker_cpus = invalid_cpus;
+    if (sf::runtime_requirements(topology))
+      std::abort();
+    for (int denied = 0; denied != CPU_SETSIZE; ++denied) {
+      if (CPU_ISSET(denied, &allowed))
+        continue;
+      const std::array outside_affinity{primary, denied};
+      topology.allowed_worker_cpus = outside_affinity;
+      const auto rejected = sf::runtime_requirements(topology);
+      if (rejected || rejected.error().field != sf::runtime_field::cpu)
+        std::abort();
+      break;
+    }
+    topology.allowed_worker_cpus = one_cpu;
+    topology.agent_mode = sf::runtime_agent_mode::caller_driven;
+    topology.authorized_threads = 0;
+    if (sf::runtime_requirements(topology))
+      std::abort();
+    break;
   }
 }

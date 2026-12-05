@@ -162,16 +162,34 @@ struct agent {
   runtime_lane role{};
   pthread_t handle{};
   bool started{};
+  std::atomic<int> pin_status{-1};
 };
 
-struct development_smt_backing {
-  unsigned permit_limit;
-  int sibling_cpu;
-  std::array<workers::lane, 2> lanes{{{0, true}, {0, true}}};
-  agent sibling{nullptr, runtime_lane::cpu};
+struct cpu_placement {
+  std::array<int, workers::fabric::max_lanes> cpus{};
+  std::array<workers::lane, workers::fabric::max_lanes> lanes{};
+  std::size_t count{};
+  std::size_t cores{};
+  std::size_t eligible_cpus{};
+  std::size_t cache_groups{};
+  unsigned permits_per_core{1};
+};
+
+struct cpu_worker {
+  agent thread{nullptr, runtime_lane::cpu};
+  int cpu{};
+  std::size_t lane{};
   kernels::capabilities capabilities{};
   std::atomic<bool> ready{};
   std::atomic<bool> retired{};
+};
+
+struct topology_backing {
+  explicit topology_backing(cpu_placement const &) noexcept;
+
+  cpu_placement placement;
+  std::array<admission::core_state, workers::fabric::max_lanes> cores{};
+  std::array<cpu_worker, workers::fabric::max_lanes - 1> extra{};
 };
 
 struct managed_flow {
@@ -255,14 +273,15 @@ struct managed_flow {
 struct state {
   explicit state(runtime_config const &, runtime_control &,
                  admission::configuration_policy const &,
-                 development_smt_backing *) noexcept;
+                 topology_backing *) noexcept;
   static auto make(runtime_config const &,
                    admission::configuration_policy const &,
                    std::optional<development_smt_config> = {}) noexcept
       -> std::expected<runtime_owner, initialization_error>;
   static auto inspect_smt(runtime_owner const &) noexcept
       -> std::optional<development_smt_usage>;
-  auto smt() const noexcept -> development_smt_backing *;
+  static void *cpu_entry(void *) noexcept;
+  topology_backing *topology;
   static void destroy(state *) noexcept;
   ~state() = default;
 
