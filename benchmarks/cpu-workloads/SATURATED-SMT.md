@@ -200,3 +200,67 @@ whole-block draws. Its exploratory output includes pointwise and
 Bonferroni-adjusted bootstrap intervals across the submitted family.
 A confirmatory interpretation requires independent evidence for every
 trial and a family declared before collecting the held-out runs.
+
+## Prospective deadline endpoints
+
+Freeze a new held-out family, schedules, the 10 ms deadline, the fixed1
+reference, and two upper limits before collecting data. Set
+`adaptive_absolute_budget_percent` to the largest acceptable adaptive
+miss percentage and `adaptive_vs_fixed1_margin_pp` to the largest
+acceptable increase over fixed1, in percentage points. Supply both as
+finite JSON numbers from 0 to 100 in a deadline configuration object.
+Use service requirements to choose these limits.
+
+For each open-loop arm, independently audit the original trace with all
+three provenance pins, and verify eligibility, independence, randomized
+order, matching configuration and seeds against the preregistration.
+Record a comparison JSONL object with exactly these fields:
+
+- `scenario` and `block` identify the scenario and independent block.
+- `config_digest` identifies the same configuration in all three arms of
+  a block, including schedule, topology, workload and matched seed.
+- `schedule` contains the preregistered `offered_per_core_per_second`,
+  `warmup_seconds` and `ves_percent` integer settings.
+- `audit` is the complete JSON object emitted by `saturated_audit.py`
+  for that arm with `provenance_pins_matched: true`.
+
+Use distinct scenario names for saturation rows and open-loop rows.
+Include the legacy saturation rows in the same file when they belong
+to the preregistered family. Supply all three policy arms for every
+block and at least 20 complete independent blocks per scenario.
+
+```sh
+python3 -B benchmarks/cpu-workloads/saturated_stats.py comparison.jsonl \
+  --deadline-config prospective-deadlines.json
+python3 -B -m unittest discover -s benchmarks -p 'test_saturated*.py'
+```
+
+The analyzer checks the implied schedule and per-class populations,
+disposition conservation, topology, and p99 rank finiteness. The
+independent auditor verifies the exact p99 duration from task records.
+The analysis assumes the wrapped outputs are genuine and the cohort
+matches the preregistration. Keep raw traces, invalid attempts and
+their reasons alongside the comparison input.
+
+For each class, each block supplies adaptive's percentage of scheduled
+measurement offers that missed their deadline and its difference from
+fixed1. All dispositions other than on-time retirement count as misses.
+Deadline percentages aggregate across measured cores within a block.
+The estimates average equally across independent blocks. All-offer
+p99 contrasts are per core and class, because core percentiles cannot
+be combined into a pooled percentile. Their block ratios use a
+geometric mean. A nonfinite reference makes the contrast inconclusive.
+A nonfinite candidate with finite reference contributes positive
+infinity (serialized as the string `"infinity"`), including when
+resampled. All four paired finiteness counts are retained.
+
+The same block resamples drive all estimable endpoints in each scenario.
+The Bonferroni family includes throughput rows submitted with the run,
+deadline endpoints, and p99 contrasts, including any nonestimable
+contrasts. An adjusted upper bound at or below its configured limit
+passes, and an adjusted lower bound strictly above it fails.
+Other results are inconclusive. The adaptive versus fixed1 all-offer
+p99 contrast uses the preregistered 1.10 ratio limit. Treat p99 and
+deadline misses as separate endpoints. This opt-in analysis applies to
+prospective comparisons. The output remains exploratory,
+development-only, and carries a null release score.
