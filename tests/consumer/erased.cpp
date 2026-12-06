@@ -46,6 +46,7 @@ struct receiver {
   environment get_env() const noexcept { return {7}; }
   void set_value(int value) && noexcept {
     *result = value;
+
     if (owner)
       owner->reset();
   }
@@ -168,14 +169,18 @@ static_assert(!std::is_constructible_v<sender, large_source>);
 
 void check_storage_and_lifetime() {
   int destructions = 0;
+
   int result = 0;
+
   alignas(128) std::array<std::byte, 512> bytes{};
+
   sender work{source{&destructions}};
   const auto layout = work.requirements<receiver>();
   check(layout && layout->alignment == 128);
-
   const auto storage = std::span{bytes}.first(layout->bytes);
+
   fail_ordinary_allocation = true;
+
   check(
       work.connect_checked(storage.first(storage.size() - 1), receiver{&result})
           .error() == ext::erased_storage_error::short_backing);
@@ -189,6 +194,7 @@ void check_storage_and_lifetime() {
   owner.emplace(std::move(*connection));
   ex::start(*owner);
   check(!owner && result == 7 && destructions == 1);
+
   check(work.requirements<receiver>().error() ==
         ext::erased_storage_error::empty_sender);
 
@@ -197,7 +203,9 @@ void check_storage_and_lifetime() {
     auto unstarted = unused.connect_checked(storage, receiver{&result});
     check(unstarted.has_value());
   }
+
   check(destructions == 2);
+
   fail_ordinary_allocation = false;
 }
 
@@ -229,30 +237,43 @@ void check_stop_query_and_completions() {
       ex::completion_signatures<ex::set_error_t(payload), ex::set_stopped_t()>,
       ext::erased_queries<sched_flow::inplace_stop_token(
           sched_flow::get_stop_token_t)>>;
+
   static_assert(
       ex::receiver_of<view, ex::completion_signatures<ex::set_error_t(payload),
                                                       ex::set_stopped_t()>>);
+
   sched_flow::inplace_stop_source source;
+
   int result = 0;
   stopped_error_receiver target{source.get_token(), &result};
   view error{target};
   check(!sched_flow::get_stop_token(ex::get_env(error)).stop_requested());
   ex::set_error(std::move(error), payload{});
+
   check(result == 1);
+
   view stopped{target};
+
   source.request_stop();
+
   check(sched_flow::get_stop_token(ex::get_env(stopped)).stop_requested());
   ex::set_stopped(std::move(stopped));
+
   check(result == 2);
 }
 
 void check_scheduler() {
   ex::inline_scheduler concrete;
+
   using scheduler =
       ext::any_scheduler<ex::completion_signatures<ex::set_value_t()>>;
+
   static_assert(ex::scheduler<scheduler>);
+
   static_assert(!std::is_constructible_v<scheduler, ex::inline_scheduler &&>);
+
   scheduler erased{concrete};
+
   ex::inline_scheduler other;
   check(erased == scheduler{other});
   check(ex::get_forward_progress_guarantee(erased) ==
@@ -260,11 +281,14 @@ void check_scheduler() {
   auto work = ex::schedule(erased);
   check(ex::get_completion_scheduler<ex::set_value_t>(ex::get_env(work)) ==
         erased);
+
   bool done = false;
+
   alignas(128) std::array<std::byte, 512> bytes{};
   auto op = work.connect_checked(bytes, schedule_receiver{&done});
   check(op.has_value());
   ex::start(*op);
+
   check(done);
 }
 
@@ -273,22 +297,30 @@ void check_deferred_scheduling() {
       ex::completion_signatures<ex::set_value_t(), ex::set_stopped_t()>,
       ext::erased_queries<sched_flow::inplace_stop_token(
           sched_flow::get_stop_token_t)>>;
+
   ex::manual_execution_context context;
   auto underlying = context.get_scheduler();
   scheduler erased{underlying};
   auto work = ex::schedule(erased);
+
   static_assert(!has_query<ex::env_of_t<decltype(work)>,
                            ex::get_completion_scheduler_t<ex::set_stopped_t>>);
+
   sched_flow::inplace_stop_source source;
+
   int result = 0;
+
   alignas(128) std::array<std::byte, 512> bytes{};
   auto pending = work.connect_checked(
       bytes, stopped_error_receiver{source.get_token(), &result});
   check(pending.has_value());
   ex::start(*pending);
   ext::erased_operation owner{std::move(*pending)};
+
   check(result == 0);
+
   source.request_stop();
+
   check(context.run_one() && result == 2 && !context.run_one());
 }
 
@@ -297,32 +329,43 @@ void check_hosted_connect() {
   ex::inline_scheduler concrete;
   ext::any_scheduler<> erased{concrete};
   auto work = ex::schedule(erased);
+
   static_assert(ex::sender_to<decltype(work), schedule_receiver>);
+
   bool done = false;
   auto connect = [&] {
     return ex::connect(std::move(work), schedule_receiver{&done});
   };
+
   fail_ordinary_allocation = true;
+
   bool exhausted = false;
   try {
     (void)connect();
   } catch (const std::bad_alloc &) {
     exhausted = true;
   }
+
   fail_ordinary_allocation = false;
+
   check(exhausted && !done);
+
   auto op = connect();
   ex::start(op);
+
   check(done);
 
   int destructions = 0;
+
   int result = 0;
   {
     auto aligned =
         ex::connect(sender{source{&destructions}}, receiver{&result});
     ex::start(aligned);
+
     check(result == 7);
   }
+
   check(destructions == 1);
 }
 #else
@@ -333,8 +376,11 @@ static_assert(!ex::sender_to<sender, receiver>);
 
 int main() {
   check_storage_and_lifetime();
+
   check_stop_query_and_completions();
+
   check_scheduler();
+
   check_deferred_scheduling();
 #ifndef TEST_WITHOUT_EXCEPTIONS
   check_hosted_connect();

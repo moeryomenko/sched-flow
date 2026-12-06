@@ -622,40 +622,53 @@ static_assert(std::same_as<
 
 int main() {
   int output = 0;
+
   int transforms = 0;
   target receiver{&output, {&transforms}};
+
   domain::node<0> sender{40};
   (void)ex::get_completion_signatures(sender, receiver.env);
+
   if (transforms != 0 || output != 0) {
     return 1;
   }
+
   auto operation = ex::connect(sender, receiver);
+
   if (transforms != 2 || output != 0) {
     return 2;
   }
+
   ex::start(operation);
+
   if (output != 42) {
     return 3;
   }
 
   auto by_reference = ex::connect(reference_source{}, receiver);
   ex::start(by_reference);
+
   if (output != 8) {
     return 4;
   }
 
   int moves = 0;
+
   int steps = 0;
+
   (void)ex::get_completion_signatures(prvalue_source{&moves, &steps},
                                       receiver.env);
   if (moves != 0 || steps != 0) {
     return 5;
   }
+
   auto prvalue = ex::connect(prvalue_source{&moves, &steps}, receiver);
   if (moves != 0 || steps != 2 || output != 8) {
     return 6;
   }
+
   ex::start(prvalue);
+
   if (output != 9) {
     return 7;
   }
@@ -663,6 +676,7 @@ int main() {
   sched_flow::inplace_stop_source source;
   auto expression = ex::detail::make_sender(
       tag_hook{}, 0, environment_sender{source.get_token()});
+
   auto joined =
       ex::detail::joined_env{ex::empty_env{}, ex::get_env(expression)};
   if (sched_flow::get_stop_token(joined) != source.get_token() ||
@@ -675,5 +689,6 @@ int main() {
                                              terminal_sender{7});
   auto child = ex::connect(std::move(passthrough), receiver);
   ex::start(child);
+
   return output == 7 ? 0 : 9;
 }

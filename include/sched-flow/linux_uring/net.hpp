@@ -446,11 +446,13 @@ private:
   auto bind_stop() noexcept -> stop_binding {
     if (!token_.stop_possible())
       return {};
+
     return {
         this,
         +[](void *context, stop_notification signal) noexcept -> void * {
           auto &self = *static_cast<socket_operation *>(context);
           self.callback_.emplace(std::as_const(self.token_), signal);
+
           return &self.callback_;
         },
         +[](void *context) noexcept {
@@ -480,6 +482,7 @@ private:
       execution::set_value(std::move(receiver), std::move(*result));
       return;
     }
+
     std::terminate(); // The provider must match its declared value channel.
   }
 

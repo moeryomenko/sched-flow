@@ -41,6 +41,7 @@ void check(bool condition, char const *message) {
 extern "C" int __wrap_io_uring_register_ifq(io_uring *,
                                             io_uring_zcrx_ifq_reg *ifq) {
   ++registrations;
+
   auto &area = *reinterpret_cast<io_uring_zcrx_area_reg *>(ifq->area_ptr);
   auto const &region =
       *reinterpret_cast<io_uring_region_desc *>(ifq->region_ptr);
@@ -71,7 +72,9 @@ void register_and_validate_geometry() {
   auto *bytes = static_cast<std::byte *>(pages);
   std::span backing{bytes, page_size};
   std::span refill{bytes + page_size, page_size};
+
   io_uring ring{};
+
   auto const expect_error = [](auto const &result, int error) {
     return !result && result.error() == error;
   };
@@ -102,6 +105,7 @@ void register_and_validate_geometry() {
                      EPROTO),
         "reject unreported chunk size");
   reply = register_reply::success;
+
   auto queue = register_receive_queue(ring, 9, 0, backing, refill, 4);
   check(queue && queue->id == 7 && queue->chunk_size == page_size &&
             queue->area_token == (std::uint64_t{1} << IORING_ZCRX_AREA_SHIFT) &&
@@ -120,6 +124,7 @@ void receive_and_retire() {
   constexpr auto token = std::uint64_t{1} << IORING_ZCRX_AREA_SHIFT;
   receive_area area{backing,
                     {.chunk_size = 16, .token = token, .fragment_budget = 8}};
+
   io_uring_sqe sqe{};
   check(!area.arm(sqe, {.fd = 3, .id = 1, .bytes = 9, .cq_space = 12}),
         "reject unreserved fragment burst");
@@ -145,8 +150,10 @@ void receive_and_retire() {
   cqe->user_data = 1;
   cqe->flags = IORING_CQE_F_MORE;
   cqe->res = 2;
+
   io_uring_zcrx_cqe const extra{.off = token | 3U, .__pad = 0};
   std::memcpy(cqe_storage.data() + sizeof(io_uring_cqe), &extra, sizeof(extra));
+
   auto first = area.complete_cqe32(*cqe);
   auto second =
       area.complete(1, IORING_CQE_F_MORE, 2, {.off = token | 6U, .__pad = 0});
@@ -166,10 +173,13 @@ void receive_and_retire() {
   check(!area.refill_one(head, tail, entries) && tail == UINT32_MAX,
         "refill waits for the lease");
   retained = {};
+
   check(area.refill_one(head, tail, entries) && tail == 0 &&
             entries[0].off == (token | 3U) && entries[0].len == 2,
         "release publishes one exact refill and wraps tail");
+
   *second = {};
+
   check(!area.refill_one(head, tail, entries) && area.can_detach() &&
             !area.reusable(),
         "full refill ring and live device both gate reuse");
@@ -191,6 +201,7 @@ void reject_malformed_completions() {
   constexpr auto token = std::uint64_t{1} << IORING_ZCRX_AREA_SHIFT;
   receive_area area{backing,
                     {.chunk_size = 16, .token = token, .fragment_budget = 4}};
+
   io_uring_sqe sqe{};
   check(
       area.arm(sqe, {.fd = 3, .ifq = 1, .id = 4, .bytes = 4, .cq_space = 6}) &&
@@ -225,23 +236,34 @@ void reject_malformed_completions() {
 void rearm_with_independent_fragment_credit() {
   std::array<std::byte, 16> backing{};
   receive_area area{backing, {.chunk_size = 16, .fragment_budget = 1}};
+
   io_uring_sqe sqe{};
+
   receive_request const first{.fd = 3, .id = 1, .bytes = 1, .cq_space = 3};
   auto second = first;
+
   second.id = 2;
+
   check(area.arm(sqe, first), "arm one-byte finite request");
   auto lease = area.complete(1, IORING_CQE_F_MORE, 1, {});
   check(lease && lease->bytes().size() == 1, "finite request returns data");
+
   check(area.complete(1, 0, 0, {}).has_value() && !area.arm(sqe, second),
         "request completion is independent of fragment credit");
+
   *lease = {};
+
   std::array<io_uring_zcrx_rqe, 1> entries{};
+
   std::uint32_t head{};
+
   std::uint32_t tail{};
   check(area.refill_one(head, tail, entries) && !area.arm(sqe, first) &&
             area.arm(sqe, second),
         "owner can rearm with new identity after publishing the refill");
+
   second.id = 3;
+
   check(area.complete(2, 0, 0, {}).has_value() && !area.arm(sqe, second) &&
             area.confirm_detached() && area.reusable(),
         "short zero final seals stream; detach can scrub pending RQEs");
@@ -250,6 +272,7 @@ void rearm_with_independent_fragment_credit() {
 void failed_cancel_leaves_target_live() {
   std::array<std::byte, 16> backing{};
   receive_area area{backing, {.chunk_size = 16, .fragment_budget = 1}};
+
   io_uring_sqe sqe{};
   check(area.arm(sqe, {.fd = 3, .id = 1, .bytes = 1, .cq_space = 3}) &&
             area.cancel(sqe, 2),
@@ -266,8 +289,12 @@ void failed_cancel_leaves_target_live() {
 
 int main() {
   register_and_validate_geometry();
+
   receive_and_retire();
+
   reject_malformed_completions();
+
   rearm_with_independent_fragment_credit();
+
   failed_cancel_leaves_target_live();
 }

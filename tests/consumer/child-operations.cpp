@@ -89,27 +89,29 @@ void selected_and_forwarded_channels() {
           ex::let_value([](int &value) noexcept { return ex::just(++value); }),
       observe{&result});
   check(result == 11);
-
   run(ex::let_error(ex::just_error(7),
                     [](int &value) noexcept { return ex::just(value * 2); }),
       observe{&result});
   check(result == 14);
-
   run(ex::let_stopped(ex::just_stopped(),
                       []() noexcept { return ex::just(3); }),
       observe{&result});
   check(result == 3);
-
   run(ex::let_value(ex::just_error(9), not_a_sender{}), observe{&result});
   check(result == -9);
 }
 
 void staged_transitions() {
   ex::manual_execution_context target;
+
   ex::manual_execution_context origin;
+
   const auto on_target = target.get_scheduler();
+
   const auto on_origin = origin.get_scheduler();
+
   int result = 0;
+
   int started = 0;
   auto make_child = [&] {
     return ex::then(ex::just(7), [&](int value) noexcept {
@@ -120,40 +122,51 @@ void staged_transitions() {
   auto starts =
       ex::connect(ex::starts_on(on_target, make_child()), observe{&result});
   ex::start(starts);
-  check(started == 0 && result == 0);
-  check(target.run_one());
-  check(started == 1 && result == 7);
 
+  check(started == 0 && result == 0);
+
+  check(target.run_one());
+
+  check(started == 1 && result == 7);
   result = 0;
   auto transfer =
       ex::connect(make_child() | ex::continues_on(on_target), observe{&result});
   ex::start(transfer);
-  check(started == 2 && result == 0);
-  check(target.run_one());
-  check(result == 7);
 
+  check(started == 2 && result == 0);
+
+  check(target.run_one());
+
+  check(result == 7);
   result = 0;
   auto stopped = ex::connect(ex::schedule_from(on_target, ex::just_stopped()),
                              observe{&result});
   ex::start(stopped);
-  check(result == 0 && target.run_one() && result == -200);
 
+  check(result == 0 && target.run_one() && result == -200);
   result = 0;
   auto scoped =
       ex::connect(ex::on(on_target, make_child()),
                   with_scheduler<decltype(on_origin)>{{&result}, on_origin});
   ex::start(scoped);
-  check(started == 2 && result == 0);
-  check(target.run_one());
-  check(started == 3 && result == 0);
-  check(origin.run_one());
-  check(result == 7);
 
+  check(started == 2 && result == 0);
+
+  check(target.run_one());
+
+  check(started == 3 && result == 0);
+
+  check(origin.run_one());
+
+  check(result == 7);
   result = 0;
+
   target.finish();
+
   auto rejected = ex::connect(ex::continues_on(ex::just_error(29), on_target),
                               observe{&result});
   ex::start(rejected);
+
   check(result == -200 && !target.run_one());
 }
 
@@ -232,11 +245,16 @@ void dependent_lifetime(bool deferred) {
   auto sender = ex::let_value(ex::just(12), [&](int &value) noexcept {
     return borrowed_child{&value, &out, deferred};
   });
+
   using S = decltype(sender);
+
   using R = destroying_receiver;
+
   using Op = ex::connect_result_t<S, R>;
+
   static_assert(std::same_as<ex::completion_signatures_of_t<S>,
                              borrowed_child::completion_signatures>);
+
   static_assert(!std::move_constructible<Op>);
 
   struct direct_connection {
@@ -250,11 +268,13 @@ void dependent_lifetime(bool deferred) {
   out.destroy = [](void *pointer) noexcept {
     static_cast<std::optional<Op> *>(pointer)->reset();
   };
+
   ex::start(operation.emplace(direct_connection{sender, out}));
   if (deferred) {
     check(operation.has_value() && out.resume && out.observed == 0);
     out.resume(out.pending);
   }
+
   check(!operation.has_value() && out.observed == 17 && out.child_destroyed);
 }
 
@@ -334,11 +354,14 @@ void transition_failures_and_exceptions() {
 
   auto child =
       ex::let_value(ex::just(), []() noexcept { return throwing_connect{}; });
+
   using signatures = ex::completion_signatures_of_t<decltype(child)>;
+
   static_assert(
       std::same_as<signatures, ex::completion_signatures<
                                    ex::set_value_t(int),
                                    ex::set_error_t(std::exception_ptr)>>);
+
   run(std::move(child), observe{&result});
   check(result == -100);
   run(ex::let_value(ex::just(),
@@ -348,12 +371,16 @@ void transition_failures_and_exceptions() {
 
   ex::manual_execution_context target;
   auto scheduler = target.get_scheduler();
+
   result = 0;
   auto starts = ex::connect(ex::starts_on(scheduler, throwing_connect{}),
                             observe{&result});
   ex::start(starts);
+
   check(result == 0);
+
   check(target.run_one());
+
   check(result == -100);
 
   throws_on_copy input;
@@ -363,7 +390,9 @@ void transition_failures_and_exceptions() {
                     [](throws_on_copy &) noexcept { return ex::just(2); }),
       observe{&result});
   check(result == -100);
+
   auto transfer = ex::schedule_from(scheduler, std::move(predecessor));
+
   result = 0;
   run(std::move(transfer), capture_receiver{&result});
   check(result == -100 && !target.run_one());
@@ -379,12 +408,19 @@ struct read_scheduler {
 
 void scoped_closure_context() {
   ex::manual_execution_context target;
+
   ex::manual_execution_context origin;
+
   ex::manual_execution_context fallback;
+
   auto on_target = target.get_scheduler();
+
   auto on_origin = origin.get_scheduler();
+
   auto on_fallback = fallback.get_scheduler();
+
   int result = 0;
+
   auto prior_work = ex::let_value(ex::schedule(on_origin), [&]() noexcept {
     return ex::then(ex::read_env(read_scheduler{}),
                     [&](auto scheduler) noexcept {
@@ -404,15 +440,21 @@ void scoped_closure_context() {
       std::move(composed),
       with_scheduler<decltype(on_fallback)>{{&result}, on_fallback});
   ex::start(operation);
+
   check(result == 0 && !target.run_one() && !fallback.run_one());
+
   check(origin.run_one());
   check(result == 0 && !origin.run_one());
-  check(target.run_one());
-  check(result == 0 && !fallback.run_one());
-  check(origin.run_one());
-  check(result == 24);
 
+  check(target.run_one());
+
+  check(result == 0 && !fallback.run_one());
+
+  check(origin.run_one());
+
+  check(result == 24);
   result = 0;
+
   auto scoped = ex::on(on_target, ex::then(ex::read_env(read_scheduler{}),
                                            [&](auto scheduler) noexcept {
                                              check(scheduler == on_target);
@@ -422,10 +464,11 @@ void scoped_closure_context() {
       ex::connect(std::move(scoped),
                   with_scheduler<decltype(on_origin)>{{&result}, on_origin});
   ex::start(in_target);
+
   check(result == 0 && target.run_one() && result == 0);
   check(origin.run_one() && result == 17);
-
   result = 0;
+
   auto from_fallback = ex::on(ex::read_env(read_scheduler{}), on_target,
                               ex::then([&](auto scheduler) noexcept {
                                 check(scheduler == on_fallback);
@@ -435,6 +478,7 @@ void scoped_closure_context() {
       std::move(from_fallback),
       with_scheduler<decltype(on_fallback)>{{&result}, on_fallback});
   ex::start(restores_fallback);
+
   check(target.run_one() && result == 0 && !origin.run_one());
   check(fallback.run_one() && result == 84);
 }
@@ -492,6 +536,7 @@ struct domain_scheduler {
 
 void domain_customizations() {
   const domain_scheduler target{62};
+
   int result = 0;
   run(ex::starts_on(target, ex::just(1)), observe{&result});
   check(result == 62);
@@ -510,11 +555,17 @@ void domain_customizations() {
 int main() {
 #if !defined(TEST_WITHOUT_EXCEPTIONS)
   selected_and_forwarded_channels();
+
   staged_transitions();
+
   dependent_lifetime(false);
+
   dependent_lifetime(true);
+
   transition_failures_and_exceptions();
+
   scoped_closure_context();
+
   domain_customizations();
 #endif
 }

@@ -14,6 +14,7 @@ ring_owner::start_storage(ring_manifest &manifest) noexcept {
       io_uring_queue_init_params(config_.entries, &storage_, &params);
   if (setup < 0)
     return std::unexpected(startup_error{startup_stage::setup, -setup});
+
   storage_live_ = true;
   manifest.storage_setup_flags = params.flags;
   manifest.storage_features = params.features;
@@ -27,11 +28,14 @@ ring_owner::start_storage(ring_manifest &manifest) noexcept {
   const int enabled = io_uring_enable_rings(&storage_);
   if (enabled < 0)
     return std::unexpected(startup_error{startup_stage::enable, -enabled});
+
   const int progress = io_uring_get_events(&storage_);
   if (progress < 0)
     return std::unexpected(
         startup_error{startup_stage::polling_profile, -progress});
+
   manifest.polling.iopoll = true;
+
   return {};
 }
 
@@ -39,8 +43,11 @@ int ring_owner::probe_sqpoll_wake() noexcept {
   // The submit result cannot prove asynchronous consumption. Exercise the
   // real eventfd wake and observe its completion before exposing the ring.
   signal();
+
   io_uring_cqe *entry = nullptr;
+
   __kernel_timespec timeout{1, 0};
+
   const int waited = io_uring_wait_cqe_timeout(&ring_, &entry, &timeout);
   if (waited < 0)
     return waited;
@@ -53,7 +60,9 @@ int ring_owner::probe_sqpoll_wake() noexcept {
   const int rearmed = io_uring_submit(&ring_);
   if (rearmed < 0)
     return rearmed;
+
   submissions_.observe_flush(ring_.sq.sqe_head);
+
   return 0;
 }
 

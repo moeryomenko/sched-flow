@@ -207,6 +207,7 @@ struct inline_scheduler::attributes {
     if (&tag != &ex::get_completion_scheduler<ex::set_value_t>) {
       std::abort();
     }
+
     return {};
   }
 };
@@ -300,7 +301,9 @@ template <channel Channel> struct delivery_sender {
 
 template <channel Channel> bool completes_and_destroys(int expected) {
   using state = delivery_state<Channel>;
+
   std::unique_ptr<state> owner;
+
   int result = 0;
   // Direct initialization elides the immovable connect result; reset frees
   // the storage so a post-completion state access is visible to ASan.
@@ -308,6 +311,7 @@ template <channel Channel> bool completes_and_destroys(int expected) {
       new state(ex::connect(delivery_sender<Channel>{},
                             destroying_receiver<Channel>{&owner, &result})));
   ex::start(*owner);
+
   return owner == nullptr && result == expected;
 }
 
@@ -316,12 +320,15 @@ template <channel Channel> bool completes_and_destroys(int expected) {
 int main() {
   int queries = 0;
   leaf sender{&queries};
+
   destination receiver{};
   static_cast<void>(
       ex::get_completion_signatures(sender, ex::get_env(receiver)));
   auto state = ex::connect(sender, receiver);
+
   int value = 0;
   ex::set_value(static_cast<destination &&>(receiver), value);
+
   return queries == 0 && value == 1 && ex::start(state) == 7 &&
                  ex::set_error(destination{}, typed_error{9}) == 9 &&
                  completes_and_destroys<channel::value>(1) &&

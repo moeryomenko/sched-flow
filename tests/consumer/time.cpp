@@ -94,6 +94,7 @@ struct receiver {
   }
   void set_error(ex::manual_timer_error error) && noexcept {
     check(error == ex::manual_timer_error::invalid_deadline);
+
     record(outcome::error);
   }
   void set_error(int error) && noexcept {
@@ -102,6 +103,7 @@ struct receiver {
   }
   void set_error(const std::exception_ptr &error) && noexcept {
     check(static_cast<bool>(error));
+
     record(outcome::error);
   }
   template <std::size_t I>
@@ -119,6 +121,7 @@ struct receiver {
 private:
   void record(outcome result) noexcept {
     check(seen->result == outcome::pending);
+
     seen->result = result;
     if (seen->facade != nullptr) {
       seen->facade->reset();
@@ -145,6 +148,7 @@ void run(Sender &&sender, receiver result, auto drive) {
     drive();
     operation->reset();
     result.seen->facade = nullptr;
+
     check(storage.idle());
   }
 }
@@ -152,42 +156,54 @@ void run(Sender &&sender, receiver result, auto drive) {
 void timers() {
   ex::manual_execution_context clock;
   const auto scheduler = clock.get_scheduler();
+
   observations relative;
+
   auto timer = time::schedule_after(scheduler, 3ms);
+
   check(clock.advance_by(2ms));
   run(timer, {&relative}, [&] {
     check(clock.advance_by(2ms) && !clock.run_one());
     check(clock.advance_by(1ms) && clock.run_one());
   });
+
   check(relative.result == outcome::value);
 
   observations past;
   run(time::schedule_at(scheduler, time::monotonic_clock::time_point{}),
       {&past}, [&] { check(clock.run_one()); });
+
   check(past.result == outcome::value);
 
   observations conversion_overflow;
   run(time::schedule_after(scheduler, std::chrono::hours::max()),
       {&conversion_overflow}, [] {});
+
   check(conversion_overflow.result == outcome::error);
 
   check(clock.advance_to(time::monotonic_clock::time_point::max()));
+
   observations addition_overflow;
   run(time::schedule_after(scheduler, 1ms), {&addition_overflow}, [] {});
+
   check(addition_overflow.result == outcome::error);
 }
 
 void races() {
   observations value;
+
   bool late_started = false;
+
   bool late_saw_stop = false;
   auto late = ex::then(ex::read_env(sched_flow::get_stop_token),
                        [&](const auto &token) noexcept {
                          late_started = true;
                          late_saw_stop = token.stop_requested();
+
                          return 2;
                        });
   run(time::when_any(ex::just(7), std::move(late)), {&value}, [] {});
+
   check(value.result == outcome::value && value.index == 0 &&
         value.payload == 7 && late_started && late_saw_stop);
 
@@ -196,33 +212,43 @@ void races() {
     return ex::then(time::schedule_after(clock.get_scheduler(), 1ms),
                     []() noexcept { return 1; });
   };
+
   observations error;
   run(time::when_any(delayed(), ex::just_error(9)), {&error}, [&] {
     check(error.result == outcome::pending);
+
     check(clock.advance_by(1ms) && clock.run_one());
   });
+
   check(error.result == outcome::error && error.index == 1 &&
         error.payload == 9);
 
   observations loser_error;
   run(time::when_any(ex::just(5), ex::just_error(9)), {&loser_error}, [] {});
+
   check(loser_error.result == outcome::value && loser_error.payload == 5);
 
   observations nested;
+
   auto conditional = ex::let_value(
       ex::just(2), [](int &value) noexcept { return ex::just(value + 1); });
   auto normalized =
       ex::then(ex::stopped_as_optional(std::move(conditional)),
                [](const auto &value) noexcept { return value.value_or(0); });
   run(time::when_any(std::move(normalized), ex::just(9)), {&nested}, [] {});
+
   check(nested.result == outcome::value && nested.payload == 3);
 
   observations stopped;
   run(time::when_any(ex::just_stopped(), ex::just_error(6)), {&stopped}, [] {});
+
   check(stopped.result == outcome::stopped);
+
   sched_flow::inplace_stop_source source;
   check(source.request_stop());
+
   observations downstream;
+
   late_started = false;
   run(time::when_any(ex::then(ex::just(),
                               [&]() noexcept {
@@ -262,6 +288,7 @@ struct immediate_timer_scheduler {
 void timeouts() {
   ex::manual_execution_context clock;
   const auto scheduler = clock.get_scheduler();
+
   bool primary_started = false;
   auto primary = [&] {
     return ex::then(ex::just(), [&]() noexcept {
@@ -269,73 +296,95 @@ void timeouts() {
       return 42;
     });
   };
+
   observations value;
   run(time::timeout_after(primary(), scheduler, 1ms), {&value}, [&] {
     check(primary_started && value.result == outcome::pending);
+
     check(clock.advance_by(1ms) && clock.run_one());
   });
+
   check(value.result == outcome::value && value.payload == 42);
 
   observations primary_error;
   run(time::timeout_after(ex::just_error(6), scheduler, 1ms), {&primary_error},
       [&] { check(clock.advance_by(1ms) && clock.run_one()); });
+
   check(primary_error.result == outcome::error && primary_error.payload == 6);
 
   observations primary_stop;
   run(time::timeout_after(ex::just_stopped(), scheduler, 1ms), {&primary_stop},
       [&] { check(clock.advance_by(1ms) && clock.run_one()); });
+
   check(primary_stop.result == outcome::stopped);
 
   primary_started = false;
+
   observations inline_expiry;
   run(time::timeout_after(primary(), immediate_timer_scheduler{}, 1ms),
       {&inline_expiry}, [] {});
+
   check(inline_expiry.result == outcome::expired && !primary_started);
 
   observations expiry_during_primary_start;
   auto reentrant_primary = ex::then(ex::just(), [&]() noexcept {
     check(clock.advance_by(1ms) && clock.run_one());
+
     check(expiry_during_primary_start.result == outcome::pending);
+
     return 17;
   });
   run(time::timeout_after(std::move(reentrant_primary), scheduler, 1ms),
       {&expiry_during_primary_start}, [] {});
+
   check(expiry_during_primary_start.result == outcome::expired);
 
   observations expiry;
   run(time::timeout_after(time::schedule_after(scheduler, 2ms), scheduler, 1ms),
       {&expiry}, [&] {
         check(clock.advance_by(1ms) && clock.run_one());
+
         check(expiry.result == outcome::pending);
+
         check(clock.advance_by(1ms) && clock.run_one());
       });
+
   check(expiry.result == outcome::expired);
 
   observations provider_error;
   run(time::timeout_after(primary(), scheduler, std::chrono::hours::max()),
       {&provider_error}, [] {});
+
   check(provider_error.result == outcome::error && !primary_started);
 
   sched_flow::inplace_stop_source source;
+
   observations downstream;
   run(time::timeout_after(time::schedule_after(scheduler, 2ms), scheduler, 1ms),
       {&downstream, source.get_token()}, [&] {
         check(source.request_stop());
+
         check(clock.advance_by(1ms) && clock.run_one());
+
         check(downstream.result == outcome::pending);
+
         check(clock.advance_by(1ms) && clock.run_one());
       });
+
   check(downstream.result == outcome::stopped);
 
   clock.finish();
+
   observations independent_stop;
   run(time::timeout_after(primary(), scheduler, 1ms), {&independent_stop},
       [] {});
+
   check(independent_stop.result == outcome::unavailable && !primary_started);
 }
 
 void repetition() {
   unsigned iterations = 0;
+
   observations completed;
   run(time::repeat_n(
           [&]() noexcept {
@@ -347,8 +396,11 @@ void repetition() {
   check(completed.result == outcome::value && iterations == 100000);
 
   ex::manual_execution_context clock;
+
   sched_flow::inplace_stop_source source;
+
   observations stopped;
+
   iterations = 0;
   run(time::repeat_n(
           [&]() noexcept {
@@ -359,7 +411,9 @@ void repetition() {
       {&stopped, source.get_token()}, [&] {
         check(iterations == 1);
         check(clock.advance_by(1ms) && clock.run_one() && iterations == 2);
+
         check(source.request_stop());
+
         check(clock.advance_by(1ms) && clock.run_one());
         check(!clock.run_one());
       });
@@ -369,7 +423,9 @@ void repetition() {
 template <bool Static> void timed_fan_in_under_cleanup() {
   ex::manual_execution_context clock;
   const auto scheduler = clock.get_scheduler();
+
   observations result;
+
   int releases = 0;
   auto work = time::with_resource(
       ex::just(12),
@@ -378,18 +434,22 @@ template <bool Static> void timed_fan_in_under_cleanup() {
             ex::when_all(ex::just(handle),
                          time::schedule_at(scheduler, clock.now() + 1ms)),
             1, [](int, int &value) noexcept { ++value; });
+
         return time::when_any(std::move(primary),
                               time::schedule_after(scheduler, 2ms));
       },
       [&](int &handle) noexcept {
         return ex::then(ex::just(), [&]() noexcept {
           check(handle == 12);
+
           ++releases;
         });
       });
   run<Static>(std::move(work), {&result}, [&] {
     check(clock.advance_by(1ms) && clock.run_one());
+
     check(releases == 0 && result.result == outcome::pending);
+
     check(clock.advance_by(1ms) && clock.run_one() && !clock.run_one());
   });
   check(releases == 1 && result.result == outcome::value && result.index == 0 &&
@@ -422,8 +482,11 @@ struct borrowed_callable {
 template <bool Repeat, bool Static> void cleanup_waits_for_timed_control() {
   ex::manual_execution_context clock;
   const auto scheduler = clock.get_scheduler();
+
   sched_flow::inplace_stop_source source;
+
   observations result;
+
   cleanup_trace trace;
   auto work = time::with_resource(
       ex::just(41),
@@ -441,6 +504,7 @@ template <bool Repeat, bool Static> void cleanup_waits_for_timed_control() {
       [&](int &handle) noexcept {
         return ex::then(ex::just(), [&]() noexcept {
           check(trace.retirements == 1 && handle == 41);
+
           handle = 0;
           ++trace.releases;
         });
@@ -450,6 +514,7 @@ template <bool Repeat, bool Static> void cleanup_waits_for_timed_control() {
     if constexpr (Repeat) {
       check(source.request_stop());
     }
+
     check(clock.advance_by(1ms) && clock.run_one() && !clock.run_one());
   });
   check(trace.retirements == 1 && trace.releases == 1);
@@ -508,6 +573,7 @@ struct scoped_race_receiver {
   set_value(time::indexed_result<0, std::tuple<int>> &&result) && noexcept {
     auto &observed = trace;
     reset(owner);
+
     check(std::get<0>(result.payload) == 7 && observed.cleaned &&
           !observed.fan_retired && !observed.timer_retired);
     check(!observed.joined);
@@ -525,8 +591,11 @@ struct scoped_race_receiver {
 
 template <bool Composed, bool Static> void scope_joins_timed_race_after_tail() {
   ex::manual_execution_context clock;
+
   time::counting_scope scope;
+
   scope_trace trace;
+
   const auto scheduler = clock.get_scheduler();
   auto loser =
       ex::then(time::schedule_after(scheduler, 2ms),
@@ -557,10 +626,13 @@ template <bool Composed, bool Static> void scope_joins_timed_race_after_tail() {
 
   auto drive = [&] {
     scope.close();
+
     ex::start(join);
+
     check(clock.advance_by(1ms) && clock.run_one());
     check(trace.cleaned == !Composed && !trace.joined);
     check(clock.advance_by(1ms) && clock.run_one() && !clock.run_one());
+
     check(trace.tail_returning && trace.joined);
   };
   if constexpr (Static) {
@@ -584,7 +656,9 @@ template <bool Composed, bool Static> void scope_joins_timed_race_after_tail() {
   } else {
     using operation =
         ex::connect_result_t<decltype(work), scoped_race_receiver>;
+
     std::unique_ptr<operation> owner;
+
     owner.reset(new operation(ex::connect(
         std::move(work),
         scoped_race_receiver{
@@ -641,16 +715,21 @@ void hosted_capture_errors() {
   auto race = ex::connect(time::when_any(payload_sender{}, ex::just_error(9)),
                           capture_receiver{{&any}});
   ex::start(race);
+
   check(any.result == outcome::error && any.index == 0);
 
   ex::manual_execution_context clock;
+
   observations timeout;
   auto deadline = ex::connect(
       time::timeout_after(payload_sender{}, clock.get_scheduler(), 1ms),
       capture_receiver{{&timeout}});
   ex::start(deadline);
+
   check(timeout.result == outcome::pending);
+
   check(clock.advance_by(1ms) && clock.run_one());
+
   check(timeout.result == outcome::error);
 
   observations repeat;
@@ -662,6 +741,7 @@ void hosted_capture_errors() {
                       1),
                   receiver{&repeat});
   ex::start(iterations);
+
   check(repeat.result == outcome::error);
 }
 #endif
@@ -670,22 +750,37 @@ void hosted_capture_errors() {
 
 int main() {
   erased_test::fail_ordinary_allocation = true;
+
   timers();
+
   races();
+
   timeouts();
+
   repetition();
+
   timed_fan_in_under_cleanup<true>();
+
   cleanup_waits_for_timed_control<false, true>();
+
   cleanup_waits_for_timed_control<true, true>();
+
   scope_joins_timed_race_after_tail<true, true>();
+
   scope_joins_timed_race_after_tail<false, true>();
+
   erased_test::fail_ordinary_allocation = false;
 #ifndef TEST_WITHOUT_EXCEPTIONS
   timed_fan_in_under_cleanup<false>();
+
   cleanup_waits_for_timed_control<false, false>();
+
   cleanup_waits_for_timed_control<true, false>();
+
   scope_joins_timed_race_after_tail<true, false>();
+
   scope_joins_timed_race_after_tail<false, false>();
+
   hosted_capture_errors();
 #endif
 }

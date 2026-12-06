@@ -79,6 +79,7 @@ struct arenas {
     auto usage = root.try_usage();
     require(usage && usage->retained <= 2 * block_bytes,
             "invalid retention sample");
+
     return usage->retained;
   }
 };
@@ -140,6 +141,7 @@ void collect(sf::runtime &runtime, std::vector<observation> &records) {
   std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> buffer;
   for (auto lane : trace_lanes) {
     const auto count = runtime.drain_trace(lane, buffer);
+
     require(count <= max_trace - records.size(), "FILE capture limit exceeded");
     for (auto const &event : std::span{buffer}.first(count))
       records.push_back({lane, event});
@@ -165,8 +167,11 @@ void emit_trace(std::vector<observation> const &records, fixture const &input,
                                    "receiver_delivered",
                                    "skipped",
                                    "prefetch_changed"};
+
   std::cout << ",\"runtime_trace\":[";
+
   bool first = true;
+
   for (auto const &[lane, event] : records) {
     require(event.owner_generation == generation && event.offer > 0 &&
                 event.offer <= ids.size(),
@@ -179,25 +184,34 @@ void emit_trace(std::vector<observation> const &records, fixture const &input,
               << ",\"lane\":" << static_cast<unsigned>(lane) << ",\"event\":\""
               << transitions[index] << '"'
               << ",\"ns\":" << input.at(event.time);
+
     if (event.node) {
       require(*event.node < stage_names.size(), "unknown FILE node");
       std::cout << ",\"stage\":\"" << stage_names[*event.node] << '"';
     }
+
     if (event.request)
       std::cout << ",\"logical_request\":" << event.request->logical_id
                 << ",\"native_request\":" << event.request->native_id;
+
     if (event.native_result)
       std::cout << ",\"result\":" << *event.native_result;
+
     if (event.outcome)
       std::cout << ",\"outcome\":" << static_cast<unsigned>(*event.outcome);
+
     if (event.file_error)
       std::cout << ",\"file_error\":" << event.file_error->value();
+
     if (event.queue_depth)
       std::cout << ",\"depth\":" << *event.queue_depth;
+
     if (event.stop != sf::io::stop_reason::none)
       std::cout << ",\"stop\":" << static_cast<unsigned>(event.stop);
+
     std::cout << '}';
   }
+
   std::cout << ']';
 }
 } // namespace
@@ -210,11 +224,14 @@ void file(fixture &input, bool wait_for_offer) {
               ::ftruncate(source.get(), extent) == 0 &&
               ::ftruncate(sink.get(), extent) == 0,
           "could not prepare disposable regular files");
+
   block values, sentinel;
   sentinel.fill(unwritten);
+
   for (std::size_t id = 0; id != input.offers.size(); ++id) {
     for (std::size_t index = 0; index != values.size(); ++index)
       values[index] = fixture_value(input, id * values.size() + index);
+
     const auto offset = static_cast<off_t>(id * block_bytes);
     require(::pwrite(source.get(), values.data(), block_bytes, offset) ==
                     block_bytes &&
@@ -224,6 +241,7 @@ void file(fixture &input, bool wait_for_offer) {
   }
 
   arenas memory;
+
   sf::runtime_control control;
   sf::runtime_config config{
       .agent_mode = sf::runtime_agent_mode::caller_driven,
@@ -233,33 +251,45 @@ void file(fixture &input, bool wait_for_offer) {
       .control = &control};
   auto layout = sf::runtime_requirements(config);
   require(layout.has_value(), "invalid FILE runtime requirements");
+
   void *allocation{};
   require(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0,
           "could not allocate FILE runtime backing");
   const std::unique_ptr<void, decltype(&std::free)> backing{allocation,
                                                             std::free};
   config.backing = {static_cast<std::byte *>(backing.get()), layout->bytes};
+
   auto owner = sf::make_runtime(config);
   if (!owner) {
     const auto error = owner.error();
+
     fail("FILE startup failed: cause=" +
          std::to_string(static_cast<unsigned>(error.cause)) +
          " field=" + std::to_string(static_cast<unsigned>(error.field)) +
          " native=" + std::to_string(error.native_status) +
          " stage=" + std::to_string(error.provider_stage));
   }
+
   auto &runtime = **owner;
+
   std::vector<detail> details(input.offers.size());
+
   std::vector<observation> records;
   records.reserve(max_trace);
+
   std::vector<std::size_t> runtime_ids;
   runtime_ids.reserve(input.offers.size());
+
   std::size_t peak_retained{};
+
   std::atomic<std::size_t> slot{empty};
+
   std::atomic<bool> producer_done{false};
   // One notification per occupied slot, plus an end-of-input notification.
   std::counting_semaphore<2> ready{0};
+
   std::size_t mailbox_acquires{}, mailbox_yields{};
+
   input.origin = clock::now() + 10ms;
   std::jthread producer([&] {
     produce(input, [&](std::size_t id, offer &item) {
@@ -273,6 +303,7 @@ void file(fixture &input, bool wait_for_offer) {
       }
     });
     producer_done.store(true, std::memory_order_release);
+
     if (wait_for_offer)
       ready.release();
   });
@@ -280,19 +311,27 @@ void file(fixture &input, bool wait_for_offer) {
     if (wait_for_offer) {
       require(ready.try_acquire_until(input.limit()),
               "FILE mailbox notification exceeded its drain bound");
+
       ++mailbox_acquires;
     }
+
     const bool done = producer_done.load(std::memory_order_acquire);
+
     const auto id = slot.load(std::memory_order_acquire);
     if (id == empty) {
       if (done)
         break;
+
       require(clock::now() < input.limit(),
               "FILE mailbox exceeded its drain bound");
+
       ++mailbox_yields;
+
       std::this_thread::yield();
+
       continue;
     }
+
     require(clock::now() < input.limit(),
             "FILE replay exceeded its drain bound");
     auto &item = input.offers[id];
@@ -300,7 +339,9 @@ void file(fixture &input, bool wait_for_offer) {
     descriptor from(::fcntl(source.get(), F_DUPFD_CLOEXEC, 0));
     descriptor to(::fcntl(sink.get(), F_DUPFD_CLOEXEC, 0));
     auto source_file = sf::runtime_file::inspect(from.get());
+
     auto output_file = sf::runtime_file::inspect(to.get());
+
     auto read = memory.read.try_reserve(memory.read_generation);
     auto write = memory.write.try_reserve(memory.write_generation);
     require(source_file && output_file && read && write,
@@ -316,9 +357,13 @@ void file(fixture &input, bool wait_for_offer) {
                                              {2.0F, 1.0F},
                                              input.origin + ns{item.deadline}}),
                      data, input);
+
       peak_retained = std::max(peak_retained, memory.retained());
+
       runtime_ids.push_back(id);
+
       data.start = input.now();
+
       ex::start(work.state);
       if (work.result &&
           std::holds_alternative<sf::runtime_error>(*work.result)) {
@@ -330,18 +375,23 @@ void file(fixture &input, bool wait_for_offer) {
                 "rejected FILE operation took descriptor ownership");
       } else {
         const auto read_fd = from.release();
+
         const auto write_fd = to.release();
+
         while (!work.result) {
           require(clock::now() < input.limit(),
                   "FILE operation did not retire");
+
           for (auto lane : lanes)
             static_cast<void>(runtime.drive(lane, 1));
+
           collect(runtime, records);
         }
         require(::fcntl(read_fd, F_GETFD) == -1 && errno == EBADF &&
                     ::fcntl(write_fd, F_GETFD) == -1 && errno == EBADF,
                 "FILE descriptors survived terminal completion");
         data.descriptor_check = input.now();
+
         if (auto *result =
                 std::get_if<sf::file_transform_result>(&*work.result)) {
           require(result->read.bytes == block_bytes &&
@@ -352,18 +402,24 @@ void file(fixture &input, bool wait_for_offer) {
           std::ranges::copy(result->output.bytes(),
                             std::as_writable_bytes(std::span{values}).begin());
           check_block(values, input, id, true);
+
           data.read_bytes = result->read.bytes;
           item.confirmed = result->written.bytes;
           item.delivery = data.callback;
+
           result->output.reset();
+
           data.output_return = input.now();
         } else {
           auto const &failure =
               std::get<sf::file_transform_error>(*work.result);
+
           data.failure_stage = failure.stage;
           data.read_bytes = failure.read.bytes;
           item.confirmed = failure.written.bytes;
+
           const auto *error = std::get_if<sf::io::io_error>(&failure.cause);
+
           const auto *stop = std::get_if<sf::io::stop_reason>(&failure.cause);
           if ((error && error->stop == sf::io::stop_reason::deadline) ||
               (stop && *stop == sf::io::stop_reason::deadline))
@@ -374,6 +430,7 @@ void file(fixture &input, bool wait_for_offer) {
             item.error = error->code.value();
             if (failure.stage == sf::file_transform_stage::read)
               data.read_bytes = error->confirmed_bytes;
+
             if (failure.stage == sf::file_transform_stage::write) {
               item.confirmed = error->confirmed_bytes;
               data.sink_known = error->effects == sf::io::effect_state::none;
@@ -384,65 +441,85 @@ void file(fixture &input, bool wait_for_offer) {
     }
     require(memory.retained() == 0,
             "FILE arena charge survived operation and lease release");
+
     collect(runtime, records);
+
     slot.store(empty, std::memory_order_release);
   }
   producer.join();
+
   const auto shutdown = input.now();
+
   runtime.request_shutdown(sf::shutdown_mode::drain);
+
   std::array<bool, lanes.size()> retired{};
   while (!std::ranges::all_of(retired, std::identity{})) {
     require(clock::now() < input.limit(), "FILE runtime did not retire");
+
     for (std::size_t i = 0; i != lanes.size(); ++i)
       if (!retired[i])
         retired[i] =
             runtime.drive(lanes[i], 4) == sf::runtime_progress::retired;
   }
+
   require(runtime.join() == sf::runtime_join::joined,
           "FILE runtime did not join");
+
   const auto joined = input.now();
+
   collect(runtime, records);
+
   const auto metrics = runtime.metrics();
+
   require(memory.read.detach_returns() && memory.write.detach_returns() &&
               memory.domain.reclaim() == 2 &&
               memory.domain.finish().has_value(),
           "FILE arena reclamation did not retire");
+
   const auto reclaimed = input.now();
 
   const auto losses = metrics.trace_losses[0] + metrics.trace_losses[1] +
                       metrics.trace_losses[2];
+
   for (auto const &[lane, event] : records) {
     require(event.offer > 0 && event.offer <= runtime_ids.size(),
             "FILE trace has a missing offer mapping");
     if (event.transition == sf::runtime_transition::accepted) {
       auto &item = input.offers[runtime_ids[event.offer - 1]];
+
       require(item.accept == absent, "duplicate FILE acceptance");
       item.accept = input.at(event.time);
     }
   }
+
   require(losses == 0 && metrics.submission_producer_losses == 0,
           "FILE runtime trace loss; capture is inconclusive");
+
   std::size_t successes{}, accepted{};
+
   for (std::size_t id = 0; id != input.offers.size(); ++id) {
     auto const &item = input.offers[id];
     auto &data = details[id];
+
     accepted += item.accept != absent;
     successes += item.delivery != absent;
+
     if (!data.sink_known)
       continue; // An effectful failure must not be interpreted as unwritten.
     require(::pread(sink.get(), values.data(), block_bytes,
                     static_cast<off_t>(id * block_bytes)) == block_bytes,
             "FILE sink readback failed");
     check_block(values, input, id, item.confirmed == block_bytes);
+
     data.readback = input.now();
     data.verified = true;
   }
+
   require(metrics.offers.offered == runtime_ids.size() &&
               metrics.offers.accepted == accepted &&
               metrics.offers.rejected == runtime_ids.size() - accepted &&
               metrics.offers.delivered == accepted,
           "FILE runtime counts did not reconcile with the independent ledger");
-
   std::cout << ",\"backend\":\"managed-buffered-file-avx2\""
             << ",\"policy\":{\"setting\":\""
             << (wait_for_offer ? "wait-for-offer" : "yield-poll")
@@ -461,6 +538,7 @@ void file(fixture &input, bool wait_for_offer) {
             << ",\"rejected\":" << metrics.offers.rejected
             << ",\"delivered\":" << metrics.offers.delivered
             << "},\"file_stages\":[";
+
   for (std::size_t id = 0; id != details.size(); ++id) {
     auto const &data = details[id];
     std::cout << (id ? ",{" : "{") << "\"id\":" << id
@@ -471,14 +549,18 @@ void file(fixture &input, bool wait_for_offer) {
     field("descriptor_closed_observed_ns", data.descriptor_check);
     field("output_return_ns", data.output_return);
     field("readback_ns", data.readback);
+
     if (data.failure_stage)
       std::cout << ",\"failure_stage\":\""
                 << stage_names[static_cast<std::size_t>(*data.failure_stage)]
                 << '"';
+
     std::cout << '}';
   }
+
   std::cout << "],\"shutdown_ns\":" << shutdown << ",\"joined_ns\":" << joined
             << ",\"reclaimed_ns\":" << reclaimed;
+
   emit_trace(records, input, runtime_ids, metrics.owner_generation);
 }
 } // namespace replay

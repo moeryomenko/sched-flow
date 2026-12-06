@@ -128,6 +128,7 @@ struct bulk_receiver<Form, std::tuple<Policy, Shape, F>, R> {
           } else {
             run_chunks(args...);
           }
+
           ex::set_value(std::move(*receiver), std::forward<Args>(args)...);
         });
   }
@@ -165,6 +166,7 @@ private:
         return static_cast<Shape>(first + width);
       }
     }
+
     return size;
   }
 
@@ -174,6 +176,7 @@ private:
     if (stop_requested()) {
       return false;
     }
+
     const Shape size = *shape;
     if constexpr (Form == bulk_form::chunked) {
       if (size == 0) {
@@ -195,8 +198,10 @@ private:
       if (stop_requested()) {
         return false;
       }
+
       first = last;
     }
+
     return true;
   }
 };
@@ -277,6 +282,7 @@ public:
   constexpr auto operator()(P policy, Shape shape, F &&callable) const
       noexcept(std::is_nothrow_constructible_v<std::decay_t<F>, F>) {
     using Data = std::tuple<P, Shape, std::decay_t<F>>;
+
     return bulk_closure<Tag, Data>{{},
                                    {policy, shape, std::forward<F>(callable)}};
   }

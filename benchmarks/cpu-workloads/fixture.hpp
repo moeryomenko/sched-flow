@@ -61,6 +61,7 @@ struct observations {
       first = cpu;
     else if (last != cpu)
       ++migrations;
+
     last = cpu;
     ++samples;
     verified &= cpu >= 0;
@@ -75,8 +76,10 @@ struct observations {
       return false;
     CPU_SET(cpu, &requested);
     verified = ::sched_setaffinity(0, sizeof(requested), &requested) == 0;
+
     sample();
     verify(cpu);
+
     return verified;
   }
 
@@ -114,6 +117,7 @@ struct cycle {
   explicit cycle(parameters input)
       : next(input.elements), order(input.elements) {
     auto seed = input.seed;
+
     std::iota(order.begin(), order.end(), word{0});
     // Fixed LCG + Fisher–Yates means the table does not depend on the
     // standard library's shuffle/bounded-distribution implementation.
@@ -132,6 +136,7 @@ struct cycle {
       hash = (hash ^ cursor) * 1099511628211ULL;
       cursor = next[cursor];
     }
+
     require(cursor == order.front(), "successor cycle did not close");
   }
 };
@@ -145,6 +150,7 @@ auto prepare_cache(std::span<T> table, bool cold, std::size_t line_bytes)
         std::size_t{8} * ((ebx >> 8U) & 0xFFU) != line_bytes)
       throw unsupported("cold preparation requires matching CLFLUSH support");
   }
+
   const auto stride = line_bytes / sizeof(word);
   const auto bits = [](T value) {
     if constexpr (std::is_floating_point_v<T>)
@@ -166,6 +172,7 @@ auto prepare_cache(std::span<T> table, bool cold, std::size_t line_bytes)
   } else {
     sum += bits(table.back());
   }
+
   return sum;
 }
 

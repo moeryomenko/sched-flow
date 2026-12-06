@@ -339,8 +339,11 @@ struct let_control : child_control_lifetime<let_control<Selected, Child, F, R>,
   void complete(Args &&...args) noexcept {
     if constexpr (std::same_as<Channel, Selected>) {
       [[maybe_unused]] auto active = this->pin();
+
       using Branch = let_branch<F, ChildEnv, Args &&...>;
+
       using Output = typename Branch::Receiver;
+
       try_inline_completion(receiver, [&]() noexcept(Branch::nothrow) {
         auto &branches = child.emplace(
             std::in_place_type<Branch>, callable,
@@ -431,6 +434,7 @@ public:
                                 std::remove_cvref_t<R>>;
     if constexpr (static_storage_env<env_of_t<R>>) {
       auto &storage = get_static_storage(execution::get_env(receiver));
+
       return static_state_operation<Control>(
           storage.template construct<Control>(
               false, std::forward_like<S>(source.template get<2>()),

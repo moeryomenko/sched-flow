@@ -15,7 +15,9 @@ int fail(const char *operation, int error) {
 constexpr unsigned size = 4096;
 int check_readback(io_uring &ring, int fd) {
   alignas(size) std::array<char, size> sent{};
+
   alignas(size) std::array<char, size> received{};
+
   sent.fill('P');
 
   for (const bool write : {true, false}) {
@@ -35,6 +37,7 @@ int check_readback(io_uring &ring, int fd) {
     if (const int rc = io_uring_wait_cqe(&ring, &cqe); rc < 0) {
       return fail("wait for completion", -rc);
     }
+
     const int bytes = cqe->res;
     io_uring_cqe_seen(&ring, cqe);
     if (bytes != static_cast<int>(size)) {
@@ -46,6 +49,7 @@ int check_readback(io_uring &ring, int fd) {
     return fail("verify file contents", EIO);
   }
   std::puts("IOPOLL direct write and readback: 4096 bytes verified");
+
   return 0;
 }
 } // namespace
@@ -57,6 +61,7 @@ int main() {
     return fail("open O_DIRECT file", errno);
   }
   io_uring ring{};
+
   int result;
   if (const int error = ::posix_fallocate(fd, 0, size); error != 0) {
     result = fail("preallocate", error);
@@ -68,5 +73,6 @@ int main() {
     io_uring_queue_exit(&ring);
   }
   ::close(fd);
+
   return result;
 }

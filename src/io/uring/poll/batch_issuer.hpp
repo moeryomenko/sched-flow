@@ -17,8 +17,10 @@ public:
     const auto write = write_.load(std::memory_order_relaxed);
     if (write - read_.load(std::memory_order_acquire) == Capacity)
       return false;
+
     slots_[write % Capacity] = item;
     write_.store(write + 1, std::memory_order_release);
+
     return true;
   }
 
@@ -26,8 +28,10 @@ public:
     const auto read = read_.load(std::memory_order_relaxed);
     if (read == write_.load(std::memory_order_acquire))
       return false;
+
     item = slots_[read % Capacity];
     read_.store(read + 1, std::memory_order_release);
+
     return true;
   }
 

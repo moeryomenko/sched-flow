@@ -47,7 +47,9 @@ extern "C" int
 __wrap_uname(utsname *kernel) noexcept {
   if (!simulated_kernel)
     return __real_uname(kernel);
+
   *kernel = *simulated_kernel;
+
   return 0;
 }
 
@@ -87,6 +89,7 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
         ++fixed_file_writes;
       if (sqe.opcode == IORING_OP_READ_FIXED && sqe.buf_index == 0)
         ++fixed_buffer_reads;
+
       if (sqe.opcode == IORING_OP_WRITE_FIXED && sqe.buf_index == 0)
         ++fixed_buffer_writes;
     }
@@ -94,7 +97,9 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
   const auto pending = io_uring_sq_ready(ring);
   if (!request_short_enter || pending <= 1)
     return __real_io_uring_submit(ring);
+
   request_short_enter = false;
+
   const auto tail = ring->sq.sqe_tail;
   // Present just the first prepared entry to the real kernel. The production
   // owner sees one consumed shared-head entry and the remaining local suffix.
@@ -102,6 +107,7 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
   const int result = __real_io_uring_submit(ring);
   ring->sq.sqe_tail = tail;
   saw_short_enter = result == 1;
+
   return result;
 }
 
@@ -122,7 +128,9 @@ Result const &outcome(std::optional<transfer_outcome> const &value) {
     if (const auto *result = std::get_if<Result>(&*value))
       return *result;
   }
+
   check(false, "unexpected transfer outcome");
+
   std::abort();
 }
 
@@ -135,10 +143,13 @@ public:
   bool pending() noexcept override {
     if (enter_park && !rendezvous_done) {
       rendezvous_done = true;
+
       enter_park->count_down();
       posted->wait();
+
       return false;
     }
+
     return continuous || (adopted && *adopted != 0);
   }
 
@@ -158,13 +169,16 @@ public:
 void transfer_done(void *context,
                    sched_flow::io::uring::transfer_outcome outcome) noexcept {
   auto &value = *static_cast<std::optional<transfer_outcome> *>(context);
+
   check(!value, "native transfer delivered twice");
+
   value = outcome;
 }
 
 void close_done(void *context,
                 std::optional<sched_flow::io::io_error> error) noexcept {
   check(!error, "ordinary native close failed");
+
   ++*static_cast<unsigned *>(context);
 }
 
@@ -172,26 +186,35 @@ int owned_file() {
   char path[] = "./sched-flow-native-XXXXXX";
   const int fd = ::mkostemp(path, O_CLOEXEC);
   check(fd >= 0 && ::unlink(path) == 0, "could not own temporary descriptor");
+
   return fd;
 }
 
 void live_fixed(ring_owner &ring, native_service &service) {
   using namespace sched_flow::io;
+
   using namespace sched_flow::memory;
+
   const int a_fd = owned_file();
+
   const int b_fd = owned_file();
+
   native_resource a, b;
   check(service.attach(a, {a_fd, descriptor_kind::ordinary}) &&
             service.attach(b, {b_fd, descriptor_kind::ordinary}),
         "could not attach fixed-file fixtures");
+
   auto &table = ring.fixed();
+
   const auto a_key = table.register_file(0, a);
   check(a_key.has_value(), "fixed file install failed");
 
   root_account root;
   unit_slot slot{root};
+
   std::array<std::byte, 8> bytes{};
   const std::array requests{reserve_request{&slot, bytes, bytes.size()}};
+
   std::array<reservation, 1> reserved;
   check(root.configure(bytes.size(), 1, 1).has_value() &&
             root.try_reserve(requests, reserved).has_value(),
@@ -205,11 +228,14 @@ void live_fixed(ring_owner &ring, native_service &service) {
   check(buffer.has_value(), "fixed buffer install failed");
 
   work_state work;
+
   work.continuous = true;
+
   auto drive = [&](auto settled) {
     const auto limit = sched_flow::io::uring::clock::now() + 1s;
     while (!settled() && sched_flow::io::uring::clock::now() < limit)
       static_cast<void>(ring.run_one(work));
+
     check(settled(), "live fixed operation did not settle");
   };
   auto settled_transfer = [&](native_transfer &operation, auto &result) {
@@ -219,12 +245,15 @@ void live_fixed(ring_owner &ring, native_service &service) {
   };
 
   const std::array source{std::byte{21}, std::byte{42}};
+
   observe_fixed = true;
+
   std::optional<transfer_outcome> written, read, bad, stale, replacement_write;
   native_transfer write{a, const_buffer{source}, 0, transfer_done, &written};
   settled_transfer(write, written);
   check(outcome<transfer_result>(written).bytes == source.size(),
         "fixed-file write failed");
+
   native_transfer fixed_read{a, *buffer,       *slice, operation_kind::read,
                              0, transfer_done, &read};
   settled_transfer(fixed_read, read);
@@ -232,6 +261,7 @@ void live_fixed(ring_owner &ring, native_service &service) {
             bytes[3] == source[0] && bytes[4] == source[1] &&
             bytes[2] == std::byte{} && bytes[5] == std::byte{},
         "fixed-buffer read did not respect slice");
+
   native_transfer out_of_range{a, *buffer,       *outside, operation_kind::read,
                                0, transfer_done, &bad};
   settled_transfer(out_of_range, bad);
@@ -246,9 +276,11 @@ void live_fixed(ring_owner &ring, native_service &service) {
   settled_transfer(stale_read, stale);
   check(outcome<io_error>(stale).effects == effect_state::none,
         "stale buffer token acquired native effects");
+
   const auto b_key = table.update_file(*a_key, b);
   check(b_key && *b_key != *a_key && !table.remove_file(*a_key),
         "fixed-file update did not invalidate the old generation");
+
   native_transfer write_replacement{b,
                                     *replaced,
                                     *slice,
@@ -257,7 +289,9 @@ void live_fixed(ring_owner &ring, native_service &service) {
                                     transfer_done,
                                     &replacement_write};
   settled_transfer(write_replacement, replacement_write);
+
   std::array<std::byte, 2> replacement_bytes{};
+
   std::optional<transfer_outcome> replacement_read;
   native_transfer read_replacement{b, mutable_buffer{replacement_bytes}, 0,
                                    transfer_done, &replacement_read};
@@ -266,18 +300,26 @@ void live_fixed(ring_owner &ring, native_service &service) {
             outcome<transfer_result>(replacement_read).bytes == source.size() &&
             replacement_bytes == source,
         "fixed-buffer write missed replacement descriptor");
+
   observe_fixed = false;
+
   check(fixed_file_writes == 1 && fixed_buffer_reads == 1 &&
             fixed_buffer_writes == 1,
         "real submit missed a fixed SQE or submitted invalid slices");
   std::printf("live fixed SQEs: file-write=%u buffer-read=%u buffer-write=%u\n",
               fixed_file_writes, fixed_buffer_reads, fixed_buffer_writes);
+
   check(table.remove_buffer(*replaced).has_value(),
         "fixed-buffer removal not accepted");
+
   outside->reset();
+
   region->reset();
+
   slice->reset();
+
   whole.reset();
+
   drive([&] { return slot.idle(); });
 
   unsigned closes = 0;
@@ -287,6 +329,7 @@ void live_fixed(ring_owner &ring, native_service &service) {
         "could not reserve fixed close waiters");
   service.start(release_a);
   service.start(release_b);
+
   drive([&] { return closes == 2; });
   check(::fcntl(a_fd, F_GETFD) == -1 && errno == EBADF &&
             ::fcntl(b_fd, F_GETFD) == -1 && errno == EBADF &&
@@ -297,30 +340,41 @@ void live_fixed(ring_owner &ring, native_service &service) {
 
 void live_transfers(ring_owner &ring, native_service &service) {
   using namespace sched_flow::io;
+
   const int fd = owned_file();
+
   native_resource resource;
   check(service.attach(resource, {fd, descriptor_kind::ordinary}),
         "could not attach temporary descriptor");
 
   const std::array first{std::byte{1}, std::byte{2}};
+
   const std::array second{std::byte{3}, std::byte{4}};
+
   std::optional<transfer_outcome> first_done, second_done, read_done;
   native_transfer a{resource, const_buffer{first}, 0, transfer_done,
                     &first_done};
   native_transfer b{resource, const_buffer{second}, first.size(), transfer_done,
                     &second_done};
+
   work_state work;
+
   work.continuous = true;
+
   auto drive = [&](auto settled) {
     const auto limit = sched_flow::io::uring::clock::now() + 1s;
     while (!settled() && sched_flow::io::uring::clock::now() < limit)
       static_cast<void>(ring.run_one(work));
+
     check(settled(), "live operation did not settle");
   };
+
   check(service.post(a) == start_result::accepted &&
             service.post(b) == start_result::accepted,
         "could not publish both writes");
+
   request_short_enter = true;
+
   drive([&] { return first_done && second_done; });
   check(saw_short_enter && outcome<transfer_result>(first_done).bytes == 2 &&
             outcome<transfer_result>(second_done).bytes == 2,
@@ -330,6 +384,7 @@ void live_transfers(ring_owner &ring, native_service &service) {
   native_transfer read{resource, mutable_buffer{target}, 0, transfer_done,
                        &read_done};
   check(service.post(read) == start_result::accepted, "could not publish read");
+
   drive([&] { return read_done.has_value(); });
   check(outcome<transfer_result>(read_done).bytes == target.size() &&
             target == std::array{first[0], first[1], second[0], second[1]},
@@ -337,6 +392,7 @@ void live_transfers(ring_owner &ring, native_service &service) {
 
   sched_flow::inplace_stop_source source;
   check(source.request_stop(), "could not request precommit stop");
+
   std::optional<transfer_outcome> stopped_read;
   native_transfer pre_stopped{resource,
                               mutable_buffer{target},
@@ -346,6 +402,7 @@ void live_transfers(ring_owner &ring, native_service &service) {
                               {.stop_token = source.get_token()}};
   check(service.post(pre_stopped) == start_result::accepted,
         "could not publish pre-stopped transfer");
+
   drive([&] { return stopped_read.has_value(); });
   check(stopped_read && std::holds_alternative<stopped>(*stopped_read),
         "precommit stop did not retire its registered callback");
@@ -357,6 +414,7 @@ void live_transfers(ring_owner &ring, native_service &service) {
         "could not connect native close waiters");
   service.start(release);
   service.start(joined);
+
   drive([&] { return closes == 2; });
   check(::fcntl(fd, F_GETFD) == -1 && errno == EBADF && service.quiescent(),
         "close waiters returned before the descriptor was released");
@@ -369,8 +427,10 @@ int provisioning() {
   const auto bad_config = invalid.start_development_probe();
   check(!bad_config && bad_config.error().stage == startup_stage::configuration,
         "invalid configuration reached native startup");
+
   ring_owner ring{{}};
   check(!ring.notify(), "notifier exposed before startup");
+
   simulated_kernel.emplace();
   std::snprintf(simulated_kernel->machine, sizeof(simulated_kernel->machine),
                 "synthetic");
@@ -380,6 +440,7 @@ int provisioning() {
                 "#synthetic-build");
   const baseline_pin actual{simulated_kernel->release,
                             simulated_kernel->version};
+
   for (const auto mismatched :
        {baseline_pin{"wrong release", actual.kernel_build},
         baseline_pin{actual.kernel_release, "wrong build"}, baseline_pin{}}) {
@@ -388,6 +449,7 @@ int provisioning() {
               rejected.error().stage == startup_stage::baseline_provisioning,
           "mismatched caller pin reached native setup");
   }
+
   fail_setup = true;
   for (auto result : {ring.start(actual), ring.start()}) {
     check(!result && result.error().stage == startup_stage::setup &&
@@ -395,11 +457,15 @@ int provisioning() {
           "matching or omitted caller pin did not reach native setup");
   }
   fail_setup = false;
+
   simulated_kernel.reset();
+
   check(!ring.notify(), "notifier exposed after startup failure");
   check(ring.try_close() == close_result::closed,
         "failed startup retained an obligation");
+
   std::puts("incorrect release and build refused");
+
   return 0;
 }
 
@@ -407,9 +473,12 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
   const fixed_config config = fixed ? fixed_config{1, 1} : fixed_config{};
   if (fixed) {
     ring_owner unsupported{{.budgets = {}, .fixed = config}};
+
     hide_resource_tags = true;
+
     const auto rejected =
         pin ? unsupported.start(*pin) : unsupported.start_development_probe();
+
     hide_resource_tags = false;
     check(!rejected && rejected.error().stage == startup_stage::features &&
               rejected.error().native_error == EOPNOTSUPP &&
@@ -419,19 +488,27 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
   }
   sched_flow::memory::root_account root;
   sched_flow::memory::unit_slot resident{root};
+
   std::array<std::byte, 8> resident_bytes{};
+
   if (pin) {
     ring_owner mismatch{{}};
+
     wrong_liburing_version = true;
+
     const auto wrong_version = mismatch.start(*pin);
+
     wrong_liburing_version = false;
+
     check(
         !wrong_version &&
             wrong_version.error().stage == startup_stage::liburing_identity &&
             !mismatch.notify() && mismatch.try_close() == close_result::closed,
         "named startup did not reject the mismatched linked liburing version");
+
     std::puts("incorrect linked liburing version refused");
   }
+
   ring_owner refused{
       ring_config{.entries = std::numeric_limits<unsigned>::max(),
                   .commands = 1,
@@ -467,6 +544,7 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
                started->setup_flags, *effective_setup_flags);
   check(started->setup_flags == *effective_setup_flags,
         "startup manifest does not report the effective setup flags");
+
   std::printf("%s: %s %s, liburing=%d.%d flags=0x%x features=0x%x\n",
               pin ? "pinned" : "development", started->kernel.release,
               started->kernel.version, started->liburing_major,
@@ -480,52 +558,69 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
   // checks and mailbox recheck. The active poll must retain the wake for wait.
   unsigned calls = 0;
   command record{adopt, &calls};
+
   std::latch enter_park{1};
+
   std::latch posted{1};
+
   work_state work;
+
   work.enter_park = &enter_park;
   work.posted = &posted;
   work.adopted = &calls;
   work.end = sched_flow::io::uring::clock::now() + 1s;
+
   std::jthread producer{[&] {
     enter_park.wait();
+
     check(ring.post(record), "park-racing post rejected");
+
     posted.count_down();
   }};
   check(ring.run_one(work) == turn_result::wake, "park-racing wake lost");
+
   producer.join();
+
   check(ring.run_one(work) == turn_result::active && calls == 1,
         "park-racing command was not adopted");
 
   // Pending local work keeps the owner out of the wait path. Servicing a real
   // deferred wake CQE in that state requires nonblocking GETEVENTS progress.
   work.continuous = true;
+
   const auto wakes = ring.wake_events();
   std::jthread notifier{
       [&] { check(ring.notify(), "remote notify rejected"); }};
   notifier.join();
+
   for (unsigned i = 0; i != 256; ++i) {
     check(ring.run_one(work) == turn_result::active,
           "continuous local work allowed park");
   }
+
   check(ring.wake_events() > wakes,
         "deferred wake CQE starved under continuous work");
 
   work.continuous = false;
   work.adopted = nullptr;
   work.end = sched_flow::io::uring::clock::now() + 2ms;
+
   auto result = ring.run_one(work);
   if (result == turn_result::active) {
     result = ring.run_one(work);
   }
+
   check(result == turn_result::deadline, "one-completion wait missed timeout");
 
   live_transfers(ring, service);
   if (fixed) {
     live_fixed(ring, service);
+
     using namespace sched_flow::memory;
+
     const std::array requests{
         reserve_request{&resident, resident_bytes, resident_bytes.size()}};
+
     std::array<reservation, 1> reserved;
     check(root.configure(resident_bytes.size(), 1, 1).has_value() &&
               root.try_reserve(requests, reserved).has_value() &&
@@ -540,7 +635,9 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
   check(!ring.post(record), "sealed command gate accepted publication");
   check(ring.try_close() == close_result::commands_pending,
         "closed with pending command");
+
   work.end = std::nullopt;
+
   check(ring.run_one(work) == turn_result::active && calls == 2,
         "accepted command was not drained after seal");
 
@@ -549,11 +646,14 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
        ++i) {
     closing = ring.try_close();
   }
+
   check(closing == close_result::closed && resident.idle() && !ring.notify() &&
             ring.try_close() == close_result::closed,
         "wake poll, cancellation or notifier failed to retire");
+
   std::puts(
       "native wake publication, deferred progress, deadline and close passed");
+
   return 0;
 }
 } // namespace
@@ -574,5 +674,6 @@ int main(int argc, char **argv) {
   if (argc == 4 && std::string_view{argv[1]} == "fixed-pinned") {
     return native(baseline_pin{argv[2], argv[3]}, true);
   }
+
   return 2;
 }

@@ -125,7 +125,9 @@ void run(S work, R receiver, Check while_live) {
 struct read_mask {
   int operator()(const auto &env) const noexcept {
     check(!sched_flow::get_stop_token(env).stop_requested());
+
     static_assert(!requires { ex::get_scheduler(env); });
+
     return property{}(env);
   }
 };
@@ -133,6 +135,7 @@ struct read_mask {
 void environment_overrides() {
   sched_flow::inplace_stop_source source;
   source.request_stop();
+
   int result = 0;
   const token_sink output{{&result}, source.get_token()};
   run(ext::unstoppable(ex::read_env(read_mask{})), output,
@@ -146,6 +149,7 @@ void environment_overrides() {
 
 template <class Finally> void finally_outcomes(Finally cleanup_after) {
   int result = 0;
+
   int cleaned = 0;
   const auto cleanup = [&] {
     return ex::then(ex::just(), [&]() noexcept { ++cleaned; });
@@ -167,7 +171,9 @@ template <class Finally> void finally_outcomes(Finally cleanup_after) {
   result = 0;
   run(cleanup_after(ex::just(17), asynchronous_cleanup), sink{&result}, [&] {
     check(cleaned == 3 && result == 0);
+
     check(context.run_one());
+
     check(cleaned == 4 && result == 17);
   });
 }
@@ -216,6 +222,7 @@ struct use_sender {
 
     void start() & noexcept {
       check(borrow->trace->phase == 2);
+
       borrow->trace->phase = 3;
       switch (outcome) {
       case use_outcome::value:
@@ -255,6 +262,7 @@ struct release_sender {
       static_assert(std::same_as<decltype(sched_flow::get_stop_token(
                                      ex::get_env(output))),
                                  sched_flow::never_stop_token>);
+
       auto &log = *std::exchange(resource->trace, nullptr);
       check(log.phase == 4);
       const auto native_id = std::exchange(resource->value, -1);
@@ -262,6 +270,7 @@ struct release_sender {
         log.recovery_owner = native_id;
         return ex::set_error(std::move(output), 11);
       }
+
       ++log.released;
       ex::set_value(std::move(output));
     }
@@ -270,6 +279,7 @@ struct release_sender {
   template <class R> auto connect(R receiver) const noexcept {
     check(resource->trace->phase == 0);
     resource->trace->phase = 1;
+
     return operation<R>(std::move(receiver), resource, fail);
   }
 };
@@ -283,14 +293,18 @@ auto release_factory(bool fail) noexcept {
 void resource_outcomes() {
   sched_flow::inplace_stop_source source;
   source.request_stop();
+
   for (const auto outcome :
        {use_outcome::value, use_outcome::error, use_outcome::stopped}) {
     for (const bool release_fails : {false, true}) {
       resource_trace log;
+
       int result = 0;
+
       const auto use = [=](handle &resource) noexcept {
         check(resource.trace->phase == 1);
         resource.trace->phase = 2;
+
         return use_sender{&resource, outcome};
       };
       auto work = ext::with_resource(ex::just(handle{log}), use,
@@ -309,11 +323,15 @@ void resource_outcomes() {
 
 void asynchronous_use_retires_nested_state() {
   ex::manual_execution_context context;
+
   resource_trace log;
+
   int result = 0;
+
   const auto use = [&](handle &resource) noexcept {
     check(resource.trace->phase == 1);
     resource.trace->phase = 2;
+
     return ex::let_value(ex::schedule(context.get_scheduler()),
                          [&resource]() noexcept {
                            return use_sender{&resource, use_outcome::value};
@@ -323,18 +341,24 @@ void asynchronous_use_retires_nested_state() {
       ext::with_resource(ex::just(handle{log}), use, release_factory(false));
   run(std::move(work), sink{&result}, [&] {
     check(log.phase == 2 && log.released == 0 && result == 0);
+
     check(context.run_one());
+
     check(log.phase == 4 && log.released == 1 && result == 42);
   });
 }
 
 void asynchronous_fan_in_retires_use_children() {
   ex::manual_execution_context context;
+
   resource_trace log;
+
   int result = 0;
+
   const auto use = [&](handle &resource) noexcept {
     check(resource.trace->phase == 1);
     resource.trace->phase = 2;
+
     return ex::when_all(use_sender{&resource, use_outcome::value},
                         ex::schedule(context.get_scheduler()));
   };
@@ -342,7 +366,9 @@ void asynchronous_fan_in_retires_use_children() {
       ext::with_resource(ex::just(handle{log}), use, release_factory(false));
   run(std::move(work), sink{&result}, [&] {
     check(log.phase == 3 && log.released == 0 && result == 0);
+
     check(context.run_one());
+
     check(log.phase == 4 && log.released == 1 && result == 42);
   });
 }
@@ -359,13 +385,17 @@ struct lease_sink {
 
 void independent_lease_escapes_release() {
   resource_trace log;
+
   auto lease = std::make_shared<int>(42);
+
   std::shared_ptr<int> saved;
+
   auto work = ext::with_resource(
       ex::just(handle{log}),
       [lease = std::move(lease)](handle &resource) mutable noexcept {
         check(resource.trace->phase == 1);
         resource.trace->phase = 4;
+
         return ex::just(std::move(lease));
       },
       release_factory(false));
@@ -389,6 +419,7 @@ struct acquire_sender {
       if (stopped) {
         return ex::set_stopped(std::move(output));
       }
+
       ex::set_error(std::move(output), 13);
     }
   };
@@ -400,6 +431,7 @@ struct acquire_sender {
 
 void acquisition_failure_skips_use_and_release() {
   int result = 0;
+
   const auto must_not_run = [](handle &) noexcept {
     std::abort();
     return ex::just();
@@ -488,8 +520,11 @@ void primary_capture_failure() {
     return ex::then(ex::just(),
                     [&]() noexcept -> capture_fault & { return value; });
   };
+
   int cleaned = 0;
+
   int result = 0;
+
   const auto cleanup = [&] {
     return ex::then(ex::just(), [&]() noexcept { ++cleaned; });
   };
@@ -526,12 +561,14 @@ static_assert(
 template <class Use> void use_failure(Use use_factory) {
   for (const bool release_fails : {false, true}) {
     resource_trace log;
+
     int result = 0;
     auto work = ext::with_resource(
         ex::just(handle{log}),
         [&](handle &resource) noexcept(noexcept(use_factory(resource))) {
           check(log.phase == 1);
           log.phase = 4;
+
           return use_factory(resource);
         },
         release_factory(release_fails));
@@ -546,7 +583,9 @@ template <class Use> void use_failure(Use use_factory) {
 void use_failures_release() {
   use_failure(
       [](handle &) -> decltype(ex::just()) { throw injected_failure{}; });
+
   use_failure(connection_can_throw{});
+
   capture_fault value;
   use_failure([&](handle &) noexcept {
     return ex::then(ex::just(),
@@ -559,15 +598,23 @@ void use_failures_release() {
 
 int main() {
   environment_overrides();
+
   finally_outcomes(ext::finally);
+
   finally_outcomes(ext::finally_always);
+
   resource_outcomes();
+
   asynchronous_use_retires_nested_state();
+
   asynchronous_fan_in_retires_use_children();
+
   independent_lease_escapes_release();
+
   acquisition_failure_skips_use_and_release();
 #ifndef TEST_WITHOUT_EXCEPTIONS
   primary_capture_failure();
+
   use_failures_release();
 #endif
 }

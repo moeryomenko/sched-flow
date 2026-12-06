@@ -69,7 +69,9 @@ public:
   template <class Channel, class... Args>
   bool capture(Args &&...args) noexcept {
     using Case = core::transfer_case<Channel(Args && ...)>;
+
     using Packet = typename Case::packet;
+
     const auto store = [&]() noexcept(Case::nothrow) {
       result_.emplace(std::in_place_type<Packet>, Channel{},
                       std::forward<Args>(args)...);
@@ -87,6 +89,7 @@ public:
     {
       store();
     }
+
     forward_ = [](Storage &result, R &receiver) noexcept {
       std::apply(
           [&receiver](auto channel, auto &...values) noexcept {
@@ -94,6 +97,7 @@ public:
           },
           *std::get_if<Packet>(&result));
     };
+
     return true;
   }
 
@@ -111,6 +115,7 @@ public:
     if (!result_) {
       std::terminate();
     }
+
     forward_(*result_, receiver);
   }
 
@@ -199,6 +204,7 @@ struct finally_control
         return;
       }
     }
+
     ex::start(cleanup);
   }
 
@@ -226,6 +232,7 @@ auto connect_control(S &&source, R &&receiver) noexcept(
     core::static_storage_env<ex::env_of_t<R>>) {
   if constexpr (core::static_storage_env<ex::env_of_t<R>>) {
     auto &storage = core::get_static_storage(ex::get_env(receiver));
+
     return core::static_state_operation<Control>(
         storage.template construct<Control>(false, std::forward<S>(source),
                                             std::forward<R>(receiver)));
@@ -320,6 +327,7 @@ public:
   connect(S &&source,
           R &&receiver) noexcept(core::static_storage_env<ex::env_of_t<R>>) {
     using Control = finally_control<Always, S, std::remove_cvref_t<R>>;
+
     return connect_control<Control>(std::forward<S>(source),
                                     std::forward<R>(receiver));
   }
@@ -502,6 +510,7 @@ struct resource_control
         } catch (...) {
           outcome.capture_failure(std::current_exception());
           retirement.release();
+
           return;
         }
       } else
@@ -509,6 +518,7 @@ struct resource_control
       {
         connected = connect_use();
       }
+
       ex::start(connected->operation);
       retire_use();
     } else {
@@ -597,6 +607,7 @@ struct write_env_t {
   static auto connect(S &&source, R &&receiver) noexcept(
       detail::core::static_storage_env<execution::env_of_t<R>>) {
     using Control = detail::write_env_control<S, std::remove_cvref_t<R>>;
+
     return detail::connect_control<Control>(std::forward<S>(source),
                                             std::forward<R>(receiver));
   }
@@ -664,6 +675,7 @@ struct with_resource_t {
   static auto connect(S &&source, R &&receiver) noexcept(
       detail::core::static_storage_env<execution::env_of_t<R>>) {
     using Control = detail::resource_control<S, std::remove_cvref_t<R>>;
+
     return detail::connect_control<Control>(std::forward<S>(source),
                                             std::forward<R>(receiver));
   }

@@ -87,6 +87,7 @@ auto connect_control(R &&receiver, Args &&...args) noexcept(
     core::static_storage_env<ex::env_of_t<R>>) {
   if constexpr (core::static_storage_env<ex::env_of_t<R>>) {
     auto &storage = core::get_static_storage(ex::get_env(receiver));
+
     return core::static_state_operation<Control>(
         storage.template construct<Control>(false, std::forward<R>(receiver),
                                             std::forward<Args>(args)...));
@@ -303,6 +304,7 @@ struct race_control<Timeout, S, R, std::index_sequence<I...>>
     ((total = core::add_storage(
           total, core::operation_storage<typename Slot<I>::Operation>::value)),
      ...);
+
     return total;
   }();
 
@@ -345,6 +347,7 @@ struct race_control<Timeout, S, R, std::index_sequence<I...>>
     } else if (authorize(sizeof...(I))) {
       (start_child<I>(), ...);
     }
+
     retire(); // Startup hold also protects inline callback registration.
   }
 
@@ -361,6 +364,7 @@ struct race_control<Timeout, S, R, std::index_sequence<I...>>
     [[maybe_unused]] auto active = this->pin();
     if (claim(false)) {
       using Case = race_case<Timeout, J, Channel(Args && ...)>;
+
       using Record = typename Case::record;
       if constexpr (requires { Case::reason; }) {
         result_.template emplace<Record>(Case::reason);
@@ -373,8 +377,10 @@ struct race_control<Timeout, S, R, std::index_sequence<I...>>
         static_assert(Case::nothrow);
 #endif
       }
+
       stop_source_.request_stop();
     }
+
     retire();
   }
 
@@ -388,7 +394,9 @@ private:
     if (winner_) {
       return false;
     }
+
     remaining_ += count;
+
     return true;
   }
 
@@ -397,8 +405,10 @@ private:
     if (winner_) {
       return false;
     }
+
     winner_ = true;
     remaining_ += downstream;
+
     return true;
   }
 
@@ -427,6 +437,7 @@ private:
         return;
       }
     }
+
     callback_.reset();
     std::visit([&](auto &record) noexcept { record.deliver(receiver_); },
                result_);
@@ -468,6 +479,7 @@ template <bool Timeout> struct race_adaptor {
           R &&receiver) noexcept(core::static_storage_env<ex::env_of_t<R>>) {
     using Control =
         race_control<Timeout, S, std::remove_cvref_t<R>, race_indices<S>>;
+
     return time_detail::connect_control<Control>(std::forward<R>(receiver),
                                                  std::forward<S>(source));
   }
@@ -601,6 +613,7 @@ private:
       if (driving_) {
         return;
       }
+
       driving_ = true;
     }
     // An inline completion publishes ready and returns. The new child is
@@ -613,6 +626,7 @@ private:
           return;
         }
       }
+
       iteration_.reset();
       if (core::schedule_stop_requested(receiver_)) {
         ex::set_stopped(std::move(receiver_));
@@ -622,11 +636,13 @@ private:
         ex::set_value(std::move(receiver_));
         return;
       }
+
       --remaining_;
       auto *child = connect_iteration();
       if (child == nullptr) {
         return;
       }
+
       ex::start(*child);
     }
   }
@@ -695,9 +711,11 @@ struct repeat_n_t {
   static auto connect(S &&source, R &&receiver) noexcept(
       time_detail::core::static_storage_env<execution::env_of_t<R>>) {
     using Data = time_detail::core::sender_part_t<S, 1>;
+
     using Control =
         time_detail::repeat_control<Data, time_detail::repeat_factory_t<S>,
                                     std::remove_cvref_t<R>>;
+
     return time_detail::connect_control<Control>(
         std::forward<R>(receiver), std::forward<S>(source).template get<1>());
   }

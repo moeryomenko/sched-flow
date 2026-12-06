@@ -23,6 +23,7 @@ public:
   submit(device_submission const &submission) noexcept override {
     ++submissions;
     last_submission = submission;
+
     return refusal;
   }
 
@@ -48,12 +49,14 @@ constexpr device_authorization grant{
 
 void rejects_requests_outside_the_grant() {
   recording_provider provider;
+
   device_commands disabled;
   check(disabled.submit(request) == std::errc::operation_not_supported &&
             disabled.active_bytes() == 0 && !disabled.poll(),
         "default profile was enabled");
 
   device_commands commands{provider, grant};
+
   const std::array unauthorized{
       device_request{{1, 0, 7, 4}, device_command::discard, {512, 512}},
       device_request{target, device_command::none, {512, 512}},
@@ -66,6 +69,7 @@ void rejects_requests_outside_the_grant() {
   for (auto const &candidate : unauthorized)
     check(commands.submit(candidate) == std::errc::permission_denied,
           "out-of-grant request was accepted");
+
   check(commands.submit({target, device_command::discard, {512, 0}}) ==
             std::errc::invalid_argument,
         "empty request was accepted");
@@ -80,7 +84,9 @@ void rejects_requests_outside_the_grant() {
 
 void malformed_grants_fail_closed() {
   recording_provider provider;
+
   const auto max = std::numeric_limits<std::uint64_t>::max();
+
   const std::array invalid_grants{
       device_authorization{{}, device_command::discard, {512, 1024}, 512},
       device_authorization{target, device_command::none, {512, 1024}, 512},
@@ -94,12 +100,14 @@ void malformed_grants_fail_closed() {
     check(commands.submit(request) == std::errc::operation_not_supported,
           "invalid grant enabled the profile");
   }
+
   check(provider.submissions == 0, "an invalid grant reached the provider");
 }
 
 void retains_accounting_until_result_and_release() {
   recording_provider provider;
   device_commands commands{provider, grant};
+
   const device_request last_block{target, device_command::discard, {1024, 512}};
   check(!commands.submit(last_block) &&
             provider.last_submission.request == last_block,
@@ -110,9 +118,12 @@ void retains_accounting_until_result_and_release() {
             provider.submissions == 1,
         "a second command exceeded the one-request bound");
   provider.event(device_result{});
+
   check(!commands.poll() && commands.active_bytes() == 512,
         "a result alone permitted delivery or credit reuse");
+
   provider.event(device_release{});
+
   const auto success = commands.poll();
   check(success && success->has_value() && commands.active_bytes() == 0 &&
             !commands.poll(),
@@ -122,11 +133,15 @@ void retains_accounting_until_result_and_release() {
   check(!commands.submit(request) &&
             provider.last_submission.sequence != first_sequence,
         "new command could not start with a fresh identity");
+
   provider.event(device_release{});
+
   check(!commands.poll() && commands.active_bytes() == 512,
         "release alone permitted delivery or credit reuse");
+
   provider.event(device_result{std::unexpected(device_error{
       std::make_error_code(std::errc::io_error), effect_state::unknown})});
+
   const auto failure = commands.poll();
   check(failure && !*failure && failure->error().code == std::errc::io_error &&
             failure->error().effects == effect_state::unknown &&
@@ -137,7 +152,9 @@ void retains_accounting_until_result_and_release() {
 void provider_refusal_leaves_no_effect_or_credit() {
   recording_provider provider;
   device_commands commands{provider, grant};
+
   provider.refusal = std::make_error_code(std::errc::operation_not_supported);
+
   check(commands.submit(request) == std::errc::operation_not_supported &&
             commands.active_bytes() == 0 && !commands.poll() &&
             provider.submissions == 1,
@@ -147,7 +164,10 @@ void provider_refusal_leaves_no_effect_or_credit() {
 
 int main() {
   rejects_requests_outside_the_grant();
+
   malformed_grants_fail_closed();
+
   retains_accounting_until_result_and_release();
+
   provider_refusal_leaves_no_effect_or_credit();
 }

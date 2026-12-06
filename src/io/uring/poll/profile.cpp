@@ -10,9 +10,13 @@ bool valid(linux_uring::polling_options const &options,
   const auto delay = options.minimum_wait.delay.count();
   const auto batch = options.minimum_wait.completions;
   const auto workers = options.workers;
+
   constexpr auto max_unsigned = std::numeric_limits<unsigned>::max();
+
   constexpr auto max_batch_delay = std::chrono::microseconds{1000};
+
   constexpr auto max_worker_limit = std::numeric_limits<int>::max();
+
   return idle >= 0 && idle <= max_unsigned && !(idle && options.iopoll) &&
          (!options.separate_batch_issuer ||
           (batch && batch <= 8 && !idle && !options.iopoll && !workers)) &&
@@ -57,10 +61,13 @@ int wait(io_uring &ring, unsigned completions, unsigned microseconds,
 int configure_workers(io_uring &ring, linux_uring::io_worker_limits requested,
                       linux_uring::io_worker_limits &effective) noexcept {
   unsigned values[]{requested.bounded, requested.unbounded};
+
   const int set = io_uring_register_iowq_max_workers(&ring, values);
   if (set < 0)
     return set;
+
   values[0] = values[1] = 0;
+
   const int get = io_uring_register_iowq_max_workers(&ring, values);
   if (get < 0)
     return get;
@@ -69,6 +76,7 @@ int configure_workers(io_uring &ring, linux_uring::io_worker_limits requested,
   if (values[0] > requested.bounded || values[1] > requested.unbounded)
     return -ERANGE;
   effective = {values[0], values[1]};
+
   return 0;
 }
 } // namespace sched_flow::io::uring::poll

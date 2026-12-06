@@ -52,7 +52,9 @@ public:
 
   void start() & noexcept {
     auto &anchor = *anchor_;
+
     auto active = anchor.pin();
+
     start_(anchor);
   }
 
@@ -143,11 +145,14 @@ struct static_preparation {
     if (layout.alignment == 0) {
       return std::unexpected(static_storage_error::size_overflow);
     }
+
     auto &reservation = storage.reservation_;
+
     const auto backing = reservation.backing();
     if (backing.size() < layout.bytes) {
       return std::unexpected(static_storage_error::short_backing);
     }
+
     const auto start = reinterpret_cast<std::uintptr_t>(backing.data());
     if (backing.size() > std::numeric_limits<std::uintptr_t>::max() - start) {
       return std::unexpected(static_storage_error::size_overflow);
@@ -155,10 +160,12 @@ struct static_preparation {
     if (start % layout.alignment != 0) {
       return std::unexpected(static_storage_error::misaligned_backing);
     }
+
     const auto overlaps =
         [start, extent = backing.size()](const volatile void *object,
                                          std::size_t bytes) noexcept {
           const auto address = reinterpret_cast<std::uintptr_t>(object);
+
           return address >= start ? address - start < extent
                                   : start - address < bytes;
         };
@@ -169,6 +176,7 @@ struct static_preparation {
     if (!reservation.claim()) {
       return std::unexpected(static_storage_error::busy);
     }
+
     return {};
   }
 
@@ -179,7 +187,9 @@ struct static_preparation {
         !reserved) {
       return std::unexpected(reserved.error());
     }
+
     auto &reservation = storage.reservation_;
+
     return static_operation(reservation.construct<static_root<S, R>>(
         true, reservation, std::forward<S>(source), std::forward<R>(receiver)));
   }
@@ -200,7 +210,9 @@ struct static_split_preparation {
         !reserved) {
       return std::unexpected(reserved.error());
     }
+
     auto &reservation = storage.reservation_;
+
     return split_sender<State<S>>{
         typename State<S>::Reference(reservation.construct<State<S>>(
             true, std::forward<S>(source), &reservation))};
@@ -218,6 +230,7 @@ static_connection_requirements() noexcept {
   if (layout.alignment == 0) {
     return std::unexpected(static_storage_error::size_overflow);
   }
+
   return layout;
 }
 
@@ -239,6 +252,7 @@ static_split_requirements() noexcept {
   if (layout.alignment == 0) {
     return std::unexpected(static_storage_error::size_overflow);
   }
+
   return layout;
 }
 

@@ -62,9 +62,11 @@ template <typename Attempt> void produce(fixture &input, Attempt attempt) {
   for (std::size_t id = 0; id != input.offers.size(); ++id) {
     auto &item = input.offers[id];
     std::this_thread::sleep_until(input.origin + ns{item.scheduled});
+
     const auto now = input.now();
     if (now >= input.window)
       break;
+
     item.attempt = now;
     attempt(id, item);
   }

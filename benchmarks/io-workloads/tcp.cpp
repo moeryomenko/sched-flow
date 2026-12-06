@@ -27,10 +27,12 @@ using frame = std::array<std::byte, frame_bytes>;
 
 auto make_frame(std::uint32_t seed, std::size_t id) -> frame {
   frame bytes{};
+
   bytes[0] = static_cast<std::byte>(id);
   for (std::size_t i = 1; i < bytes.size(); ++i)
     bytes[i] = static_cast<std::byte>(
         (seed + 67 * id + 31 * i + 13 * (i >> 4U)) & 255U);
+
   return bytes;
 }
 
@@ -70,6 +72,7 @@ template <typename T = std::monostate>
 auto run(net::linux_uring_context &context, auto sender,
          clock::time_point limit) -> completion<T> {
   completion<T> result;
+
   auto work = ex::connect(std::move(sender), receiver<T>{&result});
   ex::start(work);
   while (result.called == clock::time_point{}) {
@@ -81,8 +84,10 @@ auto run(net::linux_uring_context &context, auto sender,
          std::to_string(static_cast<unsigned>(result.error->operation)) +
          " code=" + std::to_string(result.error->code.value()) +
          " confirmed=" + std::to_string(result.error->confirmed_bytes));
+
   require(result.value.has_value() && !result.stopped,
           "TCP sender did not deliver a value");
+
   return result;
 }
 
@@ -90,7 +95,9 @@ auto connect_peer(std::uint16_t port) -> descriptor {
   descriptor fd(
       ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   require(fd.get() >= 0, "could not create process-owned TCP producer");
+
   const int requested_send_buffer = 64 * 1024;
+
   const int nodelay = 1;
   require(::setsockopt(fd.get(), SOL_SOCKET, SO_SNDBUF, &requested_send_buffer,
                        sizeof(requested_send_buffer)) == 0 &&
@@ -106,6 +113,7 @@ auto connect_peer(std::uint16_t port) -> descriptor {
     require(errno == EINPROGRESS, "loopback connect failed");
     pollfd ready{fd.get(), POLLOUT, 0};
     int error{};
+
     socklen_t size = sizeof(error);
     require(::poll(&ready, 1, 2000) == 1 &&
                 ::getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &size) ==
@@ -133,6 +141,7 @@ struct frame_reader {
       const auto count = std::min(bytes.size() - used, incoming.size());
       std::ranges::copy(incoming.first(count), bytes.begin() + used);
       incoming = incoming.subspan(count);
+
       used += count;
       if (used == bytes.size()) {
         const auto id = std::to_integer<std::size_t>(bytes.front());
@@ -151,10 +160,12 @@ struct frame_reader {
 void tcp(fixture &input, bool multishot) {
   const auto requested = multishot ? net::receive_profile::multishot
                                    : net::receive_profile::one_shot;
+
   auto context =
       net::linux_uring_context::start_development_receive_probe(requested);
   if (!context)
     fail("ordinary TCP startup failed: " + context.error().message());
+
   const auto actual = (*context)->receive_stream_profile();
   require(actual == net::receive_profile::one_shot || actual == requested,
           "TCP selected an unexpected backend");
@@ -164,36 +175,48 @@ void tcp(fixture &input, bool multishot) {
       **context, (*context)->listen({loopback, 0}, 1), setup);
   auto local = run<net::endpoint>(
       **context, (*context)->local_endpoint(*listener.value), setup);
+
   require(local.value->ipv4() && *local.value->ipv4() == loopback &&
               local.value->port() != 0,
           "TCP listener is not private IPv4 loopback");
   auto peer = connect_peer(local.value->port());
+
   auto incoming =
       run<net::accepted_socket>(**context, net::accept(*listener.value), setup);
+
   sockaddr_in peer_address{};
+
   socklen_t peer_size = sizeof(peer_address);
   require(::getsockname(peer.get(), reinterpret_cast<sockaddr *>(&peer_address),
                         &peer_size) == 0 &&
               incoming.value->peer ==
                   net::endpoint{loopback, ntohs(peer_address.sin_port)},
           "accepted TCP peer does not belong to this replay");
+
   static_cast<void>(run(**context, net::close(*listener.value), setup));
   auto stream = run<net::receive_stream>(
       **context, net::open_receive_stream(incoming.value->socket), setup);
+
   int send_buffer{};
+
   socklen_t socklen = sizeof(send_buffer);
   require(::getsockopt(peer.get(), SOL_SOCKET, SO_SNDBUF, &send_buffer,
                        &socklen) == 0,
           "could not read TCP producer buffer capacity");
 
   std::vector<chunk_record> chunks;
+
   const auto byte_limit = input.offers.size() * frame_bytes;
   chunks.reserve(
       byte_limit); // An observed nonempty chunk consumes at least one byte.
   std::optional<net::received_chunk> held;
+
   std::array<std::byte, chunk_capacity> held_bytes;
+
   std::size_t received{}, peak_leases{};
+
   stamp half_close_start{absent}, half_closed{absent};
+
   input.origin = clock::now() + 10ms;
   std::jthread producer([&] {
     produce(input, [&](std::size_t id, offer &item) {
@@ -224,65 +247,91 @@ void tcp(fixture &input, bool multishot) {
   });
 
   frame_reader reader;
+
   stamp eof{};
+
   for (;;) {
     const auto next_started = input.now();
     auto result = run<std::optional<net::received_chunk>>(
         **context, net::next(*stream.value, {.deadline = input.limit()}),
         input.limit());
+
     if (!*result.value) {
       eof = input.at(result.called);
       break;
     }
+
     auto &chunk = **result.value;
+
     const auto bytes = chunk.bytes();
     require(!bytes.empty() && bytes.size() <= chunk_capacity &&
                 bytes.size() <= byte_limit - received,
             "TCP returned bytes outside the fixture bounds");
     received += bytes.size();
     chunks.push_back({next_started, input.at(result.called), bytes.size()});
+
     peak_leases = std::max(peak_leases, held ? 2UL : 1UL);
+
     reader.consume(bytes, input);
     if (!held) {
       std::ranges::copy(bytes, held_bytes.begin());
+
       held.emplace(std::move(chunk));
     }
+
     result.value.reset();
+
     if (chunks.size() != 1)
       chunks.back().returned = input.now();
   }
+
   require(reader.used == 0, "TCP EOF cut a frame short");
+
   producer.join();
+
   require(::close(peer.release()) == 0,
           "could not close TCP producer descriptor");
+
   const auto peer_closed = input.now();
+
   std::size_t frames{};
+
   for (auto const &item : input.offers) {
     const bool delivered = item.delivery != absent;
     require(delivered == (item.confirmed == frame_bytes),
             "TCP send and frame receipt disagree");
     frames += delivered;
   }
+
   require(received == frames * frame_bytes,
           "TCP byte accounting did not reconcile");
+
   const auto sticky_eof = run<std::optional<net::received_chunk>>(
       **context, net::next(*stream.value), input.limit());
+
   require(!*sticky_eof.value, "TCP EOF was not sticky");
+
   const auto close_started = input.now();
   const auto closed = run(**context, net::close(*stream.value), input.limit());
   stream.value.reset();
+
   incoming.value.reset();
+
   while (!(*context)->try_close()) {
     require(clock::now() < input.limit(), "TCP context did not retire");
     (*context)->run_one(std::min(input.limit(), clock::now() + 5ms));
   }
+
   context->reset();
+
   const auto retired = input.now();
+
   if (held) {
     require(std::ranges::equal(held->bytes(), std::span{held_bytes}.first(
                                                   chunks.front().bytes)),
             "retained TCP chunk changed across context teardown");
     held.reset();
+
     chunks.front().returned = input.now();
   }
 
@@ -307,6 +356,7 @@ void tcp(fixture &input, bool multishot) {
             << ",\"stream_close_start_ns\":" << close_started
             << ",\"stream_close_callback_ns\":" << input.at(closed.called)
             << ",\"context_retired_ns\":" << retired << ",\"chunks\":[";
+
   for (std::size_t id = 0; id != chunks.size(); ++id) {
     auto const &chunk = chunks[id];
     std::cout << (id ? ",{" : "{") << "\"id\":" << id
@@ -315,6 +365,7 @@ void tcp(fixture &input, bool multishot) {
               << ",\"delivered_ns\":" << chunk.delivered
               << ",\"lease_return_ns\":" << chunk.returned << '}';
   }
+
   std::cout << ']';
 }
 } // namespace replay

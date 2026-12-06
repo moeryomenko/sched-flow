@@ -86,6 +86,7 @@ auto native_arena_backend() noexcept
     return std::unexpected(
         arena_issue{arena_stage::layout, memory_error::unsupported});
   }
+
   return arena_backend{nullptr, static_cast<std::size_t>(page_size), map_pages,
                        prepare_pages, unmap_pages};
 #else
@@ -105,11 +106,14 @@ auto reclamation_domain::service_supported() noexcept -> bool {
 auto reclamation_domain::start_native_service() noexcept -> int {
 #if defined(__linux__)
   pthread_t handle{};
+
   static_assert(sizeof(handle) <= sizeof(service_handle_));
+
   auto const error = pthread_create(&handle, nullptr, service_entry, this);
   if (error == 0) {
     std::memcpy(service_handle_, &handle, sizeof(handle));
   }
+
   return error;
 #else
   return ENOSYS;
@@ -120,6 +124,7 @@ auto reclamation_domain::join_native_service() noexcept -> int {
 #if defined(__linux__)
   pthread_t handle{};
   std::memcpy(&handle, service_handle_, sizeof(handle));
+
   return pthread_join(handle, nullptr);
 #else
   return ENOSYS;

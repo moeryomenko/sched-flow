@@ -25,18 +25,21 @@ struct probe_ring {
   ~probe_ring() {
     if (buffers)
       static_cast<void>(io_uring_free_buf_ring(&ring, buffers, 1, 0));
+
     if (live)
       io_uring_queue_exit(&ring);
   }
 
   [[nodiscard]] bool expect(int result, unsigned flags) noexcept {
     io_uring_cqe *cqe{};
+
     __kernel_timespec timeout{0, 250'000'000};
     if (io_uring_wait_cqe_timeout(&ring, &cqe, &timeout) != 0)
       return false;
     const bool match = cqe->res == result && cqe->user_data == 1 &&
                        (cqe->flags & ~IORING_CQE_F_SOCK_NONEMPTY) == flags;
     io_uring_cqe_seen(&ring, cqe);
+
     return match;
   }
 };
@@ -56,6 +59,7 @@ bool probe(bool incremental) noexcept {
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   auto *endpoint = reinterpret_cast<sockaddr *>(&address);
+
   socklen_t size = sizeof(address);
   if (listener.fd < 0 || peer.fd < 0 ||
       ::bind(listener.fd, endpoint, size) != 0 ||
@@ -73,26 +77,36 @@ bool probe(bool incremental) noexcept {
     return false;
 
   std::array<char, 2> bytes{};
+
   probe_ring native;
+
   auto &ring = native.ring;
+
   io_uring_params params{};
   params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
   if (io_uring_queue_init_params(8, &ring, &params) != 0)
     return false;
+
   native.live = true;
+
   int error{};
+
   native.buffers = io_uring_setup_buf_ring(
       &ring, 1, 0, incremental ? incremental_registration : 0U, &error);
   if (!native.buffers)
     return false;
+
   io_uring_buf_ring_add(native.buffers, bytes.data(), bytes.size(), 0, 0, 0);
   io_uring_buf_ring_advance(native.buffers, 1);
+
   auto *sqe = io_uring_get_sqe(&ring);
   if (!sqe)
     return false;
+
   prepare_multishot(*sqe, socket.fd, {0});
   if (!valid_multishot(*sqe))
     return false;
+
   io_uring_sqe_set_data64(sqe, 1);
   if (io_uring_submit(&ring) != 1 ||
       ::send(peer.fd, "a", 1, MSG_NOSIGNAL) != 1 ||

@@ -40,6 +40,7 @@ public:
         records_, [](auto const &r) { return !r.lifetime; });
     if (!id || slot == records_.end())
       control_failure("zero-copy send request accounting");
+
     *slot = {id, &lifetime, false};
     ++lifetime.requests_;
     lifetime.used_ = true;
@@ -56,6 +57,7 @@ public:
         control_failure("unexpected zero-copy send notification",
                         static_cast<int>(event.flags));
       retire(*slot);
+
       return send_event::notification;
     }
     if (slot->needs_notification || (event.flags & ~IORING_CQE_F_MORE))

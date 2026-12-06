@@ -68,8 +68,10 @@ constexpr auto socket_cq_entries(receive_profile profile, bool bundles) noexcept
   if (bundles)
     return std::bit_ceil(ring::send_bundle_segments - 1 +
                          2U * limits.native_requests + 2U);
+
   if (profile == receive_profile::one_shot)
     return 0;
+
   const auto groups = static_cast<unsigned>(ring::ring_owner::provided_groups);
   const auto burst = profile == receive_profile::incremental_multishot
                          ? groups * ring::receive::incremental_bytes
@@ -80,6 +82,7 @@ constexpr auto socket_cq_entries(receive_profile profile, bool bundles) noexcept
 
 auto new_limits() noexcept -> native::socket_limits {
   static std::atomic<std::uint64_t> last{};
+
   auto generation = last.load(std::memory_order_relaxed);
   for (;;) {
     if (generation == std::numeric_limits<std::uint64_t>::max())
@@ -87,7 +90,9 @@ auto new_limits() noexcept -> native::socket_limits {
     if (last.compare_exchange_weak(generation, generation + 1,
                                    std::memory_order_relaxed)) {
       auto configured = limits;
+
       configured.context_generation = generation + 1;
+
       return configured;
     }
   }
@@ -114,13 +119,17 @@ public:
       for (auto &delivery : deliveries) {
         if (!delivery)
           continue;
+
         if (auto final = delivery->try_take_finalizer()) {
           delivery = nullptr;
+
           std::move(*final).deliver();
+
           return true;
         }
       }
     }
+
     return streams.service_one(phase);
   }
 
@@ -157,6 +166,7 @@ namespace {
 auto setup_failure(ring::startup_error failure) noexcept -> std::error_code {
   if (failure.native_error)
     return {failure.native_error, std::generic_category()};
+
   return std::make_error_code(std::errc::not_supported);
 }
 
@@ -165,6 +175,7 @@ auto native_family(address_family family) noexcept -> native::address_family {
 }
 auto operation_type(socket_action action) noexcept -> io::operation_kind {
   using enum socket_action;
+
   switch (action) {
   case make_tcp:
   case make_udp:
@@ -199,14 +210,18 @@ auto operation_type(socket_action action) noexcept -> io::operation_kind {
   case close:
     return io::operation_kind::close;
   }
+
   std::terminate();
 }
 
 auto prepare(socket_request request) -> native::operation {
   auto const &socket = request.control->socket;
+
   auto const deadline = request.options.deadline;
   const auto prefer_zero_copy = request.options.prefer_zero_copy_send;
+
   using enum socket_action;
+
   switch (request.action) {
   case make_tcp:
     return native::make_tcp_socket(native_family(request.family), deadline);
@@ -252,6 +267,7 @@ auto prepare(socket_request request) -> native::operation {
   case next_accept:
     std::terminate();
   }
+
   std::terminate();
 }
 } // namespace
@@ -267,14 +283,17 @@ struct socket_storage::state {
     if (action == socket_action::close) {
       const native::socket_handle empty;
       closing.emplace(resource ? resource->socket : empty, native_done, this);
+
       return;
     }
+
     if (!resource)
       return;
     if (action == socket_action::open_receive_stream ||
         action == socket_action::open_accept_stream) {
       stream = std::make_shared<stream_state>(
           resource, action == socket_action::open_accept_stream);
+
       return;
     }
     if (action == socket_action::next_receive ||
@@ -284,6 +303,7 @@ struct socket_storage::state {
             accept_credit{{},
                           std::make_shared<socket_control>(
                               socket_control{resource->link, {}})});
+
       return;
     }
     if (action == socket_action::accept)
@@ -294,6 +314,7 @@ struct socket_storage::state {
         credit = std::make_shared<socket_control>(
             socket_control{resource->link, {}});
     }
+
     operation.emplace(prepare(std::move(request)));
   }
 
@@ -307,24 +328,30 @@ struct socket_storage::state {
                 resource->link->owner.load(std::memory_order_acquire))
           static_cast<void>(context->owner.notify());
       }
+
       closing->start();
+
       return;
     }
+
     if (!resource) {
       finish(error(std::errc::bad_file_descriptor));
       return;
     }
+
     auto *context = resource->link->owner.load(std::memory_order_acquire);
     if (!context) {
       finish(error(std::errc::operation_canceled, io::stop_reason::shutdown));
       return;
     }
+
     owner = context;
     if (context->on_owner()) {
       if (context->closed || context->native_retiring)
         finish(error(std::errc::operation_canceled, io::stop_reason::shutdown));
       else
         on_adopt();
+
       return;
     }
     if (!context->owner.post(command))
@@ -333,23 +360,28 @@ struct socket_storage::state {
 
   static void adopt(void *record) noexcept {
     auto &self = *static_cast<state *>(record);
+
     self.on_adopt();
   }
 
   void on_adopt() noexcept {
     if (binding.construct) {
       auto &deliveries = owner->deliveries;
+
       auto free = std::ranges::find(deliveries, nullptr);
+
       auto claim = owner->retirement.try_reserve();
       if (free == deliveries.end() || !claim) {
         finish(error(std::errc::no_buffer_space));
         return;
       }
+
       retirement.emplace(std::move(*claim));
       progress.emplace(
           control::operation_control::notification{&owner->owner, wake},
           control::operation_control::completion{this, retired});
       *free = &*progress;
+
       retirement->register_callback(recorded_stop_token{binding, &requested},
                                     {this, notify_stop});
       if (requested.load(std::memory_order_acquire)) {
@@ -357,14 +389,18 @@ struct socket_storage::state {
         return;
       }
     }
+
     using enum socket_action;
+
     if (action == open_receive_stream || action == open_accept_stream) {
       if (stream_consumer.deadline &&
           *stream_consumer.deadline <= ring::clock::now()) {
         finish(error(std::errc::timed_out, io::stop_reason::deadline));
         return;
       }
+
       finish(owner->streams.open(stream));
+
       return;
     }
     if (action == next_receive || action == next_accept) {
@@ -372,20 +408,25 @@ struct socket_storage::state {
                                          std::move(accept_credit_record));
       if (ready)
         finish(std::move(*ready));
+
       return;
     }
+
     if (!operation)
       std::terminate();
+
     const auto posted =
         owner->sockets.post(std::move(*operation), native_done, this,
                             binding.construct ? &requested : nullptr);
     operation.reset();
+
     if (!posted)
       finish(posted.error());
   }
 
   static void notify_stop(void *record) noexcept {
     auto &self = *static_cast<state *>(record);
+
     self.requested.store(true, std::memory_order_release);
     static_cast<void>(self.owner->owner.notify());
   }
@@ -396,6 +437,7 @@ struct socket_storage::state {
 
   static void native_done(void *record, native::outcome value) noexcept {
     auto &self = *static_cast<state *>(record);
+
     if (auto *accepted = std::get_if<native::accepted_socket>(&value)) {
       self.accepted->socket = std::move(accepted->socket);
       self.finish(accepted_socket{
@@ -404,12 +446,15 @@ struct socket_storage::state {
                    std::get_if<native::direct_accept_result>(&value)) {
       direct_accept_result result{.size = direct->size,
                                   .tail_error = direct->tail_error};
+
       static_assert(result.sockets.size() == ring::direct_accept::slots);
+
       for (unsigned i = 0; i != direct->size; ++i) {
         self.direct_sockets[i]->socket = std::move(direct->sockets[i]);
         result.sockets[i].socket =
             socket_access::handle(std::move(self.direct_sockets[i]));
       }
+
       self.finish(std::move(result));
     } else if (auto *socket = std::get_if<native::socket_handle>(&value)) {
       self.resource->socket = std::move(*socket);
@@ -444,23 +489,30 @@ struct socket_storage::state {
     stream.reset();
     accept_credit_record.reset();
     accepted.reset();
+
     direct_sockets = {};
+
     if (!progress) {
       complete(target, std::move(result));
       return;
     }
+
     terminal.emplace(std::move(result));
     progress->seal();
+
     auto drain = progress->try_take_drain();
     if (!drain || !retirement)
       std::terminate();
+
     std::move(*retirement).retire(std::move(*drain));
   }
 
   static void retired(void *record) noexcept {
     auto &self = *static_cast<state *>(record);
+
     if (!self.terminal)
       std::terminate();
+
     auto result = std::move(*self.terminal);
     self.complete(self.target, std::move(result));
   }
@@ -519,7 +571,9 @@ linux_uring_context::~linux_uring_context() {
   // Outstanding operations require explicit draining by the owner.
   if (!state_->on_owner() || state_->driving || state_->has_waiters())
     std::terminate();
+
   state_->owner.seal_commands();
+
   state_->sockets.request_shutdown();
   for (;;) {
     if (!state_->streams.seal_returns())
@@ -527,6 +581,7 @@ linux_uring_context::~linux_uring_context() {
     switch (state_->owner.try_close()) {
     case ring::close_result::closed:
       state_->streams.retire_buffers();
+
       return;
     case ring::close_result::native_pending:
     case ring::close_result::publishers_pending:
@@ -537,8 +592,10 @@ linux_uring_context::~linux_uring_context() {
       if (!state_->streams.has_streams() ||
           state_->sockets.has_public_operations())
         std::terminate();
+
       state_->latest_wake = clock::now();
       static_cast<void>(state_->owner.run_one(*state_));
+
       break;
     }
   }
@@ -585,16 +642,21 @@ auto linux_uring_context::start_configured(std::string_view kernel_release,
   std::unique_ptr<linux_uring_context> context{new linux_uring_context{
       receive_profile::one_shot, direct_accept, bundles}};
   auto &owner = context->state_->owner;
+
   auto started = pinned ? owner.start({kernel_release, kernel_build}, bundles)
                         : owner.start(bundles);
   if (!started)
     return std::unexpected(detail::setup_failure(started.error()));
+
   context->state_->started = true;
+
   if (bundles && !started->bundles)
     return std::unexpected(std::make_error_code(std::errc::not_supported));
+
   if (auto streams = context->state_->streams.start(); !streams)
     return std::unexpected(
         std::error_code{streams.error(), std::generic_category()});
+
   return context;
 }
 
@@ -622,6 +684,7 @@ auto linux_uring_context::receive_stream_profile() const noexcept
     -> receive_profile {
   if (!state_->on_owner())
     std::terminate();
+
   return state_->streams.profile();
 }
 auto linux_uring_context::start_development_bundle_probe()
@@ -639,6 +702,7 @@ auto linux_uring_context::start_development(bool enable_zero_copy_send,
     -> std::expected<std::unique_ptr<linux_uring_context>, std::error_code> {
   using result =
       std::expected<std::unique_ptr<linux_uring_context>, std::error_code>;
+
   const bool incremental = profile == receive_profile::incremental_multishot;
   if ((!incremental && profile != receive_profile::multishot) ||
       !ring::receive::probe(incremental))
@@ -647,20 +711,24 @@ auto linux_uring_context::start_development(bool enable_zero_copy_send,
   const auto start = [&](receive_profile selected) -> result {
     std::unique_ptr<linux_uring_context> context{
         new linux_uring_context{selected}};
+
     auto started = context->state_->owner.start_development_probe(
         enable_zero_copy_send, enable_bundles);
     if (!started)
       return std::unexpected(detail::setup_failure(started.error()));
+
     context->state_->started = true;
     if (auto streams = context->state_->streams.start(selected); !streams)
       return std::unexpected(
           std::error_code{streams.error(), std::generic_category()});
+
     return context;
   };
   if (profile != receive_profile::one_shot) {
     if (auto selected = start(profile))
       return selected;
   }
+
   return start(receive_profile::one_shot);
 }
 
@@ -673,6 +741,7 @@ void linux_uring_context::run_one(clock::time_point latest_wake) noexcept {
     static_cast<void>(try_close());
     return;
   }
+
   state_->driving = true;
   state_->latest_wake = latest_wake;
   static_cast<void>(state_->owner.run_one(*state_));
@@ -684,15 +753,20 @@ bool linux_uring_context::try_close() noexcept {
     std::terminate();
   if (state_->closed)
     return true;
+
   state_->owner.seal_commands();
+
   state_->sockets.request_shutdown();
   if (!state_->streams.seal_returns() || state_->has_waiters())
     return false;
+
   const auto status = state_->owner.try_close();
   state_->native_retiring = status == ring::close_result::native_pending;
+
   state_->closed = status == ring::close_result::closed;
   if (state_->closed)
     state_->streams.retire_buffers();
+
   return state_->closed;
 }
 
@@ -701,6 +775,7 @@ auto setup_sender(detail::provider_context &context,
                   detail::socket_request request) {
   request.control = std::make_shared<detail::socket_control>(
       detail::socket_control{context.link, {}});
+
   return detail::socket_access::sender_with<socket_handle>(std::move(request));
 }
 } // namespace
@@ -736,6 +811,7 @@ auto linux_uring_context::bind(socket_handle const &socket, endpoint local,
   auto resource = detail::socket_access::control(socket);
   if (resource && resource->link != state_->link)
     resource.reset();
+
   return detail::socket_access::sender_with<void>(
       {.control = std::move(resource),
        .action = detail::socket_action::bind,
@@ -749,6 +825,7 @@ auto linux_uring_context::local_endpoint(socket_handle const &socket,
   auto resource = detail::socket_access::control(socket);
   if (resource && resource->link != state_->link)
     resource.reset();
+
   return detail::socket_access::sender_with<endpoint>(
       {.control = std::move(resource),
        .action = detail::socket_action::local_endpoint,
@@ -827,10 +904,12 @@ auto send_bundle(socket_handle const &socket,
     -> detail::socket_sender<send_bundle_result> {
   detail::socket_request request{.action = detail::socket_action::send_bundle,
                                  .options = options};
+
   if (buffers.size() <= request.bundle.size()) {
     std::ranges::copy(buffers, request.bundle.begin());
     request.bundle_size = static_cast<unsigned>(buffers.size());
   }
+
   return detail::socket_access::sender_for<send_bundle_result>(
       socket, std::move(request));
 }

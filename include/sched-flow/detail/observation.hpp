@@ -18,6 +18,7 @@ public:
     sequence_.store(previous + 1);
     for (std::size_t i = 0; i != N; ++i)
       cells_[i].store(values[i]);
+
     sequence_.store(previous + 2);
   }
 
@@ -25,11 +26,13 @@ public:
     const auto before = sequence_.load();
     if (!before || (before & 1U))
       return {};
+
     words result;
     for (std::size_t i = 0; i != N; ++i)
       result[i] = cells_[i].load();
     if (before != sequence_.load())
       return {};
+
     return result;
   }
 

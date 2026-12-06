@@ -166,6 +166,7 @@ private:
   file_stop_binding bind_stop() noexcept {
     if (!token_.stop_possible())
       return {};
+
     return {
         this,
         +[](void *context, void (*notify)(void *) noexcept,
@@ -173,6 +174,7 @@ private:
           auto &self = *static_cast<file_operation *>(context);
           self.callback_.emplace(std::as_const(self.token_),
                                  file_stop_notification{notify, target});
+
           return &self.callback_;
         },
         +[](void *context) noexcept {

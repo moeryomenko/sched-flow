@@ -21,6 +21,7 @@ auto bio_read(BIO *bio, char *data, std::size_t size, std::size_t *count)
     -> int {
   BIO_clear_retry_flags(bio);
   *count = 0;
+
   auto n =
       ::recv(static_cast<socket *>(BIO_get_data(bio))->get(), data, size, 0);
   if (n > 0) {
@@ -75,7 +76,9 @@ auto verify_identity(SSL *tls, std::string const &identity,
   if (identity.empty()) {
     return server;
   }
+
   std::array<std::byte, 16> binary{};
+
   auto *param = SSL_get0_param(tls);
   if (::inet_pton(AF_INET, identity.c_str(), binary.data()) == 1 ||
       ::inet_pton(AF_INET6, identity.c_str(), binary.data()) == 1) {
@@ -102,8 +105,10 @@ socket::socket(socket &&other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
 auto socket::operator=(socket &&other) noexcept -> socket & {
   if (this != &other) {
     reset();
+
     fd_ = std::exchange(other.fd_, -1);
   }
+
   return *this;
 }
 socket::~socket() { reset(); }
@@ -122,6 +127,7 @@ auto make_context(security_options const &config, bool server) noexcept
   }
   // Never invoke an interactive password prompt when loading a key.
   ERR_clear_error();
+
   ctx.reset(SSL_CTX_new(server ? TLS_server_method() : TLS_client_method()));
   if (!ctx || SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1 ||
       SSL_CTX_set_max_early_data(ctx.get(), 0) != 1 ||
@@ -159,8 +165,11 @@ auto channel::enable_tls(context const &ctx, std::string const &identity,
   if (!ctx) {
     return {};
   }
+
   ERR_clear_error();
+
   tls.reset(SSL_new(ctx.get()));
+
   method.reset(socket_bio());
   if (!tls || !method) {
     return fail(errc::tls_failed);
@@ -168,18 +177,22 @@ auto channel::enable_tls(context const &ctx, std::string const &identity,
   if (!verify_identity(tls.get(), identity, server)) {
     return fail(errc::authentication_failed);
   }
+
   auto *bio = BIO_new(method.get());
   if (!bio) {
     return fail(errc::resource_exhausted);
   }
+
   BIO_set_data(bio, &fd);
   BIO_set_init(bio, 1);
+
   SSL_set_bio(tls.get(), bio, bio);
   if (server) {
     SSL_set_accept_state(tls.get());
   } else {
     SSL_set_connect_state(tls.get());
   }
+
   return {};
 }
 
@@ -187,7 +200,9 @@ auto channel::handshake() noexcept -> result<bool> {
   if (!tls) {
     return true;
   }
+
   ERR_clear_error();
+
   int const status = SSL_do_handshake(tls.get());
   if (status == 1) {
     if (SSL_get_verify_result(tls.get()) != X509_V_OK ||
@@ -200,6 +215,7 @@ auto channel::handshake() noexcept -> result<bool> {
   if (transfer_status(reason) == io_status::pending) {
     return false;
   }
+
   auto const provider_reason = ERR_GET_REASON(ERR_peek_last_error());
   return fail(SSL_get_verify_result(tls.get()) != X509_V_OK ||
                       provider_reason ==
@@ -212,13 +228,16 @@ auto channel::handshake() noexcept -> result<bool> {
 auto channel::read(std::span<std::byte> bytes) noexcept -> io_step {
   if (tls) {
     ERR_clear_error();
+
     std::size_t count{};
     int const status =
         SSL_read_ex(tls.get(), bytes.data(), bytes.size(), &count);
+
     return status == 1
                ? io_step{io_status::ready, count}
                : io_step{transfer_status(SSL_get_error(tls.get(), status))};
   }
+
   auto const count = ::recv(fd.get(), bytes.data(), bytes.size(), 0);
   if (count > 0) {
     return {io_status::ready, static_cast<std::size_t>(count)};
@@ -226,15 +245,18 @@ auto channel::read(std::span<std::byte> bytes) noexcept -> io_step {
   if (count == 0) {
     return {io_status::end};
   }
+
   return {would_block() ? io_status::pending : io_status::failed};
 }
 
 auto channel::write(std::span<std::byte const> bytes) noexcept -> io_step {
   if (tls) {
     ERR_clear_error();
+
     std::size_t count{};
     int const status =
         SSL_write_ex(tls.get(), bytes.data(), bytes.size(), &count);
+
     return status == 1
                ? io_step{io_status::ready, count}
                : io_step{transfer_status(SSL_get_error(tls.get(), status))};
@@ -243,12 +265,14 @@ auto channel::write(std::span<std::byte const> bytes) noexcept -> io_step {
   if (count > 0) {
     return {io_status::ready, static_cast<std::size_t>(count)};
   }
+
   return {count < 0 && would_block() ? io_status::pending : io_status::failed};
 }
 
 auto channel::shutdown_send() noexcept -> io_step {
   if (tls) {
     ERR_clear_error();
+
     int const status = SSL_shutdown(tls.get());
     // Zero confirms our close_notify; the peer alert is read through next().
     return {status >= 0 ? io_status::ready

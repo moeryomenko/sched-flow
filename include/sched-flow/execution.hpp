@@ -44,8 +44,10 @@ struct get_allocator_t {
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
     static_assert(noexcept(env.query(*this)),
                   "get_allocator query must be nonthrowing");
+
     static_assert(detail::simple_allocator<decltype(env.query(*this))>,
                   "get_allocator query must return an allocator");
+
     return env.query(*this);
   }
 };
@@ -140,8 +142,10 @@ struct get_env_t {
   constexpr decltype(auto) operator()(T &&object) const noexcept {
     static_assert(noexcept(std::as_const(object).get_env()),
                   "get_env member must be nonthrowing");
+
     static_assert(std::destructible<decltype(std::as_const(object).get_env())>,
                   "get_env member must return a queryable environment");
+
     return std::as_const(object).get_env();
   }
 
@@ -335,8 +339,10 @@ constexpr decltype(auto)
 get_completion_scheduler_t<Tag>::operator()(const Env &env) const noexcept {
   static_assert(noexcept(env.query(get_completion_scheduler<Tag>)),
                 "get_completion_scheduler query must be nonthrowing");
+
   static_assert(scheduler<decltype(env.query(get_completion_scheduler<Tag>))>,
                 "get_completion_scheduler query must return a scheduler");
+
   return env.query(get_completion_scheduler<Tag>);
 }
 
@@ -353,6 +359,7 @@ struct get_domain_t {
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
     static_assert(noexcept(env.query(*this)),
                   "get_domain query must be nonthrowing");
+
     return env.query(*this);
   }
 };
@@ -369,8 +376,10 @@ struct get_scheduler_t {
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
     static_assert(noexcept(env.query(*this)),
                   "get_scheduler query must be nonthrowing");
+
     static_assert(scheduler<decltype(env.query(*this))>,
                   "get_scheduler query must return a scheduler");
+
     return env.query(*this);
   }
 };
@@ -387,8 +396,10 @@ struct get_delegation_scheduler_t {
   constexpr decltype(auto) operator()(const Env &env) const noexcept {
     static_assert(noexcept(env.query(*this)),
                   "get_delegation_scheduler query must be nonthrowing");
+
     static_assert(scheduler<decltype(env.query(*this))>,
                   "get_delegation_scheduler query must return a scheduler");
+
     return env.query(*this);
   }
 };
@@ -405,10 +416,12 @@ struct get_forward_progress_guarantee_t {
                       get_forward_progress_guarantee_t, Sch>) {
       static_assert(noexcept(sch.query(*this)),
                     "get_forward_progress_guarantee query must be nonthrowing");
+
       static_assert(
           std::same_as<decltype(sch.query(*this)), forward_progress_guarantee>,
           "get_forward_progress_guarantee query must return "
           "forward_progress_guarantee");
+
       return sch.query(*this);
     } else {
       return forward_progress_guarantee::weakly_parallel;
@@ -565,14 +578,17 @@ struct default_domain {
       static_assert(noexcept(tag_of_t<S>{}.transform_env(
                         std::forward<S>(s), std::forward<Env>(env))),
                     "tag transform_env must be nonthrowing");
+
       static_assert(std::destructible<decltype(tag_of_t<S>{}.transform_env(
                         std::forward<S>(s), std::forward<Env>(env)))>,
                     "tag transform_env must return a queryable environment");
+
       return tag_of_t<S>{}.transform_env(std::forward<S>(s),
                                          std::forward<Env>(env));
     } else {
       static_assert(noexcept(static_cast<Env>(std::forward<Env>(env))),
                     "default transform_env must be nonthrowing");
+
       return static_cast<Env>(std::forward<Env>(env));
     }
   }
@@ -726,6 +742,7 @@ transform_sender(Domain domain, S &&s, const Env &...env) noexcept(
             detail::transform_plan_t<Domain, S, Env...>>{},
         env...))) {
   using plan = detail::transform_plan_t<Domain, S, Env...>;
+
   return plan::run(domain, std::forward<S>(s),
                    detail::transform_result_policy_t<plan>{}, env...);
 }
@@ -737,9 +754,11 @@ constexpr decltype(auto) transform_env(Domain domain, S &&s,
     static_assert(noexcept(domain.transform_env(std::forward<S>(s),
                                                 std::forward<Env>(env))),
                   "domain transform_env must be nonthrowing");
+
     static_assert(std::destructible<decltype(domain.transform_env(
                       std::forward<S>(s), std::forward<Env>(env)))>,
                   "domain transform_env must return a queryable environment");
+
     return domain.transform_env(std::forward<S>(s), std::forward<Env>(env));
   } else {
     return default_domain::transform_env(std::forward<S>(s),
@@ -1222,6 +1241,7 @@ template <class Tag, class Data, class... Children> struct sender_expression {
           if constexpr (requires { Tag::get_attrs(data, children...); }) {
             static_assert(noexcept(Tag::get_attrs(data, children...)),
                           "get_attrs must be nonthrowing");
+
             return Tag::get_attrs(data, children...);
           } else if constexpr (sizeof...(Children) == 1) {
             return (forwarding_env<env_of_t<Children>>{execution::get_env(

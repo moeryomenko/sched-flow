@@ -19,10 +19,13 @@ auto verify_ipv4() -> bool {
   if (!endpoint) {
     return false;
   }
+
   auto const encoded = native::encode_endpoint(*endpoint);
+
   if (encoded.size != sizeof(sockaddr_in)) {
     return false;
   }
+
   sockaddr_in address{};
   std::memcpy(&address, encoded.bytes().data(), sizeof(address));
   auto const bytes = std::as_bytes(std::span{&address, 1});
@@ -46,16 +49,22 @@ auto verify_ipv6() -> bool {
   auto const misaligned = std::span{raw}.subspan(1);
   std::memcpy(misaligned.data(), bytes.data(), bytes.size());
   auto const decoded = native::decode_endpoint(misaligned);
+
   auto const expected = net::parse_endpoint("[fe80::42%4293844428]:65535");
   if (!decoded || !expected || *decoded != *expected) {
     return false;
   }
+
   auto const encoded = native::encode_endpoint(*decoded);
+
   sockaddr_in6 round_trip{};
+
   if (encoded.size != sizeof(round_trip)) {
     return false;
   }
+
   std::memcpy(&round_trip, encoded.bytes().data(), sizeof(round_trip));
+
   return round_trip.sin6_family == address.sin6_family &&
          round_trip.sin6_port == address.sin6_port &&
          round_trip.sin6_scope_id == address.sin6_scope_id &&
@@ -90,8 +99,10 @@ auto reject_malformed() -> bool {
       std::unexpected(native::native_endpoint_error::unsupported_flow_info)) {
     return false;
   }
+
   sockaddr_storage storage{};
   std::memcpy(&storage, &address, sizeof(address));
+
   return native::decode_endpoint(std::as_bytes(std::span{&storage, 1})) ==
          std::unexpected(native::native_endpoint_error::invalid_length);
 }
@@ -101,8 +112,10 @@ int main() {
   if (!verify_ipv4()) {
     return 1;
   }
+
   if (!verify_ipv6()) {
     return 2;
   }
+
   return reject_malformed() ? 0 : 3;
 }

@@ -129,18 +129,23 @@ class kernel_sender {
         return;
       case kernel_publication::closed:
         deliver(*this, true);
+
         return;
       case kernel_publication::wrong_pool:
         fail(dispatch_error::wrong_pool);
+
         return;
       case kernel_publication::invalid_bindings:
         fail(dispatch_error::invalid_bindings);
+
         return;
       case kernel_publication::queue_full:
         fail(dispatch_error::queue_full);
+
         return;
       case kernel_publication::busy:
         fail(dispatch_error::busy);
+
         return;
       }
     }

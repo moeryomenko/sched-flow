@@ -35,6 +35,7 @@ constexpr Result make_scheduler_adaptor(Sch &&scheduler, S &&source) noexcept(
                          make_sender(Tag{}, std::forward<Sch>(scheduler),
                                      std::forward<S>(source)))))) {
   auto domain = scheduler_domain(scheduler);
+
   return Result(transform_sender(
       std::move(domain), make_sender(Tag{}, std::forward<Sch>(scheduler),
                                      std::forward<S>(source))));
@@ -240,7 +241,9 @@ struct transfer_control
   template <class Channel, class... Args>
   void complete(Args &&...args) noexcept {
     [[maybe_unused]] auto active = this->pin();
+
     using Packet = typename transfer_case<Channel(Args && ...)>::packet;
+
     try_inline_completion(
         receiver,
         [&]() noexcept(
@@ -334,6 +337,7 @@ struct schedule_from_t : detail::scheduler_adaptor<schedule_from_t>,
     using Control = detail::transfer_control<S, std::remove_cvref_t<R>>;
     if constexpr (detail::static_storage_env<env_of_t<R>>) {
       auto &storage = detail::get_static_storage(execution::get_env(receiver));
+
       return detail::static_state_operation<Control>(
           storage.template construct<Control>(false, std::forward<S>(source),
                                               std::forward<R>(receiver)));
@@ -625,6 +629,7 @@ struct on_t : detail::scheduler_adaptor<on_t> {
           std::forward<S>(source).template get<1>().second,
           detail::origin_scheduler(source.template get<2>(), env))) {
     auto origin = detail::origin_scheduler(source.template get<2>(), env);
+
     return detail::scoped_closure_transition(
         std::forward_like<S>(source.template get<2>()),
         source.template get<1>().first,

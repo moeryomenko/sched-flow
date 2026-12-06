@@ -39,24 +39,30 @@ public:
 
   bool acquire() noexcept {
     const std::lock_guard lock(mutex_);
+
     if (closed_ || joined_) {
       return false;
     }
+
     increment();
+
     return true;
   }
 
   void accept() noexcept {
     const std::lock_guard lock(mutex_);
+
     used_ = true;
   }
 
   // A tail extends an existing obligation and does not reopen admission.
   void acquire_tail() noexcept {
     const std::lock_guard lock(mutex_);
+
     if (count_ == 0) {
       std::terminate();
     }
+
     increment();
   }
 
@@ -64,11 +70,13 @@ public:
     join_waiter waiter{};
     {
       const std::lock_guard lock(mutex_);
+
       if (--count_ == 0 && waiter_.deliver != nullptr) {
         joined_ = true;
         waiter = std::exchange(waiter_, {});
       }
     }
+
     if (waiter.deliver != nullptr) {
       waiter.deliver(waiter.state);
     }
@@ -76,12 +84,14 @@ public:
 
   void close() noexcept {
     const std::lock_guard lock(mutex_);
+
     closed_ = true;
   }
 
   // True selects inline delivery. Otherwise the final release owns delivery.
   bool begin_join(join_waiter waiter) noexcept {
     const std::lock_guard lock(mutex_);
+
     if (joined_ || waiter_.deliver != nullptr) {
       std::terminate();
     }
@@ -89,16 +99,21 @@ public:
       joined_ = true;
       return true;
     }
+
     waiter_ = waiter;
+
     return false;
   }
 
   bool begin_stop() noexcept {
     const std::lock_guard lock(mutex_);
+
     if (joined_) {
       return false;
     }
+
     increment();
+
     return true;
   }
 
@@ -107,6 +122,7 @@ private:
     if (count_ == std::numeric_limits<std::size_t>::max()) {
       std::terminate();
     }
+
     ++count_;
   }
 
@@ -244,6 +260,7 @@ struct nested_env_t {
     if constexpr (InheritDependencies) {
       return {core::depends_on_scope(parent, scope)};
     }
+
     return {false};
   }
 
@@ -331,6 +348,7 @@ struct nest_control
               ChildReceiver{
                   this, &ChildReceiver::template routes_for<nest_control>}));
     }
+
     this->register_retirement(ex::get_env(receiver_));
   }
 
@@ -425,6 +443,7 @@ public:
   auto connect(this Self &&self,
                R &&receiver) noexcept(core::static_storage_env<Env>) {
     using Control = nest_control<Counting, Source, std::remove_cvref_t<R>>;
+
     auto claim = [&]() noexcept {
       if constexpr (std::same_as<Self, nested_sender>) {
         return std::move(self.association_);
@@ -434,6 +453,7 @@ public:
     };
     if constexpr (core::static_storage_env<Env>) {
       auto &storage = core::get_static_storage(ex::get_env(receiver));
+
       return core::static_state_operation<Control>(
           storage.template construct<Control>(
               false, claim(), self.stop_, std::forward_like<Self>(self.source_),
@@ -556,6 +576,7 @@ auto prepare_join(scope_state &state, const Env &env) noexcept
   if (core::depends_on_scope(env, &state)) {
     return std::unexpected(scope_join_prepare_error::self_dependency);
   }
+
   return join_sender{&state};
 }
 
@@ -594,7 +615,9 @@ public:
     if (!state_.begin_stop()) {
       return false;
     }
+
     auto tail = scope_detail::association(&state_);
+
     return stop_.request_stop();
   }
 

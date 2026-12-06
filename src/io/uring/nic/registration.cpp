@@ -16,6 +16,7 @@ auto register_receive_queue(io_uring &ring, std::uint32_t interface_index,
     -> std::expected<registered_receive_queue, int> {
   auto const page_size = sysconf(_SC_PAGESIZE);
   auto const backing_address = reinterpret_cast<std::uintptr_t>(backing.data());
+
   auto const refill_address = reinterpret_cast<std::uintptr_t>(refill.data());
   constexpr auto ring_flags = IORING_SETUP_SINGLE_ISSUER |
                               IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQE32;
@@ -37,18 +38,24 @@ auto register_receive_queue(io_uring &ring, std::uint32_t interface_index,
   // The kernel writes the refill ring layout and chunk size back here.
   // https://docs.kernel.org/networking/iou-zcrx.html#register-zc-rx
   io_uring_zcrx_area_reg area{};
+
   area.addr = backing_address;
   area.len = backing.size();
+
   io_uring_region_desc region{};
+
   region.user_addr = refill_address;
   region.size = refill.size();
   region.flags = IORING_MEM_REGION_TYPE_USER;
+
   io_uring_zcrx_ifq_reg registration{};
+
   registration.if_idx = interface_index;
   registration.if_rxq = queue;
   registration.rq_entries = refill_entries;
   registration.area_ptr = reinterpret_cast<std::uintptr_t>(&area);
   registration.region_ptr = reinterpret_cast<std::uintptr_t>(&region);
+
   auto const rc = io_uring_register_ifq(&ring, &registration);
   if (rc < 0)
     return std::unexpected(-rc);
@@ -58,6 +65,7 @@ auto register_receive_queue(io_uring &ring, std::uint32_t interface_index,
   auto const head = registration.offsets.head;
   auto const tail = registration.offsets.tail;
   auto const entries = registration.offsets.rqes;
+
   auto const chunk_size = registration.rx_buf_len;
   if (registration.rq_entries != refill_entries ||
       !std::has_single_bit(chunk_size) || chunk_size < page_size ||

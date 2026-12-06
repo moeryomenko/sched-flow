@@ -62,6 +62,7 @@ public:
       if (slot_ == nullptr || slot_->destroy != nullptr || !callback ||
           !destroy)
         std::terminate();
+
       slot_->callback = callback;
       slot_->destroy = destroy;
     }
@@ -77,8 +78,11 @@ public:
     template <stoppable_token Token>
     void register_callback(const Token &token, stop_notification notification) {
       using callback_type = stop_callback_for_t<Token, stop_notification>;
+
       static_assert(sizeof(callback_type) <= Bytes);
+
       static_assert(alignof(callback_type) <= Alignment);
+
       static_assert(std::is_nothrow_destructible_v<callback_type>);
 
       if (slot_ == nullptr || slot_->destroy != nullptr ||
@@ -99,6 +103,7 @@ public:
       auto *record = std::exchange(slot_, nullptr);
       if (record == nullptr || record->destroy == nullptr)
         std::terminate();
+
       record->acknowledgement.emplace(std::move(drain));
       record->state.store(queued, std::memory_order_release);
       // The worker can acknowledge immediately; the notification tail does
@@ -141,6 +146,7 @@ public:
                                                std::memory_order_relaxed))
         return reservation{*this, record};
     }
+
     return std::nullopt;
   }
 
@@ -151,6 +157,7 @@ public:
       if (record.state.load(std::memory_order_acquire) == queued)
         return true;
     }
+
     return false;
   }
 
@@ -164,12 +171,15 @@ public:
       record.callback = nullptr;
       if (!record.acknowledgement)
         std::terminate();
+
       auto acknowledgement = std::move(*record.acknowledgement);
       record.acknowledgement.reset();
       record.state.store(free, std::memory_order_release);
       std::move(acknowledgement).complete();
+
       return true;
     }
+
     return false;
   }
 

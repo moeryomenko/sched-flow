@@ -137,6 +137,7 @@ struct bulk_policy : passthrough_normalization {
       for (Shape i{}; i < shape; i = static_cast<Shape>(i + 1)) {
         f(Shape(i), args...);
       }
+
       execution::set_value(std::move(receiver), std::forward<Args>(args)...);
     });
   }

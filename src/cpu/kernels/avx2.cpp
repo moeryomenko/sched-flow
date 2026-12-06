@@ -19,21 +19,29 @@ bool probe_avx2(std::span<std::byte const> input,
                 detail::kernel_work::probe_state &state, std::uint8_t rounds,
                 bool prefetch) noexcept {
   auto const count = input.size() / sizeof(std::uint32_t);
+
   constexpr auto terminal = std::numeric_limits<std::uint32_t>::max();
+
   auto const *table = reinterpret_cast<int const *>(input.data());
   for (std::uint8_t round = 0; round != rounds && state.remaining != 0;
        ++round, --state.remaining) {
     std::array<int, 8> indices{};
+
     std::array<int, 8> active{};
+
     for (std::size_t lane = 0; lane != state.chains; ++lane) {
       if (state.next[lane] < count) {
         indices[lane] = static_cast<int>(state.next[lane]);
         active[lane] = -1;
       }
     }
+
     __m256i offsets;
+
     __m256i mask;
+
     std::memcpy(&offsets, indices.data(), sizeof(offsets));
+
     std::memcpy(&mask, active.data(), sizeof(mask));
     auto const gathered = _mm256_mask_i32gather_epi32(
         _mm256_set1_epi32(-1), table, offsets, mask, sizeof(std::uint32_t));

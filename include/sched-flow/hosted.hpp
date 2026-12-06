@@ -41,6 +41,7 @@ template <class Receiver>
 bool schedule_stop_requested(Receiver const &receiver) noexcept {
   const auto &environment = get_env(receiver);
   const auto &token = get_stop_token(environment);
+
   return token.stop_requested();
 }
 
@@ -58,6 +59,7 @@ class hosted_mutex {
 public:
   bool try_lock() noexcept {
     unsigned int unlocked = 0;
+
     return locked_.compare_exchange_strong(
         unlocked, 1, std::memory_order_acquire, std::memory_order_relaxed);
   }
@@ -99,6 +101,7 @@ public:
         tail_ = &head_;
       }
     }
+
     return item;
   }
 
@@ -179,7 +182,9 @@ public:
     if (target < now_) {
       return false;
     }
+
     advance_locked(target);
+
     return true;
   }
 
@@ -190,12 +195,15 @@ public:
     if (elapsed < decltype(elapsed)::zero()) {
       return false;
     }
+
     const auto amount = checked_delay(elapsed);
     const std::lock_guard lock(mutex_);
     if (!amount || now_ > time_point::max() - *amount) {
       return false;
     }
+
     advance_locked(now_ + *amount);
+
     return true;
   }
 
@@ -205,10 +213,13 @@ public:
       const std::lock_guard lock(mutex_);
       item = ready_.pop();
     }
+
     if (item == nullptr) {
       return false;
     }
+
     item->execute(*item);
+
     return true;
   }
 
@@ -217,6 +228,7 @@ public:
     while (count != limit && run_one()) {
       ++count;
     }
+
     return count;
   }
 
@@ -227,6 +239,7 @@ public:
 
   void finish() noexcept {
     const std::lock_guard lock(mutex_);
+
     closed_ = true;
   }
 
@@ -244,14 +257,18 @@ private:
     if (delay <= decltype(delay)::zero()) {
       return duration::zero();
     }
+
     using ticks_per_unit = std::ratio_divide<Period, duration::period>;
+
     static_assert(ticks_per_unit::den == 1);
+
     const auto units = static_cast<std::uintmax_t>(delay.count());
     const auto scale = static_cast<std::uintmax_t>(ticks_per_unit::num);
     const auto max_ticks = static_cast<std::uintmax_t>(duration::max().count());
     if (units > max_ticks / scale) {
       return std::nullopt;
     }
+
     return duration(static_cast<duration::rep>(units * scale));
   }
 
@@ -277,12 +294,14 @@ private:
         return;
       case admission::closed:
         execution::set_stopped(std::move(receiver_));
+
         return;
       case admission::invalid_deadline:
         if constexpr (When == timing::relative) {
           execution::set_error(std::move(receiver_),
                                manual_timer_error::invalid_deadline);
         }
+
         return;
       }
     }
@@ -360,6 +379,7 @@ private:
   template <timing When>
   admission submit(timed_work &item, schedule_offset<When> offset) noexcept {
     const std::lock_guard lock(mutex_);
+
     auto deadline = now_;
     if constexpr (When == timing::absolute) {
       deadline = time_point(offset);
@@ -367,21 +387,26 @@ private:
       if (!offset || now_ > time_point::max() - *offset) {
         return admission::invalid_deadline;
       }
+
       deadline = now_ + *offset;
     }
     if (closed_) {
       return admission::closed;
     }
+
     if (deadline <= now_) {
       ready_.push(item);
     } else {
       item.deadline = deadline;
+
       auto **link = &timers_;
       while (*link != nullptr && as_timed(**link).deadline <= deadline) {
         link = &(*link)->next;
       }
+
       item.next = std::exchange(*link, &item);
     }
+
     return admission::accepted;
   }
 
@@ -394,6 +419,7 @@ private:
     while (timers_ != nullptr && as_timed(*timers_).deadline <= now_) {
       auto &item = *timers_;
       timers_ = std::exchange(item.next, nullptr);
+
       ready_.push(item);
     }
   }
@@ -422,10 +448,12 @@ public:
   void run() noexcept {
     {
       const std::lock_guard lock(mutex_);
+
       if (std::exchange(run_called_, true)) {
         std::terminate();
       }
     }
+
     while (auto *item = pop()) {
       item->execute(*item);
     }
@@ -433,7 +461,9 @@ public:
 
   void finish() noexcept {
     const std::lock_guard lock(mutex_);
+
     finishing_ = true;
+
     wake_driver();
   }
 
@@ -511,9 +541,11 @@ private:
 
   void submit(detail::hosted_work &item) noexcept {
     const std::lock_guard lock(mutex_);
+
     if (retired_) {
       std::terminate();
     }
+
     ready_.push(item);
     wake_driver();
   }
@@ -522,9 +554,11 @@ private:
     for (;;) {
       {
         const std::lock_guard lock(mutex_);
+
         if (auto *item = ready_.pop()) {
           return item;
         }
+
         if (finishing_) {
           retired_ = true;
           return nullptr;
@@ -533,6 +567,7 @@ private:
         // wake predicates under the same lock as publication and finish.
         wake_.store(0, std::memory_order_relaxed);
       }
+
       wake_.wait(0, std::memory_order_relaxed);
     }
   }
@@ -607,17 +642,21 @@ public:
   auto operator=(pool_link const &other) noexcept -> pool_link & {
     if (this != &other) {
       pool_link copy{other};
+
       std::swap(pool, copy.pool);
       std::swap(backend, copy.backend);
     }
+
     return *this;
   }
   auto operator=(pool_link &&other) noexcept -> pool_link & {
     if (this != &other) {
       pool_link moved{std::move(other)};
+
       std::swap(pool, moved.pool);
       std::swap(backend, moved.backend);
     }
+
     return *this;
   }
   ~pool_link() {
@@ -678,6 +717,7 @@ template <bool Vector> class pool_scheduler {
         execution::set_stopped(std::move(receiver_));
         return;
       }
+
       auto result = pool_publication::closed;
       if (pool_.pool)
         result = pool_.pool->submit(*this, Vector);
@@ -688,13 +728,16 @@ template <bool Vector> class pool_scheduler {
         return;
       case pool_publication::closed:
         execution::set_stopped(std::move(receiver_));
+
         return;
       case pool_publication::full:
         execution::set_error(std::move(receiver_),
                              fixed_pool_error::queue_full);
+
         return;
       case pool_publication::busy:
         execution::set_error(std::move(receiver_), fixed_pool_error::busy);
+
         return;
       }
     }

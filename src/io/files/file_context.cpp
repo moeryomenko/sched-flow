@@ -43,6 +43,7 @@ struct file_context::state {
                     uring::ring_owner *source = nullptr)
       -> std::expected<file_context, std::error_code> {
     auto storage = std::make_unique<state>(fixed, options);
+
     auto result = source  ? storage->ring.start_cloned(*source)
                   : probe ? storage->ring.start_polling_probe(pin)
                   : pin   ? storage->ring.start(*pin)
@@ -54,6 +55,7 @@ struct file_context::state {
     if (const auto error = result.error(); error.native_error)
       return std::unexpected(
           std::error_code{error.native_error, std::generic_category()});
+
     return std::unexpected(
         std::make_error_code(std::errc::operation_not_supported));
   }
@@ -67,8 +69,11 @@ file_context::file_context(file_context &&) noexcept = default;
 file_context::~file_context() {
   if (!state_)
     return;
+
   auto &state = *state_;
+
   state.service.require_cleanup_requested();
+
   for (;;) {
     switch (state.ring.try_close()) {
     case uring::close_result::closed:
@@ -76,6 +81,7 @@ file_context::~file_context() {
     case uring::close_result::commands_pending:
     case uring::close_result::service_pending:
       poll();
+
       break;
     case uring::close_result::publishers_pending:
     case uring::close_result::native_pending:
@@ -116,10 +122,13 @@ auto file_context::start_cloned(file_context &source)
   if (!source.state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   auto &ring = source.state_->ring;
+
   auto count = ring.clone_source_count();
   if (!count)
     return std::unexpected(count.error());
+
   return state::start(std::nullopt, {.buffers = *count}, {}, false, &ring);
 }
 
@@ -161,6 +170,7 @@ auto file_context::adopt_file(int descriptor)
                  {},
                  0,
                  effect_state::none});
+
   return files::attach(state_->service, descriptor,
                        state_->capabilities.iopoll);
 }
@@ -172,6 +182,7 @@ auto file_context::register_file(unsigned index,
   if (!state_ || !resource)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().register_file(index, *resource);
 }
 
@@ -182,6 +193,7 @@ auto file_context::update_file(fixed_file_registration old,
   if (!state_ || !resource)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().update_file(old, *resource);
 }
 
@@ -190,6 +202,7 @@ auto file_context::remove_file(fixed_file_registration file) noexcept
   if (!state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().remove_file(file);
 }
 
@@ -199,6 +212,7 @@ auto file_context::register_buffer(unsigned index,
   if (!state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().register_buffer(index, region);
 }
 
@@ -208,6 +222,7 @@ auto file_context::update_buffer(fixed_buffer_registration old,
   if (!state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().update_buffer(old, region);
 }
 
@@ -216,6 +231,7 @@ auto file_context::remove_buffer(fixed_buffer_registration buffer) noexcept
   if (!state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().remove_buffer(buffer);
 }
 
@@ -224,12 +240,14 @@ auto file_context::cloned_buffer(unsigned index) const noexcept
   if (!state_)
     return std::unexpected(
         std::make_error_code(std::errc::bad_file_descriptor));
+
   return state_->ring.fixed().cloned_buffer(index);
 }
 
 void file_context::poll() noexcept {
   if (!state_)
     uring::control_failure("poll on moved-from file context");
+
   polling_work work;
   static_cast<void>(state_->ring.run_one(work));
 }
@@ -237,6 +255,7 @@ void file_context::poll() noexcept {
 void file_context::wait_until(uring::clock::time_point deadline) noexcept {
   if (!state_)
     uring::control_failure("wait on moved-from file context");
+
   polling_work work{deadline};
   static_cast<void>(state_->ring.run_one(work));
 }

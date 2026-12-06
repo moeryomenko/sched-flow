@@ -37,6 +37,7 @@ struct environment {
     if (&tag == &sf::get_stop_token) {
       return token;
     }
+
     return {};
   }
 };
@@ -46,13 +47,16 @@ struct environment {
 int main() {
   sf::inplace_stop_source source;
   const auto token = source.get_token();
+
   const auto copied_get_stop_token = sf::get_stop_token;
   if (copied_get_stop_token(environment{token}) != token) {
     return 1;
   }
+
   int calls = 0;
   auto notify = [&calls]() noexcept { ++calls; };
   sf::stop_callback_for_t<decltype(source.get_token()), decltype(notify)>
       callback(sf::get_stop_token(environment{token}), notify);
+
   return source.request_stop() && token.stop_requested() && calls == 1 ? 0 : 1;
 }

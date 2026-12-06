@@ -83,6 +83,7 @@ public:
   auto runtime() noexcept -> sf::runtime & {
     if (!owner_)
       fail_live("runtime owner is unavailable");
+
     return **owner_;
   }
   void join();

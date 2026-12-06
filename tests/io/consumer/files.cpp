@@ -39,6 +39,7 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
     if (opcode == IORING_OP_READ_FIXED || opcode == IORING_OP_WRITE_FIXED)
       ++fixed_submissions;
   }
+
   return __real_io_uring_submit(ring);
 }
 
@@ -77,6 +78,7 @@ template <typename Result> struct receiver {
 template <typename Result = io::transfer_result>
 auto transfer(context &owner, auto sender) {
   std::optional<Result> result;
+
   auto operation = sf::execution::connect(std::move(sender), receiver{&result});
   sf::execution::start(operation);
   const auto timeout = std::chrono::steady_clock::now() + 2s;
@@ -84,6 +86,7 @@ auto transfer(context &owner, auto sender) {
     owner.wait_until(timeout);
   if (!result)
     fail("file operation timed out");
+
   return std::move(*result);
 }
 
@@ -96,6 +99,7 @@ struct fixed_completion {
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (!done() && std::chrono::steady_clock::now() < deadline)
       owner.poll();
+
     check(done(), "clone access completion timed out");
   }
 };
@@ -110,14 +114,19 @@ void check_pending_access(context &first, context &second, auto first_sender,
   const auto before = fixed_submissions;
   sf::execution::start(first_op);
   first.poll();
+
   check(fixed_submissions == before + 1 && !active.done(),
         "first fixed operation did not submit and stay pending");
   sf::execution::start(second_op);
   challenger.wait(second);
+
   check(!active.done(), "polling the second owner completed the first");
+
   const auto after = fixed_submissions;
+
   active.wait(first);
   check(active.value.has_value(), "first fixed operation failed");
+
   if (conflict) {
     check(after == before + 1 && !challenger.value && challenger.error &&
               challenger.error->code == std::errc::device_or_resource_busy &&
@@ -136,29 +145,38 @@ void check_pending_access(context &first, context &second, auto first_sender,
 
 void fixed_consumer(char const *release, char const *build) {
   namespace fixed = io::linux_uring;
+
   using namespace sched_flow::memory;
+
   root_account root;
   unit_slot first{root}, second{root};
+
   std::array<std::byte, 8> bytes{}, other{};
   const std::array requests{reserve_request{&first, bytes, bytes.size()},
                             reserve_request{&second, other, other.size()}};
+
   std::array<reservation, 2> reserved;
   check(root.configure(16, 1, 2) && root.try_reserve(requests, reserved),
         "could not allocate installed fixed fixtures");
   auto region = reserved[0].materialize();
   auto replacement = reserved[1].materialize();
+
   auto slice = region.slice(2, 3, access_mode::read_write);
   auto registration = region.slice(1, 5, access_mode::read_write);
   check(slice && registration, "could not constrain installed fixed slices");
+
   auto ordinary = release ? context::start(release, build) : context::start();
+
   const fixed::fixed_registration_config slots{.files = 1, .buffers = 1};
   auto active =
       release ? context::start(release, build, slots) : context::start(slots);
   check(ordinary && active, "installed fixed startup failed");
   auto &owner = *active;
+
   const auto disabled = ordinary->register_buffer(0, *registration);
   check(!disabled && disabled.error() == std::errc::operation_not_supported,
         "version matching enabled registrations without opt-in");
+
   const auto excessive =
       context::start(fixed::fixed_registration_config{.files = 1000});
   check(!excessive && excessive.error() == std::errc::no_space_on_device,
@@ -171,14 +189,17 @@ void fixed_consumer(char const *release, char const *build) {
     check(std::fclose(tmp) == 0 && fd >= 0, "could not own fixed fixture");
     auto handle = owner.adopt_file(fd);
     check(handle.has_value(), "fixed file could not be adopted");
+
     return std::pair{fd, std::move(*handle)};
   };
   auto [first_fd, a] = attach();
   auto [second_fd, b] = attach();
+
   const auto file = owner.register_file(0, a);
   const auto buffer = owner.register_buffer(0, *registration);
   check(file && buffer && !ordinary->remove_file(*file),
         "installed registration failed or crossed the ring");
+
   const std::array payload{std::byte{1}, std::byte{2}, std::byte{3}};
   check(transfer(owner, io::write_some_at(a, payload, 0)).bytes ==
             payload.size(),
@@ -198,26 +219,35 @@ void fixed_consumer(char const *release, char const *build) {
         "installed update preserved an old generation");
   {
     std::optional<io::transfer_result> rejected_success;
+
     std::optional<io::io_error> failure;
     auto rejected = sf::execution::connect(
         fixed::read_fixed_some_at(a, *new_buffer, *slice, 0),
         receiver{&rejected_success, &failure});
     sf::execution::start(rejected);
+
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (!failure && !rejected_success &&
            std::chrono::steady_clock::now() < deadline)
       owner.poll();
+
     check(!rejected_success && failure &&
               failure->code == std::errc::invalid_argument &&
               failure->effects == io::effect_state::none &&
               failure->identity.native_id == 0,
           "installed fixed bound error allowed native commitment");
   }
+
   registration->reset();
+
   slice->reset();
+
   region.reset();
+
   replacement.reset();
+
   transfer<std::monostate>(owner, io::close(a));
+
   transfer<std::monostate>(owner, io::close(b));
   check(::fcntl(first_fd, F_GETFD) == -1 && errno == EBADF &&
             ::fcntl(second_fd, F_GETFD) == -1 && errno == EBADF &&
@@ -228,15 +258,21 @@ void fixed_consumer(char const *release, char const *build) {
   {
     auto finished = std::move(owner);
   }
+
   check(second.idle(), "installed owner retained buffer after teardown");
+
   std::puts("relocated named FIXED consumer passed");
 }
 
 void clone_consumer(char const *release, char const *build, bool source_first) {
   namespace fixed = io::linux_uring;
+
   using namespace sched_flow::memory;
+
   auto baseline = release ? context::start(release, build) : context::start();
+
   auto development = context::start_development_probe();
+
   check(baseline && development, "could not start baseline fixtures");
   for (auto *owner : {&*baseline, &*development}) {
     const auto rejected = context::start_cloned(*owner);
@@ -246,16 +282,20 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
 
   root_account root;
   unit_slot first{root}, third{root};
+
   std::array first_bytes{std::byte{1}, std::byte{2}, std::byte{3}};
+
   std::array third_bytes{std::byte{4}, std::byte{5}, std::byte{6}};
   const std::array requests{
       reserve_request{&first, first_bytes, first_bytes.size()},
       reserve_request{&third, third_bytes, third_bytes.size()}};
+
   std::array<reservation, 2> reserved;
   check(root.configure(6, 1, 2) && root.try_reserve(requests, reserved),
         "could not reserve clone fixtures");
   auto first_access = reserved[0].materialize();
   auto third_access = reserved[1].materialize();
+
   const fixed::fixed_registration_config slots{.buffers = 3};
   auto started =
       release ? context::start(release, build, slots) : context::start(slots);
@@ -285,6 +325,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
             !destination->update_buffer(*cloned_third, first_access),
         "clone did not preserve holes, local generations or immutable table");
   const auto over_limit = context::start_cloned(*source);
+
   const auto chained = context::start_cloned(*destination);
   check(!over_limit &&
             over_limit.error() == std::errc::device_or_resource_busy &&
@@ -298,6 +339,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
   check(std::fclose(tmp) == 0 && first_fd >= 0 && second_fd >= 0,
         "could not own clone fixture descriptors");
   auto first_file = source->adopt_file(first_fd);
+
   auto second_file = destination->adopt_file(second_fd);
   check(first_file && second_file, "clone fixtures could not be adopted");
 
@@ -305,8 +347,10 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
     auto read_only =
         first_access.slice(0, first_bytes.size(), access_mode::read_only);
     check(read_only.has_value(), "could not slice clone fixture access");
+
     const auto reject_read = [&](auto token, auto const &access, auto code) {
       std::optional<io::transfer_result> success;
+
       std::optional<io::io_error> failure;
       auto rejected = sf::execution::connect(
           fixed::read_fixed_some_at(*second_file, token, access, 0),
@@ -316,6 +360,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
       while (!failure && !success &&
              std::chrono::steady_clock::now() < deadline)
         destination->poll();
+
       check(!success && failure && failure->code == code &&
                 failure->effects == io::effect_state::none &&
                 failure->identity.native_id == 0,
@@ -333,6 +378,7 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
                 .bytes == 3,
         "clone fixed write failed");
   };
+
   const auto read = [&](context &owner, auto const &file, auto token,
                         auto const &access, auto offset) {
     check(
@@ -340,10 +386,12 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
                 .bytes == 3,
         "clone fixed read failed");
   };
+
   write(*source, *first_file, *original_first, first_access, 0U);
   write(*destination, *second_file, *cloned_third, third_access, 3U);
   read(*destination, *second_file, *cloned_first, first_access, 3U);
   read(*source, *first_file, *original_third, third_access, 0U);
+
   check(first_bytes == std::array{std::byte{4}, std::byte{5}, std::byte{6}} &&
             third_bytes == std::array{std::byte{1}, std::byte{2}, std::byte{3}},
         "clone did not preserve shared bytes across fixed SQEs");
@@ -400,42 +448,63 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
 
   auto &earlier = source_first ? source : destination;
   auto &later = source_first ? destination : source;
+
   if (!earlier || !later)
     fail("clone fixture context missing before teardown");
+
   auto &survivor = *later;
+
   auto &earlier_file = source_first ? first_file : second_file;
   auto &later_file = source_first ? second_file : first_file;
   const auto survivor_token = source_first ? *cloned_first : *original_first;
   {
     fixed_completion pending;
+
     auto op = sf::execution::connect(
         fixed::read_fixed_some_at(*later_file, survivor_token, first_access,
                                   4096),
         receiver{&pending.value, &pending.error});
+
     const auto before = fixed_submissions;
+
     sf::execution::start(op);
+
     survivor.poll();
+
     check(fixed_submissions == before + 1 && !pending.done(),
           "surviving ring did not hold an application-pending access");
+
     transfer<std::monostate>(*earlier, io::close(*earlier_file));
+
     earlier_file = {};
+
     earlier.reset();
+
     check(!pending.done(), "peer teardown delivered unrelated fixed access");
     pending.wait(survivor);
     check(pending.value && pending.value->bytes == 0,
           "surviving registration lost its pending fixed read");
   }
+
   read(survivor, *later_file, survivor_token, first_access, 0U);
+
   check(first_bytes == third_bytes, "first teardown invalidated surviving I/O");
 
   first_access.reset();
+
   third_access.reset();
+
   check(!first.idle() && !third.idle(),
         "first teardown released shared backing");
+
   transfer<std::monostate>(survivor, io::close(*later_file));
+
   later_file = {};
+
   later.reset();
+
   check(first.idle() && third.idle(), "last teardown did not release backing");
+
   std::printf("named CLONE passed (%s closed first)\n",
               source_first ? "source" : "destination");
 }
@@ -443,9 +512,12 @@ void clone_consumer(char const *release, char const *build, bool source_first) {
 
 int main(int argc, char **argv) {
   constexpr auto pinned_polling = std::identity{}(&context::start_polling);
+
   if (argc == 2 && std::string_view{argv[1]} == "clone") {
     clone_consumer(nullptr, nullptr, true);
+
     clone_consumer(nullptr, nullptr, false);
+
     return 0;
   }
   if (argc == 2 && std::string_view{argv[1]} == "fixed") {
@@ -455,28 +527,35 @@ int main(int argc, char **argv) {
   if (argc == 4 && std::string_view{argv[1]} == "clone-pinned") {
     clone_consumer(argv[2], argv[3], true);
     clone_consumer(argv[2], argv[3], false);
+
     return 0;
   }
   if (argc == 4 && std::string_view{argv[1]} == "fixed-pinned") {
     fixed_consumer(argv[2], argv[3]);
     return 0;
   }
+
   auto refused = context::start("incorrect-release", "#unknown");
   check(!refused && refused.error() == std::errc::operation_not_supported,
         "incorrect kernel pin passed production startup");
+
   const bool pinned = argc == 4 && std::string_view{argv[1]} == "pinned";
   if (!pinned && (argc != 2 || std::string_view{argv[1]} != "capabilities"))
     return 2;
+
   const auto rejected_polling =
       pinned_polling("incorrect-release", "#unknown", {});
   check(!rejected_polling &&
             rejected_polling.error() == std::errc::operation_not_supported,
         "pinned polling accepted an incorrect kernel identity");
+
   const auto incompatible = context::start_polling_with_capabilities(
       {.sqpoll_idle = 1ms, .iopoll = true});
   check(!incompatible && incompatible.error() == std::errc::invalid_argument,
         "installed provider accepted conflicting polling modes");
+
   std::optional<context> active;
+
   auto started = pinned ? context::start(argv[2], argv[3]) : context::start();
   if (!started) {
     std::fprintf(stderr, "%s FILE startup failed: %d\n",
@@ -485,13 +564,16 @@ int main(int argc, char **argv) {
   }
   active.emplace(std::move(*started));
   auto &owner = *active;
+
   const auto polling = owner.polling();
+
   check(!polling.sqpoll && !polling.iopoll &&
             !polling.minimum_wait.completions &&
             !polling.batch_issuer_threads && !polling.batch_sq_entries &&
             !polling.batch_cq_entries && !polling.batch_bridge_entries &&
             !polling.control_workers && !polling.storage_workers,
         "installed normal provider activated an optional polling profile");
+
   std::array<int, 2> pipe_fds{};
   check(::pipe(pipe_fds.data()) == 0,
         "could not create non-regular descriptor");
@@ -502,6 +584,7 @@ int main(int argc, char **argv) {
         "non-regular descriptor was accepted or its ownership changed");
   check(::close(pipe_fds.front()) == 0 && ::close(pipe_fds.back()) == 0,
         "could not close pipe descriptors");
+
   auto *temporary = std::tmpfile();
   check(temporary != nullptr, "could not create process-owned temporary file");
   const auto fd = ::fcntl(::fileno(temporary), F_DUPFD_CLOEXEC, 0);
@@ -510,7 +593,9 @@ int main(int argc, char **argv) {
     auto attached = owner.adopt_file(fd);
     check(attached.has_value(), "regular descriptor rejected");
     auto file = std::move(*attached);
+
     const std::array input{std::byte{1}, std::byte{2}, std::byte{3}};
+
     std::array<std::byte, 3> buffer{};
     check(transfer(owner, io::write_all_at(file, input, 2)).bytes ==
                   input.size() &&
@@ -533,6 +618,7 @@ int main(int argc, char **argv) {
     auto file = owner.adopt_file(dropped);
     check(file.has_value(), "could not adopt second temporary file");
   }
+
   active.reset();
   check(::fcntl(dropped, F_GETFD) == -1 && errno == EBADF,
         "owner destruction did not drain last-handle cleanup");

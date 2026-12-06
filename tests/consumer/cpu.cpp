@@ -13,13 +13,17 @@ struct receiver {
 
 int main() {
   ex::fixed_thread_pool pool(1, 1);
+
   auto scheduler = pool.get_vector_scheduler();
+
   auto kernel = cpu::register_kernel(scheduler, {});
   if (kernel) {
     auto operation =
         ex::connect(cpu::dispatch(scheduler, *kernel, {}), receiver{});
     ex::start(operation);
+
     return 1;
   }
+
   return kernel.error() != cpu::kernel_error::unsupported;
 }

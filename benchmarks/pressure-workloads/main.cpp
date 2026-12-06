@@ -16,6 +16,7 @@ void require(bool ok, char const *message) {
 
 [[noreturn]] void fail_live(char const *message) noexcept {
   std::cerr << "sched-flow-pressure: " << message << '\n';
+
   std::_Exit(2);
 }
 
@@ -26,14 +27,19 @@ auto elapsed(clock::time_point origin) noexcept -> tick {
 offer_schedule::offer_schedule(input &fixture, clock::time_point origin)
     : producer_([this, &fixture, origin] {
         std::size_t count{};
+
         for (auto &item : fixture.rows) {
           if (item.planned >= fixture.cutoff)
             break;
+
           std::this_thread::sleep_until(origin + ns{item.planned});
+
           const auto now = elapsed(origin);
           if (now >= fixture.cutoff)
             break;
+
           item.arrival = now;
+
           published_.store(++count, std::memory_order_release);
           published_.notify_one();
         }
@@ -47,12 +53,15 @@ auto offer_schedule::reached(row const &item) const noexcept -> bool {
   for (auto count = published_.load(std::memory_order_acquire);
        count <= item.id; count = published_.load(std::memory_order_acquire))
     published_.wait(count, std::memory_order_acquire);
+
   return item.arrival.has_value();
 }
 
 auto read_input() -> input {
   input fixture;
+
   unsigned timeout{}, no_observers{};
+
   std::size_t count{};
   require(static_cast<bool>(std::cin >> fixture.mode >> fixture.cutoff >>
                             fixture.seal >> timeout >> no_observers >> count),
@@ -60,6 +69,7 @@ auto read_input() -> input {
   const bool cancel = fixture.mode == "cancel";
   const bool memory = fixture.mode == "memory";
   const bool shutdown = fixture.mode == "shutdown";
+
   const auto maximum_spacing = cancel ? 20ms : 3ms;
   require((cancel || memory || shutdown) && fixture.cutoff > 0 &&
               ns{fixture.cutoff} <= (cancel     ? 180ms
@@ -72,16 +82,19 @@ auto read_input() -> input {
           "pressure header exceeds the development bounds");
   fixture.timeout_control = timeout != 0;
   fixture.no_observers = no_observers != 0;
+
   fixture.rows.resize(count);
   for (auto &item : fixture.rows) {
     require(static_cast<bool>(std::cin >> item.id >> item.planned >>
                               item.kind >> item.argument >> item.planned_stop >>
                               item.pattern),
             "invalid pressure offer row");
+
     const auto index = static_cast<std::size_t>(&item - fixture.rows.data());
     require(item.id == index && item.planned >= 0 && ns{item.planned} < 180ms,
             "pressure offer ID or offset is outside the block");
   }
+
   fixture.spacing =
       cancel ? fixture.rows[2].planned - 1'000'000 : fixture.rows[1].planned;
   const auto spacing = ns{fixture.spacing};
@@ -94,8 +107,10 @@ auto read_input() -> input {
                ns{fixture.seal} == spacing * 7 ||
                ns{fixture.seal} == spacing * 10),
           "cutoff or seal exceeds the pressure geometry");
+
   constexpr std::array<int, 18> ramp{1,  2, 3, 4,  5,  6,  7,  8,  -1,
                                      -2, 7, 8, -3, -4, -5, -6, -7, -8};
+
   for (std::size_t index = 0; index != count; ++index) {
     const auto &item = fixture.rows[index];
     if (cancel && index % 2 == 0) {
@@ -122,25 +137,31 @@ auto read_input() -> input {
           "invalid pressure offer row bounds");
     }
   }
+
   std::string extra;
   require(!(std::cin >> extra) && std::cin.eof(), "extra pressure input");
+
   return fixture;
 }
 
 session::session(sf::runtime_config config) {
   config.control = &control_;
+
   const auto layout = sf::runtime_requirements(config);
   require(layout.has_value(), "invalid pressure runtime configuration");
   runtime_bytes_ = layout->bytes;
   runtime_threads_ = layout->threads;
+
   void *allocation{};
   require(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0,
           "could not allocate runtime backing");
   backing_.reset(allocation);
   config.backing = {static_cast<std::byte *>(backing_.get()), layout->bytes};
+
   auto owner = sf::make_runtime(config);
   if (!owner) {
     const auto error = owner.error();
+
     throw std::runtime_error(
         "could not start runtime: cause=" +
         std::to_string(static_cast<unsigned>(error.cause)) +
@@ -148,6 +169,7 @@ session::session(sf::runtime_config config) {
         " native_status=" + std::to_string(error.native_status) +
         " provider_stage=" + std::to_string(error.provider_stage));
   }
+
   owner_.emplace(std::move(*owner));
 }
 
@@ -166,6 +188,7 @@ void session::join() {
   require(runtime().shutdown_status().execution_quiescent,
           "cannot join before execution quiescence");
   require(runtime().join() == sf::runtime_join::joined, "runtime did not join");
+
   joined_ = true;
 }
 
@@ -179,9 +202,11 @@ void session::destroy() {
 auto completion::callback() noexcept -> sf::runtime_flow_completion {
   return {this, +[](void *context, sf::runtime_flow_result response) noexcept {
             auto &state = *static_cast<completion *>(context);
+
             if (state.calls.load(std::memory_order_relaxed) != 0 ||
                 response.nodes.size() != 1)
               fail_live("unexpected managed completion");
+
             state.received = elapsed(state.origin);
             state.identity = response.identity;
             state.result = response.nodes.front();
@@ -196,6 +221,7 @@ captured_trace::captured_trace() { events.reserve(1024); }
 void captured_trace::collect(sf::runtime &runtime,
                              sf::runtime_trace_lane lane) noexcept {
   std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> buffer{};
+
   const auto count = runtime.drain_trace(lane, buffer);
   if (events.size() + count > events.capacity())
     fail_live("bounded capture storage exhausted");
@@ -207,6 +233,7 @@ void submit_result(
     row &item, clock::time_point origin,
     std::expected<fl::flow_handle, fl::flow_error> result) noexcept {
   item.decision = elapsed(origin);
+
   if (result)
     item.handle = *result;
   else
@@ -216,11 +243,15 @@ void submit_result(
 void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
                       captured_trace const &trace, clock::time_point origin) {
   using enum sf::runtime_transition;
+
   unsigned submitted{}, accepted_count{}, rejected_count{};
+
   std::array<row *, 24> attempts{};
+
   for (auto &item : fixture.rows) {
     if (!item.submit)
       continue;
+
     require(item.attempt == submitted + 1, "attempt identity misordered");
     attempts[submitted++] = &item;
     accepted_count += item.handle.has_value();
@@ -228,16 +259,20 @@ void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
     require(item.handle.has_value() != item.rejection.has_value(),
             "ambiguous offer disposition");
   }
+
   std::array<bool, 24> offered_seen{};
+
   for (const auto &event : trace.events) {
     require(event.owner_generation == metrics.owner_generation &&
                 event.offer != 0 && event.offer <= submitted,
             "unknown traced runtime offer");
     auto &item = *attempts[event.offer - 1];
+
     if (event.transition != sf::runtime_transition::offered &&
         event.transition != rejected)
       require(item.handle && event.flow == *item.handle,
               "traced flow identity mismatch");
+
     const auto time =
         std::chrono::duration_cast<ns>(event.time - origin).count();
     switch (event.transition) {
@@ -246,10 +281,12 @@ void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
                   time <= *item.decision,
               "duplicate or invalid traced attempt");
       offered_seen[event.offer - 1] = true;
+
       break;
     case accepted:
       require(!item.accept, "duplicate acceptance");
       item.accept = time;
+
       break;
     case rejected:
       require(!item.rejected && event.rejection &&
@@ -257,19 +294,23 @@ void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
                   *item.submit <= time && time <= *item.decision,
               "duplicate or mismatched rejection");
       item.rejected = time;
+
       break;
     case memory_released:
       require(!item.retire, "duplicate FLOW retirement");
       item.retire = time;
+
       break;
     case receiver_delivered:
       require(!item.delivery, "duplicate receiver delivery observation");
       item.delivery = time;
+
       break;
     default:
       break;
     }
   }
+
   for (const auto &item : fixture.rows)
     if (item.submit)
       require(offered_seen[item.attempt - 1] &&
@@ -280,6 +321,7 @@ void validate_capture(input &fixture, sf::runtime_metrics const &metrics,
                           *item.delivery <= *item.finish)
                        : item.rejected.has_value()),
               "missing acceptance, delivery, retirement or rejection record");
+
   const auto &totals = metrics.offers;
   require(totals.offered == submitted && totals.accepted == accepted_count &&
               totals.rejected == rejected_count &&
@@ -317,38 +359,51 @@ void write_rows(input const &fixture) {
             << ",\"peak_rss_bytes\":" << usage.ru_maxrss * 1024LL
             << ",\"minor_faults\":" << usage.ru_minflt
             << ",\"major_faults\":" << usage.ru_majflt << "},\"events\":[";
+
   for (const auto &item : fixture.rows) {
     if (item.id != 0)
       std::cout << ',';
+
     std::cout << "{\"id\":" << item.id << ",\"status\":\""
               << (!item.submit     ? "unsubmitted"
                   : item.rejection ? "rejected"
                                    : "accepted")
               << '"';
+
     if (item.submit) {
       field("submit_ns", item.submit);
       field("decision_ns", item.decision);
     }
+
     if (item.arrival)
       field("arrival_ns", item.arrival);
+
     if (item.rejection)
       field("rejection_code", item.rejection);
+
     if (item.rejected)
       field("reject_ns", item.rejected);
+
     if (item.accept) {
       field("accept_ns", item.accept);
       field("finish_ns", item.finish);
     }
+
     if (item.retire)
       field("flow_retired_ns", item.retire);
+
     if (item.delivery)
       field("receiver_delivery_ns", item.delivery);
+
     if (item.seal_phase)
       std::cout << ",\"seal_phase\":\"" << item.seal_phase << '"';
+
     if (item.attempt)
       std::cout << ",\"runtime_offer\":" << item.attempt;
+
     std::cout << '}';
   }
+
   std::cout << "]}\n";
 }
 } // namespace pressure
@@ -358,14 +413,18 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2 || argc == 3,
             "usage: sched-flow-pressure CPU [POLICY] < native-input");
+
     const std::string_view argument{argv[1]};
+
     int cpu{};
     const auto parsed = std::from_chars(argument.data(),
                                         argument.data() + argument.size(), cpu);
     require(parsed.ec == std::errc{} && parsed.ptr == argument.end() &&
                 cpu >= 0,
             "invalid CPU number");
+
     auto fixture = read_input();
+
     if (argc == 3) {
       const std::string_view policy{argv[2]};
       fixture.alternate_policy =
@@ -374,7 +433,9 @@ int main(int argc, char **argv) {
           (fixture.mode == "shutdown" && policy == "poll-quiescence");
       require(fixture.alternate_policy, "invalid pressure workload policy");
     }
+
     std::cout << std::boolalpha;
+
     if (fixture.mode == "cancel")
       cancellation(fixture, cpu);
     else if (fixture.mode == "memory")
@@ -385,5 +446,6 @@ int main(int argc, char **argv) {
     std::cerr << "sched-flow-pressure: " << error.what() << '\n';
     return 1;
   }
+
   return std::cout ? 0 : 1;
 }

@@ -156,6 +156,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
   static constexpr auto nested_storage = [] {
     static_storage_requirements total{0, 1};
     ((total = add_storage(total, operation_storage<Operation<I>>::value)), ...);
+
     return total;
   }();
 
@@ -197,8 +198,10 @@ struct fan_control<S, R, std::index_sequence<I...>>
     if (stop.stop_requested()) {
       callback.reset();
       execution::set_stopped(std::move(receiver));
+
       return;
     }
+
     (execution::start(engaged_fan_slot(std::get<I>(children))), ...);
     arrive(); // Retire the separate start obligation after every start returns.
   }
@@ -231,6 +234,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
         }
       }
     }
+
     arrive();
   }
 
@@ -254,6 +258,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
       {
         capture();
       }
+
       stop.request_stop();
     }
   }
@@ -262,6 +267,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
     if (remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) {
       return;
     }
+
     callback.reset();
     switch (outcome.load(std::memory_order_relaxed)) {
     case Outcome::error:
@@ -273,9 +279,11 @@ struct fan_control<S, R, std::index_sequence<I...>>
             }
           },
           errors);
+
       return;
     case Outcome::stopped:
       execution::set_stopped(std::move(receiver));
+
       return;
     case Outcome::value:
       if constexpr (Plan::has_value) {
@@ -287,6 +295,7 @@ struct fan_control<S, R, std::index_sequence<I...>>
                 [](auto &...args) noexcept { return std::tie(args...); },
                 engaged_fan_slot(std::get<I>(values)))...));
       }
+
       return;
     }
   }
@@ -394,6 +403,7 @@ struct when_all_t : detail::fan_factory<when_all_t> {
         detail::fan_control<S, std::remove_cvref_t<R>, detail::fan_indices<S>>;
     if constexpr (detail::static_storage_env<env_of_t<R>>) {
       auto &storage = detail::get_static_storage(execution::get_env(receiver));
+
       return detail::static_state_operation<Control>(
           storage.template construct<Control>(false, std::forward<S>(source),
                                               std::forward<R>(receiver)));

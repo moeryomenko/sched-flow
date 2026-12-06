@@ -145,8 +145,8 @@ force pushes, or `git commit --no-verify`.
 
 - Write C++23 that builds with the checked-in presets on GCC, Clang, and
   MSVC. Do not depend on compiler extensions in first-party code.
-- Check in `.clang-format` and `.clang-tidy` and keep the tree formatted. Run
-  both on changed files before committing.
+- Keep the tree formatted using the [clang-wsl workflow](README.md#format-c-and-c-sources).
+  Check formatting and run clang-tidy on changed files before committing.
 - Enable a documented warning set on first-party targets, and treat warnings
   as errors in CI. Do not export the warning set to consumers.
 - Use RAII and value semantics. Do not use owning raw pointers or manual

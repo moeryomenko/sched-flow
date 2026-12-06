@@ -16,23 +16,25 @@ void check(bool value, char const *message) {
 
 void suffixes_and_independent_barriers() {
   send_requests requests{3};
+
   send_lifetime first;
+
   send_lifetime later;
+
   requests.track(1, first);
   check(requests.observe({1, IORING_CQE_F_MORE, 3}) == send_event::transfer,
         "normal result was not decoded as transfer progress");
   check(!first.releases_order(false) && !first.reusable(),
         "short transfer released the order or memory barrier");
-
   requests.track(2, first);
   requests.observe({2, IORING_CQE_F_MORE, 5});
   check(requests.available() && first.releases_order(true) && !first.reusable(),
         "terminal byte count did not separate the order and memory barriers");
-
   requests.track(3, later);
   check(!requests.available(),
         "live suffixes did not consume independent slots");
   requests.observe({3, 0, 7});
+
   check(
       later.reusable() && !first.reusable(),
       "a no-F_MORE result left a release obligation or released another send");
@@ -50,6 +52,7 @@ void suffixes_and_independent_barriers() {
 
 void error_and_cancel() {
   send_requests requests{2};
+
   send_lifetime send;
   requests.track(1, send);
   requests.observe({1, IORING_CQE_F_MORE, 2});
@@ -64,7 +67,6 @@ void error_and_cancel() {
   check(!send.reusable(), "cancelled suffix no longer protected its memory");
   requests.observe({2, IORING_CQE_F_NOTIF, -1});
   check(send.reusable(), "error notifications did not retire the send");
-
   requests.track(3, send);
   requests.observe({3, 0, -EPIPE});
   check(send.reusable(), "error without F_MORE retained the buffer");
@@ -75,5 +77,6 @@ void error_and_cancel() {
 
 int main() {
   suffixes_and_independent_barriers();
+
   error_and_cancel();
 }

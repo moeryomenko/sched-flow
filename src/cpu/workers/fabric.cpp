@@ -20,6 +20,7 @@ bool conflicts(admission::traffic const &left,
     if (left[dim] != 0 && right[dim] != 0)
       return true;
   }
+
   return false;
 }
 
@@ -38,15 +39,19 @@ slot::record::record(fabric &fabric_owner, admission::ledger &ledger,
   auto publisher = control.try_publish();
   if (publisher.status() != control::admission::accepted)
     std::terminate();
+
   segment.emplace(ledger, publisher.take_work(), item.plan);
 }
 
 void slot::record::acknowledge(void *self, control::progress phase) noexcept {
   if (phase != control::progress::finalizer)
     return;
+
   auto &entry = *static_cast<record *>(self);
+
   if (entry.item.retire == nullptr)
     return;
+
   std::lock_guard lock(entry.owner.mutex_);
   entry.retirement_acknowledged = true;
   entry.owner.signal_change();
@@ -54,18 +59,21 @@ void slot::record::acknowledge(void *self, control::progress phase) noexcept {
 
 void slot::record::transfer(void *self) noexcept {
   auto &entry = *static_cast<record *>(self);
+
   *entry.destination = {entry.item.context, entry.item.complete, entry.result};
 }
 
 auto slot::record::admitted_segment() noexcept -> admission::segment & {
   if (!segment)
     std::terminate();
+
   return *segment;
 }
 
 auto slot::occupied() noexcept -> record & {
   if (!entry)
     std::terminate();
+
   return *entry;
 }
 
@@ -103,7 +111,9 @@ fabric::fabric(checked, std::span<slot> slots,
           [cores](lane worker) { return worker.core >= cores.size(); }) ||
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
     return;
+
   valid_ = true;
+
   publish_usage();
 }
 
@@ -121,37 +131,51 @@ bool fabric::matches(work const &item, lane where) const noexcept {
 publication fabric::publish(work const &item, bool realtime) noexcept {
   if (closed_.load(std::memory_order_acquire))
     return publication::closed;
+
   std::unique_lock lock(mutex_, std::try_to_lock);
   if (!lock.owns_lock())
     return publication::busy;
+
   if (closed_.load(std::memory_order_relaxed))
     return publication::closed;
+
   if (application_cancelled_ && !item.reserved)
     return publication::closed;
+
   if (occupied_ == slots_.size())
     return publication::full;
+
   if (item.complete == nullptr || item.context == nullptr ||
       class_index(item) >= admission::class_count ||
       (item.execute != nullptr && item.step != nullptr) ||
       (item.grant && item.core != item.grant->core()))
     return publication::invalid;
+
   auto const fallback = std::ranges::find_if(
       lanes_, [this, &item](lane worker) { return matches(item, worker); });
   if (fallback == lanes_.end())
     return publication::invalid;
+
   if (realtime)
     logical_now_ = steady_now();
+
   slot *available{};
+
   slot *local{};
+
   auto preferred = lanes_.size();
+
   for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
     auto &candidate = slots_[offset];
     if (!candidate.entry) {
       if (item.reserved != (offset < reserved_slots_))
         continue;
+
       if (available == nullptr)
         available = &candidate;
+
       auto const home = offset % lanes_.size();
+
       auto const distance =
           (home + lanes_.size() - publication_lane_) % lanes_.size();
       if (distance < preferred && matches(item, lanes_[home])) {
@@ -162,16 +186,22 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
       return publication::invalid;
     }
   }
+
   if (local != nullptr)
     available = local;
+
   if (available == nullptr)
     return publication::full;
+
   publication_lane_ =
       (static_cast<std::size_t>(available - slots_.data()) + 1) % lanes_.size();
   available->entry.emplace(*this, ledger_, item, logical_now_, *fallback,
                            publication_order_++);
+
   ++occupied_;
+
   signal_change();
+
   return publication::accepted;
 }
 
@@ -179,9 +209,11 @@ auto fabric::try_usage() const noexcept -> std::optional<usage> {
   const auto sample = usage_.read();
   if (!sample)
     return {};
+
   const auto &[occupied, delivering, active, read, write, irregular, prefetch,
                observed_read, observed_write, observed_irregular,
                observed_prefetch] = *sample;
+
   return usage{
       occupied,
       delivering,
@@ -193,9 +225,11 @@ auto fabric::try_usage() const noexcept -> std::optional<usage> {
 void fabric::publish_usage() noexcept {
   if (!track_usage_)
     return;
+
   const auto accounts = ledger_.try_inspect();
   if (!accounts)
     std::terminate();
+
   const auto &[balance, observed, active] = *accounts;
   usage_.publish({occupied_, delivering_, active, balance[0], balance[1],
                   balance[2], balance[3], observed[0], observed[1], observed[2],
@@ -204,44 +238,57 @@ void fabric::publish_usage() noexcept {
 
 bool fabric::ready(void const *identity) noexcept {
   std::lock_guard lock(mutex_);
+
   for (auto &candidate : slots_) {
     if (candidate.entry && candidate.entry->item.context == identity &&
         !candidate.entry->active && !candidate.entry->retiring) {
       candidate.entry->item.ready = true;
+
       signal_change();
+
       return true;
     }
   }
+
   return false;
 }
 
 bool fabric::stop(void const *identity) noexcept {
   std::lock_guard lock(mutex_);
+
   for (auto &candidate : slots_) {
     if (candidate.entry && candidate.entry->item.context == identity &&
         !candidate.entry->retiring) {
       candidate.entry->stopped = true;
       candidate.entry->control.seal();
+
       signal_change();
+
       return true;
     }
   }
+
   return false;
 }
 
 void fabric::finish() noexcept {
   std::lock_guard lock(mutex_);
   closed_.store(true, std::memory_order_release);
+
   if (live_grants_ != 0 && !ledger_.try_recall_grants())
     std::terminate();
+
   signal_change();
 }
 
 void fabric::cancel_application() noexcept {
   const std::lock_guard lock(mutex_);
+
   if (application_cancelled_)
     return;
+
   application_cancelled_ = true;
+
   for (auto &candidate : slots_) {
     if (candidate.entry && !candidate.entry->item.reserved &&
         !candidate.entry->retiring) {
@@ -249,6 +296,7 @@ void fabric::cancel_application() noexcept {
       candidate.entry->control.seal();
     }
   }
+
   signal_change();
 }
 
@@ -256,6 +304,7 @@ auto fabric::control_time(std::optional<tick> now) noexcept
     -> admission::accounting_time {
   auto const sample = now ? *now : steady_now();
   logical_now_ = std::max(logical_now_, sample);
+
   return admission::accounting_time{sample};
 }
 
@@ -264,25 +313,32 @@ auto fabric::issue_grant(std::size_t core, admission::service_class service,
                          std::optional<tick> now) noexcept
     -> std::expected<grants::token, admission::error> {
   std::lock_guard lock(mutex_);
+
   if (closed_.load(std::memory_order_relaxed))
     return std::unexpected(admission::error::grant_blocked);
+
   auto const cls = static_cast<std::size_t>(service);
   if (cls < accumulation_.size() && accumulation_[cls] != nullptr &&
       conflicts(accumulation_[cls]->item.plan.charge, amount))
     return std::unexpected(admission::error::grant_blocked);
+
   auto result =
       ledger_.try_issue_grant(core, service, amount, control_time(now));
   if (result) {
     ++live_grants_;
+
     signal_change();
   }
+
   return result;
 }
 
 void fabric::recall_grants() noexcept {
   std::lock_guard lock(mutex_);
+
   if (!ledger_.try_recall_grants())
     std::terminate();
+
   signal_change();
 }
 
@@ -295,9 +351,11 @@ auto fabric::recalled_grant(std::size_t core) noexcept
 auto fabric::prepare_grant_report(grants::token grant, bool release) noexcept
     -> std::expected<grants::report, admission::error> {
   std::lock_guard lock(mutex_);
+
   auto result = ledger_.try_prepare_grant_report(grant, release);
   if (result && release)
     signal_change();
+
   return result;
 }
 
@@ -305,12 +363,15 @@ auto fabric::settle_grant(grants::report const &report,
                           std::optional<tick> now) noexcept
     -> grants::settlement {
   std::lock_guard lock(mutex_);
+
   auto const result = ledger_.try_settle_grant(report, control_time(now));
   if (result == grants::settlement::applied) {
     if (report.release)
       --live_grants_;
+
     signal_change();
   }
+
   return result;
 }
 
@@ -318,9 +379,11 @@ auto fabric::reconfigure(admission::configuration_policy const &policy,
                          std::optional<tick> now) noexcept
     -> std::expected<void, admission::error> {
   std::lock_guard lock(mutex_);
+
   auto const result = ledger_.try_reconfigure(policy, control_time(now));
   if (result || result.error() == admission::error::drain_required)
     signal_change();
+
   return result;
 }
 
@@ -332,51 +395,66 @@ bool fabric::aged(record const &entry) const noexcept {
 bool fabric::ranks_before(record const &left,
                           record const &right) const noexcept {
   auto const left_aged = aged(left);
+
   auto const right_aged = aged(right);
   if (left_aged != right_aged)
     return left_aged;
   if (left_aged)
     return publication_order_ - left.order > publication_order_ - right.order;
+
   auto const left_deadline = left.item.plan.deadline.value_or(tick::max());
+
   auto const right_deadline = right.item.plan.deadline.value_or(tick::max());
   if (left_deadline != right_deadline)
     return left_deadline < right_deadline;
+
   return left.item.priority > right.item.priority;
 }
 
 auto fabric::inspect(std::optional<pending_dispatch> committing,
                      bool allow_recall) noexcept -> readiness {
   readiness state;
+
   auto const traffic =
       ledger_.try_project_traffic(admission::accounting_time{logical_now_});
   if (!traffic)
     std::terminate();
+
   state.traffic = *traffic;
+
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const capacity = ledger_.try_available(lanes_[worker].core);
     if (!capacity)
       std::terminate();
+
     state.global = capacity->global;
     state.core[worker] = capacity->core;
   }
+
   if (committing) {
     if (!state.traffic.try_spend(committing->plan, committing->grant))
       std::terminate();
+
     spend_permit(state, committing->core);
   }
 
   std::array<record *, admission::class_count> new_turns{};
+
   for (auto &candidate : slots_) {
     if (!candidate.entry || candidate.entry->active ||
         candidate.entry->retiring)
       continue;
+
     auto &entry = *candidate.entry;
+
     const auto deadline = entry.item.plan.deadline;
+
     const bool stopped = entry.stopped || (entry.item.bounded_stop &&
                                            entry.item.stop.stopping());
     if (stopped || (deadline && *deadline <= logical_now_)) {
       entry.result = stopped ? outcome::stopped : outcome::expired;
       entry.assessed = {status::sealed};
+
       continue;
     }
     if (deadline)
@@ -387,6 +465,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
         ledger_.try_assess(entry.admitted_segment(), entry.fallback.core,
                            admission::accounting_time{logical_now_},
                            {entry.item.ready, true, true});
+
     auto const reason = entry.assessed.status;
     if ((committing || entry.item.grant) &&
         (reason == status::refill || reason == status::grant_return ||
@@ -394,6 +473,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
          reason == status::committed || reason == status::zero_rate ||
          reason == status::clock_range))
       entry.assessed = state.traffic.assess(entry.item.plan, entry.item.grant);
+
     switch (entry.assessed.status) {
     case status::dependency:
       continue;
@@ -404,6 +484,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
     case status::committed: {
       auto const cls = class_index(entry.item);
       auto *&turn = new_turns[cls];
+
       if (live_grants_ != 0 && !aged(entry) &&
           (entry.assessed.status == status::grant_return ||
            entry.assessed.status == status::refill) &&
@@ -414,6 +495,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
                               [](auto charge) { return charge != 0; }) &&
           (turn == nullptr || ranks_before(entry, *turn)))
         turn = &entry;
+
       break;
     }
     default:
@@ -424,6 +506,7 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
       // budget result may route a wake but cannot set another item's outcome.
       if (!committing)
         entry.result = outcome::rejected;
+
       break;
     }
   }
@@ -432,18 +515,23 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
     if (new_turns[cls] != nullptr)
       accumulation_[cls] = new_turns[cls];
   }
+
   if (allow_recall && !committing && live_grants_ != 0) {
     bool recalled = false;
+
     for (auto *turn : accumulation_) {
       if (turn == nullptr || turn->active || turn->retiring ||
           (turn->assessed.status != status::grant_return &&
            turn->assessed.status != status::refill))
         continue;
+
       auto const result = ledger_.try_recall_conflicting(turn->item.plan);
       if (!result)
         std::terminate();
+
       recalled |= *result;
     }
+
     if (recalled)
       return inspect({}, false);
   }
@@ -454,7 +542,9 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
     auto *payload = waiters_[worker].payload;
     if (payload == nullptr)
       continue;
+
     auto const &entry = payload->occupied();
+
     if (funded(entry) && state.global != 0 && state.core[worker] != 0 &&
         state.traffic.try_spend(entry.item.plan, entry.item.grant)) {
       spend_permit(state, lanes_[worker].core);
@@ -462,11 +552,14 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
       release_wake(worker);
     }
   }
+
   for (auto &candidate : slots_) {
     if (!candidate.entry || candidate.entry->active ||
         candidate.entry->retiring)
       continue;
+
     auto &entry = *candidate.entry;
+
     if (entry.assessed.status == status::refill && accumulation_allows(entry))
       earlier(state.wake, entry.assessed.retry_at);
     if (entry.wake_worker || !funded(entry) || !aged(entry) ||
@@ -480,23 +573,28 @@ auto fabric::inspect(std::optional<pending_dispatch> committing,
     for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
       if (state.core[worker] == 0 || !matches(entry.item, lanes_[worker]))
         continue;
+
       state.turn = &candidate;
+
       state.turn_core = lanes_[worker].core;
       if (waiters_[worker].parked)
         break;
     }
   }
+
   return state;
 }
 
 bool fabric::accumulation_allows(record const &entry) const noexcept {
   auto const *turn = accumulation_[class_index(entry.item)];
+
   return turn == nullptr || &entry == turn ||
          !conflicts(entry.item.plan.charge, turn->item.plan.charge);
 }
 
 bool fabric::funded(record const &entry) const noexcept {
   auto const reason = entry.assessed.status;
+
   return !entry.active && !entry.retiring &&
          (reason == status::committed || reason == status::core_permits ||
           reason == status::global_permits) &&
@@ -506,10 +604,13 @@ bool fabric::funded(record const &entry) const noexcept {
 bool fabric::control_ready(record const &entry, lane where) const noexcept {
   if (entry.active)
     return false;
+
   if (entry.retiring)
     return entry.retirement_submitted && entry.retirement_acknowledged &&
            (entry.result != outcome::value || matches(entry.item, where));
+
   auto const reason = entry.assessed.status;
+
   return reason != status::committed && reason != status::global_permits &&
          reason != status::core_permits && reason != status::refill &&
          reason != status::grant_return && reason != status::dependency;
@@ -522,8 +623,10 @@ bool fabric::runnable(record const &entry, std::size_t worker,
       current.traffic.assess(entry.item.plan, entry.item.grant).status !=
           status::committed)
     return false;
+
   if (current.turn == nullptr || &current.turn->occupied() == &entry)
     return true;
+
   return current.global > 1 &&
          (lanes_[worker].core != current.turn_core || current.core[worker] > 1);
 }
@@ -532,24 +635,34 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
     -> selection {
   auto const choose = [&current](slot *chosen) {
     auto const &item = chosen->occupied().item;
+
     auto const use_grant =
         item.grant && current.traffic.grant_funds(item.plan, *item.grant);
+
     return selection{chosen, true, use_grant ? item.grant : std::nullopt};
   };
+
   slot *control_work{};
+
   std::array<slot *, admission::class_count> fitting{};
+
   auto index = next_;
   for (std::size_t scanned = 0; scanned != slots_.size();
        ++scanned, index = (index + 1) % slots_.size()) {
     auto &candidate = slots_[index];
+
     if (!candidate.entry)
       continue;
+
     auto &entry = *candidate.entry;
+
     if (control_work == nullptr && control_ready(entry, lanes_[worker]))
       control_work = &candidate;
     if (!runnable(entry, worker, current))
       continue;
+
     auto const cls = class_index(entry.item);
+
     auto *best = fitting[cls];
     if (best == nullptr || ranks_before(entry, best->occupied()) ||
         (!aged(entry) && !ranks_before(best->occupied(), entry) &&
@@ -558,15 +671,17 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
              worker))
       fitting[cls] = &candidate;
   }
+
   if (control_work != nullptr && prefer_control_)
     return {control_work, false};
+
   if (current.turn != nullptr &&
       runnable(current.turn->occupied(), worker, current))
     return choose(current.turn);
+
   if (std::ranges::all_of(fitting,
                           [](slot *entry) { return entry == nullptr; }))
     return {control_work, false};
-
   for (unsigned round = 0; round != 2; ++round) {
     for (std::size_t offset = 0; offset != fitting.size(); ++offset) {
       auto const cls = (service_class_ + offset) % fitting.size();
@@ -574,11 +689,14 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
         --remaining_[cls];
         service_class_ =
             remaining_[cls] != 0 ? cls : (cls + 1) % fitting.size();
+
         return choose(fitting[cls]);
       }
     }
+
     remaining_ = service_.weight;
   }
+
   std::terminate();
 }
 
@@ -586,28 +704,38 @@ bool fabric::dispatch(selection selected, std::size_t worker,
                       std::unique_lock<std::mutex> &lock,
                       bool realtime) noexcept {
   auto &chosen = *selected.chosen;
+
   auto &entry = chosen.occupied();
+
   const auto where = lanes_[worker];
+
   if (selected.execute && entry.item.stop.requested &&
       !entry.item.bounded_stop) {
     // Keep this record claimed while polling outside both gates, then check
     // that admission still fits before attempting to commit.
     entry.active = true;
+
     lock.unlock();
+
     const bool stopped = entry.item.stop.stopping();
+
     lock.lock();
+
     entry.active = false;
+
     if (stopped || entry.stopped) {
       entry.result = outcome::stopped;
       selected.execute = false;
     } else {
       if (realtime)
         logical_now_ = steady_now();
+
       const auto current = inspect();
       if (!runnable(entry, worker, current)) {
         signal_change();
         return false;
       }
+
       selected.grant =
           entry.item.grant && current.traffic.grant_funds(entry.item.plan,
                                                           *entry.item.grant)
@@ -615,21 +743,26 @@ bool fabric::dispatch(selection selected, std::size_t worker,
               : std::nullopt;
     }
   }
+
   prefer_control_ = selected.execute;
   next_ =
       (static_cast<std::size_t>(&chosen - slots_.data()) + 1) % slots_.size();
   auto *&turn = accumulation_[class_index(entry.item)];
+
   if (turn == &entry)
     turn = nullptr;
 
   const auto queued = occupied_;
+
   const auto &observer = entry.item.observer;
+
   const auto observe = [&](work_transition transition,
                            admission::tick delay = {}) {
     if (observer.notify)
       observer.notify(observer.context, transition, entry.item.plan.charge,
                       queued, delay);
   };
+
   if (selected.execute) {
     for (auto &candidate : slots_) {
       if (candidate.entry && !candidate.entry->active &&
@@ -637,21 +770,26 @@ bool fabric::dispatch(selection selected, std::size_t worker,
           candidate.entry->bypassed < service_.bypass)
         ++candidate.entry->bypassed;
     }
+
     if (realtime)
       logical_now_ = steady_now();
+
     observe(work_transition::eligible, logical_now_ - entry.entered);
     // Hide the chosen item and account for its whole budget in wake routing
     // before commit. No scheduler scan runs after the ledger commits.
     entry.active = true;
+
     signal_change(
         pending_dispatch{where.core, entry.item.plan, selected.grant});
     if (realtime)
       logical_now_ = steady_now();
+
     auto const decision = ledger_.try_commit(
         entry.admitted_segment(), where.core,
         admission::accounting_time{logical_now_}, {true, true, true},
         selected.grant,
         entry.item.bounded_stop ? entry.item.stop : admission::stop_check{});
+
     if (decision.status == status::expired) {
       entry.result = outcome::expired;
       selected.execute = false;
@@ -664,43 +802,60 @@ bool fabric::dispatch(selection selected, std::size_t worker,
   }
   if (selected.execute) {
     observe(work_transition::dispatched);
+
     publish_usage();
+
     lock.unlock();
+
     bool more{};
+
     bool stopped = entry.item.stop.stopping();
     if (!stopped) {
       observe(work_transition::started);
+
       if (entry.item.execute != nullptr)
         entry.item.execute(entry.item.context);
       else if (entry.item.step != nullptr)
         more = entry.item.step(entry.item.context);
+
       observe(work_transition::ended);
+
       if (!entry.item.bounded_stop)
         stopped = entry.item.stop.stopping();
     }
+
     lock.lock();
+
     if (realtime)
       logical_now_ = steady_now();
+
     if (stopped || entry.stopped ||
         (entry.item.bounded_stop && entry.item.stop.stopping()))
       entry.result = outcome::stopped;
     else if (entry.item.plan.deadline &&
              *entry.item.plan.deadline <= logical_now_)
       entry.result = outcome::expired;
+
     if (ledger_.try_settle(entry.admitted_segment()) != status::settled)
       std::terminate();
+
     if (more && entry.result == outcome::value) {
       entry.segment.reset();
+
       auto publisher = entry.control.try_publish();
       if (publisher.status() != control::admission::accepted)
         std::terminate();
+
       entry.segment.emplace(ledger_, publisher.take_work(), entry.item.plan);
       std::move(publisher).retire();
+
       entry.active = false;
       entry.entered = logical_now_;
       entry.order = publication_order_++;
       entry.bypassed = 0;
+
       signal_change();
+
       return true;
     }
   }
@@ -708,45 +863,68 @@ bool fabric::dispatch(selection selected, std::size_t worker,
   if (!entry.retiring) {
     entry.active = false;
     entry.control.seal();
+
     auto drain = entry.control.try_take_drain();
     if (!drain)
       std::terminate();
+
     entry.segment.reset();
+
     if (entry.item.retire != nullptr) {
       entry.retiring = true;
+
       signal_change(); // The permit may have been released.
       lock.unlock();
+
       entry.item.retire(entry.item.context, std::move(*drain));
+
       lock.lock();
+
       entry.retirement_submitted = true;
+
       signal_change();
+
       return true;
     }
+
     std::move(*drain).complete();
   }
+
   auto finalizer = entry.control.try_take_finalizer();
   if (!finalizer)
     std::terminate();
+
   delivery completion{};
   entry.destination = &completion;
+
   std::move(*finalizer).deliver();
+
   chosen.entry.reset();
+
   --occupied_;
   ++delivering_;
+
   signal_change();
+
   lock.unlock();
+
   completion.complete(completion.context, completion.result);
+
   lock.lock();
+
   --delivering_;
+
   if (retired())
     signal_change();
   else
     publish_usage();
+
   return true;
 }
 
 void fabric::spend_permit(readiness &current, std::size_t core) const noexcept {
   --current.global;
+
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     if (lanes_[worker].core == core)
       --current.core[worker];
@@ -762,59 +940,79 @@ void fabric::release_wake(std::size_t worker) noexcept {
 void fabric::signal_change(
     std::optional<pending_dispatch> committing) noexcept {
   publish_usage();
+
   if (parked_ == 0)
     return;
+
   if (retired()) {
     for (auto &waiter : std::span(waiters_).first(lanes_.size())) {
       if (waiter.parked)
         waiter.changed.notify_one();
     }
+
     return;
   }
 
   logical_now_ = steady_now(); // Only steady-clock run() registers waiters.
   auto spare = inspect(committing);
+
   std::array<bool, max_lanes> assigned{};
+
   auto const start = wake_cursor_;
   auto const assign = [&](bool control_only) {
     for (std::size_t offset = 0; offset != slots_.size(); ++offset) {
       auto &candidate = slots_[(next_ + offset) % slots_.size()];
+
       if (!candidate.entry)
         continue;
+
       auto &entry = *candidate.entry;
       // Reuse a wake already in flight before issuing another. One wake is
       // assigned once per scan, with one available permit per useful entry.
       bool matched = false;
+
       for (bool signaled : {true, false}) {
         for (std::size_t step = 0; step != lanes_.size(); ++step) {
           auto const worker = (start + step) % lanes_.size();
+
           auto &waiting = waiters_[worker];
           if (!waiting.parked || waiting.signaled != signaled ||
               waiting.payload != nullptr || assigned[worker])
             continue;
+
           auto const where = lanes_[worker];
           if (control_only ? !control_ready(entry, where)
                            : !runnable(entry, worker, spare))
             continue;
+
           assigned[worker] = true;
+
           if (!waiting.signaled) {
             waiting.signaled = true;
             ++waiting.work_wakes;
             waiting.changed.notify_one();
+
             wake_cursor_ = (worker + 1) % lanes_.size();
           }
+
           if (!control_only) {
             if (!spare.traffic.try_spend(entry.item.plan, entry.item.grant))
               std::terminate();
+
             spend_permit(spare, where.core);
+
             waiting.payload = &candidate;
             entry.wake_worker = worker;
+
             if (spare.turn == &candidate)
               spare.turn = nullptr;
           }
+
           matched = true;
+
           break;
         }
+
         if (matched)
           break;
       }
@@ -822,12 +1020,15 @@ void fabric::signal_change(
   };
   assign(true);
   assign(false);
+
   update_timer(spare.wake);
 }
 
 void fabric::update_timer(std::optional<tick> due) noexcept {
   auto const previous = timer_owner_;
+
   auto const old_due = timer_due_;
+
   timer_due_ = due;
   if (!due || (timer_owner_ && (!waiters_[*timer_owner_].parked ||
                                 waiters_[*timer_owner_].signaled)))
@@ -854,17 +1055,21 @@ auto fabric::timer_for(std::size_t worker) const noexcept
 void fabric::park(std::size_t worker,
                   std::unique_lock<std::mutex> &lock) noexcept {
   auto &waiting = waiters_[worker];
+
   waiting.parked = true;
   ++parked_;
+
   signal_change();
   while (!waiting.signaled && !retired()) {
     auto const due = timer_for(worker);
+
     auto const changed = [&] {
       return waiting.signaled || retired() || timer_for(worker) != due;
     };
     if (due) {
       const auto horizon = std::chrono::duration_cast<std::chrono::nanoseconds>(
           clock::time_point::max() - epoch_);
+
       const auto delay = std::min(*due, *admission::to_tick(horizon));
       if (!waiting.changed.wait_until(
               lock,
@@ -876,17 +1081,23 @@ void fabric::park(std::size_t worker,
       waiting.changed.wait(lock, changed);
     }
   }
+
   waiting.parked = false;
   waiting.signaled = false;
+
   release_wake(worker);
+
   --parked_;
 }
 
 auto fabric::inspect_parking(std::size_t worker) noexcept -> parking {
   std::lock_guard lock(mutex_);
+
   if (worker >= lanes_.size())
     std::terminate();
+
   auto const &waiting = waiters_[worker];
+
   return {waiting.parked, waiting.work_wakes, timer_for(worker)};
 }
 
@@ -910,13 +1121,17 @@ auto fabric::drive_locked(std::size_t worker, tick now,
                           bool realtime) noexcept -> drive_result {
   if (now < logical_now_ || worker >= lanes_.size())
     std::terminate();
+
   logical_now_ = now;
+
   auto const current = inspect();
+
   auto const action = select(worker, current);
   if (action.chosen != nullptr) {
     const bool progressed = dispatch(action, worker, lock, realtime);
     return {progressed, retired(), {}};
   }
+
   return {false, retired(), current.wake};
 }
 
@@ -928,10 +1143,13 @@ auto fabric::steady_now() const noexcept -> tick {
 
 void fabric::run(std::size_t worker) noexcept {
   std::unique_lock lock(mutex_);
+
   if (worker >= lanes_.size())
     std::terminate();
+
   while (!retired()) {
     logical_now_ = steady_now();
+
     auto const action = select(worker, inspect());
     if (action.chosen != nullptr) {
       dispatch(action, worker, lock, true);

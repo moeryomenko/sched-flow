@@ -24,9 +24,13 @@ std::array<query, 64> queries{};
 void observe_query(void *context, int status, int timeouts,
                    ares_addrinfo *answer) {
   auto &slot = *static_cast<query *>(context);
+
   auto const saved = slot;
+
   slot = {};
+
   saved.callback(saved.context, status, timeouts, answer);
+
   ++saved.owner->dns_completed;
   if (status == ARES_EDESTRUCTION) {
     ++saved.owner->dns_destroyed;
@@ -39,6 +43,7 @@ lifecycle::observations::observations() noexcept {
   if (current) {
     std::abort();
   }
+
   current = this;
 }
 
@@ -46,6 +51,7 @@ lifecycle::observations::~observations() {
   if (dns_completed != dns_started) {
     std::abort();
   }
+
   current = nullptr;
 }
 
@@ -62,12 +68,15 @@ extern "C" int __wrap_SSL_do_handshake(SSL *ssl) {
     if (current->client_count == current->clients.size()) {
       std::abort();
     }
+
     current->clients[current->client_count++] = ssl;
   }
+
   int const result = __real_SSL_do_handshake(ssl);
   if (client && result == 1) {
     ++current->client_successes;
   }
+
   return result;
 }
 
@@ -76,6 +85,7 @@ extern "C" void __wrap_SSL_free(SSL *ssl) {
       std::ranges::find(current->clients, ssl) != current->clients.end()) {
     ++current->client_releases;
   }
+
   __real_SSL_free(ssl);
 }
 
@@ -88,12 +98,15 @@ extern "C" void __wrap_ares_getaddrinfo(ares_channel_t *channel,
     __real_ares_getaddrinfo(channel, node, service, hints, callback, data);
     return;
   }
+
   auto pending = std::ranges::find(queries, nullptr, &query::owner);
   if (pending == queries.end()) {
     std::abort();
   }
+
   *pending = {current, callback, data};
   ++current->dns_started;
+
   __real_ares_getaddrinfo(channel, node, service, hints, observe_query,
                           &*pending);
 }

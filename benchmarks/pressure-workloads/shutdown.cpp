@@ -18,9 +18,12 @@ struct retained_arena {
   ~retained_arena() {
     if (!started)
       return;
+
     held.reset();
+
     if (!arena.detach_returns())
       fail_live("arena return publishers remain live");
+
     static_cast<void>(domain.reclaim());
     if (!domain.finish())
       fail_live("could not finish the reclamation domain");
@@ -63,6 +66,7 @@ struct checkpoint {
 void write_checkpoint(checkpoint const &point) {
   const auto &status = point.status;
   const auto &metrics = point.metrics;
+
   std::cout << "{\"sample_ns\":" << point.time
             << ",\"requested\":" << status.requested
             << ",\"execution_quiescent\":" << status.execution_quiescent
@@ -80,6 +84,7 @@ void write_checkpoint(checkpoint const &point) {
     std::cout << ",\"cpu_work_pending\":" << *status.cpu_work_pending;
   else
     std::cout << ",\"cpu_work_pending\":null";
+
   field("unfinished_runtime_offer",
         metrics.offers.unfinished
             ? std::optional{metrics.offers.unfinished->offer}
@@ -93,6 +98,7 @@ void write_checkpoint(checkpoint const &point) {
   field("retained_bytes", metrics.retention
                               ? std::optional{metrics.retention->retained}
                               : std::nullopt);
+
   std::cout << '}';
 }
 } // namespace
@@ -106,11 +112,15 @@ void shutdown(input &fixture, int cpu) {
   const auto page = ::sysconf(_SC_PAGESIZE);
   require(page > 0 && page <= 64L * 1024, "unsupported arena page size");
   const auto extent = static_cast<std::size_t>(page);
+
   retained_arena storage;
+
   require(storage.root.configure(extent, extent, 1).has_value() &&
               storage.domain.start({extent, 1}).has_value(),
           "could not configure shutdown reclamation");
+
   storage.started = true;
+
   const auto backend = mem::native_arena_backend();
   require(backend.has_value(), "native arena backend unavailable");
   const auto ready =
@@ -124,9 +134,13 @@ void shutdown(input &fixture, int cpu) {
   writable->front() = std::byte{0x5a};
 
   held_callback held;
+
   observation quiescence;
+
   std::array<completion, 24> deliveries;
+
   captured_trace trace;
+
   session session{{.agent_mode = sf::runtime_agent_mode::runtime_owned,
                    .cpu = cpu,
                    .authorized_threads = 3,
@@ -134,32 +148,46 @@ void shutdown(input &fixture, int cpu) {
                                .reclamation = &storage.domain,
                                .output = &storage.arena}}};
   auto &runtime = session.runtime();
+
   const auto origin = clock::now() + 5ms;
   held.origin = quiescence.origin = origin;
+
   tick seal_start{}, seal_return{}, joined{}, callback_release{};
+
   std::optional<tick> observation_deadline;
+
   checkpoint sealed;
+
   std::optional<checkpoint> incomplete;
+
   std::size_t blocking_waits{}, polling_attempts{};
   {
     namespace ex = sf::execution;
+
     auto observer = ex::connect(runtime.when_quiescent(),
                                 observation::receiver{&quiescence});
     ex::start(observer);
+
     std::jthread producer([&] {
       std::size_t submitted = 0;
+
       for (auto &item : fixture.rows) {
         if (item.planned >= fixture.cutoff)
           break;
+
         std::this_thread::sleep_until(origin + ns{item.planned});
         auto &delivery = deliveries[item.id];
+
         delivery.origin = origin;
+
         const std::array nodes{fl::node{{fl::domain::control, 0, 0}, {}}};
+
         const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
             item.id == 0 ? &held : nullptr,
             +[](void *context, fl::node_id, fl::stage const &) noexcept {
               if (context) {
                 auto &gate = *static_cast<held_callback *>(context);
+
                 gate.entered_ns = elapsed(gate.origin);
                 gate.entered.store(true, std::memory_order_release);
                 // Deliberately hold one development callback to expose its
@@ -168,31 +196,42 @@ void shutdown(input &fixture, int cpu) {
                 if (!gate.release.try_acquire_for(1s))
                   fail_live(
                       "shutdown coordinator did not release its callback");
+
                 gate.returned_ns = elapsed(gate.origin);
               }
+
               return fl::outcome::success;
             }}};
+
         const auto at = elapsed(origin);
         if (at >= fixture.cutoff)
           break;
+
         item.arrival = at;
         item.submit = at;
         item.attempt = ++submitted;
+
         submit_result(item, origin,
                       runtime.try_submit({nodes, {}, {}, {}}, stages, {},
                                          delivery.callback()));
+
         trace.collect(runtime, sf::runtime_trace_lane::submission);
       }
     });
     std::this_thread::sleep_until(origin + ns{fixture.seal});
     seal_start = elapsed(origin);
+
     runtime.request_shutdown(sf::shutdown_mode::drain);
+
     seal_return = elapsed(origin);
     sealed = {elapsed(origin), runtime.shutdown_status(), runtime.metrics()};
+
     bool observed{};
+
     if (fixture.timeout_control) {
       const auto deadline = origin + ns{seal_return} + 5ms;
       observation_deadline = seal_return + ns{5ms}.count();
+
       observed = quiescence.completed.try_acquire_until(deadline);
       if (!observed)
         incomplete = {elapsed(origin), runtime.shutdown_status(),
@@ -200,15 +239,19 @@ void shutdown(input &fixture, int cpu) {
     } else {
       std::this_thread::sleep_until(origin + ns{seal_return} + 6ms);
     }
+
     const auto release_time = clock::now();
     callback_release =
         std::chrono::duration_cast<ns>(release_time - origin).count();
+
     held.release.release();
+
     if (!observed) {
       const auto deadline = release_time + 500ms;
       if (fixture.alternate_policy) {
         do {
           ++polling_attempts;
+
           observed = quiescence.completed.try_acquire();
           if (!observed)
             std::this_thread::yield();
@@ -217,17 +260,24 @@ void shutdown(input &fixture, int cpu) {
         ++blocking_waits;
         observed = quiescence.completed.try_acquire_until(deadline);
       }
+
       if (!observed)
         fail_live("shutdown recovery deadline elapsed; retaining live backing");
     }
+
     producer.join();
+
     session.join();
+
     joined = elapsed(origin);
   }
+
   trace.collect(runtime, sf::runtime_trace_lane::submission);
   trace.collect(runtime, sf::runtime_trace_lane::io);
   trace.collect(runtime, sf::runtime_trace_lane::cpu);
+
   const auto final_metrics = runtime.metrics();
+
   const auto after_join = storage.domain.used();
   require(after_join == extent &&
               storage.arena.state() == mem::arena_state::closing &&
@@ -235,17 +285,22 @@ void shutdown(input &fixture, int cpu) {
               storage.held.bytes().front() == std::byte{0x5a} &&
               storage.root.try_usage()->retained == extent,
           "join did not preserve the independently held lease and backing");
+
   session.destroy();
+
   storage.held.reset();
   require(storage.domain.reclaim() == 1 &&
               storage.arena.state() == mem::arena_state::released &&
               storage.root.try_usage()->retained == 0,
           "post-join lease return did not release the arena");
+
   const auto reclaimed = elapsed(origin);
 
   unsigned pre_accepted{}, pre_rejected{}, post_rejected{}, boundary{};
+
   for (auto &item : fixture.rows) {
     const auto &delivery = deliveries[item.id];
+
     if (item.handle) {
       require(
           delivery.calls.load() == 1 && delivery.identity == *item.handle &&
@@ -255,10 +310,13 @@ void shutdown(input &fixture, int cpu) {
     } else {
       require(delivery.calls.load() == 0, "unaccepted offer delivered work");
     }
+
     if (!item.submit)
       continue;
+
     if (!item.decision)
       fail_live("submitted shutdown offer has no admission decision");
+
     const auto closed = static_cast<unsigned>(fl::flow_error::roots_sealed);
     if (*item.submit >= seal_return) {
       require(item.rejection == closed, "post-seal work passed root admission");
@@ -273,6 +331,7 @@ void shutdown(input &fixture, int cpu) {
       item.seal_phase = "overlap";
       ++boundary;
     }
+
     if (item.rejection && item.rejection != closed)
       require(item.rejection == static_cast<unsigned>(
                                     fl::flow_error::frontier_exhausted) ||
@@ -280,6 +339,7 @@ void shutdown(input &fixture, int cpu) {
                       static_cast<unsigned>(fl::flow_error::contended),
               "unexpected rejection unrelated to load or seal");
   }
+
   const bool entered = held.entered.load(std::memory_order_acquire);
   require(!fixture.timeout_control ||
               (incomplete && entered && incomplete->status.requested &&
@@ -296,6 +356,7 @@ void shutdown(input &fixture, int cpu) {
   require(quiescence.time <= joined && joined <= reclaimed &&
               (!entered || held.returned_ns <= quiescence.time),
           "quiescence, join and reclamation chronology is invalid");
+
   validate_capture(fixture, final_metrics, trace, origin);
 
   std::cout << "{\"workload\":\"shutdown\",\"shutdown_mode\":\"drain\""
@@ -314,8 +375,11 @@ void shutdown(input &fixture, int cpu) {
                                          : "park-quiescence")
             << "\",\"blocking_waits\":" << blocking_waits
             << ",\"polling_attempts\":" << polling_attempts << '}';
+
   session.write_runtime_limits();
+
   std::cout << ",\"caller_affinity\":[";
+
   bool first = true;
   for (int index = 0; index < CPU_SETSIZE; ++index) {
     if (CPU_ISSET(index, &caller_affinity)) {
@@ -324,21 +388,30 @@ void shutdown(input &fixture, int cpu) {
     }
   }
   std::cout << ']';
+
   field("observation_deadline_ns", observation_deadline);
+
   field("held_callback_entered_ns",
         entered ? std::optional{held.entered_ns} : std::nullopt);
   field("held_callback_returned_ns",
         entered ? std::optional{held.returned_ns} : std::nullopt);
+
   std::cout << ",\"at_seal\":";
+
   write_checkpoint(sealed);
+
   std::cout << ",\"timeout\":";
+
   if (incomplete)
     write_checkpoint(*incomplete);
   else
     std::cout << "null";
+
   std::cout << ",\"reclamation\":{\"bytes_after_join\":" << after_join
             << ",\"bytes_after_reclaim\":" << storage.domain.used() << '}';
+
   write_counts(final_metrics);
+
   write_rows(fixture);
 }
 } // namespace pressure

@@ -229,6 +229,7 @@ public:
   ~erased_operation() {
     if (!receiver_)
       return;
+
     actions_->destroy(state_);
     destroy_receiver_(receiver_);
     if (heap_alignment_ > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
@@ -290,14 +291,18 @@ struct connection_sizes {
 constexpr std::expected<layout, erased_storage_error>
 layout_for(connection_sizes sizes) noexcept {
   constexpr auto limit = std::numeric_limits<std::size_t>::max();
+
   const auto [receiver_bytes, receiver_alignment] = sizes.receiver;
   const auto [state_bytes, state_alignment] = sizes.state;
   const auto remainder = receiver_bytes % state_alignment;
+
   const auto padding = remainder == 0 ? 0 : state_alignment - remainder;
   if (padding > limit - receiver_bytes ||
       state_bytes > limit - receiver_bytes - padding)
     return std::unexpected(erased_storage_error::size_overflow);
+
   const auto offset = receiver_bytes + padding;
+
   return layout{
       {offset + state_bytes, std::max(receiver_alignment, state_alignment)},
       offset};
@@ -362,6 +367,7 @@ public:
     const auto layout = storage_for<std::decay_t<R>>();
     if (!layout)
       return std::unexpected(layout.error());
+
     return layout->requirements;
   }
 
@@ -372,14 +378,17 @@ public:
     const auto layout = storage_for<std::decay_t<R>>();
     if (!layout)
       return std::unexpected(layout.error());
+
     const auto [bytes, alignment] = layout->requirements;
     if (backing.size() < bytes)
       return std::unexpected(erased_storage_error::short_backing);
+
     const auto address = reinterpret_cast<std::uintptr_t>(backing.data());
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address)
       return std::unexpected(erased_storage_error::size_overflow);
     if (address % alignment != 0)
       return std::unexpected(erased_storage_error::misaligned_backing);
+
     return bind(backing.data(), *layout, std::forward<R>(receiver), 0);
   }
 
@@ -390,6 +399,7 @@ public:
     const auto layout = storage_for<std::decay_t<R>>();
     if (!layout)
       throw std::bad_alloc{};
+
     const auto [bytes, alignment] = layout->requirements;
     void *backing = alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__
                         ? ::operator new(bytes, std::align_val_t(alignment))
@@ -443,6 +453,7 @@ private:
   storage_for() const noexcept {
     if (!model_)
       return std::unexpected(erased_storage_error::empty_sender);
+
     return erased_detail::layout_for({{sizeof(R), alignof(R)}, model_->state});
   }
 
@@ -456,6 +467,7 @@ private:
     const auto &type = *std::exchange(model_, nullptr);
     type.connect(*this, state, receiver_view{*target});
     type.destroy(storage_);
+
     return erased_operation{target, state, type.actions, heap_alignment};
   }
 };

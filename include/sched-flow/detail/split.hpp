@@ -129,6 +129,7 @@ struct split_control
         }
       }
     }
+
     if (first) {
       if (stop.stop_requested()) {
         publish(); // The initial cached packet is stopped.
@@ -143,7 +144,9 @@ struct split_control
   template <class Channel, class... Args>
   void complete(Args &&...args) noexcept {
     [[maybe_unused]] auto active = this->pin();
+
     using Case = split_case<Channel(Args && ...)>;
+
     auto capture = [&]() noexcept(Case::nothrow) {
       result.template emplace<typename Case::packet>(
           Channel{}, std::forward<Args>(args)...);
@@ -161,6 +164,7 @@ struct split_control
     {
       capture();
     }
+
     publish();
   }
 
@@ -184,6 +188,7 @@ private:
       pending = std::exchange(waiting, nullptr);
       ready.store(true, std::memory_order_release);
     }
+
     while (pending) {
       auto *next = pending->next;
       pending->notify(*pending);
@@ -235,6 +240,7 @@ public:
       deliver();
       return;
     }
+
     callback_.emplace(get_stop_token(execution::get_env(receiver_)),
                       stop_split_source<State>{state.operator->()});
     state->subscribe(*this);
@@ -295,6 +301,7 @@ struct split_t : sender_adaptor_closure<split_t> {
              detail::splittable<detail::sender_part_t<S, 2>, false>
   static auto transform_sender(S &&source) {
     using State = detail::split_control<detail::sender_part_t<S, 2>, false>;
+
     return detail::split_sender<State>{
         std::make_shared<State>(std::forward<S>(source).template get<2>())};
   }

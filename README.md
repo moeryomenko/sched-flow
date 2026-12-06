@@ -26,6 +26,49 @@ directory.
 The [optional Clang recipe analyzer](docs/compiler.md) generates checked
 flow and built-in kernel descriptions from annotated C++23.
 
+## Format C and C++ sources
+
+Use Python 3 and [clang-wsl](https://github.com/moeryomenko/clang-wsl).
+The formatting baseline uses `clang-wsl-format` 1.0.0 with LLVM 23.1.5.
+The script looks for the formatter on `PATH` and then in `~/.local/bin`.
+It reads the repository's `.clang-format` and `.clang-wsl` files.
+
+```sh
+cmake --preset clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+python3 tools/format-source.py write --build-dir build/clang examples/hosted.cpp
+python3 tools/format-source.py check --build-dir build/clang examples/hosted.cpp
+```
+
+Pass paths relative to the repository root, or omit them to scan all tracked
+`.c`, `.cpp`, `.h`, and `.hpp` files. Check mode reports formatting drift
+and exits nonzero without editing sources. The formatter can fall back to
+vertical whitespace only when LibFormat encounters a protected region.
+
+For a full-tree run, configure with io_uring, transport, try-schedule,
+and the Clang recipe analyzer enabled so the compilation database covers
+those targets. Use the installed liburing version and the Clang CMake
+package directory described in [the analyzer guide](docs/compiler.md).
+
+```sh
+cmake --preset clang -B build/format -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15 \
+  -DSCHED_FLOW_ENABLE_TRANSPORT=ON -DSCHED_FLOW_ENABLE_TRY_SCHEDULE=ON \
+  -DSCHED_FLOW_ENABLE_COMPILER=ON -DClang_DIR=/path/to/clang/cmake
+cmake --build build/format --target sched-flow-compiler
+tool=build/format/tools/compiler/sched-flow-compiler
+manifest=build/format/package/features-selected.json
+plans=build/format/format-recipes
+mkdir -p "$plans/recipe" "$plans/ranges"
+"$tool" generate tests/compiler/consumer/recipe.cpp "$manifest" "$plans/recipe"
+"$tool" generate tests/compiler/consumer/ranges.cpp "$manifest" "$plans/ranges"
+python3 tools/format-source.py check --build-dir build/format --recipe-include "$plans"
+```
+
+Use `write` with the same arguments to apply the formatting. Source files
+from standalone builds can also use their own compilation database via an
+additional `--build-dir`. CMake header templates (`.hpp.in`) contain
+substitution tokens and are outside the formatter's input set.
+
 ## Consume the installed package
 
 ```cmake

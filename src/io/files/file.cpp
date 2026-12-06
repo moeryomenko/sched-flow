@@ -55,6 +55,7 @@ struct file_storage::state {
     const bool write = action == file_action::write ||
                        action == file_action::write_all ||
                        action == file_action::write_fixed;
+
     const bool sync =
         action == file_action::sync_data || action == file_action::sync_all;
     if (sync)
@@ -62,15 +63,19 @@ struct file_storage::state {
                                               : operation_kind::sync_all;
     else if (action != file_action::close)
       kind = write ? operation_kind::write : operation_kind::read;
+
     if (!request.control) {
       failure = early_error(std::errc::bad_file_descriptor);
       return;
     }
+
     auto &file = *request.control;
+
     if (kind == operation_kind::close) {
       close.emplace(file.resource, close_done, this);
       if (!file.service.reserve(*close))
         failure = early_error(std::errc::no_buffer_space);
+
       return;
     }
     if (!sync && (write ? file.access == O_RDONLY : file.access == O_WRONLY)) {
@@ -83,6 +88,7 @@ struct file_storage::state {
         failure = early_error(std::errc::invalid_argument);
         return;
       }
+
       request.read = *view;
     }
 
@@ -117,11 +123,14 @@ struct file_storage::state {
       finish(*failure);
       return;
     }
+
     auto &service = request.control->service;
+
     if (close) {
       service.start(*close);
       return;
     }
+
     if (!transfer)
       std::terminate();
     switch (service.post(*transfer)) {
@@ -130,22 +139,26 @@ struct file_storage::state {
     case uring::start_result::capacity:
       transfer.reset();
       finish(early_error(std::errc::no_buffer_space));
+
       break;
     case uring::start_result::closing:
       transfer.reset();
       finish(early_error(std::errc::operation_canceled, stop_reason::shutdown));
+
       break;
     }
   }
 
   void finish(file_outcome outcome) noexcept {
     request.lease.reset();
+
     done(context, std::move(outcome));
   }
 
   static void transfer_done(void *target,
                             uring::transfer_outcome outcome) noexcept {
     auto &self = *static_cast<state *>(target);
+
     if (auto *error = std::get_if<io_error>(&outcome)) {
       self.finish(*error);
     } else if (auto *result = std::get_if<transfer_result>(&outcome)) {
@@ -162,6 +175,7 @@ struct file_storage::state {
 
   static void close_done(void *target, std::optional<io_error> error) noexcept {
     auto &self = *static_cast<state *>(target);
+
     if (error)
       self.finish(*error);
     else
@@ -185,8 +199,10 @@ file_handle &file_handle::operator=(file_handle &&other) noexcept {
   if (this != &other) {
     if (control_)
       control_->service.request_cleanup(control_->resource);
+
     control_ = std::move(other.control_);
   }
+
   return *this;
 }
 
@@ -303,6 +319,7 @@ auto inspect_file(int fd) noexcept -> std::expected<file_profile, io_error> {
   if (native_flags == -1)
     return error({errno, std::generic_category()});
   const auto flags = static_cast<unsigned>(native_flags);
+
   struct stat status{};
   if (::fstat(fd, &status) != 0)
     return error({errno, std::generic_category()});
@@ -346,6 +363,7 @@ auto attach(uring::native_service &service, int fd, bool require_direct)
                  {},
                  0,
                  effect_state::none});
+
   auto control =
       std::make_shared<detail::file_control>(service, profile->access);
   if (!service.attach(control->resource, {fd, uring::descriptor_kind::ordinary},
@@ -356,6 +374,7 @@ auto attach(uring::native_service &service, int fd, bool require_direct)
                  {},
                  0,
                  effect_state::none});
+
   return detail::file_access::handle(std::move(control));
 }
 } // namespace files

@@ -80,12 +80,14 @@ void check_hosted_failure(S work, int expected_transforms,
     return ex::connect(std::move(work), std::move(target));
   };
   erased_test::fail_ordinary_allocation = true;
+
   bool exhausted = false;
   try {
     (void)connect();
   } catch (const std::bad_alloc &) {
     exhausted = true;
   }
+
   erased_test::fail_ordinary_allocation = false;
 
   check(exhausted && effects.completions == 0);
@@ -113,12 +115,15 @@ template <class S> void check_checked_retry(S work) {
   const auto result = connect({});
   check(!result && result.error() == ext::erased_storage_error::short_backing);
   check(effects.receiver_moves == 0 && effects.outer_transforms == 0);
+
   alignas(std::max_align_t) std::array<std::byte, 256> backing{};
+
   erased_test::fail_ordinary_allocation = true;
   auto connected = connect(backing);
   check(connected.has_value());
   ex::start(*connected);
   erased_test::fail_ordinary_allocation = false;
+
   check(effects.receiver_moves == 1 && effects.completions == 1 &&
         effects.outer_transforms == 0);
 }
@@ -147,15 +152,22 @@ void check_contracted_model_domain() {
   using contracted_sender =
       ext::any_sender<signatures,
                       ext::erased_queries<contracted_domain(ex::get_domain_t)>>;
+
   observations effects;
+
   auto work = contracted_sender{concrete_source{}};
+
   alignas(std::max_align_t) std::array<std::byte, 256> backing{};
+
   erased_test::fail_ordinary_allocation = true;
+
   auto connected =
       work.connect_checked(backing, receiver<contracted_environment>{effects});
   check(connected.has_value());
   ex::start(*connected);
+
   erased_test::fail_ordinary_allocation = false;
+
   check(effects.completions == 1);
 }
 
@@ -172,6 +184,8 @@ int main() {
   ex::inline_scheduler concrete;
   ext::any_scheduler<> scheduler{concrete};
   check_sender_forms([&] { return erased_sender{ex::schedule(concrete)}; });
+
   check_sender_forms([&] { return ex::schedule(scheduler); });
+
   check_contracted_model_domain();
 }

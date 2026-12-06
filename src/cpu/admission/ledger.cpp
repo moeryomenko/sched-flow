@@ -22,6 +22,7 @@ auto validate(configuration_policy const &policy) noexcept
 
   for (std::size_t dim = 0; dim < policy.root.burst.size(); ++dim) {
     auto rate_room = policy.root.rate[dim];
+
     auto burst_room = policy.root.burst[dim];
     if (burst_room > max_burst)
       return std::unexpected(error::overflow);
@@ -30,10 +31,12 @@ auto validate(configuration_policy const &policy) noexcept
         return std::unexpected(error::overflow);
       if (cls.rate[dim] > rate_room || cls.burst[dim] > burst_room)
         return std::unexpected(error::invalid_configuration);
+
       rate_room -= cls.rate[dim];
       burst_room -= cls.burst[dim];
     }
   }
+
   return {};
 }
 
@@ -49,7 +52,9 @@ auto refilled(bucket_policy const &policy, balance_view balance,
   auto const available = balance.available[dim];
   auto const outstanding = balance.outstanding[dim];
   auto const room = cap > outstanding ? cap - outstanding - available : 0;
+
   auto const time = elapsed.count();
+
   return available + (rate != 0 && time > room / rate ? room : time * rate);
 }
 
@@ -68,6 +73,7 @@ auto round_charge(quantity amount, quantity unit) noexcept
     -> std::expected<quantity, error> {
   if (unit == 0)
     return std::unexpected(error::invalid_request);
+
   return amount / unit + static_cast<quantity>(amount % unit != 0);
 }
 
@@ -75,6 +81,7 @@ auto to_tick(std::chrono::nanoseconds elapsed) noexcept
     -> std::expected<tick, error> {
   if (!std::in_range<quantity>(elapsed.count()))
     return std::unexpected(error::overflow);
+
   return tick{static_cast<quantity>(elapsed.count())};
 }
 
@@ -100,23 +107,29 @@ auto ledger::configure(configuration_policy const &policy, traffic max_segment,
       std::ranges::none_of(
           cores, [](core_state const &core) { return core.limit_ != 0; }))
     return std::unexpected(error::invalid_configuration);
+
   if (auto result = validate(policy); !result)
     return result;
+
   if (!grants.holders.empty() &&
       (grants.holders.size() != cores.size() ||
        grants.holders.size() > grants::max_holders ||
        std::ranges::any_of(grants.holders,
                            [](auto const &slot) { return slot.live_; })))
     return std::unexpected(error::invalid_configuration);
+
   bool enabled = false;
+
   for (std::size_t dim = 0; dim != max_segment.size(); ++dim) {
     if (grants.reserve[dim] > max_burst ||
         grants.maximum_outstanding[dim] > max_burst)
       return std::unexpected(error::overflow);
     if (grants.maximum_outstanding[dim] != 0 && grants.reserve[dim] == 0)
       return std::unexpected(error::invalid_configuration);
+
     enabled |= grants.maximum_outstanding[dim] != 0;
   }
+
   if (enabled == grants.holders.empty())
     return std::unexpected(error::invalid_configuration);
 
@@ -126,6 +139,7 @@ auto ledger::configure(configuration_policy const &policy, traffic max_segment,
   limit_ = global_limit;
   cores_ = cores;
   last_ = now;
+
   if (policy.mode == mode::fixed) {
     for (std::size_t dim = 0; dim < max_segment.size(); ++dim) {
       root_.balance[dim] = policy.root.burst[dim] * credit_per_unit;
@@ -134,16 +148,20 @@ auto ledger::configure(configuration_policy const &policy, traffic max_segment,
             policy.classes[cls].burst[dim] * credit_per_unit;
     }
   }
+
   return {};
 }
 
 void ledger::advance(tick now) noexcept {
   auto const elapsed = now - last_;
   last_ = now;
+
   auto const &policy = effective_policy();
+
   refill(root_, policy.root, elapsed);
   for (std::size_t cls = 0; cls < class_count; ++cls)
     refill(classes_[cls], policy.classes[cls], elapsed);
+
   if (pending_)
     clamp_classes();
 }
@@ -165,6 +183,7 @@ void ledger::clamp_classes() noexcept {
 void ledger::clamp_to(configuration_policy const &policy) noexcept {
   auto const entering_fixed =
       policy_.mode == mode::observe && policy.mode == mode::fixed;
+
   auto const clamp = [entering_fixed](bucket_snapshot &account,
                                       bucket_policy const &bucket) noexcept {
     for (std::size_t dim = 0; dim < account.balance.size(); ++dim) {
@@ -176,6 +195,7 @@ void ledger::clamp_to(configuration_policy const &policy) noexcept {
               : std::min(account.balance[dim], cap - outstanding);
     }
   };
+
   clamp(root_, policy.root);
   for (std::size_t cls = 0; cls < class_count; ++cls)
     clamp(classes_[cls], policy.classes[cls]);
@@ -188,12 +208,16 @@ auto ledger::try_reconfigure(configuration_policy const &policy,
     return result;
 
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return std::unexpected(error::contended);
+
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
+
   if (pending_ && pending_->target != policy)
     return std::unexpected(error::grant_busy);
+
   auto const entering_fixed =
       policy_.mode == mode::observe && policy.mode == mode::fixed;
   if (entering_fixed && active_ != 0)
@@ -202,31 +226,43 @@ auto ledger::try_reconfigure(configuration_policy const &policy,
   auto const now = time.read();
   if (now < last_)
     return std::unexpected(error::stale_time);
+
   advance(now);
+
   if (pending_)
     return std::unexpected(error::drain_required);
+
   if (live_grants_ != 0) {
     auto envelope = policy_;
+
     bool drain = policy.mode != policy_.mode;
+
     auto const restrict = [&drain](bucket_policy &current,
                                    bucket_policy const &target) noexcept {
       drain |= current.burst != target.burst;
+
       for (std::size_t dim = 0; dim != current.burst.size(); ++dim)
         current.burst[dim] = std::min(current.burst[dim], target.burst[dim]);
     };
+
     restrict(envelope.root, policy.root);
     for (std::size_t cls = 0; cls != class_count; ++cls)
       restrict(envelope.classes[cls], policy.classes[cls]);
+
     if (drain) {
       pending_.emplace(transition{policy, envelope});
       clamp_to(envelope);
       clamp_classes();
       recall_all();
+
       return std::unexpected(error::drain_required);
     }
   }
+
   clamp_to(policy);
+
   policy_ = policy;
+
   return {};
 }
 
@@ -236,6 +272,7 @@ bool fits(traffic const &charge, traffic const &limit) noexcept {
     if (charge[dim] > limit[dim])
       return false;
   }
+
   return true;
 }
 
@@ -244,6 +281,7 @@ bool covers(traffic const &usable, traffic const &charge) noexcept {
     if (charge[dim] > usable[dim] / credit_per_unit)
       return false;
   }
+
   return true;
 }
 
@@ -252,6 +290,7 @@ auto evaluate_budget(configuration_policy const &active,
                      balance_view root, auto const &class_balance,
                      traffic const &charge, tick now) noexcept -> decision {
   auto const &policy = pending != nullptr ? *pending : active;
+
   if (policy.mode == mode::observe)
     return {status::committed};
 
@@ -262,16 +301,20 @@ auto evaluate_budget(configuration_policy const &active,
                 : status::oversized};
 
   tick delay{};
+
   bool settlement_needed = false;
+
   bool return_can_fund = true;
   auto const assess_account = [&](bucket_policy const &bucket, balance_view b) {
     for (std::size_t dim = 0; dim < charge.size(); ++dim) {
       auto const cost = charge[dim] * credit_per_unit;
       if (cost <= b.available[dim])
         continue;
+
       auto const deficit = cost - b.available[dim];
       auto const outstanding = b.outstanding[dim];
       return_can_fund &= deficit <= outstanding;
+
       auto const rate = bucket.rate[dim];
       if (rate == 0 && deficit > outstanding)
         return false;
@@ -280,8 +323,10 @@ auto evaluate_budget(configuration_policy const &active,
         settlement_needed = true;
         continue;
       }
+
       delay = std::max(delay, tick{(deficit - 1) / rate + 1});
     }
+
     return true;
   };
   if (!assess_account(policy.classes[cls], class_balance(cls)) ||
@@ -300,12 +345,14 @@ auto evaluate_budget(configuration_policy const &active,
     for (std::size_t dim = 0; dim != charge.size(); ++dim) {
       if (charge[dim] == 0)
         continue;
+
       auto room = refilled(policy.root, root, dim, delay);
       for (std::size_t earlier = 0; earlier != cls; ++earlier) {
         auto const claimed = refilled(policy.classes[earlier],
                                       class_balance(earlier), dim, delay);
         room -= std::min(room, claimed);
       }
+
       if (charge[dim] * credit_per_unit > room)
         return {status::grant_return};
     }
@@ -315,6 +362,7 @@ auto evaluate_budget(configuration_policy const &active,
                                                   : status::clock_range};
   if (delay != tick{})
     return {status::refill, now + delay};
+
   return {status::committed};
 }
 } // namespace
@@ -323,7 +371,9 @@ bool traffic_projection::grant_funds(plan const &item,
                                      grants::token grant) const noexcept {
   if (!allowances_ || grant.core() >= allowances_->holders.size())
     return false;
+
   auto const &holder = allowances_->holders[grant.core()];
+
   return holder.grant == grant && holder.service == item.service &&
          covers(holder.usable, item.charge);
 }
@@ -334,14 +384,17 @@ auto traffic_projection::assess(
   auto const cls = static_cast<std::size_t>(item.service);
   if (cls >= class_count)
     return {status::invalid_request};
+
   if (grant && grant_funds(item, *grant))
     return {status::committed};
+
   constexpr traffic empty{};
   auto const class_balance = [&](std::size_t index) -> balance_view {
     return {.available = classes_[index],
             .outstanding =
                 allowances_ ? allowances_->outstanding[index] : empty};
   };
+
   return evaluate_budget(
       policy_, pending_envelope_ ? &*pending_envelope_ : nullptr, cls,
       {.available = root_,
@@ -353,20 +406,25 @@ bool traffic_projection::try_spend(
     plan const &item, std::optional<grants::token> grant) noexcept {
   if (grant && allowances_ && grant_funds(item, *grant)) {
     auto &usable = allowances_->holders[grant->core()].usable;
+
     for (std::size_t dim = 0; dim != usable.size(); ++dim)
       usable[dim] -= item.charge[dim] * credit_per_unit;
+
     return true;
   }
   if (assess(item).status != status::committed)
     return false;
+
   if (policy_.mode == mode::fixed) {
     auto &balance = classes_[static_cast<std::size_t>(item.service)];
+
     for (std::size_t dim = 0; dim != item.charge.size(); ++dim) {
       auto const cost = item.charge[dim] * credit_per_unit;
       balance[dim] -= cost;
       root_[dim] -= cost;
     }
   }
+
   return true;
 }
 
@@ -376,6 +434,7 @@ auto ledger::check_budget(std::size_t cls, traffic const &charge,
     auto const &account = classes_[index];
     return {.available = account.balance, .outstanding = account.outstanding};
   };
+
   return evaluate_budget(
       policy_, pending_ ? &pending_->envelope : nullptr, cls,
       {.available = root_.balance, .outstanding = root_.outstanding},
@@ -388,27 +447,36 @@ auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
   auto const cls = static_cast<std::size_t>(item.plan_.service);
   if (&item.owner_ != this || core >= cores_.size() || cls >= class_count)
     return {status::invalid_request};
+
   if (item.phase_ != segment::phase::queued)
     return {status::inactive};
+
   if (!eligible.dependencies_ready)
     return {status::dependency};
+
   if (!eligible.lifetime_reserved)
     return {status::lifetime};
+
   if (!eligible.authorized_placement || cores_[core].limit_ == 0)
     return {status::ineligible};
 
   auto const &charge = item.plan_.charge;
+
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
     if (charge[dim] > max_segment_[dim])
       return {status::oversized};
   }
+
   auto const now = time.read();
   if (now < last_)
     return {status::stale_time};
   if (item.plan_.deadline && now >= *item.plan_.deadline)
     return {status::expired};
+
   advance(now);
+
   auto result = decision{status::committed};
+
   if (grant) {
     auto const *holder = grant_slot(*grant);
     if (holder == nullptr || !holder->live_ || holder->recalled_ ||
@@ -418,14 +486,17 @@ auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
   } else {
     result = check_budget(cls, charge, now);
   }
+
   if (result.status == status::committed) {
     if (prefer_core && cores_[core].active_ == cores_[core].limit_)
       return {status::core_permits};
+
     if (active_ == limit_)
       result = {status::global_permits};
     else if (cores_[core].active_ == cores_[core].limit_)
       result = {status::core_permits};
   }
+
   return result;
 }
 
@@ -433,8 +504,10 @@ auto ledger::try_assess(segment const &item, std::size_t core,
                         accounting_time time, eligibility eligible) noexcept
     -> decision {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return {status::contended};
+
   return assess(item, core, time, eligible, true);
 }
 
@@ -443,10 +516,11 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
                         std::optional<grants::token> grant,
                         stop_check stop) noexcept -> decision {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return {status::contended};
-  auto const result = assess(item, core, time, eligible, false, grant);
 
+  auto const result = assess(item, core, time, eligible, false, grant);
   if (result.status != status::committed && result.status != status::refill &&
       result.status != status::zero_rate &&
       result.status != status::clock_range &&
@@ -454,16 +528,21 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
       result.status != status::global_permits &&
       result.status != status::core_permits)
     return result;
+
   if (!item.work_.try_authorize_segment())
     return {status::sealed};
+
   if (result.status != status::committed)
     return result;
+
   if (stop.stopping())
     return {status::sealed};
 
   auto const &charge = item.plan_.charge;
   auto &service = classes_[static_cast<std::size_t>(item.plan_.service)];
+
   auto *holder = grant ? grant_slot(*grant) : nullptr;
+
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
     if (policy_.mode == mode::observe) {
       root_.observed[dim] +=
@@ -481,40 +560,53 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
       }
     }
   }
+
   ++active_;
   ++cores_[core].active_;
   item.core_ = core;
   item.phase_ = segment::phase::active;
+
   return result;
 }
 
 auto ledger::try_settle(segment &item) noexcept -> status {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return status::contended;
+
   if (&item.owner_ != this)
     return status::invalid_request;
+
   if (item.phase_ != segment::phase::active)
     return status::inactive;
+
   --active_;
   --cores_[item.core_].active_;
   item.phase_ = segment::phase::settled;
+
   return status::settled;
 }
 
 auto ledger::try_snapshot(accounting_time time, std::size_t core) noexcept
     -> std::expected<snapshot, error> {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return std::unexpected(error::contended);
+
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
+
   if (core >= cores_.size())
     return std::unexpected(error::invalid_request);
+
   auto const now = time.read();
   if (now < last_)
     return std::unexpected(error::stale_time);
+
   advance(now);
+
   return snapshot{
       root_,   classes_,
       active_, cores_[core].active_,
@@ -523,22 +615,29 @@ auto ledger::try_snapshot(accounting_time time, std::size_t core) noexcept
 
 auto ledger::try_inspect() noexcept -> std::expected<account_usage, error> {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return std::unexpected(error::contended);
+
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
+
   return account_usage{root_.balance, root_.observed, active_};
 }
 
 auto ledger::try_available(std::size_t core) noexcept
     -> std::expected<availability, error> {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return std::unexpected(error::contended);
+
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
+
   if (core >= cores_.size())
     return std::unexpected(error::invalid_request);
+
   return availability{limit_ - active_,
                       cores_[core].limit_ - cores_[core].active_};
 }
@@ -546,27 +645,40 @@ auto ledger::try_available(std::size_t core) noexcept
 auto ledger::try_project_traffic(accounting_time time) noexcept
     -> std::expected<traffic_projection, error> {
   gate_attempt const attempt{gate_};
+
   if (!attempt.acquired)
     return std::unexpected(error::contended);
+
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
+
   auto const now = time.read();
   if (now < last_)
     return std::unexpected(error::stale_time);
+
   advance(now);
+
   traffic_projection result;
+
   result.policy_ = policy_;
+
   if (pending_)
     result.pending_envelope_ = pending_->envelope;
+
   result.now_ = now;
   result.root_ = root_.balance;
+
   for (std::size_t cls = 0; cls != class_count; ++cls)
     result.classes_[cls] = classes_[cls].balance;
+
   if (live_grants_ != 0) {
     auto &view = result.allowances_.emplace();
+
     view.root_outstanding = root_.outstanding;
+
     for (std::size_t cls = 0; cls != class_count; ++cls)
       view.outstanding[cls] = classes_[cls].outstanding;
+
     for (std::size_t core = 0; core != grants_.holders.size(); ++core) {
       auto const &holder = grants_.holders[core];
       if (holder.live_ && !holder.recalled_)
@@ -576,6 +688,7 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
             holder.service_, holder.usable_};
     }
   }
+
   return result;
 }
 

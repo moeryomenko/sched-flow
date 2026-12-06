@@ -12,57 +12,78 @@
 
 int main() {
   namespace mem = sched_flow::memory;
+
   mem::root_account root;
   if (!root.configure(64, 16, 1)) {
     return 1;
   }
+
   mem::unit_slot slot(root);
+
   alignas(32) std::array<std::byte, 64> backing{};
+
   if (mem::rounded_capacity({.bytes = 1, .alignment = 32, .quantum = 16}) !=
       32) {
     return 2;
   }
+
   mem::reserve_request const request{&slot, backing, 12, 32};
+
   mem::reservation pending;
   if (!root.try_reserve(std::span{&request, 1}, std::span{&pending, 1})) {
     return 3;
   }
+
   auto lease = pending.materialize();
+
   auto part = lease.slice(4, 8, mem::access_mode::read_only);
   if (!part || part->bytes().data() != backing.data() + 4 ||
       part->identity() != lease.identity()) {
     return 4;
   }
+
   lease.reset();
+
   auto const live = root.try_usage();
   if (!live || live->retained != 64 || live->reserved != 0 || slot.idle()) {
     return 5;
   }
+
   part->reset();
+
   if (!slot.idle()) {
     return 6;
   }
+
   mem::reclamation_domain domain;
+
   mem::arena arena(root);
+
   mem::arena_descriptor const options{.bytes = 24, .alignment = 32};
+
   auto const layout = arena.requirements(options);
   if (!layout || layout->bytes != 32 || layout->alignment != 32 ||
       !domain.start({.capacity = 32, .max_arenas = 1})) {
     return 7;
   }
+
   auto const ready = domain.prepare(arena, options, backing);
   if (!ready || domain.used() != 32) {
     return 8;
   }
+
   auto result = arena.try_reserve(ready->generation);
   if (!result || !arena.detach_returns() || domain.reclaim() != 0) {
     return 9;
   }
+
   auto retained = result->materialize();
   if (retained.root() != &root || retained.bytes().size() != options.bytes) {
     return 10;
   }
+
   retained.reset();
+
   if (domain.reclaim() != 1 || arena.state() != mem::arena_state::released ||
       !domain.finish() || !root.try_set_cap(0)) {
     return 11;
@@ -74,5 +95,6 @@ int main() {
        !domain.finish())) {
     return 12;
   }
+
   return 0;
 }

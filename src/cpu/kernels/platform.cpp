@@ -17,9 +17,12 @@ constexpr std::uint32_t avx_state = (1U << 26U) | (1U << 27U) | (1U << 28U);
 auto decode(std::uint32_t basic, std::uint32_t extended,
             std::uint64_t state) noexcept -> capabilities {
   constexpr std::uint64_t xmm_ymm = 0x06;
+
   constexpr std::uint64_t opmask_zmm = 0xe0;
+
   if ((basic & avx_state) != avx_state || (state & xmm_ymm) != xmm_ymm)
     return {};
+
   return {(extended & (1U << 5U)) != 0, (basic & (1U << 12U)) != 0,
           (extended & (1U << 16U)) != 0 && (state & opmask_zmm) == opmask_zmm};
 }
@@ -34,6 +37,7 @@ bool supported(capabilities domain, vector_isa isa) noexcept {
     // Clang's AVX-512F target also enables FMA at the code generation boundary.
     return domain.avx2 && domain.fma && domain.avx512f;
   }
+
   return false;
 }
 
@@ -47,18 +51,22 @@ auto distinct_cpus(std::size_t count) -> std::vector<int> {
   cpu_set_t allowed{};
   if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
     return {};
+
   std::vector<std::string> siblings;
+
   std::vector<int> result;
   for (int cpu = 0; cpu < CPU_SETSIZE && result.size() < count; ++cpu) {
     if (!CPU_ISSET(cpu, &allowed))
       continue;
     std::ifstream topology("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
                            "/topology/thread_siblings_list");
+
     std::string group;
     if (!std::getline(topology, group) || group.empty())
       return {};
     if (std::ranges::find(siblings, group) == siblings.end()) {
       siblings.push_back(std::move(group));
+
       result.push_back(cpu);
     }
   }
@@ -95,6 +103,7 @@ auto inspect_pinned_worker(int cpu) noexcept -> std::optional<capabilities> {
   unsigned int eax{}, ebx{}, ecx{}, edx{};
   if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0)
     return capabilities{};
+
   auto const basic = ecx;
   if ((basic & avx_state) != avx_state)
     return capabilities{};
@@ -102,6 +111,7 @@ auto inspect_pinned_worker(int cpu) noexcept -> std::optional<capabilities> {
   auto const state = (std::uint64_t{edx} << 32U) | eax;
   auto const extended =
       __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) != 0 ? ebx : 0U;
+
   return decode(basic, extended, state);
 #else
   static_cast<void>(cpu);

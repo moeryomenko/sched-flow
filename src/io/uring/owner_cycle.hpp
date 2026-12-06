@@ -23,6 +23,7 @@ public:
         return true;
       }
     }
+
     return false;
   }
 
@@ -96,17 +97,23 @@ public:
       auto *record = reversing_;
       reversing_ = record->next_;
       record->next_ = std::exchange(ready_, record);
+
       return true;
     }
+
     if (!ready_) {
       return false;
     }
+
     auto *record = ready_;
     ready_ = record->next_;
     const auto adopt = record->adopt_;
     auto *const context = record->context_;
+
     gate_.release();
+
     adopt(context);
+
     return true;
   }
 

@@ -86,6 +86,7 @@ bool depends_on_scope(const Env &env, const void *scope) noexcept {
                 }) {
     return env.query(enclosing_scope_query{}, scope).found;
   }
+
   return false;
 }
 
@@ -195,6 +196,7 @@ add_storage(static_storage_requirements left,
       right.bytes > std::numeric_limits<std::size_t>::max() - left.bytes) {
     return {0, 0};
   }
+
   return {left.bytes + right.bytes,
           left.alignment < right.alignment ? right.alignment : left.alignment};
 }
@@ -205,6 +207,7 @@ either_storage(static_storage_requirements left,
   if (left.alignment == 0 || right.alignment == 0) {
     return {0, 0};
   }
+
   return {left.bytes < right.bytes ? right.bytes : left.bytes,
           left.alignment < right.alignment ? right.alignment : left.alignment};
 }
@@ -295,7 +298,9 @@ public:
                                        std::memory_order_acq_rel)) {
       return false;
     }
+
     offset_.store(0, std::memory_order_relaxed);
+
     return true;
   }
 
@@ -313,11 +318,13 @@ public:
     // Reserve fixed-size, nonoverlapping chunks. Ordering between branches
     // doesn't affect the bound, including if two agents construct concurrently.
     constexpr auto bytes = own_storage<State>().bytes;
+
     const auto offset = offset_.fetch_add(bytes, std::memory_order_relaxed);
     if (offset > backing_.size() || bytes > backing_.size() - offset) {
       // Only a sender that violated its storage contract can reach this.
       std::terminate();
     }
+
     void *slot = backing_.data() + offset;
     auto space = bytes;
     auto &state =
@@ -350,6 +357,7 @@ inline void static_anchor::release() noexcept {
   if (owners_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
     auto &reservation = *reservation_;
     destroy_(*this);
+
     reservation.release();
   }
 }

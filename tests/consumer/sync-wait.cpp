@@ -47,15 +47,19 @@ struct alternatives {
       switch (choice) {
       case 0:
         ex::set_value(std::move(receiver), 42);
+
         break;
       case 1:
         ex::set_value(std::move(receiver), choice);
+
         break;
       case 2:
         ex::set_value(std::move(receiver), 5L, true);
+
         break;
       default:
         ex::set_stopped(std::move(receiver));
+
         break;
       }
     }
@@ -140,6 +144,7 @@ struct delegating {
     const auto env = ex::get_env(receiver);
     auto delegation = ex::get_delegation_scheduler(env);
     check(delegation == ex::get_scheduler(env));
+
     return ex::connect(ex::schedule(delegation), std::move(receiver));
   }
 };
@@ -171,34 +176,45 @@ void wait_and_normalize_values() {
   auto result = wait::sync_wait(ex::just(21) |
                                 ex::then([](int v) noexcept { return v * 2; }));
   check(result && std::get<0>(*result) == 42);
+
   check(!wait::sync_wait(stopped_int{}));
   check(wait::sync_wait(ex::just()).has_value());
-
   auto variant = wait::sync_wait_with_variant(ex::just());
+
   static_assert(std::is_same_v<decltype(variant),
                                std::optional<std::variant<std::tuple<>>>>);
+
   check(variant && variant->index() == 0);
 
   auto first = wait::sync_wait_with_variant(alternatives{0});
+
   static_assert(
       std::is_same_v<decltype(first),
                      std::optional<std::variant<std::tuple<int>,
                                                 std::tuple<long, bool>>>>);
+
   check(first && std::get<0>(*first) == std::tuple{42});
+
   auto reference = wait::sync_wait_with_variant(alternatives{1});
   check(reference && std::get<0>(*reference) == std::tuple{1});
+
   auto second = wait::sync_wait(alternatives{2} | ex::into_variant);
   check(second && std::get<1>(std::get<0>(*second)) == std::tuple{5L, true});
+
   check(!wait::sync_wait_with_variant(alternatives{3}));
 
   auto value = wait::sync_wait(ex::just(5, true) | ex::stopped_as_optional);
+
   static_assert(
       std::is_same_v<
           decltype(value),
           std::optional<std::tuple<std::optional<std::tuple<int, bool>>>>>);
+
   check(value && std::get<0>(*value) == std::optional{std::tuple{5, true}});
+
   auto stopped = wait::sync_wait(stopped_int{} | ex::stopped_as_optional);
   check(stopped && !std::get<0>(*stopped));
+
   auto moved = wait::sync_wait(ex::just(std::make_unique<int>(11)) |
                                ex::stopped_as_optional);
   check(moved && std::get<0>(*moved) && **std::get<0>(*moved) == 11);
@@ -218,9 +234,12 @@ void wait_with_domains_and_environment() {
   // ERR-C06: the original sender cannot be queried or connected, but the
   // sender selected by its into_variant customization can.
   static_assert(!ex::sender_in<normalization_only>);
+
   auto normalized = wait::sync_wait_with_variant(normalization_only{});
   check(normalized && std::get<0>(*normalized) == std::tuple{17L});
+
   check(wait::sync_wait(customized<waiter_domain>{}) == std::tuple{19});
+
   auto customized_variant =
       wait::sync_wait_with_variant(customized<variant_waiter_domain>{});
   check(customized_variant &&
@@ -229,12 +248,15 @@ void wait_with_domains_and_environment() {
   // ERR-C07: only the wait receiver's forwarded environment supplies the
   // query on which the child's successful completion depends.
   auto query = ex::read_env(ex::get_scheduler) | ex::stopped_as_optional;
+
   static_assert(!ex::sender_in<decltype(query)>);
+
   auto checked =
       std::move(query) | ex::then([](const auto &scheduler) noexcept {
         static_assert(
             ex::scheduler<
                 typename std::remove_cvref_t<decltype(scheduler)>::value_type>);
+
         return scheduler.has_value();
       });
   check(wait::sync_wait(std::move(checked)) == std::tuple{true});
@@ -244,6 +266,7 @@ void wait_with_domains_and_environment() {
 void wait_across_threads() {
   ex::run_loop remote;
   std::jthread worker([&] { remote.run(); });
+
   auto caller = std::this_thread::get_id();
   auto work =
       ex::schedule(remote.get_static_scheduler()) | ex::then([&]() noexcept {
@@ -303,6 +326,7 @@ template <class E, class Action> void catches(Action &&action) {
   } catch (const E &) {
     return;
   }
+
   std::abort();
 }
 
@@ -315,6 +339,7 @@ void wait_reports_errors() {
   auto code = std::make_error_code(std::errc::invalid_argument);
   try {
     wait::sync_wait(ex::stopped_as_error(stopped_int{}, code));
+
     std::abort();
   } catch (const std::system_error &e) {
     check(e.code() == code);
@@ -333,6 +358,7 @@ void wait_reports_errors() {
   auto typed = ex::stopped_as_error(stopped_int{}, 6) | ex::stopped_as_optional;
   try {
     wait::sync_wait(std::move(typed));
+
     std::abort();
   } catch (int value) {
     check(value == 6);
@@ -360,7 +386,9 @@ int main()
 #endif
 {
   wait_and_normalize_values();
+
   wait_with_domains_and_environment();
+
   wait_across_threads();
 #ifndef TEST_WITHOUT_EXCEPTIONS
   wait_reports_errors();

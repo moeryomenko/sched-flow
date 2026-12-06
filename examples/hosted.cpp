@@ -25,6 +25,7 @@ int main() {
   auto timer = ex::connect(manual.get_scheduler().schedule_after(5ms),
                            count_completion{completions});
   ex::start(timer);
+
   if (manual.run_one() || completions != 1 || !manual.advance_by(5ms) ||
       manual.run_some(1) != 1) {
     return 1;
@@ -35,7 +36,9 @@ int main() {
   auto loop_work = ex::connect(ex::schedule(loop.get_static_scheduler()),
                                count_completion{completions});
   ex::start(loop_work);
+
   loop.finish();
   loop.run();
+
   return completions == 3 ? 0 : 1;
 }

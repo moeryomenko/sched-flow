@@ -462,9 +462,11 @@ public:
       -> runtime_reference & {
     if (this != &other) {
       other.control_->retain();
+
       control_->release();
       control_ = other.control_;
     }
+
     return *this;
   }
   ~runtime_reference() { control_->release(); }
@@ -581,15 +583,19 @@ public:
     const auto now = clock::now();
     if (delay <= decltype(delay)::zero())
       return schedule_at(now);
+
     using scale = std::ratio_divide<Period, clock::period>;
+
     const auto ticks = static_cast<std::uintmax_t>(delay.count());
     const auto limit =
         static_cast<std::uintmax_t>(clock::duration::max().count());
     if (ticks > limit / scale::num)
       return detail::runtime_schedule_sender{ref_, std::nullopt, id_};
+
     const clock::duration elapsed{static_cast<clock::rep>(ticks * scale::num)};
     if (now > clock::time_point::max() - elapsed)
       return detail::runtime_schedule_sender{ref_, std::nullopt, id_};
+
     return schedule_at(now + elapsed);
   }
   bool operator==(scheduler const &) const noexcept = default;

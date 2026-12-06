@@ -20,6 +20,7 @@ struct kernel_access {
     if (handle.manifest_.kind != kernel_kind::probe_u32 ||
         !handle.manifest_.prefetch_next)
       return {};
+
     return handle.manifest_;
   }
   template <bool Vector>

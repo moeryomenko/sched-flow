@@ -35,6 +35,7 @@ void normalize_host(std::string &name) noexcept {
   if (!name.empty() && name.back() == '.') {
     name.pop_back();
   }
+
   for (auto &character : name) {
     if (character >= 'A' && character <= 'Z') {
       character += 'a' - 'A';
@@ -47,6 +48,7 @@ auto same_endpoint(net::endpoint const &a, net::endpoint const &b) noexcept
   if (a.port() != b.port() || (a.ipv4() == nullptr) != (b.ipv4() == nullptr)) {
     return false;
   }
+
   return a.ipv4() ? *a.ipv4() == *b.ipv4() : *a.ipv6() == *b.ipv6();
 }
 
@@ -55,12 +57,16 @@ auto same_remote(endpoint_selector const &a,
   if (a.interface != b.interface) {
     return false;
   }
+
   if (auto const *left = std::get_if<net::endpoint>(&a.remote)) {
     auto const *right = std::get_if<net::endpoint>(&b.remote);
     return right && same_endpoint(*left, *right);
   }
+
   auto const *left = std::get_if<host_service>(&a.remote);
+
   auto const *right = std::get_if<host_service>(&b.remote);
+
   return left && right && left->host == right->host &&
          left->port == right->port;
 }
@@ -82,6 +88,7 @@ auto effective(std::string_view property, security_mode mode,
   if (property == "early-data" || property == "rendezvous") {
     return false;
   }
+
   return std::nullopt;
 }
 
@@ -94,18 +101,21 @@ auto eligible(preconnection_config const &config, bool ipv4) noexcept -> bool {
     if (property.level == preference::prohibit) {
       return value == false;
     }
+
     return true;
   });
 }
 
 auto rank(preconnection_config const &config, bool ipv4) noexcept -> int {
   int score{};
+
   for (auto const &p : config.properties) {
     if (auto const value = effective(p.name, config.security.mode, ipv4)) {
       score += (p.level == preference::prefer && *value) ||
                (p.level == preference::avoid && !*value);
     }
   }
+
   return score;
 }
 
@@ -113,6 +123,7 @@ auto bounded(operation_options options,
              std::chrono::milliseconds timeout) noexcept -> operation_options {
   options.deadline =
       std::min(options.deadline, std::chrono::steady_clock::now() + timeout);
+
   return options;
 }
 
@@ -137,6 +148,7 @@ auto connected(channel &wire) noexcept -> result<bool> {
     return false;
   }
   int status{};
+
   socklen_t size = sizeof(status);
   if (n < 0 ||
       ::getsockopt(wire.fd.get(), SOL_SOCKET, SO_ERROR, &status, &size) != 0 ||
@@ -144,6 +156,7 @@ auto connected(channel &wire) noexcept -> result<bool> {
     return fail(errc::socket_failed);
   }
   wire.connecting = false;
+
   return true;
 }
 
@@ -167,9 +180,11 @@ auto interruption(operation_options const &options) noexcept
   if (options.stop.stop_requested()) {
     return errc::stopped;
   }
+
   if (std::chrono::steady_clock::now() >= options.deadline) {
     return errc::expired;
   }
+
   return std::nullopt;
 }
 
@@ -177,13 +192,17 @@ auto dns_identity(std::string const &text) noexcept -> bool {
   if (text.empty() || text.size() > 253) {
     return false;
   }
+
   std::size_t characters{};
+
   char previous = '.';
+
   for (auto const c : text) {
     if (c == '.') {
       if (characters == 0 || previous == '-') {
         return false;
       }
+
       characters = 0;
     } else {
       bool const alphanumeric = (c >= 'a' && c <= 'z') ||
@@ -193,10 +212,13 @@ auto dns_identity(std::string const &text) noexcept -> bool {
           characters == 63) {
         return false;
       }
+
       ++characters;
     }
+
     previous = c;
   }
+
   return characters != 0 && previous != '-';
 }
 
@@ -215,6 +237,7 @@ auto valid_security(security_options const &config) noexcept -> bool {
     return config.trust_file.empty() && config.certificate_file.empty() &&
            config.private_key_file.empty() && config.peer_identity.empty();
   }
+
   return config.mode == security_mode::authenticated_tls &&
          config.certificate_file.empty() == config.private_key_file.empty() &&
          !contains_nul(config.trust_file) &&
@@ -258,8 +281,11 @@ struct resolution_state {
     auto const &config = selected->config;
     candidates.reserve(config.race.max_candidates);
     queries.reserve(config.remotes.size());
+
     std::array<candidate, max_selectors> numeric{};
+
     std::size_t count{};
+
     for (std::size_t i = 0; i != config.remotes.size(); ++i) {
       auto const &remote = config.remotes[i].remote;
       if (auto const *endpoint = std::get_if<net::endpoint>(&remote)) {
@@ -268,7 +294,9 @@ struct resolution_state {
         queries.push_back({this, i, host});
       }
     }
+
     auto const targets = std::span{numeric}.first(count);
+
     std::ranges::sort(targets, {}, [&](auto const &target) {
       return std::pair{-rank(config, target.endpoint.ipv4() != nullptr),
                        target.source};
@@ -283,6 +311,7 @@ struct resolution_state {
         !(endpoint.ipv4() ? selected->ipv4 : selected->ipv6)) {
       return;
     }
+
     auto const duplicate =
         std::ranges::any_of(candidates, [&](auto const &previous) {
           return previous.source == source &&
@@ -295,13 +324,16 @@ struct resolution_state {
 
   void update_socket(pollfd changed) noexcept {
     auto const active = std::span{sockets}.first(socket_count);
+
     auto entry = std::ranges::find(active, changed.fd, &pollfd::fd);
     if (!changed.events) {
       if (entry != active.end()) {
         *entry = sockets[--socket_count];
       }
+
       return;
     }
+
     if (entry != active.end()) {
       *entry = changed;
     } else if (socket_count < sockets.size()) {
@@ -324,18 +356,24 @@ struct resolution_state {
   static void complete_query(void *data, int status, int,
                              ares_addrinfo *addresses) noexcept {
     auto const &query = *static_cast<struct query *>(data);
+
     auto &self = *query.owner;
+
     --self.pending_queries;
+
     std::unique_ptr<ares_addrinfo, decltype(&ares_freeaddrinfo)> answer{
         addresses, ares_freeaddrinfo};
+
     if (status != ARES_SUCCESS) {
       if (status != ARES_EDESTRUCTION && status != ARES_ECANCELLED &&
           status != ARES_ENODATA && status != ARES_ENOTFOUND) {
         self.provider_error = status == ARES_ENOMEM ? errc::resource_exhausted
                                                     : errc::resolution_failed;
       }
+
       return;
     }
+
     for (auto const *node = answer->nodes; node != nullptr;
          node = node->ai_next) {
       auto bytes = std::span{reinterpret_cast<std::byte const *>(node->ai_addr),
@@ -351,13 +389,18 @@ struct resolution_state {
         candidates.size() == selected->config.race.max_candidates) {
       return;
     }
+
     static cares_library const library;
+
     if (library.status != ARES_SUCCESS) {
       provider_error = errc::resolution_failed;
       return;
     }
+
     auto const &config = selected->config;
+
     ares_options configuration{};
+
     configuration.sock_state_cb = socket_state;
     configuration.sock_state_cb_data = this;
     configuration.flags = ARES_FLAG_NOSEARCH | ARES_FLAG_NOALIASES;
@@ -373,18 +416,24 @@ struct resolution_state {
       provider_error = errc::resolution_failed;
       return;
     }
+
     channel.reset(native);
+
     if (config.nameserver) {
       std::array<char, net::max_endpoint_text_size> text{};
+
       auto const address = net::format_endpoint(*config.nameserver, text);
       if (!address ||
           ares_set_servers_ports_csv(
               channel.get(), std::string{*address}.c_str()) != ARES_SUCCESS) {
         channel.reset();
+
         provider_error = errc::resolution_failed;
+
         return;
       }
     }
+
     ares_addrinfo_hints hints{};
     hints.ai_family = selected->ipv4 && selected->ipv6
                           ? AF_UNSPEC
@@ -396,9 +445,13 @@ struct resolution_state {
         channel.reset();
         break;
       }
+
       auto const &item = *query.remote;
+
       auto const service = std::to_string(item.port);
+
       ++pending_queries;
+
       ares_getaddrinfo(channel.get(), item.host.c_str(), service.c_str(),
                        &hints, complete_query, &query);
       if (candidates.size() == config.race.max_candidates ||
@@ -407,6 +460,7 @@ struct resolution_state {
         break;
       }
     }
+
     resolving_names = pending_queries != 0;
   }
 
@@ -414,17 +468,22 @@ struct resolution_state {
     if (!resolving_names) {
       return;
     }
+
     auto const n = ::poll(sockets.data(), socket_count, 0);
     if (n < 0 && errno == EINTR) {
       return;
     }
     if (n < 0) {
       channel.reset();
+
       provider_error = errc::resolution_failed;
       resolving_names = false;
+
       return;
     }
+
     std::array<ares_fd_events_t, max_selectors> events{};
+
     std::size_t count{};
     for (auto const &fd : std::span{sockets}.first(socket_count)) {
       if (fd.revents != 0) {
@@ -444,11 +503,13 @@ struct resolution_state {
     if (ares_process_fds(channel.get(), events.data(), count,
                          ARES_PROCESS_FLAG_NONE) != ARES_SUCCESS) {
       provider_error = errc::resolution_failed;
+
       channel.reset();
     } else if (candidates.size() == selected->config.race.max_candidates ||
                provider_error == errc::limit_exceeded) {
       channel.reset();
     }
+
     resolving_names = pending_queries != 0;
   }
 };
@@ -473,6 +534,7 @@ struct establishment_state {
   ~establishment_state() {
     active.clear();
     resolver.reset();
+
     if (inbound) {
       inbound->accepting = false;
     }
@@ -489,9 +551,12 @@ struct establishment_state {
 
   auto launch(candidate const &target) -> result<void> {
     auto const &config = resolver->selected->config;
+
     auto const &selector = config.remotes[target.source];
+
     auto connection = std::make_unique<connection_state>();
     auto &wire = connection->wire;
+
     wire.fd = new_socket(target.endpoint);
     if (!wire.fd || (!selector.interface.empty() &&
                      ::setsockopt(wire.fd.get(), SOL_SOCKET, SO_BINDTODEVICE,
@@ -518,17 +583,22 @@ struct establishment_state {
         return enabled;
       }
     }
+
     connection->limits = config.messages;
     auto &selected = connection->selected;
+
     selected.peer = target.endpoint;
     selected.security = config.security.mode;
     selected.interface = selector.interface;
     selected.requested.reserve(config.properties.size());
+
     for (auto const &p : config.properties) {
       selected.requested.push_back(
           {p, effective(p.name, config.security.mode, target.endpoint.ipv4())});
     }
+
     active.push_back(std::move(connection));
+
     return {};
   }
 
@@ -536,7 +606,9 @@ struct establishment_state {
     if (!active.empty()) {
       return {};
     }
+
     sockaddr_storage storage{};
+
     socklen_t size = sizeof(storage);
     socket fd{::accept4(inbound->fd.get(),
                         reinterpret_cast<sockaddr *>(&storage), &size,
@@ -552,18 +624,22 @@ struct establishment_state {
     if (!peer) {
       return fail(errc::socket_failed);
     }
+
     auto connection = std::make_unique<connection_state>();
     connection->wire.fd = std::move(fd);
+
     auto const &config = inbound->config;
     if (auto enabled = connection->wire.enable_tls(
             inbound->security, config.security.peer_identity, true);
         !enabled) {
       return enabled;
     }
+
     connection->limits = config.messages;
     connection->selected.peer = *peer;
     connection->selected.security = config.security.mode;
     active.push_back(std::move(connection));
+
     return {};
   }
 
@@ -571,6 +647,7 @@ struct establishment_state {
     if (auto stop = interruption(options)) {
       return fail(*stop);
     }
+
     if (inbound) {
       if (auto accepted = try_accept(); !accepted) {
         return std::unexpected(accepted.error());
@@ -578,12 +655,15 @@ struct establishment_state {
     } else {
       resolver->advance();
       auto const &config = resolver->selected->config;
+
       while (active.size() < config.race.max_concurrent &&
              attempts < config.race.max_attempts) {
         if (auto stop = interruption(options)) {
           return fail(*stop);
         }
+
         auto candidates = std::span{resolver->candidates};
+
         auto next =
             std::ranges::max_element(candidates, {}, [&](auto const &c) {
               return c.attempted ? -1
@@ -592,8 +672,10 @@ struct establishment_state {
         if (next == candidates.end() || next->attempted) {
           break;
         }
+
         next->attempted = true;
         ++attempts;
+
         if (auto attempt = launch(*next); !attempt) {
           save_failure(attempt.error().code);
         }
@@ -603,7 +685,9 @@ struct establishment_state {
       if (auto stop = interruption(options)) {
         return fail(*stop);
       }
+
       auto &wire = (*it)->wire;
+
       auto ready = connected(wire);
       if (ready && *ready) {
         ready = wire.handshake();
@@ -612,6 +696,7 @@ struct establishment_state {
         if (inbound) {
           return std::unexpected(ready.error());
         }
+
         save_failure(ready.error().code);
         it = active.erase(it);
       } else if (*ready) {
@@ -622,6 +707,7 @@ struct establishment_state {
         if (auto stop = interruption(options)) {
           return fail(*stop);
         }
+
         return std::move(*it);
       } else {
         ++it;
@@ -634,6 +720,7 @@ struct establishment_state {
       return fail(candidate_error.value_or(
           resolver->provider_error.value_or(errc::no_eligible_candidate)));
     }
+
     return nullptr;
   }
 };
@@ -659,7 +746,9 @@ auto preconnection::make(preconnection_config config) noexcept
     -> result<preconnection> {
   try {
     auto const &race = config.race;
+
     detail::normalize_host(config.security.peer_identity);
+
     if (config.remotes.empty() ||
         config.remotes.size() > detail::max_selectors ||
         config.properties.size() > detail::max_selectors ||
@@ -711,11 +800,14 @@ auto preconnection::make(preconnection_config config) noexcept
         return fail(errc::unsupported);
       }
     }
+
     bool const ipv4 = detail::eligible(config, true);
+
     bool const ipv6 = detail::eligible(config, false);
     if (!ipv4 && !ipv6) {
       return fail(errc::no_eligible_candidate);
     }
+
     return preconnection{std::make_shared<detail::plan>(
         detail::plan{std::move(config), ipv4, ipv6})};
   } catch (std::bad_alloc const &) {
@@ -739,10 +831,12 @@ auto preconnection::resolve(operation_options options) const noexcept
     if (auto stop = interruption(state->options)) {
       return fail(*stop);
     }
+
     state->start_dns();
     if (auto stop = interruption(state->options)) {
       return fail(*stop);
     }
+
     return resolution{std::move(state)};
   } catch (std::bad_alloc const &) {
     return fail(errc::resource_exhausted);
@@ -757,6 +851,7 @@ auto resolution::poll() noexcept -> progress<std::vector<net::endpoint>> {
     state_.reset();
     return fail(*stop);
   }
+
   state_->advance();
   if (auto stop = interruption(state_->options)) {
     state_.reset();
@@ -765,12 +860,14 @@ auto resolution::poll() noexcept -> progress<std::vector<net::endpoint>> {
   if (state_->resolving_names) {
     return std::nullopt;
   }
+
   auto state = std::move(state_);
   if (state->candidates.empty()) {
     return fail(state->provider_error.value_or(errc::no_eligible_candidate));
   }
   try {
     std::vector<net::endpoint> addresses;
+
     addresses.reserve(state->candidates.size());
     for (auto const &candidate : state->candidates) {
       if (std::ranges::none_of(addresses, [&](auto const &endpoint) {
@@ -779,6 +876,7 @@ auto resolution::poll() noexcept -> progress<std::vector<net::endpoint>> {
         addresses.push_back(candidate.endpoint);
       }
     }
+
     return addresses;
   } catch (std::bad_alloc const &) {
     return fail(errc::resource_exhausted);
@@ -798,14 +896,17 @@ auto preconnection::initiate(operation_options options) const noexcept
   if (!plan_) {
     return fail(errc::closed);
   }
+
   options = detail::bounded(options, plan_->config.race.timeout);
   if (auto stop = interruption(options)) {
     return fail(*stop);
   }
+
   auto context = detail::make_context(plan_->config.security, false);
   if (!context) {
     return std::unexpected(context.error());
   }
+
   auto dns = resolve(options);
   if (!dns) {
     return std::unexpected(dns.error());
@@ -816,6 +917,7 @@ auto preconnection::initiate(operation_options options) const noexcept
     state->resolver = std::move(dns->state_);
     state->security = std::move(*context);
     state->active.reserve(plan_->config.race.max_concurrent);
+
     return establishment{std::move(state)};
   } catch (std::bad_alloc const &) {
     return fail(errc::resource_exhausted);
@@ -832,11 +934,14 @@ auto establishment::poll() noexcept -> progress<connection> {
       // Free all losing SSL engines and sockets and retire DNS callbacks before
       // publishing any terminal result or allowing a new accept operation.
       state_.reset();
+
       if (!step) {
         return std::unexpected(step.error());
       }
+
       return connection{std::move(*step)};
     }
+
     return std::nullopt;
   } catch (std::bad_alloc const &) {
     state_.reset();
@@ -850,6 +955,7 @@ listener::~listener() = default;
 
 auto listener::listen(listener_config config) noexcept -> result<listener> {
   detail::normalize_host(config.security.peer_identity);
+
   if (config.backlog <= 0 || config.backlog > 4096 ||
       !detail::valid_security(config.security) ||
       !detail::valid_messages(config.messages) ||
@@ -857,24 +963,30 @@ auto listener::listen(listener_config config) noexcept -> result<listener> {
        config.security.certificate_file.empty())) {
     return fail(errc::invalid_configuration);
   }
+
   auto context = detail::make_context(config.security, true);
   if (!context) {
     return std::unexpected(context.error());
   }
+
   auto fd = detail::new_socket(config.local);
   auto const address = detail::encode_endpoint(config.local);
+
   if (!fd ||
       ::bind(fd.get(), reinterpret_cast<sockaddr const *>(&address.storage),
              address.size) != 0 ||
       ::listen(fd.get(), config.backlog) != 0) {
     return fail(errc::socket_failed);
   }
+
   sockaddr_storage bound{};
+
   socklen_t size = sizeof(bound);
   if (::getsockname(fd.get(), reinterpret_cast<sockaddr *>(&bound), &size) !=
       0) {
     return fail(errc::socket_failed);
   }
+
   auto local =
       detail::decode_endpoint(std::as_bytes(std::span{&bound, 1}).first(size));
   if (!local) {
@@ -886,6 +998,7 @@ auto listener::listen(listener_config config) noexcept -> result<listener> {
     state->local = *local;
     state->config = std::move(config);
     state->security = std::move(*context);
+
     return listener{std::move(state)};
   } catch (std::bad_alloc const &) {
     return fail(errc::resource_exhausted);
@@ -896,6 +1009,7 @@ auto listener::local_endpoint() const noexcept -> result<net::endpoint> {
   if (!state_) {
     return fail(errc::closed);
   }
+
   return state_->local;
 }
 
@@ -907,6 +1021,7 @@ auto listener::accept(operation_options options) noexcept
   if (state_->accepting) {
     return fail(errc::busy);
   }
+
   options = detail::bounded(options, detail::default_timeout);
   if (auto stop = interruption(options)) {
     return fail(*stop);
@@ -917,6 +1032,7 @@ auto listener::accept(operation_options options) noexcept
     pending->active.reserve(1);
     pending->inbound = state_;
     state_->accepting = true;
+
     return establishment{std::move(pending)};
   } catch (std::bad_alloc const &) {
     return fail(errc::resource_exhausted);

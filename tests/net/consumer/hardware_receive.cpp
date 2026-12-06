@@ -28,13 +28,19 @@ auto is_error(auto const &result, int code) -> bool {
 int main(int argc, char **argv) {
   if (argc != 2)
     return 1;
+
   const bool available = std::string_view{argv[1]} == "ON";
+
   constexpr auto legacy_start = &net::linux_uring_context::start;
+
   constexpr auto legacy_receive = &net::receive_some;
+
   constexpr auto legacy_stream = &net::open_receive_stream;
+
   static_assert(legacy_start && legacy_receive && legacy_stream);
 
   sched_flow::io::linux_uring::hardware_receive_config config{};
+
   net::hardware_receive_service disabled;
   if (!is_error(disabled.attach(-1, config, {}), EOPNOTSUPP) ||
       !disabled.try_close())
@@ -47,6 +53,7 @@ int main(int argc, char **argv) {
   config.nic = "unused";
   config.driver = "unused";
   config.firmware = "unused";
+
   net::hardware_receive_service missing_contract;
   if (!is_error(missing_contract.attach(-1, config, {}),
                 available ? EACCES : EOPNOTSUPP))

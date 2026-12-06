@@ -14,22 +14,28 @@ retain_send_suffix(std::span<memory::const_buffer_lease const> inputs,
                    unsigned confirmed,
                    std::span<memory::const_buffer_lease> suffix) noexcept {
   unsigned count = 0;
+
   for (auto const &input : inputs) {
     const auto size = input.bytes().size();
     if (confirmed >= size) {
       confirmed -= static_cast<unsigned>(size);
       continue;
     }
+
     if (count == suffix.size())
       control_failure("invalid send bundle suffix capacity");
+
     const auto bytes = input.slice(confirmed, size - confirmed);
     if (!bytes)
       control_failure("invalid send bundle suffix slice");
+
     suffix[count++] = *bytes;
     confirmed = 0;
   }
+
   if (confirmed)
     control_failure("invalid send bundle prefix");
+
   return count;
 }
 

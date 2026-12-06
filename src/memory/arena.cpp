@@ -42,6 +42,7 @@ struct admission_guard {
 auto overlaps(std::span<std::byte const> lhs,
               std::span<std::byte const> rhs) noexcept -> bool {
   auto const before = std::less<std::byte const *>{};
+
   return before(lhs.data(), rhs.data() + rhs.size()) &&
          before(rhs.data(), lhs.data() + lhs.size());
 }
@@ -69,11 +70,13 @@ auto arena::requirements(arena_descriptor const &descriptor,
   if (quantum == 0) {
     return std::unexpected(memory_error::invalid_configuration);
   }
+
   if (descriptor.bytes == 0 || !std::has_single_bit(descriptor.alignment) ||
       descriptor.population > arena_population::write ||
       descriptor.huge_pages > arena_huge_pages::avoid_transparent) {
     return std::unexpected(memory_error::invalid_request);
   }
+
   if (backend != nullptr &&
       (!std::has_single_bit(backend->granularity) || backend->map == nullptr ||
        backend->release == nullptr)) {
@@ -82,8 +85,10 @@ auto arena::requirements(arena_descriptor const &descriptor,
   if (backend != nullptr && descriptor.alignment > backend->granularity) {
     return std::unexpected(memory_error::unsupported);
   }
+
   auto const alignment =
       backend != nullptr ? backend->granularity : descriptor.alignment;
+
   auto const extent = rounded_capacity({descriptor.bytes, alignment, quantum});
   if (!extent) {
     return std::unexpected(extent.error());
@@ -91,6 +96,7 @@ auto arena::requirements(arena_descriptor const &descriptor,
   if (*extent / quantum > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(memory_error::overflow);
   }
+
   return arena_layout{*extent, alignment};
 }
 
@@ -108,10 +114,13 @@ auto arena::try_reserve(std::uint64_t generation, access_mode mode) noexcept
     return std::unexpected((expected & closed) != 0 ? memory_error::arena_closed
                                                     : memory_error::contention);
   }
+
   admission_guard const guard{gate_, admitting};
+
   if (generation != generation_) {
     return std::unexpected(memory_error::stale_generation);
   }
+
   if (!slot_.idle()) {
     return std::unexpected(memory_error::busy_unit);
   }
@@ -121,20 +130,26 @@ auto arena::try_reserve(std::uint64_t generation, access_mode mode) noexcept
       publisher_mask) {
     return std::unexpected(memory_error::contention);
   }
+
   reserve_request const request{&slot_, backing_, descriptor_.bytes,
                                 descriptor_.alignment, mode};
+
   reservation result;
+
   auto const admitted =
       slot_.root_.try_reserve(std::span{&request, 1}, std::span{&result, 1});
   if (!admitted) {
     return std::unexpected(admitted.error());
   }
+
   return result;
 }
 
 void arena::retire_unit() noexcept {
   auto const previous = gate_.fetch_add(1, std::memory_order_acq_rel);
+
   slot_.busy_.store(false, std::memory_order_release);
+
   if ((previous & closed) == 0 && signal_.notify != nullptr) {
     signal_.notify(signal_.context);
   }
@@ -144,10 +159,12 @@ void arena::retire_unit() noexcept {
 
 auto arena::detach_returns() noexcept -> bool {
   gate_.fetch_or(closed, std::memory_order_acq_rel);
+
   auto expected = arena_state::ready;
   state_.compare_exchange_strong(expected, arena_state::closing,
                                  std::memory_order_release,
                                  std::memory_order_relaxed);
+
   return gate_.load(std::memory_order_acquire) == closed;
 }
 
@@ -168,6 +185,7 @@ reclamation_domain::~reclamation_domain() {
 auto reclamation_domain::start(reclamation_config config) noexcept
     -> std::expected<void, arena_issue> {
   maintenance_guard const guard{maintenance_};
+
   if (started_ || config.max_arenas == 0 ||
       config.policy > reclamation_policy::independent_service ||
       (config.policy == reclamation_policy::independent_service &&
@@ -181,15 +199,20 @@ auto reclamation_domain::start(reclamation_config config) noexcept
     return std::unexpected(
         arena_issue{arena_stage::service, memory_error::unsupported});
   }
+
   config_ = config;
+
   stop_service_.store(false, std::memory_order_relaxed);
+
   if (config.policy == reclamation_policy::independent_service) {
     if (auto const error = start_native_service(); error != 0) {
       return std::unexpected(arena_issue{arena_stage::service,
                                          memory_error::native_failure, error});
     }
   }
+
   started_ = true;
+
   return {};
 }
 
@@ -215,6 +238,7 @@ auto reclamation_domain::validate_runtime_binding(
     std::span<std::byte const> control) const noexcept
     -> std::expected<void, memory_error> {
   const maintenance_guard guard{maintenance_};
+
   const auto valid = [&root](arena const *record) {
     return !record || (&record->slot_.root_ == &root &&
                        record->state() == arena_state::ready);
@@ -224,16 +248,21 @@ auto reclamation_domain::validate_runtime_binding(
     return std::unexpected(memory_error::invalid_configuration);
 
   bool found_input = !input;
+
   bool found_output = !output;
+
   for (auto *attached = head_; attached; attached = attached->next_) {
     found_input = found_input || attached == input;
+
     found_output = found_output || attached == output;
     if (overlaps(execution, attached->backing_) ||
         overlaps(control, attached->backing_))
       return std::unexpected(memory_error::overlapping_backing);
   }
+
   if (!found_input || !found_output)
     return std::unexpected(memory_error::invalid_configuration);
+
   return {};
 }
 
@@ -244,21 +273,26 @@ auto reclamation_domain::prepare_impl(arena &record,
                                       arena_return_signal signal) noexcept
     -> std::expected<arena_preparation, arena_issue> {
   maintenance_guard const guard{maintenance_};
+
   if (!started_ || stop_service_.load(std::memory_order_relaxed)) {
     return layout_issue(memory_error::invalid_configuration);
   }
+
   auto const phase = record.state();
   if (phase != arena_state::reserved && phase != arena_state::failed &&
       phase != arena_state::released) {
     return layout_issue(memory_error::busy_unit);
   }
+
   auto const layout = record.requirements(descriptor, backend);
   if (!layout) {
     return layout_issue(layout.error());
   }
+
   if (record.generation_ == std::numeric_limits<std::uint64_t>::max()) {
     return layout_issue(memory_error::overflow);
   }
+
   if (count_ == config_.max_arenas ||
       layout->bytes > config_.capacity - used_) {
     return layout_issue(memory_error::capacity_exhausted);
@@ -267,26 +301,32 @@ auto reclamation_domain::prepare_impl(arena &record,
     if (backing.size() < layout->bytes) {
       return layout_issue(memory_error::short_backing);
     }
+
     backing = backing.first(layout->bytes);
   }
-
   if (backend != nullptr) {
     record.state_.store(arena_state::preparing, std::memory_order_release);
+
     auto mapped = backend->map(backend->context, layout->bytes);
     if (!mapped) {
       record.state_.store(arena_state::failed, std::memory_order_release);
+
       return std::unexpected(arena_issue{
           arena_stage::mapping, memory_error::native_failure, mapped.error()});
     }
+
     backing = *mapped;
   }
+
   auto const fail = [&](arena_issue error) noexcept {
     if (backend != nullptr) {
       backend->release(backend->context, backing);
     }
+
     if (record.state() == arena_state::preparing) {
       record.state_.store(arena_state::failed, std::memory_order_release);
     }
+
     return std::unexpected(error);
   };
   if (backing.size() != layout->bytes) {
@@ -318,13 +358,16 @@ auto reclamation_domain::prepare_impl(arena &record,
   if (backend == nullptr) {
     record.state_.store(arena_state::preparing, std::memory_order_release);
   }
+
   arena_preparation report{.generation = record.generation_ + 1,
                            .layout = *layout};
+
   struct requested_step {
     bool requested;
     arena_stage stage;
     arena_step_result &result;
   };
+
   for (auto const step :
        {requested_step{descriptor.huge_pages !=
                            arena_huge_pages::system_default,
@@ -336,6 +379,7 @@ auto reclamation_domain::prepare_impl(arena &record,
     if (!step.requested) {
       continue;
     }
+
     step.result = backend != nullptr && backend->prepare != nullptr
                       ? backend->prepare(backend->context, backing, step.stage,
                                          descriptor)
@@ -348,6 +392,7 @@ auto reclamation_domain::prepare_impl(arena &record,
                    step.result.native_status});
     }
   }
+
   record.descriptor_ = descriptor;
   record.signal_ = signal;
   record.backing_ = backing;
@@ -357,8 +402,10 @@ auto reclamation_domain::prepare_impl(arena &record,
   head_ = &record;
   used_ += backing.size();
   ++count_;
+
   record.state_.store(arena_state::ready, std::memory_order_release);
   record.gate_.store(0, std::memory_order_release);
+
   return report;
 }
 
@@ -369,59 +416,74 @@ auto reclamation_domain::used() const noexcept -> std::size_t {
 
 auto reclamation_domain::reclaim() noexcept -> std::size_t {
   maintenance_guard const guard{maintenance_};
+
   if (!started_ || config_.policy != reclamation_policy::external_maintenance) {
     return 0;
   }
+
   return reclaim_closed();
 }
 
 auto reclamation_domain::service_entry(void *domain) noexcept -> void * {
   auto &self = *static_cast<reclamation_domain *>(domain);
+
   while (!self.stop_service_.load(std::memory_order_acquire)) {
     {
       maintenance_guard const guard{self.maintenance_};
       static_cast<void>(self.reclaim_closed());
     }
+
     std::this_thread::sleep_for(self.config_.poll_interval);
   }
+
   return nullptr;
 }
 
 auto reclamation_domain::finish() noexcept -> std::expected<void, arena_issue> {
   {
     maintenance_guard const guard{maintenance_};
+
     if (head_ != nullptr) {
       return std::unexpected(
           arena_issue{arena_stage::service, memory_error::busy_unit});
     }
+
     if (!started_ ||
         config_.policy == reclamation_policy::external_maintenance) {
       started_ = false;
       return {};
     }
+
     stop_service_.store(true, std::memory_order_release);
   }
+
   if (auto const error = join_native_service(); error != 0) {
     return std::unexpected(
         arena_issue{arena_stage::service, memory_error::native_failure, error});
   }
+
   maintenance_guard const guard{maintenance_};
+
   started_ = false;
+
   return {};
 }
 
 auto reclamation_domain::reclaim_closed() noexcept -> std::size_t {
   std::size_t retired = 0;
+
   auto **link = &head_;
   while (auto *record = *link) {
     if (!record->reclaimable()) {
       link = &record->next_;
       continue;
     }
+
     auto const backing = record->backing_;
     if (record->backend_.release != nullptr) {
       record->backend_.release(record->backend_.context, backing);
     }
+
     *link = record->next_;
     used_ -= backing.size();
     --count_;
@@ -432,6 +494,7 @@ auto reclamation_domain::reclaim_closed() noexcept -> std::size_t {
     record->backend_ = {};
     record->state_.store(arena_state::released, std::memory_order_release);
   }
+
   return retired;
 }
 

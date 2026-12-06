@@ -46,7 +46,9 @@ template <class Tag> struct inline_factory_connect {
           decltype(std::forward<S>(source).template get<1>())> &&
       std::is_nothrow_constructible_v<std::remove_cvref_t<R>, R>) {
     using Data = std::remove_cvref_t<decltype(source.template get<1>())>;
+
     using Receiver = std::remove_cvref_t<R>;
+
     return inline_operation<Tag, Data, Receiver>{
         std::forward<S>(source).template get<1>(), std::forward<R>(receiver)};
   }
@@ -399,6 +401,7 @@ constexpr auto make_inline_adaptor(S &&source, F &&callable) noexcept(noexcept(
         get_domain_early(source), make_sender(Tag{}, std::forward<F>(callable),
                                               std::forward<S>(source))))) {
   using Domain = decltype(get_domain_early(source));
+
   return Result(
       transform_sender(Domain{}, make_sender(Tag{}, std::forward<F>(callable),
                                              std::forward<S>(source))));

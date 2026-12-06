@@ -81,6 +81,7 @@ struct publication {
       return std::nullopt;
 
     const auto offset = cursor;
+
     if (has_buffer) {
       selected = true;
       released = !continues_buffer;

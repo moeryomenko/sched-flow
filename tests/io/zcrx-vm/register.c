@@ -29,12 +29,14 @@ static int parse_family(const struct nlmsghdr *reply, void *data) {
 
 static bool dmi_matches(const char *path, const char *expected) {
   char value[64];
+
   FILE *file = fopen(path, "r");
   if (!file)
     return false;
   bool matches =
       fgets(value, sizeof(value), file) && strcmp(value, expected) == 0;
   fclose(file);
+
   return matches;
 }
 
@@ -42,8 +44,11 @@ static int set_split(unsigned ifindex) {
   char buffer[MNL_SOCKET_BUFFER_SIZE];
   struct mnl_socket *sock = mnl_socket_open(NETLINK_GENERIC);
   uint16_t family = 0;
+
   ssize_t size;
+
   int result = -1;
+
   int saved;
 
   if (!sock)
@@ -51,6 +56,7 @@ static int set_split(unsigned ifindex) {
   if (mnl_socket_bind(sock, 0, MNL_SOCKET_AUTOPID) < 0)
     goto close;
   unsigned port = mnl_socket_get_portid(sock);
+
   struct nlmsghdr *request = mnl_nlmsg_put_header(buffer);
   request->nlmsg_type = GENL_ID_CTRL;
   request->nlmsg_flags = NLM_F_REQUEST;
@@ -61,6 +67,7 @@ static int set_split(unsigned ifindex) {
   mnl_attr_put_strz(request, CTRL_ATTR_FAMILY_NAME, ETHTOOL_GENL_NAME);
   if (mnl_socket_sendto(sock, request, request->nlmsg_len) < 0)
     goto close;
+
   size = mnl_socket_recvfrom(sock, buffer, sizeof(buffer));
   if (size < 0 ||
       mnl_cb_run(buffer, (size_t)size, 1, port, parse_family, &family) < 0)
@@ -80,10 +87,12 @@ static int set_split(unsigned ifindex) {
   struct nlattr *header = mnl_attr_nest_start(request, ETHTOOL_A_RINGS_HEADER);
   mnl_attr_put_u32(request, ETHTOOL_A_HEADER_DEV_INDEX, ifindex);
   mnl_attr_nest_end(request, header);
+
   mnl_attr_put_u8(request, ETHTOOL_A_RINGS_TCP_DATA_SPLIT,
                   ETHTOOL_TCP_DATA_SPLIT_ENABLED);
   if (mnl_socket_sendto(sock, request, request->nlmsg_len) < 0)
     goto close;
+
   size = mnl_socket_recvfrom(sock, buffer, sizeof(buffer));
   if (size < 0)
     goto close;
@@ -138,6 +147,7 @@ int main(int argc, char **argv) {
   }
 
   enum { entries = 64 };
+
   size_t backing_bytes = (size_t)page * entries;
   size_t refill_bytes = (size_t)page * 2;
   void *backing = mmap(NULL, backing_bytes, PROT_READ | PROT_WRITE,
@@ -156,6 +166,7 @@ int main(int argc, char **argv) {
                IORING_SETUP_CQE32,
   };
   int rc = io_uring_queue_init_params(8, &ring, &params);
+
   printf("ring_setup=%d flags=%#x\n", rc, params.flags);
   if (rc < 0)
     goto unmap;
@@ -164,6 +175,7 @@ int main(int argc, char **argv) {
       .addr = (uintptr_t)backing,
       .len = backing_bytes,
   };
+
   struct io_uring_region_desc region = {
       .user_addr = (uintptr_t)refill,
       .size = refill_bytes,
@@ -183,6 +195,7 @@ int main(int argc, char **argv) {
       reply_valid(&reg, &area, (size_t)page, refill_bytes, entries)) {
     printf("registration id=%u chunk=%u entries=%u\n", reg.zcrx_id,
            reg.rx_buf_len, reg.rq_entries);
+
     status = 0;
   } else if (rc == 0) {
     fputs("invalid queue registration reply\n", stderr);

@@ -72,6 +72,7 @@ template <class Tuple> struct wait_receiver {
     {
       state->result.emplace(std::forward<Args>(args)...);
     }
+
     state->loop.finish();
   }
 
@@ -98,6 +99,7 @@ template <class Tuple> struct wait_receiver {
         state->error = std::current_exception();
       }
     }
+
     state->loop.finish();
   }
 #endif
@@ -142,6 +144,7 @@ struct sync_wait_t {
   static auto apply_sender(S &&source) noexcept(
       !execution::detail::execution_exceptions) -> detail::wait_result<S> {
     detail::wait_state<detail::wait_tuple<S>> state;
+
     auto op = execution::connect(std::forward<S>(source),
                                  detail::wait_receiver_t<S>{&state});
     execution::start(op);
@@ -203,6 +206,7 @@ struct sync_wait_with_variant_t {
       return detail::variant_result<S>(std::in_place,
                                        std::get<0>(std::move(*result)));
     }
+
     return std::nullopt;
   }
 };

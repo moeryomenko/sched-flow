@@ -38,9 +38,12 @@ struct alignas(64) state {
 
 void receiver::set_value(int value) && noexcept {
   int *output = result;
+
   state *operation = *owner;
   *owner = nullptr;
+
   operation->~state();
+
   *output = value;
 }
 
@@ -152,7 +155,9 @@ struct reference_observer {
 
 constexpr bool lvalue_identity() {
   int value = 17;
+
   const typed_error error{18};
+
   return &ex::set_value(reference_observer{}, value) == &value &&
          ex::set_error(reference_observer{}, error) == &error;
 }
@@ -170,13 +175,20 @@ static_assert(ex::receiver_of<
 
 int main() {
   int result = 0;
+
   state *owner = nullptr;
   receiver target{&result, &owner};
+
   const sender source;
+
   alignas(state) std::byte storage[sizeof(state)];
+
   owner =
       ::new (static_cast<void *>(storage)) state(ex::connect(source, target));
+
   const bool deferred = result == 0;
+
   ex::start(*owner);
+
   return deferred && owner == nullptr && result == 42 ? 0 : 1;
 }

@@ -17,13 +17,17 @@ namespace replay {
 
 int main(int argc, char **argv) {
   using namespace replay;
+
   require(argc == 4, "usage: sched-flow-io-workloads FILE_OR_TCP ARM CPU");
+
   const std::string_view kind{argv[1]}, arm{argv[2]}, cpu{argv[3]};
   require((kind == "file" &&
            (arm == "fixed" || arm == "repeat" || arm == "wait-for-offer")) ||
               (kind == "tcp" && (arm == "one-shot" || arm == "multishot")),
           "invalid workload arm");
+
   fixture input;
+
   auto const [end, error] =
       std::from_chars(cpu.data(), cpu.data() + cpu.size(), input.cpu);
   require(error == std::errc{} && end == cpu.data() + cpu.size() &&
@@ -34,17 +38,23 @@ int main(int argc, char **argv) {
   CPU_SET(input.cpu, &placement);
   require(::sched_setaffinity(0, sizeof(placement), &placement) == 0,
           "could not bind replay to requested CPU");
+
   std::size_t count{};
+
   std::uint64_t seed{};
   require(static_cast<bool>(std::cin >> input.window >> seed >> count) &&
               input.window > 0 && input.window <= max_window &&
               seed <= UINT32_MAX && count > 0 && count <= max_offers,
           "invalid I/O fixture header");
   input.seed = static_cast<std::uint32_t>(seed);
+
   input.offers.resize(count);
+
   stamp previous = 0;
+
   for (std::size_t index = 0; index != count; ++index) {
     auto &item = input.offers[index];
+
     std::size_t id{};
     require(
         static_cast<bool>(std::cin >> id >> item.scheduled >> item.deadline) &&
@@ -54,17 +64,21 @@ int main(int argc, char **argv) {
         "invalid I/O offer");
     previous = item.scheduled;
   }
+
   std::string trailing;
   require(!(std::cin >> trailing) && std::cin.eof(), "extra I/O fixture input");
+
   std::cout << "{\"workload\":\"" << kind << "\",\"arm\":\"" << arm
             << "\",\"cpu\":" << input.cpu;
   if (kind == "file")
     file(input, arm == "wait-for-offer");
   else
     tcp(input, arm == "multishot");
+
   const auto micros = [](timeval time) {
     return time.tv_sec * 1'000'000LL + time.tv_usec;
   };
+
   rusage usage{};
   require(::getrusage(RUSAGE_SELF, &usage) == 0,
           "could not sample process usage");
@@ -74,9 +88,11 @@ int main(int argc, char **argv) {
             << ",\"peak_rss_bytes\":" << usage.ru_maxrss * 1024LL
             << ",\"minor_faults\":" << usage.ru_minflt
             << ",\"major_faults\":" << usage.ru_majflt << "},\"offers\":[";
+
   for (std::size_t id = 0; id != count; ++id) {
     auto const &item = input.offers[id];
     std::cout << (id ? ",{" : "{") << "\"id\":" << id;
+
     field("attempt_ns", item.attempt);
     field("send_start_ns", item.send_start);
     field("accept_ns", item.accept);
@@ -87,5 +103,6 @@ int main(int argc, char **argv) {
     std::cout << ",\"confirmed_bytes\":" << item.confirmed
               << ",\"error\":" << item.error << '}';
   }
+
   std::cout << "]}\n";
 }

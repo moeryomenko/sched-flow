@@ -8,6 +8,7 @@ auto hardware_receive_support(hardware_receive_config const &config) noexcept
     -> hardware_receive_status {
   if (!config.enable)
     return hardware_receive_status::disabled;
+
   if (!config.interface_index || !config.receive_queue ||
       *config.receive_queue == std::numeric_limits<std::uint32_t>::max() ||
       config.interface_name.empty() || config.nic.empty() ||

@@ -20,6 +20,7 @@ public:
     case file_errc::unaligned_direct_suffix:
       return "incomplete direct transfer has an unaligned suffix";
     }
+
     return "unknown file transfer error";
   }
 };
@@ -38,6 +39,7 @@ auto slice_buffer(memory::buffer_lease const &buffer, std::uint64_t offset,
       !std::in_range<std::size_t>(bytes)) {
     return std::unexpected(memory::memory_error::invalid_range);
   }
+
   return buffer.slice(static_cast<std::size_t>(offset),
                       static_cast<std::size_t>(bytes), mode);
 }
@@ -49,6 +51,7 @@ auto owned_read_result::make(memory::buffer_lease buffer, std::uint64_t offset,
   if (auto view = result.view(); !view) {
     return std::unexpected(view.error());
   }
+
   return result;
 }
 
@@ -59,6 +62,7 @@ auto owned_read_result::view() const & noexcept
   if (!view) {
     return std::unexpected(view.error());
   }
+
   return view->bytes();
 }
 

@@ -31,6 +31,7 @@ public:
       const auto slot = static_cast<unsigned>(result);
       if (slot >= slots || seen_[slot])
         return false;
+
       seen_[slot] = true;
       order_[count_++] = slot;
     } else {
@@ -45,8 +46,10 @@ public:
   [[nodiscard]] bool cancel_started() noexcept {
     if (final_ || cancelling_)
       return false;
+
     cancelling_ = true;
     cancel_pending_ = true;
+
     return true;
   }
 
@@ -56,19 +59,23 @@ public:
         (result != 0 && result != -EALREADY && result != -ENOENT))
       return false;
     cancel_pending_ = false;
+
     return true;
   }
 
   [[nodiscard]] auto next_slot() const noexcept -> std::optional<unsigned> {
     if (final_ && !cancel_pending_ && closed_ != count_)
       return order_[closed_];
+
     return std::nullopt;
   }
 
   [[nodiscard]] bool closed(unsigned slot) noexcept {
     if (next_slot() != slot)
       return false;
+
     ++closed_;
+
     return true;
   }
 

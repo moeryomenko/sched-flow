@@ -21,12 +21,14 @@ auto provider_control::register_task(
     return std::unexpected(provider_error::closed);
   if (state != empty)
     return std::unexpected(provider_error::already_registered);
+
   const auto *const manifest =
       query ? static_cast<std::byte const *>(query()) : nullptr;
   if (!manifest)
     return std::unexpected(provider_error::invalid_manifest);
 
   using manifest_type = sched_flow_task_provider_manifest_v1;
+
   std::uint32_t version{};
   std::memcpy(&version, manifest + offsetof(manifest_type, abi_version),
               sizeof(version));
@@ -39,12 +41,15 @@ auto provider_control::register_task(
   constexpr auto run_offset = offsetof(manifest_type, run);
   if (size < run_offset + sizeof(run))
     return std::unexpected(provider_error::invalid_manifest);
+
   std::memcpy(static_cast<void *>(&run), manifest + run_offset, sizeof(run));
   if (!run)
     return std::unexpected(provider_error::invalid_manifest);
 
   run_ = run;
+
   state_.store(open, std::memory_order_release);
+
   return {};
 }
 
@@ -61,6 +66,7 @@ auto provider_control::acquire(void *application_context) noexcept
                                       std::memory_order_acquire))
     return std::unexpected(state == closed ? provider_error::closed
                                            : provider_error::contended);
+
   return provider_task{*this, application_context};
 }
 
@@ -75,6 +81,7 @@ auto provider_control::try_close() noexcept -> provider_close {
     return provider_close::unregistered;
   if (state == closed)
     return provider_close::already_closed;
+
   return provider_close::busy;
 }
 
@@ -87,9 +94,11 @@ auto provider_task::operator=(provider_task &&other) noexcept
   if (this != &other) {
     if (control_)
       control_->state_.fetch_sub(1, std::memory_order_acq_rel);
+
     control_ = std::exchange(other.control_, nullptr);
     context_ = other.context_;
   }
+
   return *this;
 }
 
@@ -102,6 +111,7 @@ auto provider_task::retain() const noexcept
     -> std::expected<provider_task, provider_error> {
   if (!control_)
     return std::unexpected(provider_error::unregistered);
+
   return control_->acquire(context_);
 }
 

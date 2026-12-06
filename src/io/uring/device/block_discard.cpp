@@ -23,18 +23,24 @@ std::optional<std::uint64_t> read_number(int directory,
   const int fd = ::openat(directory, path, O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return std::nullopt;
+
   std::array<char, 64> buffer{};
   const auto size = ::read(fd, buffer.data(), buffer.size());
   static_cast<void>(::close(fd));
+
   if (size <= 1 || static_cast<std::size_t>(size) >= buffer.size())
     return std::nullopt;
+
   const auto end = buffer.data() + size - 1;
   if (*end != '\n')
     return std::nullopt;
+
   std::uint64_t number{};
+
   const auto parsed = std::from_chars(buffer.data(), end, number);
   if (parsed.ec != std::errc{} || parsed.ptr != end)
     return std::nullopt;
+
   return number;
 }
 } // namespace
@@ -48,6 +54,7 @@ auto exclusive_block_target::open(char const *path) noexcept
   if (node < 0)
     return std::unexpected(errno);
   auto selected = exclusive_block_target(node);
+
   struct stat status{};
   if (::fstat(node, &status) < 0)
     return std::unexpected(errno);
@@ -87,14 +94,18 @@ int block_discard_provider::bind(exclusive_block_target const &target,
       bytes % grant.alignment)
     return EINVAL;
   const int fd = target.descriptor();
+
   struct stat status{};
   if (::fstat(fd, &status) < 0)
     return errno;
   if (!S_ISBLK(status.st_mode))
     return ENOTBLK;
   std::uint64_t capacity{};
+
   std::uint64_t disk_sequence{};
+
   int sector{};
+
   int readonly{};
   if (::ioctl(fd, BLKGETSIZE64, &capacity) < 0 ||
       ::ioctl(fd, BLKSSZGET, &sector) < 0 ||
@@ -136,6 +147,7 @@ int block_discard_provider::bind(exclusive_block_target const &target,
   granularity_ = *granularity;
   alignment_offset_ = *alignment % *granularity;
   max_bytes_ = *maximum;
+
   return 0;
 #endif
 }
@@ -143,6 +155,7 @@ int block_discard_provider::bind(exclusive_block_target const &target,
 void block_discard_provider::close() noexcept {
   if (sequence_)
     control_failure("closing discard target before release");
+
   if (fd_ >= 0)
     static_cast<void>(::close(std::exchange(fd_, -1)));
 }
@@ -150,9 +163,12 @@ void block_discard_provider::close() noexcept {
 std::error_code
 block_discard_provider::submit(device_submission const &submission) noexcept {
   const auto &request = submission.request;
+
   if (fd_ < 0)
     return std::make_error_code(std::errc::operation_not_supported);
+
   const auto [offset, bytes] = request.range;
+
   const auto end = grant_.window.offset + grant_.window.bytes;
   if (request.target != grant_.target || request.command != grant_.command ||
       offset < grant_.window.offset || offset >= end || bytes > end - offset)
@@ -161,18 +177,23 @@ block_discard_provider::submit(device_submission const &submission) noexcept {
       bytes % grant_.alignment || offset % granularity_ != alignment_offset_ ||
       bytes % granularity_)
     return std::make_error_code(std::errc::invalid_argument);
+
   if (sequence_)
     control_failure("overlapping native discard");
+
   if (!submission.sequence || submission.sequence >= device_id_bit)
     return std::make_error_code(std::errc::value_too_large);
 #ifdef BLOCK_URING_CMD_DISCARD
   io_uring_sqe sqe{};
   io_uring_prep_cmd_discard(&sqe, fd_, request.range.offset,
                             request.range.bytes);
+
   io_uring_sqe_set_data64(&sqe, device_id_bit | submission.sequence);
   if (!owner_.commit_sqe(sqe, false))
     return std::make_error_code(std::errc::resource_unavailable_try_again);
+
   sequence_ = submission.sequence;
+
   return {};
 #else
   return std::make_error_code(std::errc::operation_not_supported);
@@ -199,11 +220,15 @@ std::optional<device_event> block_discard_provider::poll() noexcept {
   if (result_) {
     const device_event event{sequence_, *result_};
     result_.reset();
+
     release_ready_ = true;
+
     return event;
   }
+
   if (std::exchange(release_ready_, false))
     return device_event{std::exchange(sequence_, 0), device_release{}};
+
   return std::nullopt;
 }
 

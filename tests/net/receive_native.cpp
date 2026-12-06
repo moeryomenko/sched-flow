@@ -29,6 +29,7 @@ void check(bool condition, char const *message) {
 
 void model() {
   using receive::publication;
+
   publication current;
   auto first = current.observe({selected | request_more | buffer_more, 1}, bid,
                                8, true, true);
@@ -39,6 +40,7 @@ void model() {
   check(final && !final->request_more && final->offset == 1 &&
             final->length == 2 && !current.released,
         "positive final retired the partial publication");
+
   publication ordinary;
   auto continued =
       ordinary.observe({selected | request_more, 1}, bid, 8, true, false);
@@ -48,6 +50,7 @@ void model() {
   check(exhausted_buffers && !exhausted_buffers->request_more &&
             exhausted_buffers->length == 0,
         "ENOBUFS did not retire the request");
+
   check(!ordinary.observe({selected, 1}, bid, 8, true, false),
         "accepted a second selection from a released publication");
   check(!current.observe({buffer_more, 0}, bid, 8, true, true) &&
@@ -65,6 +68,7 @@ void model() {
               event->fragment_exhausted == (i == receive::fragment_limit),
           "fragment exhaustion stopped cursor retirement or exposed bytes");
   }
+
   check(fragments.fragments == receive::fragment_limit &&
             fragments.cursor == receive::fragment_limit + 1,
         "fragment account exceeded its reservation");
@@ -81,6 +85,7 @@ void model() {
   check(!receive::valid_multishot(invalid), "IOSQE_ASYNC was admitted");
   invalid = sqe;
   invalid.opcode = IORING_OP_RECVMSG;
+
   check(!receive::valid_multishot(invalid), "multishot recvmsg was admitted");
   invalid = sqe;
   invalid.ioprio |= 1U << 4; // IORING_RECVSEND_BUNDLE
@@ -88,6 +93,7 @@ void model() {
   invalid = sqe;
   invalid.len = 1;
   invalid.addr = 1;
+
   check(!receive::valid_multishot(invalid), "direct buffer was admitted");
 }
 
@@ -109,6 +115,7 @@ struct tcp_pair {
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     auto *endpoint = reinterpret_cast<sockaddr *>(&address);
+
     socklen_t size = sizeof(address);
     check(listener.fd >= 0 && peer.fd >= 0 &&
               ::bind(listener.fd, endpoint, size) == 0 &&
@@ -119,6 +126,7 @@ struct tcp_pair {
     const int fd =
         ::accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     check(fd >= 0, "could not accept test TCP loopback");
+
     return fd;
   }
 
@@ -160,11 +168,13 @@ struct native_ring {
     check(sqe != nullptr, "test ring had no receive SQE");
     receive::prepare_multishot(*sqe, fd, {0});
     io_uring_sqe_set_data64(sqe, 1);
+
     check(io_uring_submit(&ring) == 1, "test receive submit failed");
   }
 
   void expect(std::uint64_t id, int result, unsigned flags) {
     io_uring_cqe *cqe{};
+
     __kernel_timespec timeout{1, 0};
     check(io_uring_wait_cqe_timeout(&ring, &cqe, &timeout) == 0,
           "no native CQE before timeout");
@@ -181,15 +191,19 @@ struct native_ring {
 void native(bool incremental) {
   {
     tcp_pair sockets;
+
     native_ring ring{incremental, 8};
     ring.arm(sockets.receiver.fd);
+
     for (std::size_t i = 0; i != (incremental ? ring.bytes.size() : 1U); ++i) {
       const auto payload = static_cast<char>('a' + i);
       sockets.send(payload);
+
       const bool partial = incremental && i + 1 < ring.bytes.size();
       ring.expect(1, 1, selected | request_more | (partial ? buffer_more : 0));
       check(ring.bytes[i] == payload, "native cursor advanced incorrectly");
     }
+
     sockets.send('z');
     ring.expect(1, -ENOBUFS, 0);
   }
@@ -197,18 +211,23 @@ void native(bool incremental) {
     // With no room for an auxiliary MORE CQE, the kernel posts a regular
     // positive final CQE through its NODROP overflow list.
     tcp_pair sockets;
+
     native_ring ring{incremental, 2};
     ring.arm(sockets.receiver.fd);
+
     for (std::uint64_t id : {2, 3}) {
       auto *sqe = io_uring_get_sqe(&ring.ring);
       check(sqe != nullptr, "test ring had no NOP SQE");
       io_uring_prep_nop(sqe);
       io_uring_sqe_set_data64(sqe, id);
     }
+
     check(io_uring_submit(&ring.ring) == 2 &&
               io_uring_cq_ready(&ring.ring) == 2,
           "failed to fill the CQ before receipt");
+
     sockets.send('x');
+
     check(io_uring_get_events(&ring.ring) >= 0,
           "could not service receive with a full CQ");
     ring.expect(2, 0, 0);
@@ -221,6 +240,7 @@ void native(bool incremental) {
 
 int main(int argc, char **argv) {
   const bool pinned = argc == 5 && std::string_view{argv[1]} == "pinned";
+
   const auto mode = pinned      ? std::string_view{argv[4]}
                     : argc == 2 ? std::string_view{argv[1]}
                                 : "";
@@ -228,12 +248,16 @@ int main(int argc, char **argv) {
     model();
     return 0;
   }
+
   const bool incremental = mode == "incremental";
   check(incremental || mode == "multishot", "invalid receive test mode");
+
   utsname identity{};
   check(::uname(&identity) == 0, "cannot identify the native kernel");
+
   if (pinned) {
     namespace uring = sched_flow::io::uring;
+
     check(uring::baseline_machine == identity.machine &&
               uring::baseline_release == argv[2] &&
               uring::baseline_release == identity.release &&
@@ -243,12 +267,15 @@ int main(int argc, char **argv) {
               uring::baseline_liburing_minor == io_uring_minor_version(),
           "host tuple does not match the named baseline for this experiment");
   }
+
   std::printf("kernel=%s build=%s liburing=%d.%d profile=%s\n",
               identity.release, identity.version, io_uring_major_version(),
               io_uring_minor_version(), mode.data());
+
   if (!receive::probe(incremental)) {
     std::puts("native receive probe did not select this profile");
     return pinned ? 1 : 77;
   }
+
   native(incremental);
 }

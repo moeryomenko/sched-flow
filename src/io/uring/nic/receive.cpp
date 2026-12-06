@@ -22,9 +22,11 @@ auto receive_lease::operator=(receive_lease &&other) noexcept
     -> receive_lease & {
   if (this != &other) {
     reset();
+
     held_ = std::exchange(other.held_, nullptr);
     bytes_ = std::exchange(other.bytes_, {});
   }
+
   return *this;
 }
 
@@ -56,23 +58,30 @@ bool receive_area::arm(io_uring_sqe &sqe, receive_request request) noexcept {
     return false;
 
   sqe = {};
+
   io_uring_prep_rw(IORING_OP_RECV_ZC, &sqe, request.fd, nullptr, bytes, 0);
   sqe.ioprio = IORING_RECV_MULTISHOT;
   sqe.zcrx_ifq_idx = request.ifq;
   sqe.user_data = request.id;
   last_id_ = target_ = request.id;
   remaining_ = bytes;
+
   return true;
 }
 
 bool receive_area::cancel(io_uring_sqe &sqe, std::uint64_t id) noexcept {
   if (ring_closed_ || !target_ || last_id_ != target_ || id <= last_id_)
     return false;
+
   seal();
+
   sqe = {};
+
   io_uring_prep_cancel64(&sqe, target_, 0);
+
   sqe.user_data = id;
   last_id_ = cancel_ = id;
+
   return true;
 }
 
@@ -94,6 +103,7 @@ auto receive_area::complete(std::uint64_t id, unsigned flags, int result,
     // zero result indicates EOF for this TCP profile.
     if (result < 0 || remaining_)
       seal();
+
     return receive_lease{};
   }
   if (id == target_ && flags == IORING_CQE_F_MORE && result > 0) {
@@ -118,6 +128,7 @@ auto receive_area::complete(std::uint64_t id, unsigned flags, int result,
         ++used_;
         slot->refill = {.off = extra.off, .len = size, .__pad = 0};
         slot->held.store(true, std::memory_order_relaxed);
+
         return receive_lease{slot->held, backing_.subspan(offset, size)};
       }
     }
@@ -126,6 +137,7 @@ auto receive_area::complete(std::uint64_t id, unsigned flags, int result,
   // Seal admission without exposing untrusted bytes or guessing ownership.
   // The dedicated registration's teardown must scrub any unreturned refs.
   seal();
+
   return std::unexpected(receive_error::invalid_completion);
 }
 
@@ -152,6 +164,7 @@ bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
                               std::span<io_uring_zcrx_rqe> entries) noexcept {
   if (detached_ || ring_closed_ || !std::has_single_bit(entries.size()))
     return false;
+
   auto const write = IO_URING_READ_ONCE(tail);
   if (write - io_uring_smp_load_acquire(&head) >= entries.size())
     return false;
@@ -164,8 +177,10 @@ bool receive_area::refill_one(std::uint32_t const &head, std::uint32_t &tail,
 
   entries[write & (entries.size() - 1)] = slot->refill;
   io_uring_smp_store_release(&tail, write + 1U);
+
   slot->refill = {};
   --used_;
+
   return true;
 }
 
@@ -182,7 +197,9 @@ bool receive_area::can_detach() const noexcept {
 bool receive_area::confirm_detached() noexcept {
   if (!can_detach())
     return false;
+
   detached_ = true;
+
   return true;
 }
 

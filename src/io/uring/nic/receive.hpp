@@ -103,6 +103,7 @@ public:
   // dedicated owner must still protect the backing, even on malformed CQEs.
   void ring_closed() noexcept {
     seal();
+
     ring_closed_ = true;
   }
   // Call only after an independently established device/registration release

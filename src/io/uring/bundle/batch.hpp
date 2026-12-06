@@ -67,6 +67,7 @@ public:
             earlier.end())
           control_failure("duplicate receive bundle ID");
       }
+
       total_ += entry.capacity;
       offered_[size_++] = entry;
     }
@@ -91,9 +92,11 @@ public:
       return std::nullopt;
 
     bundle_completion decoded{.final = !more};
+
     auto remaining = event.result > 0 ? static_cast<unsigned>(event.result) : 0;
     auto next = consumed_;
     bool short_last = false;
+
     if (selected) {
       do {
         const auto entry = offered_[next];
@@ -102,6 +105,7 @@ public:
           const unsigned position = (head_ + next) % receive_bundle_entries;
           decoded.slices[decoded.size] = {entry.id, position, bytes};
         }
+
         ++decoded.size;
         short_last = bytes != entry.capacity;
         remaining -= bytes;
@@ -112,9 +116,11 @@ public:
     // sends ahead of that entry's suffix. It cannot be resumed safely.
     if (remaining || (more && (short_last || next == size_)))
       return std::nullopt;
+
     consumed_ = next;
     confirmed_ += event.result > 0 ? static_cast<unsigned>(event.result) : 0;
     final_ = decoded.final;
+
     return decoded;
   }
 

@@ -17,7 +17,9 @@ fixture_lifetime lifetime;
 extern "C" {
 static uint32_t run(void *context, uint32_t node_id) noexcept {
   auto &fixture = *static_cast<fixture_context *>(context);
+
   lifetime.context = &fixture;
+
   fixture.wait(fixture.gate);
   ++fixture.ran_after_wait;
   return node_id == 0 ? SCHED_FLOW_TASK_PROVIDER_SUCCESS

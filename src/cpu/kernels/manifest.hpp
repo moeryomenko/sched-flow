@@ -21,6 +21,7 @@ inline constexpr bool valid_manifest(kernel_manifest manifest) noexcept {
       manifest.probe_hops != 0 || manifest.probe_rounds_per_segment != 0 ||
       manifest.prefetch_next)
     return false;
+
   switch (manifest.isa) {
   case vector_isa::avx2:
   case vector_isa::avx512f:
@@ -28,6 +29,7 @@ inline constexpr bool valid_manifest(kernel_manifest manifest) noexcept {
   case vector_isa::avx2_fma:
     return manifest.numerical == numerical_mode::fused;
   }
+
   return false;
 }
 

@@ -110,17 +110,21 @@ struct test_scheduler::sender {
       switch (result) {
       case delivery::success:
         ex::set_value(std::move(receiver));
+
         break;
       case delivery::error:
         ex::set_error(std::move(receiver),
                       std::make_unique<scheduler_failure>(7));
+
         break;
       case delivery::stopped:
         ex::set_stopped(std::move(receiver));
+
         break;
       case delivery::throwing_error: {
         const throwing_cause cause;
         ex::set_error(std::move(receiver), cause);
+
         break;
       }
       }
@@ -164,6 +168,7 @@ struct result_sender {
     void start() & noexcept {
       static_assert(std::same_as<sched_flow::stop_token_of_t<ex::env_of_t<R>>,
                                  sched_flow::inplace_stop_token>);
+
       check(*delivery_connected);
       if (sched_flow::get_stop_token(ex::get_env(receiver)).stop_requested()) {
         ex::set_stopped(std::move(receiver));
@@ -172,6 +177,7 @@ struct result_sender {
       switch (source_result) {
       case delivery::success:
         ex::set_value(std::move(receiver), std::make_unique<int>(11));
+
         break;
       case delivery::error:
         ex::set_error(
@@ -179,13 +185,16 @@ struct result_sender {
             io::io_error{.operation = io::operation_kind::write,
                          .confirmed_bytes = 4096,
                          .effects = io::effect_state::confirmed_prefix});
+
         break;
       case delivery::stopped:
         ex::set_stopped(std::move(receiver));
+
         break;
       case delivery::throwing_error:
         ex::set_value(std::move(receiver),
                       io::owned_read_result{std::move(buffer), 0, 4});
+
         break;
       }
     }
@@ -263,6 +272,7 @@ envelope &require_failure(std::optional<envelope> &failure) noexcept {
   if (!failure) {
     std::abort();
   }
+
   return *failure;
 }
 
@@ -276,12 +286,15 @@ bool run(delivery source_result, delivery target_result, int &result,
           test_scheduler{target_result, &target_connected}),
       result_receiver{{token}, &result, &failure});
   check(target_connected);
+
   ex::start(state);
+
   return failure.has_value();
 }
 
 void successful_delivery_preserves_all_channels() {
   int result = 0;
+
   std::optional<envelope> failure;
   check(!run(delivery::success, delivery::success, result, failure));
   check(result == 11);
@@ -293,6 +306,7 @@ void successful_delivery_preserves_all_channels() {
 
 void failed_delivery_retains_source_after_operation_destruction() {
   int result = 0;
+
   std::optional<envelope> failure;
   check(run(delivery::success, delivery::error, result, failure));
   check(*std::get<1>(std::get<value_packet>(
@@ -300,12 +314,13 @@ void failed_delivery_retains_source_after_operation_destruction() {
   check(std::get<1>(std::get<failed_delivery>(require_failure(failure).cause()))
             ->number == 7);
   failure.reset();
-
   check(run(delivery::error, delivery::stopped, result, failure));
   auto &error = std::get<1>(
       std::get<error_packet>(require_failure(failure).source_outcome()));
+
   check(error.confirmed_bytes == 4096);
   check(error.effects == io::effect_state::confirmed_prefix);
+
   check(
       std::holds_alternative<stopped_packet>(require_failure(failure).cause()));
   failure.reset();
@@ -328,29 +343,38 @@ void retained_read_keeps_root_charge_until_envelope_release() {
   memory::root_account root;
   check(root.configure(64, 16, 1).has_value());
   memory::unit_slot slot(root);
+
   std::array<std::byte, 64> bytes{};
   const memory::reserve_request request{&slot, bytes, bytes.size()};
+
   memory::reservation pending;
   check(root.try_reserve(std::span{&request, 1}, std::span{&pending, 1})
             .has_value());
   auto buffer = pending.materialize();
   const auto identity = buffer.identity();
+
   int result = 0;
+
   std::optional<envelope> failure;
   check(run(delivery::throwing_error, delivery::throwing_error, result, failure,
             {}, std::move(buffer)));
   auto retained = std::move(require_failure(failure));
   failure.reset();
+
   const auto &read =
       std::get<1>(std::get<read_packet>(retained.source_outcome()));
+
   check(read.buffer.identity() == identity);
   check(read.view()->data() == bytes.data());
   check(root.try_usage()->retained == bytes.size());
   {
     auto last_owner = std::move(retained);
+
     check(root.try_usage()->retained == bytes.size());
   }
+
   check(slot.idle());
+
   check(root.try_usage()->retained == 0);
 }
 
@@ -385,6 +409,7 @@ struct borrowed_read {
       if (deferred != nullptr && deferred->join_queue != nullptr) {
         check(!deferred->join_queue->run_one());
       }
+
       resource->use_destroyed = true;
     }
 
@@ -394,8 +419,10 @@ struct borrowed_read {
         deferred->complete = [](void *state) noexcept {
           static_cast<operation *>(state)->deliver();
         };
+
         return;
       }
+
       deliver();
     }
 
@@ -437,8 +464,10 @@ void cleanup_retires_handoff_before_release(bool target_closed) {
   memory::root_account root;
   check(root.configure(64, 16, 1).has_value());
   memory::unit_slot slot(root);
+
   std::array<std::byte, 64> bytes{};
   const memory::reserve_request request{&slot, bytes, bytes.size()};
+
   memory::reservation pending;
   check(root.try_reserve(std::span{&request, 1}, std::span{&pending, 1})
             .has_value());
@@ -449,8 +478,11 @@ void cleanup_retires_handoff_before_release(bool target_closed) {
   if (target_closed) {
     target.finish();
   }
+
   bool released = false;
+
   std::optional<resource_failure> failure;
+
   memory::lease value;
   {
     auto work = ext::with_resource(
@@ -464,35 +496,48 @@ void cleanup_retires_handoff_before_release(bool target_closed) {
             check(resource.use_destroyed);
             resource.released = true;
             released = true;
+
             resource.buffer.reset();
           });
         });
     auto operation = ex::connect(
         std::move(work), resource_receiver{&released, &failure, &value});
     ex::start(operation);
+
     if (!target_closed) {
       check(!released);
+
       check(target.run_one());
     }
+
     check(released);
   }
+
   check(root.try_usage()->retained == bytes.size());
+
   if (target_closed) {
     check(!value);
+
     if (!failure) {
       std::abort();
     }
+
     const auto &read =
         std::get<1>(std::get<read_packet>(failure->source_outcome()));
+
     check(read.buffer.identity() == identity);
     check(read.view()->data() == bytes.data());
+
     failure.reset();
   } else {
     check(!failure);
+
     check(value.identity() == identity);
     value.reset();
   }
+
   check(slot.idle());
+
   check(root.try_usage()->retained == 0);
 }
 
@@ -543,23 +588,29 @@ void scope_join_waits_for_failed_handoff_retirement() {
   memory::root_account root;
   check(root.configure(64, 16, 1).has_value());
   memory::unit_slot slot(root);
+
   std::array<std::byte, 64> bytes{};
   const memory::reserve_request request{&slot, bytes, bytes.size()};
+
   memory::reservation pending;
   check(root.try_reserve(std::span{&request, 1}, std::span{&pending, 1})
             .has_value());
   read_resource resource{pending.materialize()};
+
   const auto identity = resource.buffer.identity();
 
   ex::manual_execution_context target;
   target.finish();
+
   ex::manual_execution_context join_queue;
   scoped_read_result out{join_queue, resource, nullptr, nullptr,
                          false,      false,    {}};
   deferred_read deferred{.join_queue = &join_queue};
+
   ext::simple_counting_scope scope;
   auto work = scope.get_token().nest(ext::deliver_on_preserving(
       borrowed_read{&resource, &deferred}, target.get_scheduler()));
+
   using Operation = ex::connect_result_t<decltype(work), scoped_read_receiver>;
 
   struct connection {
@@ -575,27 +626,39 @@ void scope_join_waits_for_failed_handoff_retirement() {
   out.reset_facade = [](void *facade) noexcept {
     static_cast<std::optional<Operation> *>(facade)->reset();
   };
+
   ex::start(operation.emplace(connection{work, out}));
+
   scope.close();
   auto join = ex::connect(scope.join(), scoped_join_receiver{out});
   ex::start(join);
+
   check(!out.joined && !join_queue.run_one());
+
   check(deferred.complete != nullptr);
   deferred.complete(deferred.state);
+
   check(!operation && out.tail_finished && resource.use_destroyed);
   check(join_queue.run_one() && out.joined);
 
   resource.buffer.reset();
+
   check(root.try_usage()->retained == bytes.size());
+
   if (!out.failure) {
     std::abort();
   }
+
   const auto &read =
       std::get<1>(std::get<read_packet>(out.failure->source_outcome()));
+
   check(read.buffer.identity() == identity);
   check(read.view()->data() == bytes.data());
+
   out.failure.reset();
+
   check(slot.idle());
+
   check(root.try_usage()->retained == 0);
 }
 
@@ -611,16 +674,23 @@ struct value_receiver {
 
 void downstream_stop_does_not_cancel_queued_delivery() {
   ex::manual_execution_context target;
+
   sched_flow::inplace_stop_source stop;
+
   int result = 0;
   auto state = ex::connect(
       ext::deliver_on_preserving(ex::just(13), target.get_scheduler()),
       value_receiver{{stop.get_token()}, &result});
   ex::start(state);
+
   check(result == 0);
+
   check(stop.request_stop());
+
   check(target.run_one());
+
   check(result == 13);
+
   check(!target.run_one());
 }
 
@@ -628,11 +698,17 @@ void downstream_stop_does_not_cancel_queued_delivery() {
 
 int main() try {
   successful_delivery_preserves_all_channels();
+
   failed_delivery_retains_source_after_operation_destruction();
+
   retained_read_keeps_root_charge_until_envelope_release();
+
   cleanup_retires_handoff_before_release(false);
+
   cleanup_retires_handoff_before_release(true);
+
   scope_join_waits_for_failed_handoff_retirement();
+
   downstream_stop_does_not_cancel_queued_delivery();
 } catch (...) {
   return EXIT_FAILURE;

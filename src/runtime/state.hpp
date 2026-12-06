@@ -74,10 +74,13 @@ public:
   auto observe(std::atomic<unsigned> const &gate, inplace_stop_token token,
                unsigned mode = 0) noexcept -> io::stop_reason {
     using enum io::stop_reason;
+
     auto first = reason();
     if (first != none)
       return first;
+
     const bool stopped = token.stop_requested();
+
     const auto candidate =
         (mode | gate.load(std::memory_order_acquire)) & cancel_bit ? shutdown
         : stopped                                                  ? requested
@@ -87,11 +90,13 @@ public:
     if (reason_.compare_exchange_strong(first, candidate,
                                         std::memory_order_acq_rel))
       return candidate;
+
     return first;
   }
 
   void reset() noexcept {
     reason_.store(io::stop_reason::none, std::memory_order_relaxed);
+
     applied = false;
   }
 
@@ -117,12 +122,15 @@ struct pipeline {
   auto active_stage() noexcept -> flow::stage & {
     if (!stage)
       std::terminate();
+
     return *stage;
   }
   auto file_at(std::size_t index) noexcept -> managed_file_record & {
     auto &file = files[index];
+
     if (!file)
       std::terminate();
+
     return *file;
   }
 
@@ -257,12 +265,15 @@ struct managed_flow {
   auto active_stage() noexcept -> flow::stage & {
     if (!stage)
       std::terminate();
+
     return *stage;
   }
   auto file_at(std::size_t index) noexcept -> managed_file_record & {
     auto &file = files[index];
+
     if (!file)
       std::terminate();
+
     return *file;
   }
   bool useful() const noexcept {
@@ -305,6 +316,7 @@ struct state {
   auto active_provider() noexcept -> provider & {
     if (!io)
       std::terminate();
+
     return *io;
   }
   auto io_turn() noexcept -> runtime_progress;

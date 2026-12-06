@@ -100,7 +100,9 @@ void start_in_handler(operation &state) {
 
 int main() {
   ex::signal_schedule_slot slot;
+
   ex::signal_schedule_slot other_slot;
+
   const auto scheduler = slot.get_scheduler();
   const auto try_sender = ex::try_schedule(scheduler);
   check(scheduler != other_slot.get_scheduler());
@@ -108,35 +110,48 @@ int main() {
             ex::get_env(try_sender)) == scheduler);
 
   std::atomic first{result::pending};
+
   std::atomic rejected{result::pending};
+
   std::atomic independent{result::pending};
+
   auto success = ex::connect(try_sender, receiver{first});
   auto full = ex::connect(try_sender, receiver{rejected});
   auto other = ex::connect(ex::try_schedule(other_slot.get_scheduler()),
                            receiver{independent});
 
   const signal_handler handler;
+
   start_in_handler(success);
+
   check(first.load(std::memory_order_acquire) == result::value);
+
   start_in_handler(full);
+
   check(rejected.load(std::memory_order_acquire) == result::would_block);
+
   start_in_handler(other);
+
   check(independent.load(std::memory_order_acquire) == result::value);
 
   std::atomic ordinary{result::pending};
   auto scheduled = ex::connect(ex::schedule(scheduler), receiver{ordinary});
   ex::start(scheduled);
+
   check(ordinary.load(std::memory_order_acquire) == result::value);
 
   std::atomic still_full{result::pending};
   auto next = ex::connect(try_sender, receiver{still_full});
   start_in_handler(next);
+
   check(still_full.load(std::memory_order_acquire) == result::would_block);
 
   slot.rearm();
+
   std::atomic retried{result::pending};
   auto retry = ex::connect(try_sender, receiver{retried});
   start_in_handler(retry);
+
   check(retried.load(std::memory_order_acquire) == result::value);
   check(rejected.load(std::memory_order_acquire) == result::would_block);
 }

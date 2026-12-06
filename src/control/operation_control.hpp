@@ -62,7 +62,9 @@ public:
     [[nodiscard]] work_ref take_work() noexcept {
       if (owner_ == nullptr || work_taken_)
         std::terminate();
+
       work_taken_ = true;
+
       return work_ref{*owner_};
     }
 
@@ -95,6 +97,7 @@ public:
       auto *owner = std::exchange(owner_, nullptr);
       if (owner == nullptr)
         std::terminate();
+
       owner->record_flag(cleanup_flag);
     }
 
@@ -116,8 +119,10 @@ public:
 
     void deliver() && noexcept {
       const auto action = std::exchange(action_, completion{});
+
       if (action.call == nullptr)
         std::terminate();
+
       action.call(action.context);
     }
 
@@ -146,6 +151,7 @@ public:
             current, current + publisher_unit + work_unit,
             std::memory_order_acq_rel, std::memory_order_relaxed))
       return publisher{admission::contended};
+
     return publisher{admission::accepted, this};
   }
 
@@ -161,6 +167,7 @@ public:
         state_.fetch_or(drain_taken_flag, std::memory_order_acq_rel);
     if ((previous & drain_taken_flag) != 0)
       return std::nullopt;
+
     return drain_ref{*this};
   }
 
@@ -168,10 +175,12 @@ public:
     const auto current = state_.load(std::memory_order_acquire);
     if (!finalizer_ready(current) || (current & finalizer_taken_flag) != 0)
       return std::nullopt;
+
     const auto previous =
         state_.fetch_or(finalizer_taken_flag, std::memory_order_acq_rel);
     if ((previous & finalizer_taken_flag) != 0)
       return std::nullopt;
+
     return finalizer{terminal_};
   }
 
@@ -199,12 +208,14 @@ private:
 
   void retire(word amount) noexcept {
     const auto wake = wake_;
+
     const auto previous = state_.fetch_sub(amount, std::memory_order_acq_rel);
     announce(wake, previous, previous - amount);
   }
 
   void record_flag(word flag) noexcept {
     const auto wake = wake_;
+
     const auto previous = state_.fetch_or(flag, std::memory_order_acq_rel);
     announce(wake, previous, previous | flag);
   }

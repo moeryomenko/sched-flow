@@ -318,39 +318,55 @@ void require(bool condition) {
 
 template <class S, class R> void run(S &&sender, R receiver) {
   auto operation = ex::connect(std::forward<S>(sender), std::move(receiver));
+
   static_assert(!std::is_move_constructible_v<decltype(operation)>);
+
   ex::start(operation);
 }
 
 void inline_completion() {
   result out;
+
   const auto source = ex::just(19, 23);
   auto operation = ex::connect(source, observe{&out});
+
   require(out.value == 0);
+
   ex::start(operation);
+
   require(out.value == 42);
+
   run(ex::just_error(failure{17}), observe{&out});
+
   require(out.value == -17);
+
   run(ex::just_stopped(), observe{&out});
+
   require(out.stopped);
 }
 
 void mapped_completions() {
   result out;
+
   const auto pipeline =
       ex::upon_error([](failure error) noexcept { return error.code; }) |
       ex::then(twice{});
   run(ex::just_error(failure{21}) | pipeline, observe{&out});
+
   require(out.value == 42);
 
   run(ex::upon_stopped(ex::just_stopped(), []() noexcept { return 13; }),
       observe{&out});
+
   require(out.value == 13);
 
   auto skipped = []() noexcept { std::abort(); };
   run(ex::then(ex::just_error(failure{5}), skipped), observe{&out});
+
   require(out.value == -5);
+
   run(ex::just(8) | ex::upon_stopped(skipped), observe{&out});
+
   require(out.value == 8);
 
   auto nested = ex::then(ex::just(), []() noexcept { return ex::just(31); });
@@ -359,35 +375,43 @@ void mapped_completions() {
         return 2;
       }),
       observe{&out});
+
   require(out.value == 2);
 
   auto move_only = ex::then(
       [value = std::make_unique<int>(11)]() noexcept { return *value; });
   run(ex::just() | std::move(move_only), observe{&out});
+
   require(out.value == 11);
 
   run(ex::then(early_source{}, twice{}), observe{&out});
+
   require(out.value == 40);
 
 #ifndef TEST_WITHOUT_EXCEPTIONS
   run(ex::just(0), late_receiver{{&out}});
+
   require(out.value == -23);
+
   run(ex::then(ex::just(), []() -> int { throw std::exception{}; }),
       observe{&out});
+
   require(out.exception);
   out.exception = false;
+
   run(ex::read_env([](environment) -> int { throw std::exception{}; }),
       with_environment{{&out}, nullptr});
+
   require(out.exception);
 #endif
 }
 
 void environment_completion() {
   result out;
+
   int input = 9;
   run(ex::read_env(read_key{}), with_environment{{&out}, &input});
   require(out.reference == &input);
-
   run(ex::read_env(read_key{}) | ex::then([](int &value) noexcept -> int & {
         ++value;
         return value;
@@ -398,14 +422,20 @@ void environment_completion() {
 
 void environment_categories() {
   result out;
+
   immovable_environment env;
   auto borrowed = borrowed_environment_receiver{{&out}, &env};
   run(ex::read_env(read_by_reference{}), borrowed);
+
   require(out.reference == &env.value);
+
   run(ex::read_env(read_by_value{}), prvalue_environment_receiver{&out});
+
   require(out.value == 31);
   out.value = 0;
+
   run(ex::read_env(read_by_reference{}), prvalue_environment_receiver{&out});
+
   require(out.value == 31);
 
   run(ex::read_env(read_key{}) | ex::then([](int &value) noexcept -> int & {
@@ -413,21 +443,31 @@ void environment_categories() {
         return value;
       }),
       borrowed);
+
   require(out.reference == &env.value && env.value == 32);
 
   unsigned moves = 0;
   move_observed_environment observed{out.value, moves};
   auto receiver = move_observed_receiver{{&out}, &observed};
+
   auto skipped = []() noexcept { std::abort(); };
+
   using error_passthrough =
       decltype(ex::read_env(read_key{}) | ex::upon_error(skipped));
+
   using stopped_passthrough =
       decltype(ex::read_env(read_key{}) | ex::upon_stopped(skipped));
+
   static_assert(ex::sender_to<error_passthrough, move_observed_receiver>);
+
   static_assert(ex::sender_to<stopped_passthrough, move_observed_receiver>);
+
   run(ex::read_env(read_key{}) | ex::upon_error(skipped), receiver);
+
   require(out.reference == &out.value && moves == 0);
+
   run(ex::read_env(read_key{}) | ex::upon_stopped(skipped), receiver);
+
   require(out.reference == &out.value && moves == 0);
 }
 
@@ -441,13 +481,16 @@ struct self_destroying_receiver {
   void set_value(int value) && noexcept {
     auto *result = output;
     destroy(state);
+
     *result = value;
   }
 };
 
 template <class S> void test_inline_destruction(S &&source, int expected) {
   using Operation = ex::connect_result_t<S, self_destroying_receiver>;
+
   alignas(Operation) std::byte storage[sizeof(Operation)];
+
   int value = 0;
   auto *operation = ::new (static_cast<void *>(storage)) Operation(ex::connect(
       std::forward<S>(source),
@@ -465,11 +508,17 @@ template <class S> void test_inline_destruction(S &&source, int expected) {
 
 int main() {
   inline_completion();
+
   mapped_completions();
+
   environment_completion();
+
   environment_categories();
+
   test_inline_destruction(ex::just(7), 7);
+
   test_inline_destruction(
       ex::read_env([](ex::empty_env) noexcept { return 9; }), 9);
+
   test_inline_destruction(ex::then(ex::just(7), twice{}), 14);
 }

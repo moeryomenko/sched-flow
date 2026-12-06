@@ -65,7 +65,9 @@ struct mapping {
   [[nodiscard]] bool reset() noexcept {
     if (!bytes.empty() && ::munmap(bytes.data(), bytes.size()) < 0)
       return false;
+
     bytes = {};
+
     return true;
   }
   auto allocate(std::size_t size) noexcept -> int {
@@ -137,6 +139,7 @@ auto observe(int fd, io::linux_uring::hardware_receive_config const &config,
   if (value != IPPROTO_TCP)
     return EPROTONOSUPPORT;
   sockaddr_storage peer{};
+
   socklen_t length = sizeof(peer);
   if (::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) < 0)
     return errno;
@@ -234,6 +237,7 @@ struct hardware_receive_service::state {
     // never registered; queue_exit only unmaps its rings and closes the fd.
     stop_ring();
     socket.reset();
+
     if (registration_attempted && !released) {
       // Permanently quarantine both address ranges and their reservation.
       // Deleting C++ metadata does not return the mappings to the allocator.
@@ -241,16 +245,20 @@ struct hardware_receive_service::state {
       refill.bytes = {};
       reserved = false;
     }
+
     static_cast<void>(release_storage());
   }
 
   [[nodiscard]] bool release_storage() noexcept {
     area.reset();
+
     const bool refill_released = refill.reset();
     if (!backing.reset() || !refill_released)
       return false;
+
     if (std::exchange(reserved, false))
       reservations.fetch_sub(1, std::memory_order_relaxed);
+
     return true;
   }
 
@@ -271,6 +279,7 @@ struct hardware_receive_service::state {
                      ~(page_size - 1));
     if (auto rc = backing.allocate(backing_pages * page_size))
       return rc;
+
     if (auto rc = refill.allocate(refill_size))
       return rc;
 
@@ -278,10 +287,13 @@ struct hardware_receive_service::state {
         io_uring_minor_version() != SCHED_FLOW_URING_MINOR)
       return EOPNOTSUPP;
     io_uring_params params{};
+
     params.flags = setup_flags;
     params.cq_entries = cq_entries;
+
     if (auto rc = io_uring_queue_init_params(2, &ring, &params); rc < 0)
       return -rc;
+
     ring_live = true;
     // liburing can add NO_SQARRAY; neither SQ layout changes CQE32.
     if ((params.flags & ~IORING_SETUP_NO_SQARRAY) != setup_flags ||
@@ -289,6 +301,7 @@ struct hardware_receive_service::state {
         (params.features & IORING_FEAT_NODROP) == 0)
       return EOPNOTSUPP;
     constexpr int opcodes = 256;
+
     alignas(io_uring_probe)
         std::array<std::byte,
                    sizeof(io_uring_probe) + opcodes * sizeof(io_uring_probe_op)>
@@ -306,10 +319,13 @@ struct hardware_receive_service::state {
   void stop_ring() noexcept {
     if (!ring_live)
       return;
+
     if (area && area->has_held_leases())
       std::terminate(); // Ring exit can scrub the kernel refs for these bytes.
     ring_live = false;
+
     io_uring_queue_exit(&ring);
+
     if (area)
       area->ring_closed();
   }
@@ -318,9 +334,11 @@ struct hardware_receive_service::state {
     auto *slot = io_uring_get_sqe(&ring);
     if (slot) {
       *slot = request;
+
       const auto count = io_uring_submit(&ring);
       if (count == 1)
         return 0;
+
       submit_failed = true;
       return count < 0 ? -count : EIO;
     }
@@ -354,10 +372,12 @@ auto hardware_receive_service::lease::operator=(lease &&other) noexcept
     -> lease & {
   if (this != &other) {
     reset();
+
     state_ = std::move(other.state_);
     held_ = std::exchange(other.held_, nullptr);
     bytes_ = std::exchange(other.bytes_, {});
   }
+
   return *this;
 }
 
@@ -365,8 +385,10 @@ hardware_receive_service::lease::~lease() { reset(); }
 
 void hardware_receive_service::lease::reset() noexcept {
   bytes_ = {};
+
   if (auto *held = std::exchange(held_, nullptr))
     held->store(false, std::memory_order_release);
+
   state_.reset();
 }
 
@@ -382,6 +404,7 @@ auto hardware_receive_service::attach(
     std::shared_ptr<hardware_receive_deployment> deployment) noexcept
     -> std::expected<void, std::error_code> {
   auto &self = *state_;
+
   self.check_owner();
   if (std::exchange(self.used, true))
     return error(EALREADY);
@@ -410,8 +433,10 @@ auto hardware_receive_service::attach(
 
   const auto fail = [&](int rc) {
     self.stop_ring();
+
     if (!self.registration_attempted)
       static_cast<void>(self.release_storage());
+
     return error(rc);
   };
   if (auto rc = self.setup())
@@ -421,6 +446,7 @@ auto hardware_receive_service::attach(
   // The authorization contract excludes replacement and steering changes
   // during the attempt, including the interval after this snapshot.
   auto const authorized = before.identity();
+
   if (auto rc = observe(fd, authorized.configuration, self.live))
     return fail(rc);
   if (self.live.network_namespace != authorized.network_namespace ||
@@ -428,11 +454,13 @@ auto hardware_receive_service::attach(
     return fail(ESTALE);
   self.deployment = std::move(deployment);
   self.registration_attempted = true;
+
   const auto queue = nic::register_receive_queue(
       self.ring, self.live.index, self.live.queue, self.backing.bytes,
       self.refill.bytes, rq_entries);
   if (!queue)
     return fail(queue.error());
+
   self.queue = *queue;
   try {
     self.area.emplace(self.backing.bytes,
@@ -442,6 +470,7 @@ auto hardware_receive_service::attach(
     return fail(ENOMEM);
   }
   self.socket.fd = fd;
+
   return {};
 #else
   static_cast<void>(fd);
@@ -452,18 +481,24 @@ auto hardware_receive_service::attach(
 auto hardware_receive_service::poll() noexcept
     -> std::expected<event, std::error_code> {
   auto &self = *state_;
+
   self.check_owner();
 #if SCHED_FLOW_URING_HAS_ZCRX
   if (self.closing || self.socket.fd < 0 || !self.area)
     return error(ENOTCONN);
   if (self.failure)
     return error(self.failure);
+
   auto &area = *self.area;
+
   const auto fail = [&](int rc) {
     area.seal();
+
     self.failure = rc;
+
     return error(rc);
   };
+
   auto const &rq = self.queue;
   if (IO_URING_READ_ONCE(*rq.tail) - io_uring_smp_load_acquire(rq.head) >
       rq.entries.size())
@@ -488,17 +523,21 @@ auto hardware_receive_service::poll() noexcept
                             cq_entries}))
       return event{}; // Lease/refill credit has not recovered yet.
     ++self.id;
+
     if (auto rc = self.submit(request))
       return fail(rc);
   }
   if (auto rc = self.drive_events())
     return fail(rc);
+
   io_uring_cqe *cqe = nullptr;
   if (!io_uring_cq_ready(&self.ring) ||
       !io_uring_peek_batch_cqe(&self.ring, &cqe, 1))
     return event{};
+
   const auto result = cqe->res;
   auto received = area.complete_cqe32(*cqe);
+
   io_uring_cq_advance(&self.ring, 1); // Dedicated fixed-width CQE32.
   if (!received || result < -4095)
     return fail(EPROTO);
@@ -508,6 +547,7 @@ auto hardware_receive_service::poll() noexcept
     self.eof = area.sealed();
     return event{.eof = self.eof};
   }
+
   return event{lease{state_, std::exchange(received->held_, nullptr),
                      received->bytes()}};
 #else
@@ -517,20 +557,25 @@ auto hardware_receive_service::poll() noexcept
 
 bool hardware_receive_service::try_close() noexcept {
   auto &self = *state_;
+
   self.check_owner();
   self.used = true;
 #if SCHED_FLOW_URING_HAS_ZCRX
   self.closing = true;
+
   if (self.ring_live && self.area) {
     auto &area = *self.area;
+
     area.seal();
     // Publication is sealed on the issuer. Held flags can now only clear;
     // acquire-load their releases before letting ring exit scrub kernel refs.
     if (area.has_held_leases())
       return false;
+
     io_uring_sqe request{};
     if (!self.submit_failed && area.cancel(request, self.id + 1))
       static_cast<void>(self.submit(request));
+
     if (!self.submit_failed && !self.drive_events()) {
       // No new delivery or refills during close. An unresolved final event
       // cannot prevent ring exit, and exit alone never releases the mappings.
@@ -540,22 +585,30 @@ bool hardware_receive_service::try_close() noexcept {
                            io_uring_peek_batch_cqe(&self.ring, &cqe, 1);
            ++i) {
         const auto valid = area.observe_close_cqe(*cqe);
+
         io_uring_cq_advance(&self.ring, 1);
+
         if (!valid)
           break;
       }
     }
   }
+
   self.stop_ring();
   self.socket.reset();
+
   if (self.registration_attempted && !self.released) {
     self.released = self.deployment->device_released(self.live.identity());
+
     if (!self.released)
       return false;
+
     self.deployment.reset();
   }
+
   if (self.area && !self.area->confirm_detached())
     return false;
+
   return self.release_storage();
 #else
   return true;

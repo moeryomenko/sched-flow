@@ -32,12 +32,14 @@ public:
     if (!owned_ || !owned_->source) {
       std::terminate();
     }
+
     return *owned_->source;
   }
   [[nodiscard]] const Packet &source_outcome() const & noexcept {
     if (!owned_ || !owned_->source) {
       std::terminate();
     }
+
     return *owned_->source;
   }
   const Packet &source_outcome() const && = delete;
@@ -46,12 +48,14 @@ public:
     if (!owned_ || !owned_->cause) {
       std::terminate();
     }
+
     return *owned_->cause;
   }
   [[nodiscard]] const Cause &cause() const & noexcept {
     if (!owned_ || !owned_->cause) {
       std::terminate();
     }
+
     return *owned_->cause;
   }
   const Cause &cause() const && = delete;
@@ -212,7 +216,9 @@ struct control : detail::child_control_lifetime<control<S, R>, false> {
   template <class Channel, class... Args>
   void complete(Args &&...args) noexcept {
     [[maybe_unused]] auto active = this->pin();
+
     using Packet = typename detail::transfer_case<Channel(Args && ...)>::packet;
+
     packet->source.emplace(std::in_place_type<Packet>, Channel{},
                            std::forward<Args>(args)...);
     deliver_source = [](R &receiver,
@@ -233,6 +239,7 @@ struct control : detail::child_control_lifetime<control<S, R>, false> {
       if (!owned->source) {
         std::terminate();
       }
+
       deliver_source(receiver, *owned->source);
     } else {
       using Cause = std::tuple<Channel, std::decay_t<Args>...>;
@@ -250,6 +257,7 @@ struct control : detail::child_control_lifetime<control<S, R>, false> {
         }
 #endif
       }
+
       ex::set_error(std::move(receiver), Error(std::move(owned)));
     }
   }
@@ -310,6 +318,7 @@ struct deliver_on_preserving_t {
              std::constructible_from<std::remove_cvref_t<R>, R>
   static auto connect(S &&sender, R &&receiver) {
     using Control = handoff_detail::control<S, std::remove_cvref_t<R>>;
+
     return execution::detail::retained_operation<Control>(
         std::forward<S>(sender), std::forward<R>(receiver));
   }

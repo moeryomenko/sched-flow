@@ -59,8 +59,11 @@ struct binding {
     if (backing.empty() || extent == 0) {
       return false;
     }
+
     const auto base = reinterpret_cast<std::uintptr_t>(backing.data());
+
     const auto start = reinterpret_cast<std::uintptr_t>(other);
+
     return base <= start ? start - base < backing.size()
                          : base - start < extent;
   }
@@ -70,6 +73,7 @@ struct binding {
   check(scope_storage &storage, ex::static_storage_requirements layout,
         scope_region region, const Objects &...objects) noexcept {
     const auto backing = reservation(storage).backing();
+
     const auto start = reinterpret_cast<std::uintptr_t>(backing.data());
     if (layout.alignment == 0 ||
         backing.size() > std::numeric_limits<std::uintptr_t>::max() - start) {
@@ -80,6 +84,7 @@ struct binding {
       return std::unexpected(
           scope_prepare_error{scope_prepare_errc::short_backing, region});
     }
+
     if (start % layout.alignment != 0) {
       return std::unexpected(
           scope_prepare_error{scope_prepare_errc::misaligned_backing, region});
@@ -89,6 +94,7 @@ struct binding {
       return std::unexpected(
           scope_prepare_error{scope_prepare_errc::overlap, region});
     }
+
     return {};
   }
 };
@@ -169,11 +175,14 @@ template <scope_detail::concrete_scope Scope>
       !checked) {
     return std::unexpected(checked.error());
   }
+
   auto &reservation = binding::reservation(storage);
+
   if (!reservation.claim()) {
     return std::unexpected(
         scope_prepare_error{scope_prepare_errc::busy, scope_region::scope});
   }
+
   return static_scope_owner<Scope>(
       reservation.construct<scope_detail::bound_scope<Scope>>(true));
 }
@@ -265,12 +274,14 @@ public:
       result_.emplace(std::in_place_type<Packet>, Channel{},
                       std::forward<Args>(args)...);
     }
+
     join_waiter waiter{};
     {
       const std::lock_guard lock(mutex_);
       ready_ = true;
       waiter = std::exchange(waiter_, {});
     }
+
     if (waiter.deliver != nullptr) {
       waiter.deliver(waiter.state);
     }
@@ -281,7 +292,9 @@ public:
     if (ready_) {
       return true;
     }
+
     waiter_ = waiter;
+
     return false;
   }
 
@@ -293,6 +306,7 @@ public:
     if (!result_) {
       std::terminate();
     }
+
     deliver_packet(receiver, *result_);
   }
 
@@ -308,9 +322,11 @@ private:
                 channel(std::move(receiver), std::move(values)...);
               },
               std::move(*packet));
+
           return true;
         }
       }
+
       return false;
     };
     if (!(deliver.template operator()<Packet>() || ...)) {
@@ -518,16 +534,20 @@ template <bool Counting, class S, class Env = execution::empty_env>
       !checked) {
     return checked;
   }
+
   auto &region = binding::reservation(storage);
+
   if (!region.claim()) {
     return std::unexpected(
         scope_prepare_error{scope_prepare_errc::busy, scope_region::operation});
   }
+
   auto claim = token.associate();
   if (!claim) {
     region.abandon_claim();
     return std::unexpected(closed_error);
   }
+
   auto preparation_tail = claim.tail();
   auto &producer = region.construct<Producer>(
       true, std::move(claim), token.stop_token(), &region, no_result{},
@@ -548,6 +568,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
                          S, true, Counting, std::decay_t<Env>>>,
                      scope_prepare_error> {
   using Cache = cache_t<S, true, Counting, std::decay_t<Env>>;
+
   using Producer = eager_producer<true, Counting, S, std::decay_t<Env>, Cache>;
   if (auto checked =
           binding::check(storage, Producer::requirements(),
@@ -560,29 +581,39 @@ template <bool Counting, class S, class Env = execution::empty_env>
       !checked) {
     return std::unexpected(checked.error());
   }
+
   auto &operation_region = binding::reservation(storage);
+
   auto &result_region = binding::reservation(result);
+
   const auto backing = result_region.backing();
   if (binding::overlaps(operation_region.backing(), backing.data(),
                         backing.size())) {
     return std::unexpected(
         scope_prepare_error{scope_prepare_errc::overlap, scope_region::result});
   }
+
   if (!operation_region.claim()) {
     return std::unexpected(
         scope_prepare_error{scope_prepare_errc::busy, scope_region::operation});
   }
+
   if (!result_region.claim()) {
     operation_region.abandon_claim();
+
     return std::unexpected(
         scope_prepare_error{scope_prepare_errc::busy, scope_region::result});
   }
+
   auto claim = token.associate();
   if (!claim) {
     result_region.abandon_claim();
+
     operation_region.abandon_claim();
+
     return std::unexpected(closed_error);
   }
+
   auto preparation_tail = claim.tail();
   storage_owner<Cache> cache(result_region.construct<Cache>(true));
   auto &producer = operation_region.construct<Producer>(
@@ -602,15 +633,18 @@ template <bool Counting, class S, class Env = execution::empty_env>
     -> std::expected<void, scope_prepare_error> {
   using Producer =
       eager_producer<false, Counting, S, std::decay_t<Env>, no_result>;
+
   auto claim = token.associate();
   if (!claim) {
     return std::unexpected(closed_error);
   }
+
   auto preparation_tail = claim.tail();
   auto producer = std::allocate_shared<Producer>(
       allocator_for(source, env), std::move(claim), token.stop_token(), nullptr,
       no_result{}, std::forward<S>(source), std::forward<Env>(env));
   Producer::launch(producer);
+
   return {};
 }
 
@@ -624,11 +658,14 @@ template <bool Counting, class S, class Env = execution::empty_env>
                          S, false, Counting, std::decay_t<Env>>>,
                      scope_prepare_error> {
   using Cache = cache_t<S, false, Counting, std::decay_t<Env>>;
+
   using Producer = eager_producer<false, Counting, S, std::decay_t<Env>, Cache>;
+
   auto claim = token.associate();
   if (!claim) {
     return std::unexpected(closed_error);
   }
+
   auto preparation_tail = claim.tail();
   auto allocator = allocator_for(source, env);
   auto cache = std::allocate_shared<Cache>(allocator);
@@ -636,6 +673,7 @@ template <bool Counting, class S, class Env = execution::empty_env>
       allocator, std::move(claim), token.stop_token(), nullptr, cache,
       std::forward<S>(source), std::forward<Env>(env));
   Producer::launch(producer);
+
   return future_sender<Cache>(std::move(cache));
 }
 

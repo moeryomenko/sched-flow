@@ -57,7 +57,9 @@ struct receiver {
   template <class Packet, class Cause>
   void set_error(ext::delivery_error<Packet, Cause> error) && noexcept {
     using source = std::tuple<ex::set_value_t, io::transfer_result>;
+
     using stopped = std::tuple<ex::set_stopped_t>;
+
     const auto *write = std::get_if<source>(&error.source_outcome());
     check(write != nullptr, "delivery error did not preserve the FILE value");
     check(std::holds_alternative<stopped>(error.cause()),
@@ -104,6 +106,7 @@ void compare_delivery(context &owner, auto transfer, bool reject) {
   };
 
   ex::manual_execution_context destination;
+
   bool source_completed = false;
   auto source = ex::then(io::write_all_at(*file, input, 0),
                          [&](io::transfer_result result) noexcept {
@@ -113,6 +116,7 @@ void compare_delivery(context &owner, auto transfer, bool reject) {
                            // Seal the destination only after the FILE effect.
                            if (reject)
                              destination.finish();
+
                            return result;
                          });
   completion outcome;
@@ -124,6 +128,7 @@ void compare_delivery(context &owner, auto transfer, bool reject) {
   while (!source_completed && outcome.index() == 0 &&
          std::chrono::steady_clock::now() < deadline)
     owner.wait_until(deadline);
+
   check(source_completed, "delivery settled without a completed FILE write");
 
   if (!reject) {
@@ -141,6 +146,7 @@ void compare_delivery(context &owner, auto transfer, bool reject) {
     check(std::holds_alternative<ex::set_stopped_t>(outcome),
           "ordinary transfer did not expose only the destination stop");
   }
+
   check(!destination.run_one(), "FILE delivery left a destination callback");
   check_bytes();
 }

@@ -54,13 +54,16 @@ public:
 std::string attribute(std::string const &path) {
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   check(fd >= 0, "could not read disposable DEVICE attribute");
+
   std::array<char, 128> text{};
   const auto size = ::read(fd, text.data(), text.size());
   static_cast<void>(::close(fd));
+
   check(size > 0 && static_cast<std::size_t>(size) < text.size(),
         "invalid disposable DEVICE attribute");
   std::string value(text.data(), static_cast<std::size_t>(size));
   value.erase(value.find_last_not_of(" \n") + 1);
+
   return value;
 }
 #endif
@@ -72,7 +75,9 @@ void verify_fixture(int fd, bool alternate) {
   check(false, "DEVICE fixture test requires Linux disk sequence support");
 #else
   struct stat status{};
+
   std::uint64_t bytes{};
+
   std::uint64_t sequence{};
   check(::fstat(fd, &status) == 0 && S_ISBLK(status.st_mode) &&
             ::ioctl(fd, BLKGETSIZE64, &bytes) == 0 &&
@@ -82,7 +87,9 @@ void verify_fixture(int fd, bool alternate) {
   const auto base = "/sys/dev/block/" + std::to_string(major(status.st_rdev)) +
                     ":" + std::to_string(minor(status.st_rdev));
   const auto disk_sequence = std::to_string(sequence);
+
   std::array<char, 256> driver{};
+
   const auto driver_path = base + "/device/device/driver";
   const auto driver_size =
       ::readlink(driver_path.c_str(), driver.data(), driver.size());
@@ -119,12 +126,15 @@ void check_pattern(int fd, std::uint64_t offset, fixture_byte pattern) {
 
 void close_ring(ring_owner &owner) {
   const auto deadline = clock::now() + 5s;
+
   for (;;) {
     const auto close = owner.try_close();
     if (close == close_result::closed)
       return;
+
     check(close == close_result::native_pending && clock::now() < deadline,
           "DEVICE owner failed to close after release");
+
     std::this_thread::sleep_for(1ms);
   }
 }
@@ -138,7 +148,9 @@ extern "C" int
 __wrap_io_uring_submit(io_uring *ring) noexcept {
   for (auto cursor = ring->sq.sqe_head; cursor != ring->sq.sqe_tail; ++cursor) {
     const auto &sqe = ring->sq.sqes[cursor & ring->sq.ring_mask];
+
     check(sqe.opcode != IORING_OP_URING_CMD128, "unexpected wide device SQE");
+
     if (sqe.opcode != IORING_OP_URING_CMD)
       continue;
     check(submitted == 0 && sqe.cmd_op == BLOCK_URING_CMD_DISCARD &&
@@ -146,6 +158,7 @@ __wrap_io_uring_submit(io_uring *ring) noexcept {
               sqe.addr3 == fixture::window.bytes,
           "unexpected DEVICE native command or range");
     ++submitted;
+
     std::printf("DEVICE SQE: URING_CMD/BLOCK_URING_CMD_DISCARD offset=%llu "
                 "count=%llu\n",
                 static_cast<unsigned long long>(sqe.addr),
@@ -165,11 +178,15 @@ __wrap_io_uring_peek_batch_cqe(io_uring *ring, io_uring_cqe **entries,
   const auto found = __real_io_uring_peek_batch_cqe(ring, entries, count);
   for (unsigned i = 0; i != found; ++i) {
     const auto &entry = *entries[i];
+
     if (!(entry.user_data & device_id_bit))
       continue;
+
     ++completed;
+
     std::printf("DEVICE CQE: res=%d flags=0x%x\n", entry.res, entry.flags);
   }
+
   return found;
 }
 
@@ -178,7 +195,9 @@ int main(int argc, char **argv) {
   check(argc == 1 || alternate, "unknown DEVICE fixture");
   fixture::window = {(alternate ? 6ULL : 4ULL) * 1024 * 1024,
                      fixture::alignment};
+
   constexpr baseline_pin pin{baseline_release, baseline_build};
+
   utsname identity{};
   check(::uname(&identity) == 0 && baseline_machine == identity.machine &&
             baseline_release == identity.release &&
@@ -186,6 +205,7 @@ int main(int argc, char **argv) {
             baseline_liburing_major == io_uring_major_version() &&
             baseline_liburing_minor == io_uring_minor_version(),
         "DEVICE guest does not match the named kernel/liburing tuple");
+
   const resource_identity target{1, 0, 1, alternate ? 2U : 1U};
   const device_request request{target, device_command::discard,
                                fixture::window};
@@ -194,6 +214,7 @@ int main(int argc, char **argv) {
     const auto manifest = owner.start();
     check(manifest && !manifest->development && !manifest->block_discard,
           "ordinary startup enabled DEVICE");
+
     check(owner.submit_device(request) == std::errc::operation_not_supported,
           "ordinary startup committed DEVICE");
     close_ring(owner);
@@ -203,23 +224,28 @@ int main(int argc, char **argv) {
     const auto manifest = owner.start_development_probe();
     check(manifest && manifest->development && !manifest->block_discard,
           "development startup enabled DEVICE");
+
     check(owner.submit_device(request) == std::errc::operation_not_supported,
           "development startup committed DEVICE");
     close_ring(owner);
   }
+
   std::puts("DEVICE disabled at ordinary and development startup");
 
   const auto selected = exclusive_block_target::open(fixture::node);
   check(selected.has_value(), "cannot exclusively open the DEVICE fixture");
   const int fd = selected->descriptor();
   verify_fixture(fd, alternate);
+
   const auto before = fixture::window.offset - fixture::alignment;
   const auto after = fixture::window.offset + fixture::window.bytes;
+
   check_pattern(fd, before, fixture_byte::before);
   check_pattern(fd, fixture::window.offset, fixture_byte::initial);
   check_pattern(fd, after, fixture_byte::after);
 
   ring_owner owner({});
+
   device_authorization grant{target, request.command, fixture::window,
                              fixture::alignment};
   auto invalid_grant = grant;
@@ -246,32 +272,45 @@ int main(int argc, char **argv) {
               manifest->setup_flags, manifest->features);
 
   auto denied = request;
+
   ++denied.target.resource_generation;
+
   check(owner.submit_device(denied) == std::errc::permission_denied,
         "wrong DEVICE target generation accepted");
   denied = request;
   denied.command = device_command::none;
+
   check(owner.submit_device(denied) == std::errc::permission_denied,
         "unknown DEVICE command accepted");
   denied = request;
   denied.range.offset = before;
+
   check(owner.submit_device(denied) == std::errc::permission_denied,
         "DEVICE command before the grant accepted");
+
   denied.range = {after, fixture::alignment};
+
   check(owner.submit_device(denied) == std::errc::permission_denied,
         "DEVICE command after the grant accepted");
+
   denied.range = {fixture::window.offset, 2 * fixture::alignment};
+
   check(owner.submit_device(denied) == std::errc::permission_denied,
         "DEVICE command crossing the grant accepted");
+
   denied.range = {fixture::window.offset + 1, fixture::alignment - 1};
+
   check(owner.submit_device(denied) == std::errc::invalid_argument,
         "unaligned DEVICE command accepted");
+
   idle_work work;
   static_cast<void>(owner.run_one(work));
   check(owner.device_active_bytes() == 0 && submitted == 0 && completed == 0,
         "DEVICE refusal entered the native ring");
+
   std::puts("DEVICE refused wrong target, command, range and alignment before "
             "SQ submission");
+
   check(!owner.submit_device(request), "authorized discard refused");
   check(owner.device_active_bytes() == fixture::window.bytes &&
             !owner.poll_device(),
@@ -284,9 +323,12 @@ int main(int argc, char **argv) {
   const auto deadline = clock::now() + 5s;
   while (completed == 0 && clock::now() < deadline) {
     static_cast<void>(owner.run_one(work));
+
     std::this_thread::sleep_for(1ms);
   }
+
   check(submitted == 1 && completed == 1, "DEVICE command did not retire once");
+
   check(!owner.poll_device() &&
             owner.device_active_bytes() == fixture::window.bytes &&
             owner.try_close() == close_result::service_pending,
@@ -301,6 +343,7 @@ int main(int argc, char **argv) {
                  result->error().code.value(),
                  static_cast<unsigned>(result->error().effects));
     close_ring(owner);
+
     return 1;
   }
   check(owner.device_active_bytes() == 0 && !owner.poll_device(),
@@ -310,8 +353,10 @@ int main(int argc, char **argv) {
   check_pattern(fd, before, fixture_byte::before);
   check_pattern(fd, fixture::window.offset, fixture_byte::zero);
   check_pattern(fd, after, fixture_byte::after);
+
   std::puts("DEVICE readback: 4096 bytes a5 -> 00; 4096-byte sentinels 5a and "
             "3c unchanged");
+
   std::puts("DEVICE released: terminal + access-release retired 4096 bytes; "
             "owner quiescent");
 }
