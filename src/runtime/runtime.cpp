@@ -339,7 +339,7 @@ provider::provider(native::native_callback_retirement &callbacks,
               records, callbacks) {}
 
 topology_backing::topology_backing(cpu_placement const &plan) noexcept
-    : placement(plan) {
+    : placement(plan), development_limit(plan.permits_per_core) {
   // Production initializes each account with its default single permit.
   if (plan.permits_per_core != 1) {
     std::destroy_at(&cores.front());
@@ -355,11 +355,14 @@ topology_backing::topology_backing(cpu_placement const &plan) noexcept
 
 state::state(runtime_config const &cfg, runtime_control &identity,
              admission::configuration_policy const &policy,
-             topology_backing *placement) noexcept
+             topology_backing *placement,
+             std::span<workers::slot> development_slots) noexcept
     : topology(placement), control(identity), facade(control), config(cfg),
       generation(native::next_context_generation()),
       fabric(
-          workers::fabric::checked{}, cpu_slots,
+          workers::fabric::checked{},
+          development_slots.empty() ? std::span<workers::slot>{cpu_slots}
+                                    : development_slots,
           topology ? std::span{topology->cores}.first(topology->placement.cores)
                    : std::span<admission::core_state>{cores},
           topology
@@ -367,9 +370,10 @@ state::state(runtime_config const &cfg, runtime_control &identity,
                     topology->placement.count)
               : std::span<workers::lane const>{lanes},
           policy, kernels::maximum_charge,
-          topology ? static_cast<unsigned>(topology->placement.cores) *
-                         topology->placement.permits_per_core
-                   : 1,
+          !development_slots.empty() ? 2
+          : topology ? static_cast<unsigned>(topology->placement.cores) *
+                           topology->placement.permits_per_core
+                     : 1,
           {}, {}, {}, 1, true) {
   config.allowed_worker_cpus = {};
   control.offers_.generation = generation;
@@ -399,9 +403,10 @@ auto state::inspect_smt(runtime_owner const &owner) noexcept
   if (!usage)
     return {};
 
-  return development_smt_usage{self.config.cpu, placement->placement.cpus[1],
-                               placement->placement.permits_per_core,
-                               usage->permits_and_tokens.active};
+  return development_smt_usage{
+      self.config.cpu, placement->placement.cpus[1],
+      placement->development_limit.load(std::memory_order_relaxed),
+      usage->permits_and_tokens.active, self.config.io_cpu.value_or(-1)};
 }
 
 auto state::publish_pool(void *context, workers::work const &command) noexcept
@@ -1344,9 +1349,19 @@ auto runtime_detail::development_smt_requirements(
       config.cpu_policy != runtime_cpu_policy::single_cpu ||
       !config.allowed_worker_cpus.empty() || smt.sibling_cpu < 0 ||
       smt.sibling_cpu >= CPU_SETSIZE || smt.sibling_cpu == config.cpu ||
-      (smt.permits != 1 && smt.permits != 2))
+      (smt.permits != 1 && smt.permits != 2) || smt.auxiliary_cpu < -1 ||
+      smt.auxiliary_cpu >= CPU_SETSIZE)
     return std::unexpected(
         initialization_error{fail::invalid_configuration, runtime_field::cpu});
+  if (!smt.slots.empty()) {
+    if (smt.slots.size() < queue_capacity + 1 ||
+        smt.slots.size() > workers::fabric::max_slots)
+      return std::unexpected(initialization_error{fail::invalid_configuration,
+                                                  runtime_field::backing});
+
+    layout->cpu_application_slots = smt.slots.size() - 1;
+  }
+
   if (!certified_siblings(config.cpu, smt.sibling_cpu))
     return std::unexpected(
         initialization_error{fail::unsupported, runtime_field::cpu});
@@ -1357,7 +1372,51 @@ auto runtime_detail::development_smt_requirements(
 auto runtime_detail::make_development_smt_runtime(
     runtime_config const &config, development_smt_config smt) noexcept
     -> std::expected<runtime_owner, initialization_error> {
-  return state::make(config, {admission::mode::observe, {}, {}}, smt);
+  auto configured = config;
+
+  if (smt.auxiliary_cpu >= 0) {
+    configured.io_cpu = smt.auxiliary_cpu;
+    configured.retirement_cpu = smt.auxiliary_cpu;
+  }
+
+  return state::make(configured, {admission::mode::observe, {}, {}}, smt);
+}
+
+bool state::set_smt_limit(runtime_owner const &owner, unsigned limit,
+                          void *context,
+                          void (*applied)(void *, unsigned) noexcept) noexcept {
+  if (!owner.state_ || limit < 1 || limit > 2 || !applied)
+    return false;
+
+  auto &self = *owner.state_;
+
+  if (!self.topology || !self.config.development_probe ||
+      self.config.cpu_policy != runtime_cpu_policy::single_cpu)
+    return false;
+
+  struct adjustment {
+    topology_backing &development;
+    void *context;
+    void (*applied)(void *, unsigned) noexcept;
+  } change{*self.topology, context, applied};
+
+  return self.fabric
+      .set_core_limit(
+          0, limit, &change,
+          +[](void *raw, unsigned new_limit) noexcept {
+            auto &change = *static_cast<adjustment *>(raw);
+
+            change.development.development_limit.store(
+                new_limit, std::memory_order_relaxed);
+            change.applied(change.context, new_limit);
+          })
+      .has_value();
+}
+
+bool runtime_detail::set_development_smt_limit(
+    runtime_owner const &owner, unsigned limit, void *context,
+    void (*applied)(void *, unsigned) noexcept) noexcept {
+  return state::set_smt_limit(owner, limit, context, applied);
 }
 
 auto runtime_detail::observe_development_smt(
@@ -1493,7 +1552,9 @@ auto runtime_detail::state::make(
         placement);
 
   control.state_ = std::construct_at(reinterpret_cast<state *>(backing.data()),
-                                     config, control, policy, worker_storage);
+                                     config, control, policy, worker_storage,
+                                     development ? development->slots
+                                                 : std::span<workers::slot>{});
 
   auto const status = control.state_->initialize();
   if (!status) {

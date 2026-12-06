@@ -31,6 +31,8 @@ struct work_observer {
   void *context{};
   void (*notify)(void *, work_transition, admission::traffic const &,
                  std::size_t, admission::tick) noexcept {};
+  // Optional permit trace, independent of the four existing execution events.
+  void (*on_settled)(void *) noexcept {};
 };
 
 struct lane {
@@ -162,6 +164,12 @@ public:
   [[nodiscard]] auto
   reconfigure(admission::configuration_policy const &policy,
               std::optional<admission::tick> now = {}) noexcept
+      -> std::expected<void, admission::error>;
+
+  using limit_callback = void (*)(void *, unsigned) noexcept;
+  [[nodiscard]] auto set_core_limit(std::size_t core, std::uint32_t limit,
+                                    void *context = nullptr,
+                                    limit_callback applied = nullptr) noexcept
       -> std::expected<void, admission::error>;
 
   // Caller-driven: keep time monotonic and drive each lane exclusively.

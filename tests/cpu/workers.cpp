@@ -489,6 +489,97 @@ void permit_turn_preserves_surplus() {
   check((order == std::array<unsigned, 2>{2, 1}));
 }
 
+void mutable_core_permits() {
+  std::array cores{admission::core_state{1}, admission::core_state{0}};
+
+  std::array lanes{workers::lane{0, true}, workers::lane{0, true}};
+
+  std::array<workers::slot, 4> queue{};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 2, {}, {});
+  check(!fabric.set_core_limit(1, 1));
+  std::thread primary([&] { fabric.run(0); });
+  std::thread sibling([&] { fabric.run(1); });
+
+  struct task {
+    std::binary_semaphore entered{0}, release{0}, completed{0};
+    workers::outcome result{workers::outcome::rejected};
+  } first, second, third, cancelled;
+
+  auto publish = [&](task &target) {
+    workers::work job{{admission::service_class::normal, {}, {}},
+                      workers::placement::task,
+                      &target,
+                      +[](void *context) noexcept {
+                        auto &item = *static_cast<task *>(context);
+
+                        item.entered.release();
+
+                        if (!item.release.try_acquire_for(3s))
+                          std::abort();
+                      },
+                      +[](void *context, workers::outcome result) noexcept {
+                        auto &item = *static_cast<task *>(context);
+
+                        item.result = result;
+                        item.completed.release();
+                      }};
+
+    const auto deadline = workers::fabric::clock::now() + 3s;
+
+    for (;;) {
+      const auto status = fabric.publish(job, true);
+      if (status == workers::publication::accepted)
+        return;
+
+      check(status == workers::publication::busy &&
+            workers::fabric::clock::now() < deadline);
+
+      std::this_thread::yield();
+    }
+  };
+  publish(first);
+
+  check(first.entered.try_acquire_for(3s));
+
+  publish(second);
+
+  check(fabric.set_core_limit(0, 2).has_value());
+
+  check(second.entered.try_acquire_for(3s));
+
+  check(fabric.set_core_limit(0, 1).has_value());
+
+  publish(third);
+  publish(cancelled);
+  check(fabric.stop(&cancelled));
+
+  first.release.release();
+  check(first.completed.try_acquire_for(3s));
+  // With the second task still active, the freed lane can retire the stopped
+  // task but must leave the third task queued.
+  check(cancelled.completed.try_acquire_for(3s));
+  check(cancelled.result == workers::outcome::stopped);
+
+  check(!third.entered.try_acquire());
+
+  second.release.release();
+  check(second.completed.try_acquire_for(3s));
+
+  check(third.entered.try_acquire_for(3s));
+
+  fabric.finish();
+  check(!fabric.set_core_limit(0, 2));
+
+  third.release.release();
+  check(third.completed.try_acquire_for(3s));
+
+  primary.join();
+
+  sibling.join();
+
+  check(third.result == workers::outcome::value);
+}
+
 void targeted_parking() {
   using enum admission::service_class;
 
@@ -1160,6 +1251,8 @@ int main(int argc, char **argv) {
   placement_skips_disabled_core();
 
   permit_turn_preserves_surplus();
+
+  mutable_core_permits();
 
   targeted_parking();
 

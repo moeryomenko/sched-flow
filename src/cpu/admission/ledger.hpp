@@ -178,7 +178,7 @@ public:
 
 private:
   friend class ledger;
-  std::uint32_t const limit_;
+  std::uint32_t limit_;
   std::uint32_t active_{};
 };
 
@@ -228,6 +228,10 @@ public:
   [[nodiscard]] auto try_assess(segment const &item, std::size_t core,
                                 accounting_time time,
                                 eligibility eligible) noexcept -> decision;
+  // Existing owners retain their permits when the limit is reduced.
+  [[nodiscard]] auto try_set_core_limit(std::size_t core,
+                                        std::uint32_t limit) noexcept
+      -> std::expected<void, error>;
   [[nodiscard]] auto try_settle(segment &item) noexcept -> status;
   [[nodiscard]] auto try_snapshot(accounting_time time,
                                   std::size_t core) noexcept

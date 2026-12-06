@@ -387,6 +387,25 @@ auto fabric::reconfigure(admission::configuration_policy const &policy,
   return result;
 }
 
+auto fabric::set_core_limit(std::size_t core, std::uint32_t limit,
+                            void *context, limit_callback applied) noexcept
+    -> std::expected<void, admission::error> {
+  std::lock_guard lock(mutex_);
+
+  if (closed_.load(std::memory_order_relaxed))
+    return std::unexpected(admission::error::invalid_request);
+
+  auto result = ledger_.try_set_core_limit(core, limit);
+  if (result) {
+    if (applied)
+      applied(context, limit);
+
+    signal_change();
+  }
+
+  return result;
+}
+
 bool fabric::aged(record const &entry) const noexcept {
   return entry.bypassed >= service_.bypass ||
          logical_now_ - entry.entered >= service_.age;
@@ -838,6 +857,9 @@ bool fabric::dispatch(selection selected, std::size_t worker,
 
     if (ledger_.try_settle(entry.admitted_segment()) != status::settled)
       std::terminate();
+
+    if (observer.on_settled)
+      observer.on_settled(observer.context);
 
     if (more && entry.result == outcome::value) {
       entry.segment.reset();

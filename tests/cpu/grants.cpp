@@ -52,6 +52,36 @@ struct operation {
       : item(account, control.try_publish().take_work(), chosen) {}
 };
 
+void core_permit_reduction() {
+  std::array cores{core_state{2}, core_state{2}};
+  ledger account;
+  check(account.configure(policy(10, 1), amount(10), 2, cores, {}).has_value());
+  operation first(account, {normal, amount(1), {}});
+  operation second(account, {normal, amount(1), {}});
+  operation third(account, {normal, amount(1), {}});
+  check(account.try_commit(first.item, 0, at(), ready).status ==
+        status::committed);
+  check(account.try_commit(second.item, 0, at(), ready).status ==
+        status::committed);
+  check(!account.try_set_core_limit(0, 0));
+  check(!account.try_set_core_limit(0, 3));
+  check(!account.try_set_core_limit(2, 1));
+  check(account.try_set_core_limit(0, 1).has_value());
+  check(account.try_available(0).value().core == 0);
+  check(account.try_assess(third.item, 0, at(), ready).status ==
+        status::core_permits);
+  check(account.try_settle(first.item) == status::settled);
+  check(account.try_available(0).value().core == 0);
+  check(account.try_commit(third.item, 0, at(), ready).status ==
+        status::core_permits);
+  check(account.try_settle(second.item) == status::settled);
+  check(account.try_commit(third.item, 0, at(), ready).status ==
+        status::committed);
+  check(account.try_set_core_limit(0, 2).has_value());
+  check(account.try_available(0).value().core == 1);
+  check(account.try_settle(third.item) == status::settled);
+}
+
 void no_retroactive_refill() {
   std::array cores{core_state{1}, core_state{1}};
   std::array<grants::slot, 2> backing{};
@@ -559,6 +589,7 @@ void concurrent_recall_and_report() {
 int main(int argc, char **argv) {
   check(argc == 2);
   if (std::string_view{argv[1]} == "model") {
+    core_permit_reduction();
     no_retroactive_refill();
     pending_shrink();
     paired_refill_window_during_recall();

@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Audit the fixed-permit scalar runner's development JSONL event stream."""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+
+from saturated_stats import read_rows
+
+SCOPE = {"scope": "development-only", "release_score": None}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def integer(record, key, minimum=0):
+    value = record.get(key)
+    require(type(value) is int and value >= minimum, f"invalid {key}")
+    return value
+
+
+def coverage(intervals, start, end):
+    """Measure union time. Overlapping tasks cannot multiply queue time."""
+    total = 0
+    right = start
+    for low, high in sorted(intervals):
+        low, high = max(low, start, right), min(high, end)
+        if low < high:
+            total += high - low
+            right = high
+    return total / (end - start)
+
+
+def overlap(intervals, start, end):
+    points = []
+    for low, high in intervals:
+        low, high = max(low, start), min(high, end)
+        if low < high:
+            points.extend(((low, 1), (high, -1)))
+    active = maximum = both = 0
+    previous = start
+    for time, delta in sorted(points):
+        if active == 2:
+            both += time - previous
+        active += delta
+        maximum = max(maximum, active)
+        previous = time
+    return maximum, both
+
+
+def quantiles(samples):
+    if not samples:
+        return None
+    samples = sorted(samples)
+    return {
+        label: samples[(len(samples) * fraction + 999) // 1000 - 1]
+        for label, fraction in (("p50", 500), ("p95", 950), ("p99", 990), ("p99.9", 999))
+    }
+
+
+def replay_permits(events, count, initial_limit, reductions=None):
+    active = set()
+    limit = initial_limit
+    peak = 0
+    previous = 0
+    pending = None
+    require(len(events) == count, "permit event count mismatch")
+    for expected, (sequence, timestamp, kind, value) in enumerate(sorted(events), 1):
+        require(sequence == expected, "gap or duplicate in permit sequence")
+        require(timestamp >= previous, "permit events moved backwards in time")
+        previous = timestamp
+        if kind == "limit":
+            require(value in (1, 2) and value != limit, "invalid permit limit change")
+            require(pending is None, "new limit change before permit convergence")
+            if value < limit and reductions is not None:
+                pending = {"sequence": sequence, "active_at_change": len(active),
+                           "applied_ns": timestamp, "converged_ns": timestamp}
+                reductions.append(pending)
+                if len(active) <= value:
+                    pending = None
+            limit = value
+        elif kind == "grant":
+            require(value not in active and len(active) < limit, "illegal permit grant")
+            active.add(value)
+            peak = max(peak, len(active))
+        else:
+            require(value in active, "settlement without a live permit")
+            active.remove(value)
+            if pending is not None and len(active) <= limit:
+                pending["converged_ns"] = timestamp
+                pending = None
+    require(not active, "live permits after drain")
+    return peak
+
+
+def state_residency(intervals, transitions, initial, start, end):
+    points = [(max(low, start), 1, None) for low, high in intervals if low < end and high > start]
+    points.extend((min(high, end), -1, None) for low, high in intervals if low < end and high > start)
+    points.extend((timestamp, 0, target) for _, timestamp, _, target in transitions)
+    points.append((end, 0, None))
+    observed = {limit: {"residency_ns": 0, "body_overlap_ns": 0} for limit in (1, 2)}
+    active = 0
+    limit = initial
+    previous = start
+    for timestamp, delta, target in sorted(points, key=lambda point: point[:2]):
+        observed[limit]["residency_ns"] += timestamp - previous
+        if active == 2:
+            observed[limit]["body_overlap_ns"] += timestamp - previous
+        previous = timestamp
+        active += delta
+        if target is not None:
+            limit = target
+    return observed
+
+
+def check_environment(trial, pairs, helper_cpus, environment):
+    argv = environment.get("argv")
+    require(type(argv) is list and len(argv) in (7, 10, 11, 12)
+            and all(type(arg) is str for arg in argv), "invalid captured arguments")
+    start = trial["start_ns"]
+    end = trial["end_ns"]
+    origin = trial["origin_ns"]
+    require((start - origin) % 1_000_000_000 == 0 and
+            (end - start) % 1_000_000_000 == 0, "capture duration differs from CLI precision")
+    expected = [len(pairs), trial["policy"], trial["ves_percent"],
+                (start - origin) // 1_000_000_000, (end - start) // 1_000_000_000,
+                trial["steps"], trial["workload"], trial["footprint_kib"], trial["seed"],
+                trial["offered_per_core_per_second"], trial["background_mib_per_second"]]
+    defaults = ["scalar-integer", "0", "42", "0", "0"]
+    actual = argv[1:]
+    actual += defaults[len(actual) - 6:]
+    for index in (0, 2, 3, 4, 5, 7, 8, 9, 10):
+        require(actual[index].isascii() and actual[index].isdigit(),
+                "invalid recorded numeric argument")
+        actual[index] = int(actual[index])
+    require(actual == expected, "runtime header differs from the captured arguments")
+    cpus = environment.get("effective_affinity")
+    siblings = environment.get("siblings")
+    require(type(cpus) is list and all(type(cpu) is int and cpu >= 0 for cpu in cpus)
+            and type(siblings) is dict, "invalid captured topology")
+    allocated = {cpu for pair in pairs for cpu in pair} | {trial["coordinator"]} | helper_cpus
+    if trial["background_mib_per_second"]:
+        allocated.add(trial["background_cpu"])
+    require(allocated <= set(cpus), "CPU outside captured effective affinity")
+    checks = list(pairs)
+    checks.extend((trial["coordinator"], cpu) for cpu in helper_cpus
+                  if cpu != trial["coordinator"])
+    if trial["background_mib_per_second"]:
+        checks.append((trial["coordinator"], trial["background_cpu"]))
+    for first, second in checks:
+        pair = tuple(sorted((first, second)))
+        valid = {f"{pair[0]},{pair[1]}"}
+        if pair[1] == pair[0] + 1:
+            valid.add(f"{pair[0]}-{pair[1]}")
+        require(all(siblings.get(str(cpu)) in valid for cpu in pair),
+                "capture did not certify the sibling pair")
+
+
+def audit(rows, environment=None):
+    records = iter(rows)
+    trial = next(records, None)
+    require(type(trial) is dict and trial.get("type") == "trial", "missing trial header")
+    require(trial.get("scope") == SCOPE["scope"] and "release_score" in trial
+            and trial["release_score"] is None, "invalid trial scope")
+    policy = trial.get("policy")
+    require(policy in ("fixed1", "fixed2", "adaptive"), "unsupported policy")
+    workload = trial.get("workload")
+    require(workload in ("scalar-integer", "branch", "avx2-fma", "avx512-fma",
+                         "pointer-chase", "vector-stream", "mixed", "phase-switch"),
+            "unsupported workload")
+    permits = 2 if policy == "fixed2" else 1
+    start = integer(trial, "start_ns")
+    end = integer(trial, "end_ns", start + 1)
+    duration = end - start
+    require(0 < duration <= 120_000_000_000, "measurement duration exceeds bounds")
+    elapsed = duration / 1e9
+    boundaries = (list(range(start, end, 5_000_000_000))
+                  if workload == "phase-switch" else [])
+    mode = trial.get("mode")
+    require(mode in ("smoke", "saturation", "open-loop"), "unknown trial mode")
+    require(mode != "saturation" or 30 <= elapsed <= 120, "invalid measurement length")
+    origin = integer(trial, "origin_ns")
+    require(0 <= start - origin <= 10_000_000_000, "invalid warmup window")
+    require(mode != "saturation" or start - origin == 10_000_000_000,
+            "saturation warmup must be ten seconds")
+    rate = integer(trial, "offered_per_core_per_second")
+    require(rate <= 100_000 and bool(rate) == (mode == "open-loop"), "wrong offered rate")
+    offers, remainder = divmod((end - origin) * rate, 1_000_000_000)
+    require(remainder == 0, "arrival window contains partial offer")
+    require(offers <= 1_000_000, "open-loop schedule exceeds trace capacity")
+    background_rate = integer(trial, "background_mib_per_second")
+    require(trial.get("background_migrated") is False, "background CPU placement unverified")
+    background_bytes = integer(trial, "background_modeled_bytes")
+    require((background_rate > 0) == (background_bytes > 0), "invalid background traffic")
+    require(trial.get("coordinator_verified") is True, "coordinator placement unverified")
+    steps = integer(trial, "steps", 1)
+    percent = integer(trial, "ves_percent")
+    require(percent in (0, 25, 50, 75, 100), "unsupported class ratio")
+    active = {"ts", "ves"}
+    if percent == 0:
+        active.remove("ves")
+    if percent == 100:
+        active.remove("ts")
+
+    deadline_budget = integer(trial, "offer_deadline_ns", 1) if rate else 0
+    require(not rate or deadline_budget == 10_000_000, "unsupported open-loop deadline")
+    cores = {}
+    drops = defaultdict(list)
+    tasks = defaultdict(dict)
+    limits = defaultdict(list)
+    windows = defaultdict(list)
+    for record in records:
+        require(type(record) is dict, "malformed trace record")
+        kind = record.get("type")
+        if kind == "core":
+            primary = integer(record, "primary")
+            require(primary not in cores, "duplicate core")
+            cores[primary] = record
+        elif kind == "limit":
+            primary = integer(record, "core")
+            require(policy == "adaptive" and primary in cores, "unexpected limit transition")
+            timestamp = integer(record, "timestamp_ns", start)
+            require(timestamp < end, "limit transition outside measurement")
+            target = integer(record, "limit")
+            reason = record.get("reason")
+            require((target == 2 and reason == "explore")
+                    or (target == 1 and reason in ("phase_reset", "guard_failed", "insufficient")),
+                    "invalid transition reason")
+            limits[primary].append((integer(record, "sequence", 1), timestamp,
+                                    "limit", target, reason))
+        elif kind == "control_window":
+            primary = integer(record, "core")
+            require(policy == "adaptive" and primary in cores, "unexpected policy observation")
+            low = integer(record, "start_ns", start)
+            high = integer(record, "observed_ns", low + 100_000_000)
+            require(high < end and (not windows[primary] or
+                                    low >= windows[primary][-1]["observed_ns"]),
+                    "overlapping or out-of-range policy observations")
+            phase = integer(record, "phase")
+            require(phase == ((high - start) // 5_000_000_000
+                              if workload == "phase-switch" else 0),
+                    "policy observation phase mismatch")
+            require(integer(record, "limit") in (1, 2), "invalid observation limit")
+            units = integer(record, "units")
+            for key in ("usable", "backlog", "retained"):
+                require(type(record.get(key)) is bool, "invalid observation flag")
+            if record["usable"]:
+                require(record["backlog"] and units and high - low <= 110_000_000,
+                        "unqualified usable policy observation")
+            for cls in ("ts", "ves"):
+                n = integer(record, f"{cls}_samples")
+                p99 = integer(record, f"{cls}_p99_ns")
+                if record["usable"] and cls in active:
+                    require(n >= 100 and p99 > 0, "missing class policy observations")
+            windows[primary].append(record)
+        elif kind == "offer_drop":
+            primary = integer(record, "core")
+            require(rate and primary in cores, "unexpected offer drop")
+            drops[primary].append(record)
+        elif kind == "task":
+            primary = integer(record, "core")
+            identifier = integer(record, "generation", 1)
+            require(primary in cores, "task has no preceding core record")
+            require(identifier not in tasks[primary], "duplicate generation")
+            tasks[primary][identifier] = record
+        else:
+            raise ValueError("unexpected record type")
+
+    require(len(cores) in (1, 2, 4, 7, 8), "invalid core count")
+    pairs = [(primary, integer(core, "peer")) for primary, core in cores.items()]
+    cpus = {cpu for pair in pairs for cpu in pair}
+    require(len(cpus) == len(pairs) * 2, "overlapping sibling pairs")
+    coordinator = integer(trial, "coordinator")
+    require(trial.get("coordinator_shared") is (len(cores) == 8), "wrong coordinator mode")
+    require((coordinator in cpus) == trial["coordinator_shared"], "unexpected coordinator placement")
+    if background_rate:
+        background_cpu = integer(trial, "background_cpu")
+        require(background_cpu != coordinator and background_cpu not in cpus,
+                "unexpected background CPU allocation")
+    helper_cpus = {integer(core, "auxiliary_cpu") for core in cores.values()}
+    require(len(helper_cpus) == 1, "inconsistent runtime helper placement")
+    require(trial["coordinator_shared"] or not (cpus & helper_cpus),
+            "runtime helper allocated to a measured worker")
+    if environment is not None:
+        integer(trial, "seed")
+        requested = integer(trial, "footprint_kib")
+        footprint = sum(integer(core, "footprint_bytes") for core in cores.values())
+        expected_bytes = requested * 1024 * (len(cores) if requested in (16, 512) else 1)
+        require(footprint == expected_bytes, "per-core footprints do not match configuration")
+        check_environment(trial, pairs, helper_cpus, environment)
+    report = []
+    for primary, peer in pairs:
+        core = cores[primary]
+        accepted = integer(core, "accepted", 0 if rate else 1)
+        require(integer(core, "completed") == accepted == len(tasks[primary]),
+                "missing accepted or retired generation")
+        require(all(integer(core, key) == 0 for key in
+                    ("failed", "trace_loss", "occupancy_violations")),
+                "failed task, trace loss, or permit violation")
+        rejected = integer(core, "rejected")
+        overload = integer(core, "overload")
+        missed = integer(core, "missed")
+        if rate:
+            require(accepted + rejected + overload + missed == offers,
+                    "open-loop offer dispositions do not conserve arrivals")
+        else:
+            require(rejected + overload + missed == 0, "rejected saturation offer")
+        checks = integer(core, "occupancy_checks", 1)
+        require(integer(core, "occupancy_at_limit", 0 if rate else 1) <= checks, "invalid occupancy snapshots")
+        queue = defaultdict(list)
+        intervals = []
+        changes = sorted(limits[primary])
+        transitions = [change[:4] for change in changes]
+        previous_transition = start
+        for _, timestamp, _, _, _ in changes:
+            require(timestamp - previous_transition >= 500_000_000,
+                    "permit transition violated minimum dwell")
+            previous_transition = timestamp
+        permit_events = list(transitions)
+        residency = defaultdict(list)
+        latencies = defaultdict(list)
+        scheduled_latencies = defaultdict(list)
+        offer_ids = set()
+        dispositions = {name: defaultdict(lambda: defaultdict(int))
+                        for name in ("warmup", "measurement")}
+        on_time = defaultdict(list)
+
+        def register_offer(record):
+            offer_id = integer(record, "offer", 1)
+            require(offer_id not in offer_ids, "duplicate offer identifier")
+            require(offer_id <= offers, "invalid offer identifier")
+            offer_ids.add(offer_id)
+            stamp = integer(record, "scheduled_ns", origin)
+            require(stamp == origin + (offer_id - 1) * 1_000_000_000 // rate,
+                    "offer does not match open-loop schedule")
+            expected_vector = (((offer_id - 1) % 100) * percent) % 100 + percent >= 100
+            cls = record.get("class")
+            require(cls == ("ves" if expected_vector else "ts"), "offer class mismatch")
+            return stamp, cls, "warmup" if stamp < start else "measurement"
+
+        raw_drops = defaultdict(int)
+        for record in drops[primary]:
+            stamp, cls, window = register_offer(record)
+            decided = integer(record, "decided_ns", stamp)
+            reason = record.get("disposition")
+            if reason == "cutoff":
+                require(decided == end, "invalid offer cutoff")
+            elif reason == "admission_timeout":
+                require(stamp + deadline_budget <= decided < end, "invalid offer expiration")
+            elif reason == "backlog_rejected":
+                require(decided < min(end, stamp + deadline_budget), "invalid backlog rejection")
+            elif reason == "publication_rejected":
+                attempted = integer(record, "attempted_ns", stamp)
+                require(attempted <= decided and attempted < min(end, stamp + deadline_budget),
+                        "invalid publication attempt")
+            else:
+                raise ValueError("invalid offer disposition")
+            raw_drops[reason] += 1
+            dispositions[window][cls][reason] += 1
+        if rate:
+            require((raw_drops["publication_rejected"], raw_drops["backlog_rejected"],
+                     raw_drops["admission_timeout"] + raw_drops["cutoff"]) ==
+                    (rejected, overload, missed), "offer drops do not match counters")
+        per_workload = defaultdict(lambda: defaultdict(int))
+        carry_in = carry_out = permit_carry_in = permit_carry_out = 0
+        for identifier, task in tasks[primary].items():
+            require(identifier <= accepted, "generation outside accepted range")
+            cls = task.get("class")
+            offer_id = integer(task, "offer", 1)
+            if rate:
+                _, _, window = register_offer(task)
+            else:
+                require(offer_id == identifier, "invalid offer identifier")
+            expected_vector = (((offer_id - 1) % 100) * percent) % 100 + percent >= 100
+            require(cls == ("ves" if expected_vector else "ts"), "class mix differs from configuration")
+            entry, exit_cpu = (integer(task, key) for key in ("entry_cpu", "exit_cpu"))
+            require(entry in (primary, peer) and entry == exit_cpu, "unexpected worker placement")
+            scheduled = integer(task, "scheduled_ns", origin)
+            submitted = integer(task, "submitted_ns", scheduled)
+            require(scheduled == (origin + (offer_id - 1) * 1_000_000_000 // rate
+                                  if rate else submitted), "arrival does not match open-loop schedule")
+            confirmed = integer(task, "accepted_ns", submitted)
+            dispatched = integer(task, "dispatched_ns", submitted)
+            entered = integer(task, "started_ns", dispatched)
+            ended = integer(task, "ended_ns", entered)
+            settled = integer(task, "settled_ns", ended)
+            retired = integer(task, "retired_ns", settled)
+            grant_sequence = integer(task, "grant_sequence", 1)
+            settle_sequence = integer(task, "settlement_sequence", grant_sequence + 1)
+            permit_events.extend(((grant_sequence, dispatched, "grant", identifier),
+                                  (settle_sequence, settled, "settle", identifier)))
+            require(task.get("valid") is True, "incorrect or failed task")
+            require(submitted < end, "admitted after measurement cutoff")
+            phase = integer(task, "phase")
+            phase_stamp = scheduled if rate else submitted
+            require(phase == max(0, (phase_stamp - start) // 5_000_000_000),
+                    "task does not match the scheduled phase")
+            task_workload = workload
+            if workload == "mixed":
+                task_workload = "pointer-chase" if cls == "ves" else "scalar-integer"
+            if workload == "phase-switch":
+                task_workload = "pointer-chase" if phase % 2 else "scalar-integer"
+            units = steps * (64 if task_workload in ("avx2-fma", "avx512-fma") else 1)
+            measured = start <= retired < end
+            require(integer(task, "measured_units") == (units if measured else 0),
+                    "useful units do not match completion time")
+            intervals.append((entered, ended))
+            residency[entry].append((entered, ended))
+            # Publication may complete after a worker starts. Count only the
+            # conservative interval confirmed by the coordinator.
+            if confirmed < dispatched:
+                queue[cls].append((confirmed, dispatched))
+            if measured:
+                carry_in += submitted < start
+                latencies[cls].append(retired - submitted)
+                per_workload[cls][task_workload] += units
+            if rate:
+                require(submitted < scheduled + deadline_budget, "accepted offer submitted after deadline")
+                latency = retired - scheduled
+                timely = latency <= deadline_budget
+                dispositions[window][cls]["on_time" if timely else "retirement_timeout"] += 1
+                if window == "measurement":
+                    scheduled_latencies[cls].append(latency)
+                    if timely:
+                        on_time[cls].append(latency)
+            carry_out += retired >= end
+            permit_carry_in += dispatched < start <= settled
+            permit_carry_out += dispatched < end <= settled
+        reductions = []
+        if rate:
+            require(len(offer_ids) == offers, "offer ledger does not cover the schedule")
+        peak_permits = replay_permits(permit_events, integer(core, "permit_events"),
+                                      permits, reductions)
+        ready_intervals = [span for cls in active for span in queue[cls]]
+        backlog_peak, _ = overlap(ready_intervals, start, end)
+        maximum, overlap_ns = overlap(intervals, start, end)
+        require(maximum <= (2 if policy == "adaptive" else permits),
+                "running tasks exceeded the physical permit cap")
+        states = state_residency(intervals, transitions, permits, start, end)
+        require(all(overlap(spans, start, end)[0] <= 1 for spans in residency.values()),
+                "overlap on the same logical CPU")
+        classes = {
+            cls: {
+                "queue_nonempty_fraction": coverage(queue[cls], start, end),
+                "samples": len(latencies[cls]),
+                "completed_units_by_workload": dict(per_workload[cls]),
+                "units_per_second_by_workload": {
+                    kind: units / elapsed for kind, units in per_workload[cls].items()
+                },
+                "publication_to_retirement_ns": quantiles(latencies[cls]),
+                "scheduled_latency_samples": len(scheduled_latencies[cls]),
+                "scheduled_to_retirement_ns": quantiles(scheduled_latencies[cls]),
+            }
+            for cls in sorted(active)
+        }
+        if rate:
+            for cls, result in classes.items():
+                measured = dispositions["measurement"][cls]
+                count = sum(measured.values())
+                rank = (count * 99 + 99) // 100
+                finite = 0 < rank <= len(on_time[cls])
+                result.update(
+                    warmup_offers=dict(dispositions["warmup"][cls]),
+                    measurement_offers=dict(measured),
+                    all_offer_p99_finite=finite,
+                    all_offer_p99_ns=sorted(on_time[cls])[rank - 1] if finite else None,
+                )
+        report.append({
+            "primary": primary, "peer": peer,
+            "carry_in": carry_in, "carry_out": carry_out,
+            "permit_carry_in": permit_carry_in, "permit_carry_out": permit_carry_out,
+            "overlap_ns": overlap_ns, "max_running": maximum, "classes": classes,
+            "confirmed_ready_peak": backlog_peak, "peak_live_permits": peak_permits,
+            "limit_states": states, "limit_reductions": reductions,
+            "policy_windows": len(windows[primary]),
+            "usable_policy_windows": sum(window["usable"] for window in windows[primary]),
+            "limit_transitions": [{"sequence": sequence, "timestamp_ns": timestamp,
+                                   "limit": target, "reason": reason}
+                                  for sequence, timestamp, _, target, reason in changes],
+            "scheduled_offers": offers if rate else None, "rejected": rejected,
+            "overload": overload, "missed": missed,
+        })
+    saturated = all(
+        cls["queue_nonempty_fraction"] >= .99
+        for core in report for cls in core["classes"].values()
+    )
+    return {
+        **SCOPE, "mode": trial["mode"], "policy": policy, "seconds": elapsed,
+        "status": "smoke" if trial["mode"] == "smoke" else "unqualified",
+        "queue_saturation_observed": saturated,
+        "phase_boundaries_ns": boundaries if workload == "phase-switch" else [],
+        "cores": report,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("jsonl", type=Path)
+    parser.add_argument("--trace-sha256", required=True, help="independently recorded capture digest")
+    parser.add_argument("--environment", type=Path)
+    parser.add_argument("--binary-sha256")
+    parser.add_argument("--patch-sha256")
+    args = parser.parse_args()
+    try:
+        provenance = (args.environment, args.binary_sha256, args.patch_sha256)
+        require(not any(provenance) or all(provenance), "supply all provenance arguments")
+        metadata = None
+        if args.environment:
+            environment = list(read_rows([args.environment.read_text()]))
+            require(len(environment) == 1 and type(environment[0]) is dict,
+                    "invalid environment receipt")
+            metadata = environment[0]
+            require(type(metadata.get("exit_code")) is int and metadata["exit_code"] == 0,
+                    "trial process did not exit successfully")
+            require(metadata.get("scope") == SCOPE["scope"] and "release_score" in metadata
+                    and metadata["release_score"] is None, "invalid environment scope")
+            require(metadata.get("binary_sha256") == args.binary_sha256
+                    and metadata.get("candidate_diff_sha256") == args.patch_sha256
+                    and metadata.get("trace_sha256") == args.trace_sha256,
+                    "environment does not match the independently supplied pins")
+
+        # Parse and hash the same byte stream before emitting any result.
+        summary = hashlib.sha256()
+        with args.jsonl.open("rb") as capture:
+            def hashed_lines():
+                for line in capture:
+                    summary.update(line)
+                    yield line.decode("utf-8")
+            result = audit(read_rows(hashed_lines()), metadata)
+        require(summary.hexdigest() == args.trace_sha256,
+                "trace does not match the capture digest")
+        result["provenance_pins_matched"] = bool(args.environment)
+    except (OSError, ValueError) as error:
+        print(json.dumps({**SCOPE, "status": "invalid", "error": str(error)}))
+        return 2
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -196,6 +196,7 @@ struct topology_backing {
   explicit topology_backing(cpu_placement const &) noexcept;
 
   cpu_placement placement;
+  std::atomic<unsigned> development_limit{};
   std::array<admission::core_state, workers::fabric::max_lanes> cores{};
   std::array<cpu_worker, workers::fabric::max_lanes - 1> extra{};
 };
@@ -283,12 +284,14 @@ struct managed_flow {
 
 struct state {
   explicit state(runtime_config const &, runtime_control &,
-                 admission::configuration_policy const &,
-                 topology_backing *) noexcept;
+                 admission::configuration_policy const &, topology_backing *,
+                 std::span<workers::slot>) noexcept;
   static auto make(runtime_config const &,
                    admission::configuration_policy const &,
                    std::optional<development_smt_config> = {}) noexcept
       -> std::expected<runtime_owner, initialization_error>;
+  static bool set_smt_limit(runtime_owner const &, unsigned, void *,
+                            void (*)(void *, unsigned) noexcept) noexcept;
   static auto inspect_smt(runtime_owner const &) noexcept
       -> std::optional<development_smt_usage>;
   static void *cpu_entry(void *) noexcept;

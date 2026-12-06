@@ -105,3 +105,37 @@ add_test(NAME sched-flow.runtime-provider-installed
     -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake")
 set_tests_properties(sched-flow.runtime-provider-installed
   PROPERTIES LABELS "consumer;provider" TIMEOUT 120)
+
+option(SCHED_FLOW_BUILD_SATURATED_SMT "Build the development-only saturated SMT runner" OFF)
+if(SCHED_FLOW_BUILD_SATURATED_SMT)
+  add_executable(sched-flow-saturated-smt
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_smt.cpp"
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_avx2.cpp"
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_avx512.cpp")
+  set_source_files_properties(
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_avx2.cpp"
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  set_source_files_properties(
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_avx512.cpp"
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
+  target_link_libraries(sched-flow-saturated-smt PRIVATE sched_flow::runtime
+    sched-flow-operation-control PkgConfig::SchedFlowLiburing)
+  target_include_directories(sched-flow-saturated-smt PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/runtime"
+    "${PROJECT_SOURCE_DIR}/src/cpu/admission"
+    "${PROJECT_SOURCE_DIR}/src/cpu/workers"
+    "${PROJECT_SOURCE_DIR}/src/cpu/kernels"
+    "${PROJECT_SOURCE_DIR}/src/io/uring"
+    "${PROJECT_SOURCE_DIR}/src/io/files")
+  set_target_properties(sched-flow-saturated-smt PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-saturated-smt PRIVATE -Wall -Wextra -Wpedantic)
+  add_executable(sched-flow-saturated-controller-test
+    "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_controller_test.cpp")
+  target_compile_features(sched-flow-saturated-controller-test PRIVATE cxx_std_23)
+  set_target_properties(sched-flow-saturated-controller-test PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-saturated-controller-test PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME sched-flow.saturated-controller COMMAND sched-flow-saturated-controller-test)
+  set_tests_properties(sched-flow.saturated-controller PROPERTIES LABELS unit TIMEOUT 20)
+endif()

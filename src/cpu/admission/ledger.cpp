@@ -488,12 +488,12 @@ auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
   }
 
   if (result.status == status::committed) {
-    if (prefer_core && cores_[core].active_ == cores_[core].limit_)
+    if (prefer_core && cores_[core].active_ >= cores_[core].limit_)
       return {status::core_permits};
 
-    if (active_ == limit_)
+    if (active_ >= limit_)
       result = {status::global_permits};
-    else if (cores_[core].active_ == cores_[core].limit_)
+    else if (cores_[core].active_ >= cores_[core].limit_)
       result = {status::core_permits};
   }
 
@@ -569,6 +569,24 @@ auto ledger::try_commit(segment &item, std::size_t core, accounting_time time,
   return result;
 }
 
+auto ledger::try_set_core_limit(std::size_t core, std::uint32_t limit) noexcept
+    -> std::expected<void, error> {
+  gate_attempt const attempt{gate_};
+
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+
+  if (limit_ == 0)
+    return std::unexpected(error::unconfigured);
+  if (core >= cores_.size() || limit == 0 || limit > limit_ ||
+      cores_[core].limit_ == 0)
+    return std::unexpected(error::invalid_request);
+
+  cores_[core].limit_ = limit;
+
+  return {};
+}
+
 auto ledger::try_settle(segment &item) noexcept -> status {
   gate_attempt const attempt{gate_};
 
@@ -638,8 +656,11 @@ auto ledger::try_available(std::size_t core) noexcept
   if (core >= cores_.size())
     return std::unexpected(error::invalid_request);
 
-  return availability{limit_ - active_,
-                      cores_[core].limit_ - cores_[core].active_};
+  auto const &state = cores_[core];
+
+  return availability{limit_ - active_, state.limit_ > state.active_
+                                            ? state.limit_ - state.active_
+                                            : 0U};
 }
 
 auto ledger::try_project_traffic(accounting_time time) noexcept
