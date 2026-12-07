@@ -112,5 +112,9 @@ contains fixed-arm controls; the independent contrast supplies the candidate
 policy. Class offer counts, placement and phase lengths must match geometry.
 The slot reuse check excludes seed-only changes; even a passing check does not
 establish independently varied effective inputs, real saturation, custody,
-qualification, or release authority. It does not compare different plans;
-the caller must also reject reuse across cells and phases.
+qualification, or release authority. `smt_matrix.assemble` additionally takes
+independently authenticated ordered phase/cell identities, per-cell inputs and
+budgets, and a combined matrix byte/record budget. It rejects seed-only work
+reuse and capture reuse across cells and phases before decoding any block.
+The caller remains responsible for authentication, custody and the memory
+budget, and a passing matrix is diagnostic rather than qualification evidence.

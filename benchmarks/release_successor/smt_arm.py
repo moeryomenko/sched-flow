@@ -52,6 +52,11 @@ def assemble(plan, limits, contrast, pins, captures, budget):
     """
     plan, contrast, pins, captures = (copy.deepcopy(value) for value in
                                       (plan, contrast, pins, captures))
+    _preflight(plan, limits, contrast, pins, captures, budget)
+    return _replay(plan, contrast, pins, captures)
+
+
+def _preflight(plan, limits, contrast, pins, captures, budget):
     native_geometry.validate_plan(plan, limits, _project)
     if plan["cell"][0] != "saturated-smt":
         raise ValueError("unsupported family")
@@ -96,6 +101,10 @@ def assemble(plan, limits, contrast, pins, captures, budget):
                 records += block_records
                 if size > budget["bytes"] or records > budget["records"]:
                     raise ValueError("combined capture budget exceeded")
+    return size, records, frozenset(seen)
+
+
+def _replay(plan, contrast, pins, captures):
     output = []
     for slot, pinned, captured in zip(plan["slots"], pins, captures):
         arms = {}
