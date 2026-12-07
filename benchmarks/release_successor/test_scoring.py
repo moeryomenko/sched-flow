@@ -152,8 +152,19 @@ class PhaseManifestTests(unittest.TestCase):
                         for arm, source in receipt.items() if arm in ("fixed", "candidate")}
                 finally:
                     os.close(directory_fd)
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    pins = {(slot, arm): source["sha256"]
+                            for slot, receipt in receipts["pairs"].items()
+                            for arm, source in receipt.items() if arm in ("fixed", "candidate")}
+                    spooled = scoring.score_verified_spool(frozen_score, plan, receipts,
+                        directory_fd, pins, max(map(len, snapshots.values())),
+                        sum(map(len, snapshots.values())))
+                finally:
+                    os.close(directory_fd)
                 actual = scoring.score_verified_snapshots(frozen_score, plan, receipts, snapshots)
                 expected = frozen_score.score(plan, receipts, directory)
+                self.assertEqual(spooled["status"], expected["status"])
                 self.assertEqual(actual["status"], expected["status"])
                 self.assertEqual(actual["release_status"], "inconclusive")
                 self.assertEqual(actual["selected"], expected["selected"])

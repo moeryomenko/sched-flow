@@ -79,6 +79,34 @@ class CaptureReaderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.read()
 
+    def test_spool_checks_independent_pin_and_total_bound(self):
+        receipts = {"pairs": {"one": {"fixed": {"path": "nested/capture", "sha256": self.pin},
+                                       "candidate": {"path": "nested/capture", "sha256": self.pin}}}}
+        pins = {("one", "fixed"): self.pin, ("one", "candidate"): self.pin}
+        plan = {"adapter": "synthetic-blocks"}
+        directories = []
+        class Scorer:
+            @staticmethod
+            def score(plan, copied, directory):
+                directories.append(directory)
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                for arm in ("fixed", "candidate"):
+                    source = copied["pairs"]["one"][arm]
+                    self.assertNotEqual(source["path"], "nested/capture")
+                    self.assertEqual((directory / source["path"]).read_bytes(), self.payload)
+                return {"status": "inconclusive"}
+        result = scoring.score_verified_spool(Scorer, plan, receipts, self.fd, pins,
+                                              len(self.payload), len(self.payload) * 2)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertFalse(directories[0].exists())
+        with self.assertRaises(ValueError):
+            scoring.score_verified_spool(Scorer, plan, receipts, self.fd, pins,
+                                         len(self.payload), len(self.payload) * 2 - 1)
+        pins[("one", "fixed")] = "b" * 64
+        with self.assertRaises(ValueError):
+            scoring.score_verified_spool(Scorer, plan, receipts, self.fd, pins,
+                                         len(self.payload), len(self.payload) * 2)
+
     def test_rejects_nonregular_file(self):
         os.mkfifo(self.root / "fifo")
         with self.assertRaises(ValueError):

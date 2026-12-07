@@ -5,9 +5,12 @@ a release decision.
 """
 
 import hashlib
+import io
 import json
 import os
 import stat
+import tempfile
+from pathlib import Path
 from contextlib import ExitStack
 import re
 
@@ -229,14 +232,13 @@ def validate_evidence(evidence, cell, phase, manifest_sha256, plan_sha256,
     return reasons
 
 
-def read_capture_snapshot(directory_fd, path, expected_sha256, max_bytes):
-    """Read a pinned regular file beneath a trusted open directory into bytes.
+def _copy_capture(directory_fd, path, expected_sha256, max_bytes, sink):
+    """Copy a pinned regular file beneath a trusted open directory to a sink.
 
     The caller independently authenticates the directory, digest and size bound.
     Every path component is opened without following symlinks. The descriptor,
-    file metadata, reopened path, length and digest are checked before returning
-    immutable bytes. The caller owns directory_fd. On unsupported platforms the
-    operation fails closed. Memory use is proportional to max_bytes.
+    file metadata, reopened path, length and digest are checked after copying.
+    The caller owns directory_fd. Unsupported platforms fail closed.
     """
     if (not isinstance(path, str) or not path or path.startswith("/") or
         chr(92) in path or "\x00" in path or
@@ -275,25 +277,80 @@ def read_capture_snapshot(directory_fd, path, expected_sha256, max_bytes):
             raise ValueError("capture is not a regular file")
         if before.st_size > max_bytes:
             raise ValueError("capture exceeds size bound")
-        data = bytearray()
+        length = 0
         digest = hashlib.sha256()
         while True:
-            chunk = os.read(fd, min(65536, max_bytes - len(data) + 1))
+            chunk = os.read(fd, min(65536, max_bytes - length + 1))
             if not chunk:
                 break
-            data.extend(chunk)
-            if len(data) > max_bytes:
+            length += len(chunk)
+            if length > max_bytes:
                 raise ValueError("capture exceeds size bound")
             digest.update(chunk)
+            sink.write(chunk)
         after = os.fstat(fd)
         reopened, new_directories = open_path(stack)
         current = os.fstat(reopened)
         if (identity(before) != identity(after) or identity(before) != identity(current)
-            or directories != new_directories or len(data) != before.st_size):
+            or directories != new_directories or length != before.st_size):
             raise ValueError("capture changed during read")
         if digest.hexdigest() != expected_sha256:
             raise ValueError("capture digest mismatch")
-        return bytes(data)
+        return length
+
+
+def read_capture_snapshot(directory_fd, path, expected_sha256, max_bytes):
+    """Read a pinned capture into immutable memory with a per-file bound."""
+    with io.BytesIO() as sink:
+        _copy_capture(directory_fd, path, expected_sha256, max_bytes, sink)
+        return sink.getvalue()
+
+
+def score_verified_spool(scorer, plan, receipts, directory_fd, capture_pins,
+                         max_capture_bytes, max_total_bytes):
+    """Replay pinned captures from a bounded private spool; return v1 report.
+
+    capture_pins maps (slot, arm) to independently authenticated SHA-256 values.
+    Caller authenticates the input directory and both byte bounds. The scorer
+    must be the frozen whole-arm scorer; this is not a release qualification.
+    The spool exists only during this call; source paths are never passed to it.
+    """
+    if not isinstance(plan, dict) or plan.get("adapter") not in ("native-blocks", "synthetic-blocks"):
+        raise ValueError("only whole-arm adapters are supported")
+    if (not isinstance(receipts, dict) or not isinstance(receipts.get("pairs"), dict)
+        or not isinstance(capture_pins, dict) or type(max_capture_bytes) is not int
+        or type(max_total_bytes) is not int or min(max_capture_bytes, max_total_bytes) < 0):
+        raise ValueError("invalid receipts, pins or bounds")
+    copied = dict(receipts)
+    copied["pairs"] = {}
+    used = set()
+    total = 0
+    with tempfile.TemporaryDirectory(prefix="sched-flow-score-") as temporary:
+        directory = Path(temporary)
+        for slot, receipt in receipts["pairs"].items():
+            if not isinstance(slot, str) or not isinstance(receipt, dict):
+                raise ValueError("invalid receipt")
+            copied_receipt = dict(receipt)
+            for arm in ("fixed", "candidate"):
+                if arm not in receipt:
+                    continue
+                source = receipt[arm]
+                key = (slot, arm)
+                if (not isinstance(source, dict) or set(source) != {"path", "sha256"}
+                    or not _digest(capture_pins.get(key)) or source["sha256"] != capture_pins[key]):
+                    raise ValueError("capture receipt differs from independent pin")
+                name = f"capture-{len(used)}"
+                target = directory / name
+                with target.open("xb") as sink:
+                    total += _copy_capture(directory_fd, source["path"], capture_pins[key],
+                                           min(max_capture_bytes, max_total_bytes - total), sink)
+                target.chmod(0o400)
+                copied_receipt[arm] = {"path": name, "sha256": capture_pins[key]}
+                used.add(key)
+            copied["pairs"][slot] = copied_receipt
+        if set(capture_pins) != used:
+            raise ValueError("unreferenced capture pin")
+        return scorer.score(plan, copied, directory)
 
 
 def score_verified_snapshots(scorer, plan, receipts, captures):
