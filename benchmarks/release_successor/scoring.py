@@ -736,14 +736,16 @@ def replay_cell(*, scorer, evidence_bytes, evidence_sha256, plan_bytes,
     capture_pins covers every planned (slot, arm), using None for independently
     confirmed missing captures. Native arm_binary_roles maps each arm to its
     independently authenticated build receipt binary role. Synthetic mode is
-    test-only and cannot establish release qualification or authority.
+    test-only and cannot establish release qualification or authority. It uses
+    the same capture scope schema but permits empty binary role maps and no
+    native build identity.
     """
     for raw, pin in ((evidence_bytes, evidence_sha256),
                      (receipts_bytes, receipts_sha256)):
         if type(raw) is not bytes or not _digest(pin) or hashlib.sha256(raw).hexdigest() != pin:
             raise ValueError("input byte pin mismatch")
     try:
-        evidence = scorer.decode_json(evidence_bytes)
+        evidence = scorer.decode_json(evidence_bytes.decode("utf-8"))
         receipts = scorer.decode_json(receipts_bytes)
         plan = validate_score_plan(scorer, plan_bytes, plan_sha256, cell, phase,
                                    expected_cell, build, synthetic_test=synthetic_test)
@@ -775,6 +777,26 @@ def replay_cell(*, scorer, evidence_bytes, evidence_sha256, plan_bytes,
             pin = capture_pins[(slot, arm)]
             if (pin is not None and not _digest(pin)) or observed != pin:
                 raise ValueError("capture differs from independent pin")
+        capture_fields = {"host_id", "boot_id", "cgroup_id", "cpus",
+                          "memory_max_bytes", "memory_swap_max_bytes",
+                          "scratch_max_bytes", "network"}
+        if not isinstance(capture_scope, dict) or set(capture_scope) != capture_fields:
+            raise ValueError("invalid independent capture scope fields")
+        for name in ("host_id", "boot_id", "cgroup_id"):
+            value = capture_scope[name]
+            if not isinstance(value, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", value) is None:
+                raise ValueError("invalid capture scope identifier")
+        cpus = capture_scope["cpus"]
+        if (not isinstance(cpus, list) or not cpus or
+            any(type(cpu) is not int or cpu < 0 for cpu in cpus) or
+            cpus != sorted(set(cpus))):
+            raise ValueError("invalid capture CPU scope")
+        for name in ("memory_max_bytes", "memory_swap_max_bytes", "scratch_max_bytes"):
+            if type(capture_scope[name]) is not int or capture_scope[name] < 0:
+                raise ValueError("invalid capture resource bound")
+        network = ("private-netns-ipv4-loopback" if expected_cell[0] == "ordinary-tcp" else "none")
+        if capture_scope["network"] != network:
+            raise ValueError("invalid capture network scope")
         if not synthetic_test:
             if (not isinstance(artifact_scope, dict) or
                 set(artifact_scope) != {"revision", "tree", "binaries", "dependencies"} or
