@@ -216,3 +216,18 @@ not integrate with `RoleResolver`, validate original-request operational
 authority, establish custody, read files, or permit real-mode use. A future
 resolver integration must preserve those independent checks and cannot turn
 synthetic results into qualification or release authorization.
+
+## Standalone scan diagnostic
+
+`scan_diagnostic.project` bounds a frozen scan ledger and projects its actual
+source recipe and ordered offsets and offer times. Equivalent seed values whose
+unused high bits change do not establish distinct work. `scan_diagnostic.inspect`
+audits bounded, pinned capture bytes through the frozen native scan reconciler,
+including its fixed/observe policy, cache, placement and resource checks.
+
+The native scan capture does not witness the consumed input offsets or source
+seed. The result therefore reports `input_binding` as `unavailable`; it is not
+wired into native matrix or signed evidence resolution and establishes no
+execution identity, custody, qualification or release authorization. Future
+integration requires independently verified input binding and the remaining
+whole-arm geometry and lifecycle checks.
