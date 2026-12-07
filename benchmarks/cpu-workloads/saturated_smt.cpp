@@ -112,11 +112,12 @@ bool vector_offer(std::uint64_t id, unsigned percent) noexcept {
 struct event {
   std::uint64_t generation{}, offer{};
   std::uint64_t grant_sequence{}, settlement_sequence{};
-  tick scheduled{}, settled{};
+  tick scheduled{}, settled{}, policy_sample{};
   tick submitted{}, accepted{}, dispatched{}, started{}, ended{}, retired{};
   int entry_cpu{-1}, exit_cpu{-1};
   bool vector{}, valid{};
   unsigned phase{};
+  std::size_t policy_observation_index{};
   std::uint64_t units{};
 };
 
@@ -524,9 +525,14 @@ struct run_core {
     ++completed;
     failed += !item.valid;
 
-    if (adaptive && item.valid)
-      adaptive->record(item.vector, kind == workload::phase ? item.phase : 0U,
-                       item.submitted, item.retired, item.units);
+    if (adaptive && item.valid) {
+      item.policy_observation_index = window_count;
+      const auto phase = kind == workload::phase ? item.phase : 0U;
+      item.policy_sample = adaptive
+                               ->record(item.vector, phase, item.submitted,
+                                        item.retired, item.units)
+                               .value_or(0);
+    }
 
     if (events.size() == trace_capacity)
       ++trace_loss;
@@ -785,8 +791,25 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
               << ",\"ts_p99_ns\":" << window.p99[0]
               << ",\"ves_p99_ns\":" << window.p99[1] << std::boolalpha
               << ",\"backlog\":" << window.backlog
+              << ",\"eligible\":" << window.eligible
+              << ",\"overflow\":" << window.overflow
               << ",\"usable\":" << window.usable
-              << ",\"retained\":" << window.retained << "}\n";
+              << ",\"retained\":" << window.retained << ",\"guard_cohort\":";
+
+    if (window.guard) {
+      auto const &guard = *window.guard;
+
+      std::cout << "{\"start_ns\":" << guard.start
+                << ",\"units\":" << guard.units
+                << ",\"ts_samples\":" << guard.samples[0]
+                << ",\"ves_samples\":" << guard.samples[1]
+                << ",\"ts_p99_ns\":" << guard.p99[0]
+                << ",\"ves_p99_ns\":" << guard.p99[1] << '}';
+    } else {
+      std::cout << "null";
+    }
+
+    std::cout << "}\n";
   }
 
   constexpr std::array<std::string_view, 4> dispositions{
@@ -823,7 +846,15 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
               << (item.valid && start <= item.retired && item.retired < end
                       ? item.units
                       : 0)
-              << ",\"valid\":" << std::boolalpha << item.valid << "}\n";
+              << ",\"valid\":" << std::boolalpha << item.valid;
+    if (runtime.adaptive) {
+      std::cout << ",\"policy_observation_index\":"
+                << item.policy_observation_index;
+      if (item.policy_sample)
+        std::cout << ",\"policy_sample_ns\":" << item.policy_sample;
+    }
+
+    std::cout << "}\n";
   }
 }
 
@@ -1064,6 +1095,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   placement.verify(coordinator);
   std::cout << "{\"type\":\"trial\",\"scope\":\"development-only\",\"release_"
                "score\":null"
+            << (use_adaptive ? ",\"controller_observation_version\":2" : "")
             << ",\"mode\":\""
             << (offered_rate                    ? "open-loop"
                 : warmup == 10 && seconds >= 30 ? "saturation"

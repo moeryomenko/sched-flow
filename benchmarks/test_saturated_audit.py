@@ -1,10 +1,12 @@
 """Small synthetic capture used only to test invariant re-derivation."""
+from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "cpu-workloads"))
-from saturated_audit import audit, replay_permits
+from saturated_audit import audit, audit_policy_observations, replay_permits
 
 
 def smoke():
@@ -35,6 +37,90 @@ class SaturatedAuditTest(unittest.TestCase):
             replay_permits(events[:4] + [(5, 4, "grant", 3)], 5, 2)
         with self.assertRaisesRegex(ValueError, "gap or duplicate"):
             replay_permits(events[:4] + events[5:], 6, 2)
+
+    def test_pooled_observation_replay(self):
+        window_ns = 100_000_000
+        windows = []
+        samples = defaultdict(list)
+
+        def add_window(index, limit, latency, units):
+            start = index * window_ns
+            for cls in ("ts", "ves"):
+                samples[len(windows)].extend((cls, start, start + latency, units, 0, start)
+                                             for _ in range(60))
+            window = dict(start_ns=start, observed_ns=start + window_ns, phase=0,
+                          limit=limit, units=120 * units, backlog=True, overflow=False,
+                          eligible=True, usable=False, retained=False, guard_cohort=None,
+                          ts_samples=60, ves_samples=60, ts_p99_ns=latency, ves_p99_ns=latency)
+            if index in (2, 3, 4, 8, 9, 10):
+                window.update(usable=True, guard_cohort=dict(
+                    start_ns=start - 2 * window_ns, units=360 * units,
+                    ts_samples=180, ves_samples=180, ts_p99_ns=latency, ves_p99_ns=latency))
+            windows.append(window)
+
+        for index in range(5):
+            add_window(index, 1, 100, 1)
+        for index in range(6, 11):
+            add_window(index, 2, 120, 2)
+        changes = [(1, 5 * window_ns, "limit", 2, "explore"),
+                   (2, 11 * window_ns, "limit", 1, "guard_failed")]
+
+        def replay(rows, transitions=changes, latencies=samples):
+            audit_policy_observations(rows, transitions, latencies, {"ts", "ves"}, 0, [])
+
+        replay(windows)
+        for name, value in (("start_ns", 3 * window_ns), ("units", 50),
+                            ("ts_samples", 181), ("ves_p99_ns", 100)):
+            with self.subTest(field=name), self.assertRaisesRegex(ValueError, "pooled guard"):
+                corrupt = deepcopy(windows)
+                corrupt[7]["guard_cohort"][name] = value
+                replay(corrupt)
+        corrupt = deepcopy(windows)
+        corrupt[5]["guard_cohort"] = windows[4]["guard_cohort"]
+        with self.assertRaisesRegex(ValueError, "pooled guard crosses"):
+            replay(corrupt)
+        with self.assertRaisesRegex(ValueError, "missing pooled guard transition"):
+            replay(windows, changes[:-1])
+        corrupt_samples = deepcopy(samples)
+        omitted = corrupt_samples[0][0]
+        corrupt_samples[0][0] = (*omitted[:-1], None)
+        with self.assertRaisesRegex(ValueError, "missing or unexpected policy sample marker"):
+            replay(windows, latencies=corrupt_samples)
+        trailing = deepcopy(samples)
+        trailing_ns = windows[-1]["observed_ns"] + window_ns
+        trailing[len(windows)].append(("ts", trailing_ns, trailing_ns + 15, 1, 0, trailing_ns))
+        replay(windows, latencies=trailing)
+        trailing[len(windows)][0] = omitted
+        with self.assertRaisesRegex(ValueError, "points to a completed window"):
+            replay(windows, latencies=trailing)
+        corrupt_samples[0].pop(0)
+        with self.assertRaisesRegex(ValueError, "marked tasks"):
+            replay(windows, latencies=corrupt_samples)
+
+    def test_pooled_observation_discards_partial_phase_window(self):
+        window = 100_000_000
+        boundary = 150_000_000
+        observations = [
+            dict(start_ns=0, observed_ns=window, phase=0, limit=1, units=1,
+                 backlog=True, overflow=False, eligible=True, usable=False, retained=False,
+                 guard_cohort=None, ts_samples=1, ves_samples=0,
+                 ts_p99_ns=15, ves_p99_ns=0),
+            dict(start_ns=boundary, observed_ns=boundary + window, phase=1, limit=1,
+                 units=1, backlog=True, overflow=False, eligible=True, usable=False,
+                 retained=False, guard_cohort=None, ts_samples=1, ves_samples=0,
+                 ts_p99_ns=15, ves_p99_ns=0),
+        ]
+        samples = {
+            0: [("ts", 0, 15, 1, 0, 0)],
+            1: [("ts", window, window + 1, 1, 0, window),
+                ("ts", boundary, boundary + 15, 1, 1, boundary)],
+        }
+        audit_policy_observations(observations, [], samples, {"ts"}, 0, [0, boundary])
+        samples[1][1] = ("ts", boundary, boundary + 15, 1, 1, None)
+        with self.assertRaisesRegex(ValueError, "missing or unexpected policy sample marker"):
+            audit_policy_observations(observations, [], samples, {"ts"}, 0, [0, boundary])
+        with self.assertRaisesRegex(ValueError, "missing initial pooled"):
+            audit_policy_observations(observations[1:], [], samples, {"ts"}, 0, [0, boundary])
 
     def test_derives_measured_results(self):
         report = audit(smoke())

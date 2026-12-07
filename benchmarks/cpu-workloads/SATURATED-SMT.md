@@ -70,17 +70,36 @@ limit under its dispatch lock. Use `adaptive` in the same position as
 timeout 30s "$bin" 1 adaptive 50 0 7 20000 phase-switch 512 52 > adaptive-phase.jsonl
 ```
 
-The controller uses 100 ms observations, three-window hysteresis and a
-500 ms minimum dwell. A window needs confirmed backlog and 100 completion
-samples for each active class. It compares windows within the same
-workload phase, seeks a 5% useful-rate gain, and limits the per-class p99
-increase to 10%. The first window after an applied change is excluded
-from comparisons. Three consecutive adverse or unusable windows trigger
-fallback once dwell permits it. The controller holds the fallback for
-the declared phase, then refreshes the baseline when the phase changes.
-Captures retain the sampled rates, per-class p99, sample counts, and
-backlog qualification for controller windows. Adaptive mixed workloads
-return 77 until their work units can be normalized.
+The controller observes nominal 100 ms windows and waits at least 500 ms
+between permit changes. An eligible window has confirmed backlog, positive
+retired work, no sample overflow, and an observation within 110 ms. The
+first 100 ms after an applied change is excluded. Both permit states use
+three contiguous eligible windows in the same workload phase and state.
+The controller computes nearest-rank p99 from the combined retirement
+latencies, with at least 100 raw samples per active class. It divides
+total useful units by the observed cohort span. A new baseline is chosen
+at exploration once dwell permits it.
+
+Three consecutive guard decisions are required. The controller seeks at
+least 5% more useful work per second and allows a maximum 10% p99 increase
+per class. The rolling cohorts overlap, so their decisions are correlated.
+Three adverse decisions trigger fallback after dwell. Three unusable
+decisions also trigger fallback, with clean windows rebuilding a partial
+cohort exempt from the unusable count. Starvation, late observation,
+sample overflow, a permit change or a new phase clears cohort history.
+The controller holds fallback for the phase and refreshes the baseline
+when the phase changes.
+
+Adaptive captures identify controller observation version 2. Individual
+windows and guard cohorts have separate counts, p99 and useful units.
+The auditor uses the per-task collection observation index and membership
+markers to rederive which retirements contributed to each completed
+window, the exact pooled p99 and the guard decisions. Unclosed windows
+supply no controller evidence. Historical captures retain their original
+single-window audit rules. Earlier held-out results apply to the historical
+controller. Calibrate and freeze this controller before a fresh held-out
+run. Adaptive mixed workloads return 77 until their work units can be
+normalized.
 
 The trace includes sequenced permit commits, settlements and applied
 limit changes at the fabric lock. The auditor replays the ledger from

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Audit the fixed-permit scalar runner's development JSONL event stream."""
+"""Audit the SMT runner's development JSONL event stream."""
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 import hashlib
 import json
 from pathlib import Path
@@ -21,6 +21,162 @@ def integer(record, key, minimum=0):
     value = record.get(key)
     require(type(value) is int and value >= minimum, f"invalid {key}")
     return value
+
+
+POLICY_WINDOW_NS = 100_000_000
+POLICY_DWELL_NS = 500_000_000
+POLICY_CLASS_CAPACITY = 8192
+POLICY_CLASS_MINIMUM = 100
+POLICY_CLASSES = ("ts", "ves")
+
+
+def policy_p99(samples):
+    return sorted(samples)[(len(samples) * 99 + 99) // 100 - 1] if samples else 0
+
+
+def audit_policy_observations(windows, changes, samples, active, start, boundaries):
+    """Replay the versioned cohorts and guard streaks from marked task retirements."""
+    require(windows and windows[0]["start_ns"] == start,
+            "missing initial pooled policy observation")
+    history = deque(maxlen=3)
+    decisions = []
+    baseline = None
+    blocked = retained = False
+    good = bad = invalid = 0
+    applied_at = start
+    limit = 1
+    phase = 0
+    previous_end = None
+    last_closed = start
+    changes = deque(changes)
+    for index, window in enumerate(windows):
+        low, high = window["start_ns"], window["observed_ns"]
+        while changes and changes[0][1] <= low:
+            _, timestamp, _, limit, reason = changes.popleft()
+            if reason == "phase_reset":
+                require(any(applied_at < boundary <= timestamp for boundary in boundaries),
+                        "phase reset without a new workload phase")
+            else:
+                require(decisions and decisions.pop() == reason,
+                        "transition does not match the pooled guard decision")
+            require(low >= timestamp + POLICY_WINDOW_NS,
+                    "observation during transition cooldown")
+            applied_at = timestamp
+            blocked = reason in ("guard_failed", "insufficient")
+            history.clear()
+            previous_end = None
+            good = bad = invalid = 0
+            retained = False
+        require(not decisions, "missing pooled guard transition")
+        require(not changes or changes[0][1] >= high,
+                "transition inside controller observation")
+        require(window["limit"] == limit, "observation limit differs from permit trace")
+        require(low >= applied_at, "observation precedes its permit state")
+        phase_changed = window["phase"] != phase
+        if phase_changed:
+            require(limit == 1, "new workload phase lacks one-permit reset")
+            phase = window["phase"]
+            require(low >= boundaries[phase], "observation crosses a workload phase")
+            if applied_at < boundaries[phase]:
+                blocked = False
+            history.clear()
+            previous_end = None
+            good = bad = invalid = 0
+            retained = False
+        require(previous_end is None or low == previous_end,
+                "noncontiguous controller observations")
+        previous_end = high
+
+        data = {cls: [] for cls in POLICY_CLASSES}
+        units = 0
+        overflow = False
+        for cls, submitted, retired, work, task_phase, marked in samples.get(index, ()):
+            # A phase reset discards the in-progress window without emitting
+            # an observation. Its retirements have the next observation index.
+            if (phase_changed and marked is not None and
+                    last_closed <= marked < low and retired < low and task_phase < phase):
+                continue
+            belongs = (submitted >= applied_at and low <= retired < low + POLICY_WINDOW_NS and
+                       (not boundaries or task_phase == phase))
+            full = len(data[cls]) == POLICY_CLASS_CAPACITY
+            overflow |= belongs and full
+            expected_marker = low if belongs and not full else None
+            require(marked == expected_marker, "missing or unexpected policy sample marker")
+            if expected_marker is not None:
+                data[cls].append(retired - submitted)
+                units += work
+        require(window["units"] == units, "policy observation units differ from marked tasks")
+        for cls, latencies in data.items():
+            n = len(latencies)
+            require(n == window[f"{cls}_samples"] and
+                    window[f"{cls}_p99_ns"] == policy_p99(latencies),
+                    "policy observation samples differ from marked tasks")
+        last_closed = high
+        require(window["overflow"] is overflow, "policy sample overflow mismatch")
+        eligible = (not window["overflow"] and window["backlog"] and units > 0 and
+                    high - low <= POLICY_WINDOW_NS + POLICY_WINDOW_NS // 10)
+        require(window["eligible"] is eligible, "incorrect policy window eligibility")
+        if eligible:
+            history.append((low, units, data))
+        else:
+            history.clear()
+
+        cohort = window["guard_cohort"]
+        usable = False
+        if len(history) == history.maxlen:
+            require(type(cohort) is dict, "missing pooled guard cohort")
+            require(integer(cohort, "start_ns") == history[0][0] and
+                    integer(cohort, "units") == sum(row[1] for row in history),
+                    "pooled guard span or units do not match its windows")
+            usable = True
+            for cls in POLICY_CLASSES:
+                latencies = [value for row in history for value in row[2][cls]]
+                require(integer(cohort, f"{cls}_samples") == len(latencies) and
+                        integer(cohort, f"{cls}_p99_ns") == policy_p99(latencies),
+                        "pooled guard samples differ from its windows")
+                if cls in active:
+                    usable &= len(latencies) >= POLICY_CLASS_MINIMUM
+        else:
+            require(cohort is None, "pooled guard crosses an ineligible window, phase or state")
+        require(window["usable"] is usable, "incorrect pooled guard eligibility")
+
+        elapsed = high - applied_at
+        if not usable:
+            good = bad = 0
+            invalid = 0 if eligible and cohort is None else invalid + 1
+            if limit == 2 and invalid >= 3 and elapsed >= POLICY_DWELL_NS:
+                decisions.append("insufficient")
+        else:
+            invalid = 0
+            rate = cohort["units"] / (high - cohort["start_ns"])
+            if limit == 1:
+                if not blocked and elapsed >= POLICY_DWELL_NS:
+                    baseline = (rate, {cls: cohort[f"{cls}_p99_ns"] for cls in active})
+                    decisions.append("explore")
+            else:
+                require(baseline is not None, "pooled guard lacks a one-permit baseline")
+                improves = rate >= baseline[0] * 1.05 and all(
+                    cohort[f"{cls}_p99_ns"] <= baseline[1][cls] * 1.10 for cls in active
+                )
+                good, bad = (good + 1, 0) if improves else (0, bad + 1)
+                retained |= good >= 3
+                if elapsed >= POLICY_DWELL_NS and bad >= 3:
+                    decisions.append("guard_failed")
+        require(window["retained"] is retained, "pooled guard retention mismatch")
+
+    while changes:
+        _, timestamp, _, _, reason = changes.popleft()
+        if reason == "phase_reset":
+            require(any(applied_at < boundary <= timestamp for boundary in boundaries),
+                    "phase reset without a new workload phase")
+        else:
+            require(decisions and decisions.pop() == reason,
+                    "transition does not match the pooled guard decision")
+        applied_at = timestamp
+    require(not decisions, "missing pooled guard transition")
+    for _, _, _, _, _, marked in samples.get(len(windows), ()):
+        require(marked is None or marked >= last_closed,
+                "trailing policy sample points to a completed window")
 
 
 def coverage(intervals, start, end):
@@ -173,6 +329,10 @@ def audit(rows, environment=None):
                          "pointer-chase", "vector-stream", "mixed", "phase-switch"),
             "unsupported workload")
     permits = 2 if policy == "fixed2" else 1
+    pooled = "controller_observation_version" in trial
+    require(not pooled or (policy == "adaptive" and
+                            integer(trial, "controller_observation_version") == 2),
+            "unsupported policy observation version")
     start = integer(trial, "start_ns")
     end = integer(trial, "end_ns", start + 1)
     duration = end - start
@@ -248,13 +408,19 @@ def audit(rows, environment=None):
             units = integer(record, "units")
             for key in ("usable", "backlog", "retained"):
                 require(type(record.get(key)) is bool, "invalid observation flag")
-            if record["usable"]:
+            pooled_fields = {"eligible", "overflow", "guard_cohort"}
+            require(pooled_fields <= record.keys() if pooled else not pooled_fields & record.keys(),
+                    "policy observation version does not match its fields")
+            if pooled:
+                for key in ("eligible", "overflow"):
+                    require(type(record.get(key)) is bool, "invalid pooled observation flag")
+            if not pooled and record["usable"]:
                 require(record["backlog"] and units and high - low <= 110_000_000,
                         "unqualified usable policy observation")
             for cls in ("ts", "ves"):
                 n = integer(record, f"{cls}_samples")
                 p99 = integer(record, f"{cls}_p99_ns")
-                if record["usable"] and cls in active:
+                if not pooled and record["usable"] and cls in active:
                     require(n >= 100 and p99 > 0, "missing class policy observations")
             windows[primary].append(record)
         elif kind == "offer_drop":
@@ -366,6 +532,8 @@ def audit(rows, environment=None):
                      raw_drops["admission_timeout"] + raw_drops["cutoff"]) ==
                     (rejected, overload, missed), "offer drops do not match counters")
         per_workload = defaultdict(lambda: defaultdict(int))
+        policy_samples = defaultdict(list)
+        last_policy_index = 0
         carry_in = carry_out = permit_carry_in = permit_carry_out = 0
         for identifier, task in tasks[primary].items():
             require(identifier <= accepted, "generation outside accepted range")
@@ -405,6 +573,19 @@ def audit(rows, environment=None):
             if workload == "phase-switch":
                 task_workload = "pointer-chase" if phase % 2 else "scalar-integer"
             units = steps * (64 if task_workload in ("avx2-fma", "avx512-fma") else 1)
+            if pooled:
+                index = integer(task, "policy_observation_index", last_policy_index)
+                require(index <= len(windows[primary]), "invalid policy observation index")
+                last_policy_index = index
+                marked = None
+                if "policy_sample_ns" in task:
+                    marked = integer(task, "policy_sample_ns", start)
+                    require(marked <= retired < marked + POLICY_WINDOW_NS,
+                            "marked policy sample outside its window")
+                policy_samples[index].append((cls, submitted, retired, units, phase, marked))
+            else:
+                require(not {"policy_sample_ns", "policy_observation_index"} & task.keys(),
+                        "policy sample fields without a pooled controller version")
             measured = start <= retired < end
             require(integer(task, "measured_units") == (units if measured else 0),
                     "useful units do not match completion time")
@@ -430,6 +611,9 @@ def audit(rows, environment=None):
             carry_out += retired >= end
             permit_carry_in += dispatched < start <= settled
             permit_carry_out += dispatched < end <= settled
+        if pooled:
+            audit_policy_observations(windows[primary], changes, policy_samples, active,
+                                      start, boundaries)
         reductions = []
         if rate:
             require(len(offer_ids) == offers, "offer ledger does not cover the schedule")
