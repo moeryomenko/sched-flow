@@ -1,4 +1,5 @@
 #include "ring.hpp"
+#include <sched-flow/memory/resource.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 std::optional<unsigned> effective_setup_flags;
@@ -212,7 +214,12 @@ void live_fixed(ring_owner &ring, native_service &service) {
   root_account root;
   unit_slot slot{root};
 
-  std::array<std::byte, 8> bytes{};
+  scheduler_resource backing;
+  std::vector<std::byte, allocator<std::byte>> bytes(
+      8, std::byte{}, allocator<std::byte>{backing});
+  check(backing.fixed_available() &&
+            backing.origin(bytes.data()) == allocation_origin::slab,
+        "fixed buffer fixture did not use slab backing");
   const std::array requests{reserve_request{&slot, bytes, bytes.size()}};
 
   std::array<reservation, 1> reserved;
@@ -309,9 +316,6 @@ void live_fixed(ring_owner &ring, native_service &service) {
   std::printf("live fixed SQEs: file-write=%u buffer-read=%u buffer-write=%u\n",
               fixed_file_writes, fixed_buffer_reads, fixed_buffer_writes);
 
-  check(table.remove_buffer(*replaced).has_value(),
-        "fixed-buffer removal not accepted");
-
   outside->reset();
 
   region->reset();
@@ -320,7 +324,20 @@ void live_fixed(ring_owner &ring, native_service &service) {
 
   whole.reset();
 
+  check(!slot.idle() &&
+            backing.origin(bytes.data()) == allocation_origin::slab &&
+            bytes[3] == source[0] && bytes[4] == source[1],
+        "registered backing was released while still registered");
+  check(table.remove_buffer(*replaced).has_value(),
+        "fixed-buffer removal not accepted");
+  check(!slot.idle() &&
+            backing.origin(bytes.data()) == allocation_origin::slab &&
+            bytes[3] == source[0] && bytes[4] == source[1],
+        "registered backing was released before the retirement event");
+
   drive([&] { return slot.idle(); });
+  check(bytes[3] == source[0] && bytes[4] == source[1],
+        "fixed buffer contents changed during retirement");
 
   unsigned closes = 0;
   native_close release_a{a, close_done, &closes};
