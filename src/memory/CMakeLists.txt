@@ -19,7 +19,7 @@ target_compile_options(sched-flow-memory PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4;/EHs-;/EHc->"
 )
 target_sources(sched-flow-memory
-  PRIVATE account.cpp arena.cpp arena_native.cpp resource.cpp region.cpp vector.cpp worker.cpp
+  PRIVATE account.cpp arena.cpp arena_native.cpp capacity_controller.cpp resource.cpp region.cpp vector.cpp worker.cpp
   PUBLIC
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"

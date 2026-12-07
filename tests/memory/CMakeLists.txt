@@ -123,3 +123,12 @@ target_link_libraries(sched-flow-memory-execution-test PRIVATE sched_flow::memor
 set_target_properties(sched-flow-memory-execution-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 add_test(NAME sched-flow.memory-execution COMMAND sched-flow-memory-execution-test)
 set_tests_properties(sched-flow.memory-execution PROPERTIES LABELS "unit;integration" TIMEOUT 20)
+
+add_executable(sched-flow-capacity-controller-test capacity_controller.cpp)
+target_link_libraries(sched-flow-capacity-controller-test PRIVATE sched_flow::memory)
+set_target_properties(sched-flow-capacity-controller-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-capacity-controller-test PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>")
+add_test(NAME sched-flow.capacity-controller COMMAND sched-flow-capacity-controller-test)
+set_tests_properties(sched-flow.capacity-controller PROPERTIES LABELS unit TIMEOUT 20)
