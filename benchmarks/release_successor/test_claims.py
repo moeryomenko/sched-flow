@@ -42,6 +42,14 @@ class ClaimsTest(unittest.TestCase):
         with self.assertRaises(claims.Refused):
             claims.claim(self.db, digest(1), "calibration", [attempt("new", 15)])
 
+    def test_cross_phase_slot_and_block_reuse_are_rejected(self):
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)])
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(2), "held-out", [attempt("one", 12)])
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(2), "held-out", [attempt("other", 11)])
+        claims.claim(self.db, digest(2), "held-out", [attempt("other", 12)])
+
     def test_order_must_match_arms(self):
         invalid = attempt("one", 11)
         invalid["order"] = "candidate-first"

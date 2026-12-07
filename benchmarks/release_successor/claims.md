@@ -15,7 +15,9 @@ Each attempt has exactly `family`, `case`, `load`, `slot_id`,
 `descriptor_sha256`, `effective_block_sha256` (nonempty list), `order`
 (`fixed-first` or `candidate-first`), and `arms` (two labels in execution
 order, matching `order`). Slot tuples and block digests are unique
-across requests and phases. Request digests must identify exact request bytes;
+across requests and phases. V1 plan IDs are local to a plan; choose distinct
+slot IDs for the same cell across phases because reusing one is rejected.
+Request digests must identify exact request bytes;
 the model does not check this binding. An integrity conflict raises `Refused`
 and rolls back the entire claim.
 
