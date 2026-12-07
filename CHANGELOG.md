@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add bounded scratch and flow memory resources with explicit lifetime guards.
+
 - Add memory resource, system fallback, and standard and PMR adapters.
 
 - Add [CPU placement policies](docs/api/runtime.md#cpu-placement) for the
