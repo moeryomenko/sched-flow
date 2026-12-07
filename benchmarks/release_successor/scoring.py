@@ -722,3 +722,86 @@ def check_matrix_independence(attempts, expected_attempts, unused_reserves):
         if previous is None or end > previous[0]:
             frontier[host] = (end, key)
     return reasons
+
+
+def replay_cell(*, scorer, evidence_bytes, evidence_sha256, plan_bytes,
+                plan_sha256, receipts_bytes, receipts_sha256, cell, phase,
+                expected_cell, manifest_sha256, build_receipt_sha256, build,
+                artifact_scope, capture_scope, arm_binary_roles, directory_fd,
+                capture_pins, max_capture_bytes, max_total_bytes,
+                synthetic_test=False):
+    """Replay one independently pinned cell and return the v1 report unchanged.
+
+    Callers authenticate all digest pins, cell, build and scopes independently.
+    capture_pins covers every planned (slot, arm), using None for independently
+    confirmed missing captures. Native arm_binary_roles maps each arm to its
+    independently authenticated build receipt binary role. Synthetic mode is
+    test-only and cannot establish release qualification or authority.
+    """
+    for raw, pin in ((evidence_bytes, evidence_sha256),
+                     (receipts_bytes, receipts_sha256)):
+        if type(raw) is not bytes or not _digest(pin) or hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError("input byte pin mismatch")
+    try:
+        evidence = scorer.decode_json(evidence_bytes)
+        receipts = scorer.decode_json(receipts_bytes)
+        plan = validate_score_plan(scorer, plan_bytes, plan_sha256, cell, phase,
+                                   expected_cell, build, synthetic_test=synthetic_test)
+        if (not isinstance(receipts, dict) or
+            set(receipts) != {"format", "plan_sha256", "pairs"} or
+            not isinstance(receipts["pairs"], dict)):
+            raise ValueError("invalid receipt fields")
+        slots = plan["primary"] + plan["reserve"]
+        allowed = {slot["id"]: slot for slot in slots}
+        if set(receipts["pairs"]) - set(allowed):
+            raise ValueError("undeclared receipt")
+        for slot, receipt in receipts["pairs"].items():
+            if (not isinstance(receipt, dict) or
+                not set(receipt) <= {"order", "fixed", "candidate"} or
+                receipt.get("order") != allowed[slot]["order"]):
+                raise ValueError("invalid receipt")
+            for arm in ("fixed", "candidate"):
+                if arm in receipt:
+                    source = receipt[arm]
+                    if (not isinstance(source, dict) or set(source) != {"path", "sha256"}
+                        or not isinstance(source["path"], str) or not _digest(source["sha256"])):
+                        raise ValueError("invalid arm receipt")
+        keys = {(slot["id"], arm) for slot in slots for arm in ("fixed", "candidate")}
+        if not isinstance(capture_pins, dict) or set(capture_pins) != keys:
+            raise ValueError("incomplete independent capture pins")
+        for slot, arm in keys:
+            source = receipts["pairs"].get(slot, {}).get(arm)
+            observed = None if source is None else source["sha256"]
+            pin = capture_pins[(slot, arm)]
+            if (pin is not None and not _digest(pin)) or observed != pin:
+                raise ValueError("capture differs from independent pin")
+        if not synthetic_test:
+            if (not isinstance(artifact_scope, dict) or
+                set(artifact_scope) != {"revision", "tree", "binaries", "dependencies"} or
+                artifact_scope["revision"] != build["revision"] or
+                artifact_scope["tree"] != build["tree"] or
+                any(not isinstance(artifact_scope[k], dict) or not artifact_scope[k] or
+                    any(not isinstance(role, str) or not role or not _digest(pin)
+                        for role, pin in artifact_scope[k].items())
+                    for k in ("binaries", "dependencies")) or
+                not isinstance(arm_binary_roles, dict) or
+                set(arm_binary_roles) != {"fixed", "candidate"}):
+                raise ValueError("invalid independent artifact scope")
+            for slot in slots:
+                for arm in ("fixed", "candidate"):
+                    role = arm_binary_roles[arm]
+                    if (not isinstance(role, str) or role not in artifact_scope["binaries"] or
+                        slot["arm_descriptor"]["arms"][arm]["binary_sha256"] != artifact_scope["binaries"][role]):
+                        raise ValueError("arm binary role mismatch")
+        elif arm_binary_roles != {}:
+            raise ValueError("synthetic mode has no binary roles")
+        reasons = validate_evidence(evidence, cell, phase, manifest_sha256,
+                                    plan_sha256, receipts_sha256, build_receipt_sha256,
+                                    plan, receipts, artifact_scope, capture_scope)
+        if reasons:
+            raise ValueError("; ".join(reasons))
+        present = {key: pin for key, pin in capture_pins.items() if pin is not None}
+        return score_verified_spool(scorer, plan, receipts, directory_fd, present,
+                                    max_capture_bytes, max_total_bytes)
+    except (AttributeError, KeyError, TypeError, OverflowError) as error:
+        raise ValueError("invalid cell replay input") from error
