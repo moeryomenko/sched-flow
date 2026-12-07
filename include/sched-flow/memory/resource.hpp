@@ -1,0 +1,97 @@
+#pragma once
+
+#include <cstddef>
+#include <limits>
+#include <memory_resource>
+#include <type_traits>
+
+namespace sched_flow::memory {
+
+enum class lifetime { task, batch, operation, flow, persistent, unspecified };
+enum class domain { general, task, vector, io, shared };
+enum class latency_class { normal, sensitive, background };
+struct allocation_properties {
+  lifetime expected_lifetime = lifetime::unspecified;
+  domain memory_domain = domain::general;
+  latency_class latency = latency_class::normal;
+  bool cross_worker = true;
+};
+
+// Resources and their backing state must outlive all allocations and adapters.
+class memory_resource {
+public:
+  virtual ~memory_resource() = default;
+  virtual void *allocate(std::size_t bytes, std::size_t alignment,
+                         allocation_properties properties = {});
+  virtual void *
+  try_allocate(std::size_t bytes, std::size_t alignment,
+               allocation_properties properties = {}) noexcept = 0;
+  virtual void deallocate(void *pointer, std::size_t bytes,
+                          std::size_t alignment) noexcept = 0;
+  virtual bool is_equal(const memory_resource &other) const noexcept = 0;
+};
+
+class system_resource final : public memory_resource {
+public:
+  void *try_allocate(std::size_t bytes, std::size_t alignment,
+                     allocation_properties properties = {}) noexcept override;
+  void deallocate(void *pointer, std::size_t bytes,
+                  std::size_t alignment) noexcept override;
+  bool is_equal(const memory_resource &other) const noexcept override;
+};
+
+memory_resource &default_resource() noexcept;
+namespace detail {
+[[noreturn]] void throw_bad_allocation();
+}
+
+template <class T> class allocator {
+public:
+  using value_type = T;
+  using propagate_on_container_copy_assignment = std::false_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+  using is_always_equal = std::false_type;
+
+  allocator() noexcept : resource_(&default_resource()) {}
+  explicit allocator(memory_resource &resource) noexcept
+      : resource_(&resource) {}
+  template <class U>
+  allocator(const allocator<U> &other) noexcept
+      : resource_(&other.resource()) {}
+  [[nodiscard]] T *allocate(std::size_t count) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
+      detail::throw_bad_allocation();
+
+    return static_cast<T *>(resource_->allocate(count * sizeof(T), alignof(T)));
+  }
+  void deallocate(T *pointer, std::size_t count) noexcept {
+    resource_->deallocate(pointer, count * sizeof(T), alignof(T));
+  }
+  memory_resource &resource() const noexcept { return *resource_; }
+  template <class U> bool operator==(const allocator<U> &other) const noexcept {
+    return resource_->is_equal(other.resource());
+  }
+
+private:
+  memory_resource *resource_;
+};
+
+class pmr_resource final : public std::pmr::memory_resource {
+public:
+  explicit pmr_resource(sched_flow::memory::memory_resource &resource) noexcept
+      : resource_(&resource) {}
+  sched_flow::memory::memory_resource &resource() const noexcept {
+    return *resource_;
+  }
+
+private:
+  void *do_allocate(std::size_t bytes, std::size_t alignment) override;
+  void do_deallocate(void *pointer, std::size_t bytes,
+                     std::size_t alignment) override;
+  bool
+  do_is_equal(const std::pmr::memory_resource &other) const noexcept override;
+  sched_flow::memory::memory_resource *resource_;
+};
+
+} // namespace sched_flow::memory

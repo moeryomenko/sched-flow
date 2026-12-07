@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add memory resource, system fallback, and standard and PMR adapters.
+
 - Add [CPU placement policies](docs/api/runtime.md#cpu-placement) for the
   managed Linux runtime. Callers can select one worker per physical core or
   per logical CPU, with one active-work permit shared by each core's siblings.

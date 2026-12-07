@@ -1,4 +1,5 @@
 #include <sched-flow/memory.hpp>
+#include <sched-flow/memory/resource.hpp>
 
 #include <array>
 
@@ -12,6 +13,18 @@
 
 int main() {
   namespace mem = sched_flow::memory;
+
+  mem::system_resource resource;
+
+  auto *allocation = resource.try_allocate(0, 64);
+  if (!allocation)
+    return 13;
+
+  resource.deallocate(allocation, 0, 64);
+
+  mem::allocator<int> adapter(resource);
+  if (&adapter.resource() != &resource)
+    return 14;
 
   mem::root_account root;
   if (!root.configure(64, 16, 1)) {

@@ -45,3 +45,9 @@ add_test(NAME sched-flow.memory-installed-consumer
     -P "${CMAKE_CURRENT_SOURCE_DIR}/../installed-consumer.cmake"
 )
 set_tests_properties(sched-flow.memory-installed-consumer PROPERTIES LABELS consumer TIMEOUT 180)
+
+add_executable(sched-flow-resource-test resource.cpp)
+target_link_libraries(sched-flow-resource-test PRIVATE sched_flow::memory)
+set_target_properties(sched-flow-resource-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+add_test(NAME sched-flow.memory-resource COMMAND sched-flow-resource-test)
+set_tests_properties(sched-flow.memory-resource PROPERTIES LABELS unit TIMEOUT 20)
