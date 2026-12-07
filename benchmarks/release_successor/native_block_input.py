@@ -1,0 +1,151 @@
+"""Pinned file-backed input staging for diagnostic successor native matrices.
+
+The caller authenticates the directory, plans, expected identities, arm-index
+pins and all bounds. This module does not establish authority or custody.
+"""
+
+import copy
+import json
+import re
+
+import native_geometry
+import native_matrix
+import scoring
+
+ARMS = ("fixed", "candidate")
+
+
+def _object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate index member")
+        value[key] = item
+    return value
+
+
+def _nonfinite(_):
+    raise ValueError("nonfinite index value")
+
+
+def _path(value):
+    if (type(value) is not str or not value or value.startswith("/") or
+            "\\" in value or "\0" in value or
+            any(part in ("", ".", "..") for part in value.split("/"))):
+        raise ValueError("invalid relative path")
+    return value
+
+
+def _digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def load(directory_fd, expected, cells, arm_pins, limits, bounds):
+    """Load pinned arm indexes and their ordered immutable block snapshots.
+
+    cells is an ordered list of {plan, indexes}. Each indexes entry repeats a
+    slot's id, coordinate and order and maps each arm to its relative index
+    path. arm_pins maps (phase, family, case, load, slot-id, arm) to the
+    independently authenticated SHA-256 of that exact index file. bounds has
+    index_bytes, block_bytes and total_bytes; total includes indexes and blocks,
+    counting every read including allowed repetitions. All index metadata is
+    validated before the first block read. Returned ordered pin and capture
+    lists match the existing native_matrix cell input shape. The caller must
+    authenticate these arguments, check arm authorization and use the exact
+    intended directory; a digest or path in an index grants no authority.
+    """
+    expected, cells, arm_pins, limits, bounds = copy.deepcopy(
+        (expected, cells, arm_pins, limits, bounds))
+    if (type(expected) is not list or not expected or type(cells) is not list or
+            len(expected) != len(cells) or type(arm_pins) is not dict):
+        raise ValueError("matrix coverage mismatch")
+    if (type(bounds) is not dict or set(bounds) != {"index_bytes", "block_bytes", "total_bytes"} or
+            any(type(value) is not int or value <= 0 for value in bounds.values())):
+        raise ValueError("invalid snapshot bounds")
+    plans = []
+    for identity, cell in zip(expected, cells):
+        if (type(identity) is not dict or set(identity) != {"phase", "cell"} or
+                type(identity["phase"]) is not str or type(identity["cell"]) is not list or
+                type(cell) is not dict or set(cell) != {"plan", "indexes"} or
+                type(cell["plan"]) is not dict or identity["phase"] != cell["plan"].get("phase") or
+                identity["cell"] != cell["plan"].get("cell")):
+            raise ValueError("matrix identity mismatch")
+        native_matrix._family(cell["plan"])
+        plans.append(cell["plan"])
+    native_geometry.validate_matrix(plans, limits, native_matrix._project)
+    requests, used, index_paths = [], set(), set()
+    for cell in cells:
+        plan = cell["plan"]
+        indexes = cell["indexes"]
+        if type(indexes) is not list or len(indexes) != len(plan["slots"]):
+            raise ValueError("index slot coverage mismatch")
+        for slot, entry in zip(plan["slots"], indexes):
+            if (type(entry) is not dict or set(entry) != {"id", "coordinate", "order", "arms"} or
+                    any(type(entry[k]) is not type(slot[k]) or entry[k] != slot[k]
+                        for k in ("id", "coordinate", "order")) or
+                    type(entry["arms"]) is not dict or set(entry["arms"]) != set(ARMS)):
+                raise ValueError("index slot identity mismatch")
+            for arm in ARMS:
+                identity = (plan["phase"], *plan["cell"], slot["id"], arm)
+                path = _path(entry["arms"][arm])
+                pin = arm_pins.get(identity)
+                if identity in used or path in index_paths or not _digest(pin):
+                    raise ValueError("invalid or duplicate arm index pin")
+                used.add(identity)
+                index_paths.add(path)
+                requests.append((plan, slot, arm, path, pin, identity))
+    if used != set(arm_pins):
+        raise ValueError("arm index pin coverage mismatch")
+    remaining = bounds["total_bytes"]
+    indexes, owners, digests = {}, {}, {}
+    for plan, slot, arm, path, pin, identity in requests:
+        raw = scoring.read_capture_snapshot(directory_fd, path, pin,
+                                            min(bounds["index_bytes"], remaining))
+        remaining -= len(raw)
+        try:
+            value = json.loads(raw, object_pairs_hook=_object, parse_constant=_nonfinite)
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+            raise ValueError("invalid arm index JSON") from error
+        if (type(value) is not dict or set(value) != {"format", "phase", "cell", "slot", "coordinate", "order", "arm", "blocks"} or
+                value["format"] != "successor-native-arm-block-index-v1" or
+                value["phase"] != plan["phase"] or value["cell"] != plan["cell"] or
+                value["slot"] != slot["id"] or type(value["coordinate"]) is not int or
+                value["coordinate"] != slot["coordinate"] or value["order"] != slot["order"] or
+                value["arm"] != arm or type(value["blocks"]) is not list or
+                len(value["blocks"]) != len(slot["blocks"])):
+            raise ValueError("arm index scope or coverage mismatch")
+        for ordinal, block in enumerate(value["blocks"]):
+            if (type(block) is not dict or set(block) != {"ordinal", "path", "sha256"} or
+                    type(block["ordinal"]) is not int or block["ordinal"] != ordinal or
+                    not _digest(block["sha256"])):
+                raise ValueError("invalid block pin")
+            name = _path(block["path"])
+            if name in index_paths or (name in owners and owners[name] != (identity, block["sha256"])):
+                raise ValueError("block path reused outside its arm")
+            if block["sha256"] in digests and digests[block["sha256"]] != identity:
+                raise ValueError("block digest reused outside its arm")
+            owners[name] = (identity, block["sha256"])
+            digests[block["sha256"]] = identity
+        indexes[identity] = value["blocks"]
+    output = []
+    for cell in cells:
+        plan = cell["plan"]
+        pins, captures = [], []
+        for slot in plan["slots"]:
+            pin_arms, capture_arms = {}, {}
+            for arm in ARMS:
+                identity = (plan["phase"], *plan["cell"], slot["id"], arm)
+                pin_arms[arm], capture_arms[arm] = [], []
+                for block in indexes[identity]:
+                    data = scoring.read_capture_snapshot(directory_fd, block["path"], block["sha256"],
+                        min(bounds["block_bytes"], plan["geometry"]["file_bytes"],
+                            plan["geometry"]["record_bytes"], remaining))
+                    remaining -= len(data)
+                    pin_arms[arm].append(block["sha256"])
+                    capture_arms[arm].append(data)
+            identity = {key: slot[key] for key in ("id", "coordinate", "order")}
+            pins.append(dict(identity, arms=pin_arms))
+            captures.append(dict(identity, arms=capture_arms))
+        output.append({"pins": pins, "captures": captures})
+    return {"format": "successor-native-block-snapshots-v1", "cells": output,
+            "total_bytes": bounds["total_bytes"] - remaining}

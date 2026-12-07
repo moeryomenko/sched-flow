@@ -162,3 +162,23 @@ single JSON documents bounded by bytes. Unsupported families fail closed.
 The existing single-family interfaces use the same coordinator and retain
 their family restrictions and budget forms. Outputs remain diagnostic; callers
 must independently authenticate inputs, budget memory, and establish custody.
+
+## File-backed native block inputs
+
+`native_block_input.load` is a diagnostic staging primitive. It accepts an
+independently authenticated ordered matrix, a trusted open directory descriptor,
+per-arm index paths and an exact pin map keyed by phase, cell, slot and arm.
+The pin must be the authenticated arm SHA-256 for the exact index bytes; an
+index-supplied digest cannot authenticate itself. Caller-owned authorization and
+custody remain required, and this format does not change frozen v1 roles.
+
+Each `successor-native-arm-block-index-v1` JSON object contains `format`,
+`phase`, `cell`, `slot`, `coordinate`, `order`, `arm` and an ordered `blocks`
+list. Each block contains its zero-based `ordinal`, relative `path`, and
+`sha256`. Every index is checked against its independently pinned scope and
+all index metadata is checked before block reads. Cross-arm path or digest
+reuse is rejected; repetition within one arm remains ordered. The loader uses
+bounded no-follow snapshots and returns per-cell pins and bytes in the existing
+native coordinator shape. Its total-byte bound includes index bytes and every
+block read. The caller must budget memory for those snapshots and the later
+replay expansion; hashes and paths do not grant release authority.
