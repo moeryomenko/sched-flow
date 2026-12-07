@@ -70,9 +70,10 @@ class QualificationTests(unittest.TestCase):
         subprocess.run(['/usr/bin/openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(self.keys[role][0]), '-in', str(message), '-out', str(signature)], check=True)
         return test_authority.encoded(dict(format='release-decision-v3', role=role, key_id=self.trust[role + '_key_id'], payload=payload, signature=signature.read_bytes().hex()))
 
-    def resolve(self, *, cell=None, replacements=None, **overrides):
-        cell = cell or self.args['cell_identity']
-        data = self.args
+    def resolve(self, *, cell=None, replacements=None, data=None, **overrides):
+        if data is None:
+            data = self.args
+        cell = cell or data['cell_identity']
         roles = {
             role_resolution.cell_role('qualification-request', *cell): data['request_bytes'],
             role_resolution.cell_role('qualification-owner-decision', *cell): data['owner_bytes'],
@@ -236,6 +237,13 @@ class QualificationTests(unittest.TestCase):
                         plan_bytes=plan_bytes, independent_build=build)
         args = signed_args(qual)
         self.assertIsNone(qualification.validate(**args))
+        plan_role = role_resolution.cell_role("score-plan", *args["cell_identity"])
+        self.assertIsNone(self.resolve(data=args, replacements={plan_role: plan_bytes},
+                                      scorer=test_plan_binding.score, independent_build=build))
+        for replacements in (None, {plan_role: plan_bytes + b" "}):
+            with self.subTest(replacements=replacements is not None), self.assertRaises(ValueError):
+                self.resolve(data=args, replacements=replacements,
+                             scorer=test_plan_binding.score, independent_build=build)
         with self.assertRaises(ValueError):
             qualification.validate(**dict(args, plan_bytes=plan_bytes + b" "))
         with self.assertRaises(ValueError):

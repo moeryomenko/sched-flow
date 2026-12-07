@@ -409,7 +409,7 @@ class RoleResolver:
                                v2_manifest_bytes, expected_cells, cell_identity,
                                calibration_index_bytes,
                                calibration_descriptor_sha256s, calibration_descriptors,
-                               verified_artifact_scope):
+                               verified_artifact_scope, scorer=None, independent_build=None):
         """Resolve and validate one cell's signed qualification bindings.
 
         The caller supplies immutable held-out and v2 snapshots, an independently
@@ -417,6 +417,8 @@ class RoleResolver:
         the expected cell matrix. The index has no qualification role: its
         provenance and the descriptor audits remain the caller's responsibility.
         The artifact scope must come from the independently verified build receipt.
+        V4 also requires a trusted scorer and an independently verified build
+        identity. The held-out manifest pins the score-plan role resolved here.
         This validates bindings only, not measurements or release eligibility.
         """
         request, owner, custodian = self.load_signed_root(
@@ -439,6 +441,9 @@ class RoleResolver:
             qual = authority._parse(qbytes)
             report = self.read(cell_role("calibration-report", *cell_identity), qual["calibration_evidence_sha256"])
             manifest = self.read(cell_role("calibration-manifest", *cell_identity), qual["calibration_manifest_sha256"])
+            plan = None
+            if qual["format"] == "release-qualification-v4":
+                plan = self.read(cell_role("score-plan", *cell_identity), cells[0]["score_plan_sha256"])
         except (KeyError, TypeError) as exc:
             raise ValueError("invalid qualification binding") from exc
         qualification.validate(
@@ -451,7 +456,8 @@ class RoleResolver:
             calibration_descriptors=calibration_descriptors,
             verified_artifact_scope=verified_artifact_scope,
             v2_manifest_bytes=v2_manifest_bytes, expected_cells=expected_cells,
-            cell_identity=cell_identity)
+            cell_identity=cell_identity, scorer=scorer, plan_bytes=plan,
+            independent_build=independent_build)
 
     def validate_evidence_acceptance(self, *, trust_bytes, expected_trust_sha256,
                                      expected_mode, expected_phase, now_ns,
