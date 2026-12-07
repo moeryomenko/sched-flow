@@ -196,7 +196,13 @@ does not attribute CPU to individual classes. Memory has no such witness.
 `native_evidence.validate` is a synthetic-only binding prerequisite. It checks
 existing dual-signed evidence-acceptance records, exact independently supplied
 score-plan role pins and signed ordered plan index, and a distinct
-`successor-native-score-plan-v1` envelope containing the native geometry plan.
+`successor-native-score-plan-v2` envelope containing the native geometry plan,
+ordered classes, objective and evidence format. Each signed manifest cell must
+carry a `successor-native-cell-contract-v1` extension containing the same
+complete plan, classes, objective and evidence format. Canonical exact
+comparison covers geometry and every ordered committed block control. The
+existing v1 synthetic diagnostic envelope remains supported without a cell
+contract; a strict resolver must explicitly require v2. Mixed versions fail.
 Its `successor-native-evidence-v1` descriptor carries `phase`, `cell`,
 `score_plan_sha256`, `manifest_sha256`, and ordered `attempts`. Each attempt
 has `slot_id`, `order`, `descriptor_sha256`, `fixed_index_sha256` and

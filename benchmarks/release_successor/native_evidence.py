@@ -56,21 +56,50 @@ def validate(*, acceptance_args, expected_cells, plan_bytes, plan_pins,
     if (request.canonical(index) != plan_index_bytes or index != expected_index or
             original.get("score_plan_sha256") != request.sha(plan_index_bytes)):
         raise ValueError("signed score-plan index mismatch")
-    plans, descriptors = [], []
+    plans, descriptors, versions = [], [], set()
     for key, cell, raw_plan, raw_descriptor in zip(expected_cells, cells, plan_bytes, descriptor_bytes):
         pin = plan_pins[key]
         if (type(pin) is not str or cell.get("score_plan_sha256") != pin or
                 authority._sha(raw_plan) != pin):
             raise ValueError("independent score-plan pin mismatch")
         envelope = authority._parse(raw_plan)
-        if (type(envelope) is not dict or set(envelope) != {"format", "plan"} or
-                envelope["format"] != "successor-native-score-plan-v1"):
+        if type(envelope) is not dict:
             raise ValueError("successor-native score plan required")
+        version = envelope.get("format")
+        if version == "successor-native-score-plan-v1":
+            if set(envelope) != {"format", "plan"} or "native_contract" in cell:
+                raise ValueError("mixed native metadata versions")
+        elif version == "successor-native-score-plan-v2":
+            fields = {"format", "plan", "classes", "objective", "evidence_format"}
+            if (set(envelope) != fields or
+                    type(envelope["objective"]) is not str or not envelope["objective"] or
+                    type(envelope["classes"]) is not list or not envelope["classes"] or
+                    any(type(value) is not str or not value for value in envelope["classes"]) or
+                    envelope["classes"] != sorted(set(envelope["classes"])) or
+                    envelope["evidence_format"] != "successor-native-evidence-v1"):
+                raise ValueError("invalid successor-native score plan")
+        else:
+            raise ValueError("successor-native score plan required")
+        versions.add(version)
         plan = envelope["plan"]
         if (type(plan) is not dict or plan.get("phase") != phase or
                 plan.get("cell") != list(key)):
             raise ValueError("native plan identity mismatch")
         native_matrix._family(plan)
+        if version == "successor-native-score-plan-v2":
+            geometry = plan.get("geometry")
+            if (type(geometry) is not dict or type(geometry.get("offers_per_block")) is not dict or
+                    sorted(geometry["offers_per_block"]) != envelope["classes"]):
+                raise ValueError("native class coverage mismatch")
+            expected_contract = {"format": "successor-native-cell-contract-v1", "plan": plan,
+                                 "classes": envelope["classes"], "objective": envelope["objective"],
+                                 "evidence_format": envelope["evidence_format"]}
+            contract = cell.get("native_contract")
+            try:
+                if request.canonical(contract) != request.canonical(expected_contract):
+                    raise ValueError("native manifest contract mismatch")
+            except (TypeError, OverflowError) as error:
+                raise ValueError("invalid native manifest contract") from error
         descriptor = authority._parse(raw_descriptor)
         fields = {"format", "phase", "cell", "score_plan_sha256", "manifest_sha256", "attempts"}
         if (type(descriptor) is not dict or set(descriptor) != fields or
@@ -81,6 +110,8 @@ def validate(*, acceptance_args, expected_cells, plan_bytes, plan_pins,
             raise ValueError("native evidence identity mismatch")
         plans.append(plan)
         descriptors.append(descriptor)
+    if len(versions) != 1:
+        raise ValueError("mixed native metadata versions")
     native_geometry.validate_matrix(plans, limits, native_matrix._project)
     signed_attempts, expected_attempts, arm_pins = original.get("attempts"), [], {}
     for key, plan, descriptor in zip(expected_cells, plans, descriptors):
