@@ -1,4 +1,4 @@
-"""Synthetic offline validation and claim composition; never real authority."""
+"""Offline metadata validation and synthetic-only claim composition."""
 
 import copy
 
@@ -10,7 +10,7 @@ import request
 def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
            expected_phase, now_ns, request_bytes, manifest_bytes, reservation_bytes,
            conditions_bytes, cohort_bytes, index_bytes, plans, effective_blocks,
-           expected_conditions_sha256):
+           expected_conditions_sha256, expected_mode):
     # Snapshot all mutable caller inputs before either validator runs.
     raw = (trust_bytes, owner_bytes, custodian_bytes, request_bytes, manifest_bytes,
            reservation_bytes, conditions_bytes, cohort_bytes, index_bytes)
@@ -21,7 +21,7 @@ def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
         raise ValueError("plans must be immutable bytes")
     effective_blocks = copy.deepcopy(effective_blocks)
     authority.validate_authority(trust_bytes, expected_trust_sha256, request_bytes,
-                                 owner_bytes, custodian_bytes, expected_mode="synthetic",
+                                 owner_bytes, custodian_bytes, expected_mode=expected_mode,
                                  expected_phase=expected_phase, now_ns=now_ns)
     trust = request.parse(trust_bytes)
     pins = {"request": request.sha(request_bytes),
@@ -46,11 +46,38 @@ def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
 
 def validate_synthetic(**inputs):
     """Check synthetic offline bindings only; return no authority or claim."""
-    _check(**inputs)
+    _check(**inputs, expected_mode="synthetic")
+
+
+def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
+                           expected_real_custodian_key_id, **inputs):
+    """Check real-designated metadata only; never claim, dispatch, or report readiness.
+
+    Key identities, trust hash and conditions hash must be independently
+    authenticated. The two real key identities must be provisioned outside the
+    bundle and must exclude test keys. Full R01 plan verification is a caller
+    prerequisite. Block digests are independent published pre-capture
+    commitments; this function does not audit captured effective work.
+    """
+    if type(v2_manifest_bytes) is not bytes:
+        raise ValueError("v2 manifest must be immutable bytes")
+    trust = request.parse(inputs["trust_bytes"])
+    for key in (expected_real_owner_key_id, expected_real_custodian_key_id):
+        request.digest(key)
+    if (expected_real_owner_key_id == expected_real_custodian_key_id
+            or trust.get("owner_key_id") != expected_real_owner_key_id
+            or trust.get("custodian_key_id") != expected_real_custodian_key_id):
+        raise ValueError("independently designated real key mismatch")
+    if request.sha(v2_manifest_bytes) != trust.get("v2_manifest_sha256"):
+        raise ValueError("v2 manifest pin mismatch")
+    manifest = request.parse(inputs["manifest_bytes"])
+    if manifest.get("v2_manifest_sha256") != trust["v2_manifest_sha256"]:
+        raise ValueError("phase manifest v2 pin mismatch")
+    _check(**inputs, expected_mode="real")
 
 
 def claim_synthetic(db, **inputs):
     """Validate the immutable byte snapshot, then claim the synthetic database."""
-    record, primary = _check(**inputs)
+    record, primary = _check(**inputs, expected_mode="synthetic")
     claims.claim(db, request.sha(inputs["request_bytes"]), record["phase"],
                  record["attempts"], primary, expected_store_id=record["store_id"])

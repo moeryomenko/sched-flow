@@ -43,6 +43,65 @@ class CompositionTests(unittest.TestCase):
         self.db = claims.connect(path, "store")
         self.addCleanup(self.db.close)
 
+    def real_inputs(self, phase_v2=None):
+        # Generated synthetic keys encode real-mode records solely for this test.
+        args = self.args.copy()
+        v2 = b"original v2 manifest bytes"
+        manifest = request.parse(args["manifest_bytes"])
+        manifest["v2_manifest_sha256"] = phase_v2 or digest(v2)
+        args["manifest_bytes"] = encoded(manifest)
+        reservation = request.parse(args["reservation_bytes"])
+        reservation["manifest_sha256"] = digest(args["manifest_bytes"])
+        args["reservation_bytes"] = encoded(reservation)
+        record = request.parse(args["request_bytes"])
+        record["manifest_sha256"] = digest(args["manifest_bytes"])
+        record["reservation_sha256"] = digest(args["reservation_bytes"])
+        args["request_bytes"] = encoded(record)
+        trust = request.parse(args["trust_bytes"])
+        trust.update(mode="real", v2_manifest_sha256=digest(v2),
+                     phase_manifest_sha256=record["manifest_sha256"],
+                     reservation_sha256=record["reservation_sha256"])
+        args["trust_bytes"] = encoded(trust)
+        args["expected_trust_sha256"] = digest(args["trust_bytes"])
+        for role in ("owner", "custodian"):
+            payload = dict(format="release-decision-payload-v3", decision_id=role,
+                           role=role, action="allow", phase="calibration",
+                           request_sha256=digest(args["request_bytes"]), store_id="store",
+                           not_before_ns=0, expires_ns=10)
+            message, signature = self.helper.root / "message", self.helper.root / "signature"
+            message.write_bytes(encoded(payload))
+            subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey",
+                            str(self.helper.keys[role][0]), "-in", str(message),
+                            "-out", str(signature)], check=True)
+            args[role + "_bytes"] = encoded(dict(format="release-decision-v3", role=role,
+                key_id=trust[role + "_key_id"], payload=payload, signature=signature.read_bytes().hex()))
+            args["expected_real_" + role + "_key_id"] = trust[role + "_key_id"]
+        args["v2_manifest_bytes"] = v2
+        return args
+
+    def test_real_metadata_is_pinned_and_never_claims(self):
+        args = self.real_inputs()
+        self.assertIsNone(composition.validate_real_metadata(**args))
+        for field in ("v2_manifest_bytes", "expected_real_owner_key_id",
+                      "expected_real_custodian_key_id", "owner_bytes", "cohort_bytes"):
+            changed = args.copy()
+            changed[field] = b"changed" if field.endswith("bytes") else "f" * 64
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                composition.validate_real_metadata(**changed)
+        with self.assertRaises(ValueError):
+            composition.validate_real_metadata(**self.real_inputs(phase_v2="f" * 64))
+        changed = args.copy()
+        changed["expected_trust_sha256"] = "f" * 64
+        with self.assertRaises(ValueError):
+            composition.validate_real_metadata(**changed)
+        with self.assertRaises(authority.InvalidAuthority):
+            composition.claim_synthetic(self.db, **{k: v for k, v in args.items()
+                if k not in ("v2_manifest_bytes", "expected_real_owner_key_id",
+                             "expected_real_custodian_key_id")})
+        with self.assertRaises(TypeError):
+            composition.claim_synthetic(self.db, expected_mode="real", **self.args)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))
+
     def test_validate_and_claim(self):
         self.assertIsNone(composition.validate_synthetic(**self.args))
         self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))

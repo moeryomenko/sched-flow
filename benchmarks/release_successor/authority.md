@@ -39,3 +39,14 @@ index path and supplies the ordered descriptor digests. This check does not
 validate custody state, audit evidence, score a release, or authorize dispatch.
 It is a stateless check, so a successful check can be repeated; one-use
 custody is a separate responsibility.
+
+`composition.validate_real_metadata` checks the same offline request and
+signature bindings for independently designated real-mode trust, including
+the phase manifest's pin to the exact supplied v2 manifest bytes. Its caller
+must independently authenticate the trust hash, conditions hash and both
+real key IDs, ensure those keys are separately controlled and exclude test
+keys, and fully validate every R01 plan before calling. The ordered block
+digests supplied to it are independently published pre-capture commitments;
+matching them is not an audit of captured effective work. It returns no
+readiness verdict or authority, does not inspect a store or open sealed
+inputs, and cannot dispatch. Only the synthetic interface can claim a store.
