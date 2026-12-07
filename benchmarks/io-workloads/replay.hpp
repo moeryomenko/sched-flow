@@ -93,6 +93,6 @@ inline void field(std::string_view name, stamp value) {
     std::cout << ",\"" << name << "\":" << value;
 }
 
-void file(fixture &input, bool wait_for_offer);
+void file(fixture &input, bool wait_for_offer, bool retention_witness);
 void tcp(fixture &input, bool multishot);
 } // namespace replay

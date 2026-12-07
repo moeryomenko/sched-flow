@@ -216,7 +216,7 @@ void emit_trace(std::vector<observation> const &records, fixture const &input,
 }
 } // namespace
 
-void file(fixture &input, bool wait_for_offer) {
+void file(fixture &input, bool wait_for_offer, bool retention_witness) {
   descriptor source(::memfd_create("sched-flow-file-source", MFD_CLOEXEC));
   descriptor sink(::memfd_create("sched-flow-file-sink", MFD_CLOEXEC));
   const auto extent = static_cast<off_t>(input.offers.size() * block_bytes);
@@ -290,7 +290,29 @@ void file(fixture &input, bool wait_for_offer) {
 
   std::size_t mailbox_acquires{}, mailbox_yields{};
 
+  struct retention_sample {
+    std::size_t id;
+    stamp before;
+    std::size_t bytes;
+    stamp after;
+  };
+
+  std::vector<retention_sample> retention_samples;
+  if (retention_witness)
+    retention_samples.reserve(input.offers.size());
+
   input.origin = clock::now() + 10ms;
+
+  stamp initial_before{}, initial_after{};
+
+  std::size_t initial_bytes{};
+
+  if (retention_witness) {
+    initial_before = input.now();
+    initial_bytes = memory.retained();
+    initial_after = input.now();
+  }
+
   std::jthread producer([&] {
     produce(input, [&](std::size_t id, offer &item) {
       auto available = empty;
@@ -358,7 +380,17 @@ void file(fixture &input, bool wait_for_offer) {
                                              input.origin + ns{item.deadline}}),
                      data, input);
 
-      peak_retained = std::max(peak_retained, memory.retained());
+      if (retention_witness) {
+        const auto before = input.now();
+
+        const auto bytes = memory.retained();
+
+        const auto after = input.now();
+        retention_samples.push_back({id, before, bytes, after});
+        peak_retained = std::max(peak_retained, bytes);
+      } else {
+        peak_retained = std::max(peak_retained, memory.retained());
+      }
 
       runtime_ids.push_back(id);
 
@@ -448,6 +480,16 @@ void file(fixture &input, bool wait_for_offer) {
   }
   producer.join();
 
+  stamp final_before{}, final_after{};
+
+  std::size_t final_bytes{};
+
+  if (retention_witness) {
+    final_before = input.now();
+    final_bytes = memory.retained();
+    final_after = input.now();
+  }
+
   const auto shutdown = input.now();
 
   runtime.request_shutdown(sf::shutdown_mode::drain);
@@ -520,6 +562,28 @@ void file(fixture &input, bool wait_for_offer) {
               metrics.offers.rejected == runtime_ids.size() - accepted &&
               metrics.offers.delivered == accepted,
           "FILE runtime counts did not reconcile with the independent ledger");
+
+  if (retention_witness) {
+    std::cout
+        << ",\"retention_witness\":{\"format\":\"file-retention-ceiling-v1\""
+        << ",\"initial_before_ns\":" << initial_before
+        << ",\"initial_after_ns\":" << initial_after
+        << ",\"initial_bytes\":" << initial_bytes
+        << ",\"final_before_ns\":" << final_before
+        << ",\"final_after_ns\":" << final_after
+        << ",\"final_bytes\":" << final_bytes << ",\"samples\":[";
+
+    for (std::size_t i = 0; i != retention_samples.size(); ++i) {
+      auto const &sample = retention_samples[i];
+      std::cout << (i ? ",{\"id\":" : "{\"id\":") << sample.id
+                << ",\"before_ns\":" << sample.before
+                << ",\"after_ns\":" << sample.after
+                << ",\"bytes\":" << sample.bytes << '}';
+    }
+
+    std::cout << "]}";
+  }
+
   std::cout << ",\"backend\":\"managed-buffered-file-avx2\""
             << ",\"policy\":{\"setting\":\""
             << (wait_for_offer ? "wait-for-offer" : "yield-poll")

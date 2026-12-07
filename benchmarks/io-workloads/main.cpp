@@ -28,8 +28,11 @@ int main(int argc, char **argv) {
               (kind == "tcp" && (arm == "one-shot" || arm == "multishot")),
           "invalid workload arm");
 
+  const bool retention_witness =
+      argc == 5 && std::string_view{argv[4]} == "--retention-witness";
   const bool input_witness = argc == 5;
-  require(!input_witness || std::string_view{argv[4]} == "--input-witness",
+  require(!input_witness || std::string_view{argv[4]} == "--input-witness" ||
+              (kind == "file" && retention_witness),
           "invalid input witness option");
 
   fixture input;
@@ -77,7 +80,7 @@ int main(int argc, char **argv) {
   std::cout << "{\"workload\":\"" << kind << "\",\"arm\":\"" << arm
             << "\",\"cpu\":" << input.cpu;
   if (kind == "file")
-    file(input, arm == "wait-for-offer");
+    file(input, arm == "wait-for-offer", retention_witness);
   else
     tcp(input, arm == "multishot");
 
