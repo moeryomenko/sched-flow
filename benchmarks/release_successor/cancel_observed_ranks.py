@@ -134,37 +134,15 @@ def inspect(
 
     def observations():
         for block in blocks:
-            trace = block["trace"]
-            raw = json.loads(
-                block["capture"], object_pairs_hook=_object, parse_constant=_nonfinite
+            yield from _observations(
+                block["trace"],
+                block["capture"],
+                cutoff_ns,
+                phase,
+                native_blocks,
+                lag_observed,
+                lag_late,
             )
-            rows = native_blocks.normalize("cancel", trace, raw)
-            for offer, row in zip(trace["offers"], rows, strict=True):
-                if offer["offer_ns"] < cutoff_ns:
-                    observed = row.get("arrival", row["submit"])
-                    if type(observed) is not int or observed < offer["offer_ns"]:
-                        raise ValueError("missing or invalid producer timing")
-                    lag_observed[row["population"]] += 1
-                    lag_late[row["population"]] += (
-                        observed - offer["offer_ns"] > 250_000
-                    )
-                # Frozen whole_arms.observe_rows uses planned arrival < cutoff,
-                # and includes payload return at the cutoff itself.
-                if (
-                    offer["offer_ns"] < cutoff_ns
-                    and row["population"] == phase
-                    and row.get("payload_return") is not None
-                    and row["payload_return"] <= cutoff_ns
-                ):
-                    stop, returned = row["stop"], row["payload_return"]
-                    if (
-                        type(stop) is not int
-                        or type(returned) is not int
-                        or stop < 0
-                        or returned < stop
-                    ):
-                        raise ValueError("invalid audited cancellation timing")
-                    yield returned - stop
 
     try:
         distribution = exact_ranks.select(
@@ -196,3 +174,33 @@ def inspect(
         reasons=[],
         distribution=distribution,
     )
+
+
+def _observations(
+    trace, capture, cutoff_ns, phase, native_blocks, lag_observed, lag_late
+):
+    """Extract the frozen observed population from one already-audited block."""
+    raw = json.loads(capture, object_pairs_hook=_object, parse_constant=_nonfinite)
+    rows = native_blocks.normalize("cancel", trace, raw)
+    for offer, row in zip(trace["offers"], rows, strict=True):
+        if offer["offer_ns"] < cutoff_ns:
+            observed = row.get("arrival", row["submit"])
+            if type(observed) is not int or observed < offer["offer_ns"]:
+                raise ValueError("missing or invalid producer timing")
+            lag_observed[row["population"]] += 1
+            lag_late[row["population"]] += observed - offer["offer_ns"] > 250_000
+        if (
+            offer["offer_ns"] < cutoff_ns
+            and row["population"] == phase
+            and row.get("payload_return") is not None
+            and row["payload_return"] <= cutoff_ns
+        ):
+            stop, returned = row["stop"], row["payload_return"]
+            if (
+                type(stop) is not int
+                or type(returned) is not int
+                or stop < 0
+                or returned < stop
+            ):
+                raise ValueError("invalid audited cancellation timing")
+            yield returned - stop
