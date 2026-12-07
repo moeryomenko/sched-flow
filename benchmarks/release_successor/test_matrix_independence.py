@@ -15,7 +15,7 @@ def attempt(cell, block, start):
                      "started_monotonic_ns": begin, "finished_monotonic_ns": begin + 5}
         observations[arm] = [{"host_id": "host", "boot_id": "boot",
                              "process_id": f"{cell}-{arm}", "start_ns": begin, "end_ns": begin + 5}]
-    return ((cell, "case", "load"), "slot", {"arm_descriptor": {"adapter": "native-blocks"}, "arms": arms}, [block], observations)
+    return ((cell, "case", "load"), "slot", {"order": "fixed-first", "arm_descriptor": {"adapter": "native-blocks", "geometry": {"blocks": 1}}, "arms": arms}, [block], observations)
 
 
 class MatrixIndependenceTests(unittest.TestCase):
@@ -68,6 +68,7 @@ class MatrixIndependenceTests(unittest.TestCase):
     def test_multiblock_fresh_process_and_missing_observation(self):
         block = "c" * 64
         self.first[3].append(block)
+        self.first[2]["arm_descriptor"]["geometry"]["blocks"] = 2
         effective = hashlib.sha256(b"".join(bytes.fromhex(x) for x in sorted(self.first[3]))).hexdigest()
         for arm in ("fixed", "candidate"):
             self.first[2]["arms"][arm]["observed_effective_work_sha256"] = effective
@@ -77,6 +78,28 @@ class MatrixIndependenceTests(unittest.TestCase):
             obs["start_ns"] += 1
             self.first[4][arm].append(obs)
         self.assertTrue(any("process reused" in x for x in self.check()))
+
+    def test_pair_envelopes_detect_interleaving(self):
+        self.second = attempt("chase", "b" * 64, 20)
+        self.first[2]["arms"]["candidate"]["started_monotonic_ns"] = 40
+        self.first[2]["arms"]["candidate"]["finished_monotonic_ns"] = 45
+        self.first[4]["candidate"][0]["start_ns"] = 40
+        self.first[4]["candidate"][0]["end_ns"] = 45
+        reasons = self.check()
+        self.assertTrue(any("pair execution overlaps" in x for x in reasons))
+        self.assertFalse(any("execution overlaps" in x and "pair execution" not in x for x in reasons))
+
+    def test_frozen_arm_order(self):
+        self.first[2]["order"] = "candidate-first"
+        self.assertTrue(any("arm execution order" in x for x in self.check()))
+
+    def test_descriptor_count_and_reversed_native_interval(self):
+        self.first[2]["arm_descriptor"]["geometry"]["blocks"] = 2
+        self.assertTrue(any("effective blocks" in x for x in self.check()))
+        self.first[2]["arm_descriptor"]["geometry"]["blocks"] = 1
+        self.first[2]["arms"]["fixed"]["started_monotonic_ns"] = 14
+        self.first[2]["arms"]["fixed"]["finished_monotonic_ns"] = 11
+        self.assertTrue(any("boundaries" in x for x in self.check()))
 
     def test_explicit_unused_reserve(self):
         expected = [(self.first[0], self.first[1], "primary"),

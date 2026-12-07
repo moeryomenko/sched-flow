@@ -578,8 +578,12 @@ def check_matrix_independence(attempts, expected_attempts, unused_reserves):
         seen_attempts.add(key)
         if (not isinstance(pair, dict) or not isinstance(pair.get("arm_descriptor"), dict) or
             pair["arm_descriptor"].get("adapter") != "native-blocks" or
+            pair.get("order") not in ("fixed-first", "candidate-first") or
             not isinstance(pair.get("arms"), dict) or
+            not isinstance(pair["arm_descriptor"].get("geometry"), dict) or
+            type(pair["arm_descriptor"]["geometry"].get("blocks")) is not int or
             not isinstance(blocks, (list, tuple)) or not blocks or
+            pair["arm_descriptor"]["geometry"]["blocks"] != len(blocks) or
             any(not _digest(x) for x in blocks)):
             reasons.append(f"{key}: missing audit or effective blocks")
             continue
@@ -597,6 +601,7 @@ def check_matrix_independence(attempts, expected_attempts, unused_reserves):
         if not isinstance(observations, dict) or set(observations) != {"fixed", "candidate"}:
             reasons.append(f"{key}: missing independent arm observations")
             continue
+        arm_lifetimes = {}
         for arm in ("fixed", "candidate"):
             records = observations[arm]
             if not isinstance(records, list) or len(records) != len(blocks):
@@ -620,14 +625,22 @@ def check_matrix_independence(attempts, expected_attempts, unused_reserves):
                 intervals.append((host, obs["start_ns"], obs["end_ns"], key, f"{arm}/{index}"))
             if not valid:
                 continue
+            arm_lifetimes[arm] = (min(obs["start_ns"] for obs in records),
+                                  max(obs["end_ns"] for obs in records))
             audit = arms.get(arm)
             if (not isinstance(audit, dict) or
                 type(audit.get("started_monotonic_ns")) is not int or
                 type(audit.get("finished_monotonic_ns")) is not int or
+                audit["started_monotonic_ns"] >= audit["finished_monotonic_ns"] or
                 not (records[0]["start_ns"] <= audit["started_monotonic_ns"] < records[0]["end_ns"] and
                      records[-1]["start_ns"] < audit["finished_monotonic_ns"] <= records[-1]["end_ns"]) or
                 any(records[i]["start_ns"] > records[i + 1]["start_ns"] for i in range(len(records) - 1))):
                 reasons.append(f"{key}/{arm}: block lifetimes do not cover ordered native audit boundaries")
+        if len(arm_lifetimes) == 2:
+            first, second = (("fixed", "candidate") if pair["order"] == "fixed-first"
+                             else ("candidate", "fixed"))
+            if arm_lifetimes[first][1] > arm_lifetimes[second][0]:
+                reasons.append(f"{key}: arm execution order differs from frozen order")
     expected_captured = [(cell, slot) for cell, slot, _ in expected_attempts
                          if (cell, slot) not in unused_reserves]
     if actual_attempts != expected_captured:
@@ -642,4 +655,16 @@ def check_matrix_independence(attempts, expected_attempts, unused_reserves):
             reasons.append(f"{key}/{arm}: execution overlaps {previous[1]}")
         if previous is None or end > previous[0]:
             frontier[host] = (end, (key, arm))
+    envelopes = {}
+    for host, start, end, key, _ in intervals:
+        identity = (host, key)
+        previous = envelopes.get(identity)
+        envelopes[identity] = (min(start, previous[0]), max(end, previous[1])) if previous else (start, end)
+    frontier = {}
+    for (host, key), (start, end) in sorted(envelopes.items(), key=lambda item: (item[0][0], item[1][0], item[1][1])):
+        previous = frontier.get(host)
+        if previous and start < previous[0]:
+            reasons.append(f"{key}: pair execution overlaps {previous[1]}")
+        if previous is None or end > previous[0]:
+            frontier[host] = (end, key)
     return reasons
