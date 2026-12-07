@@ -75,3 +75,21 @@ rolled-back start has not returned to its caller, and no synthetic work is
 run by that test. These checks do not prove behavior at every SQLite or storage
 instruction. Real
 recovery remains blocked pending external fencing and fresh authorization.
+
+
+`custody_inspection.inspect_synthetic` reads one SQLite transaction snapshot
+through a read-only connection. The caller supplies the independently validated
+request digest, phase, store ID, ordered request attempts, plan-derived primary
+ordinals and observed arm hashes. Those inputs must be derived independently
+from exact request, plan, descriptor and capture bytes; this adapter does not
+perform those validations. It compares all frozen attempt fields and ordered
+blocks, the arm order and input commitments, and both observed capture hashes.
+A complete primary and a never-started reserve with null observations are
+accepted; incomplete, uncertain, missing-primary or inconsistent state is
+refused. The returned frozenset contains unused reserve identities as
+`((family, case, load), slot_id)`, suitable for synthetic scorer tests.
+
+This is strictly synthetic Python-only evidence. The marker and transaction
+snapshot do not authenticate the store or detect rollback, copying, forgery,
+or unobserved execution. The result must never feed a real-mode verifier or
+serve as release authority, reserve eligibility, or permission to dispatch.
