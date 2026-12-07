@@ -1228,6 +1228,7 @@ struct allocation_probe {
 struct allocation_receiver {
   using receiver_concept = sched_flow::execution::receiver_t;
   allocation_probe *probe;
+  bool *busy;
   void set_value() && noexcept {
     auto *resource = sched_flow::memory::current_worker_resource();
     check(resource == probe->expected);
@@ -1235,8 +1236,10 @@ struct allocation_receiver {
     probe->done.release();
   }
   void set_stopped() && noexcept { std::abort(); }
-  void set_error(sched_flow::execution::fixed_pool_error) && noexcept {
-    std::abort();
+  void set_error(sched_flow::execution::fixed_pool_error error) && noexcept {
+    check(error == sched_flow::execution::fixed_pool_error::busy);
+
+    *busy = true;
   }
 };
 
@@ -1257,25 +1260,40 @@ void idle_hosted_remote_collection() {
 
   probe.expected = resource.get();
 
-  auto operation = ex::connect(ex::schedule(pool.get_scheduler()),
-                               allocation_receiver{&probe});
-  ex::start(operation);
+  auto const admission_deadline = workers::fabric::clock::now() + 2s;
 
-  check(probe.done.try_acquire_for(2s));
-  check(probe.allocation != nullptr);
+  for (;;) {
+    bool busy = false;
+    auto operation = ex::connect(ex::schedule(pool.get_scheduler()),
+                                 allocation_receiver{&probe, &busy});
+    ex::start(operation);
 
-  auto const before = mem::detail::worker_observation::collected(*resource);
-  resource->deallocate(probe.allocation, 32, 16);
+    if (busy) {
+      check(workers::fabric::clock::now() < admission_deadline);
 
-  auto const limit = workers::fabric::clock::now() + 5s;
-  while (mem::detail::worker_observation::collected(*resource) == before &&
-         workers::fabric::clock::now() < limit)
-    std::this_thread::sleep_for(1ms);
+      std::this_thread::yield();
 
-  check(mem::detail::worker_observation::collected(*resource) > before);
+      continue;
+    }
 
-  pool.finish();
-  pool.join();
+    check(probe.done.try_acquire_until(admission_deadline));
+    check(probe.allocation != nullptr);
+
+    auto const before = mem::detail::worker_observation::collected(*resource);
+    resource->deallocate(probe.allocation, 32, 16);
+
+    auto const limit = workers::fabric::clock::now() + 5s;
+    while (mem::detail::worker_observation::collected(*resource) == before &&
+           workers::fabric::clock::now() < limit)
+      std::this_thread::sleep_for(1ms);
+
+    check(mem::detail::worker_observation::collected(*resource) > before);
+
+    pool.finish();
+    pool.join();
+
+    break;
+  }
 
   check(mem::current_worker_resource() == nullptr);
 #endif
