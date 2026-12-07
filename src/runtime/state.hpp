@@ -188,6 +188,7 @@ struct cpu_worker {
   int cpu{};
   std::size_t lane{};
   kernels::capabilities capabilities{};
+  std::atomic<bool> bound{};
   std::atomic<bool> ready{};
   std::atomic<bool> retired{};
 };
@@ -307,6 +308,7 @@ struct state {
   static auto check_storage(runtime_config const &,
                             std::span<std::byte>) noexcept
       -> std::expected<void, initialization_error>;
+  static void collect_worker(void *, std::size_t, std::uint32_t) noexcept;
   static void *entry(void *) noexcept;
 
   auto initialize() noexcept -> std::expected<void, initialization_error>;
@@ -394,6 +396,10 @@ struct state {
       {this, runtime_lane::io},
   }};
   std::atomic<unsigned> launch{}; // 0 preparing, 1 published, 2 unwind
+  std::array<std::shared_ptr<memory::worker_resource>,
+             workers::fabric::max_lanes>
+      worker_resources{};
+  std::atomic<bool> cpu_bound{};
   std::atomic<bool> cpu_ready{};
   std::atomic<bool> prepared{};
   std::optional<initialization_error> startup_error;

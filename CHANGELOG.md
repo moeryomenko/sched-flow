@@ -4,6 +4,8 @@
 
 - Expose the calling thread’s bound worker resource.
 
+- Add opt-in worker resource maintenance for runtime-owned CPU lanes.
+
 - Add opt-in bounded hosted worker resource maintenance.
 
 - Add an opt-in shared fixed scheduler memory resource with system fallback.

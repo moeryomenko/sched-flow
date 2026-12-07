@@ -609,3 +609,17 @@ Output leases can survive runtime join and destruction. Their subsequent
 release is offline and cannot access an I/O agent or recycled notifier.
 The independent reclamation domain reclaims eligible arenas on its
 explicit maintenance path. Account and lease backing remain caller-owned.
+
+### Worker memory maintenance
+
+`runtime_config::worker_resources` is empty by default. For runtime-owned
+CPU lanes, supply one distinct, non-null, prepared `worker_resource` per
+lane, in lane order. Requirements and startup reject invalid counts, duplicate
+resources, and caller-driven mode. Startup fails if a resource is already
+bound or unavailable. The runtime retains shared ownership, binds each resource
+on its CPU thread, performs bounded maintenance outside scheduler locks, and
+retires it on that thread before reporting the lane stopped. The caller must
+keep allocations and adapters alive under the worker resource lifetime rules;
+retirement does not invalidate externally held resource objects. Setup may
+allocate and block; maintenance is bounded by positive block and slab quotas
+and a soft time budget. Do not modify the supplied span during setup.

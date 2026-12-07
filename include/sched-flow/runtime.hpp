@@ -4,6 +4,7 @@
 #include <sched-flow/detail/observation.hpp>
 #include <sched-flow/flow.hpp>
 #include <sched-flow/io.hpp>
+#include <sched-flow/memory/worker.hpp>
 #include <sched-flow/runtime-provider.hpp>
 
 #include <array>
@@ -86,6 +87,7 @@ enum class runtime_field : std::uint8_t {
   retirement,
   native_io,
   adaptive_prefetch,
+  worker_resources,
 };
 
 // Opt-in controller for managed probe stages that request prefetch. All
@@ -663,6 +665,8 @@ struct runtime_config {
   // An empty placement inherits the starter's affinity.
   std::optional<int> io_cpu{};
   std::optional<int> retirement_cpu{};
+  // Optional, one distinct prepared resource per owned CPU lane.
+  std::span<std::shared_ptr<memory::worker_resource> const> worker_resources{};
 };
 
 // Startup-only normal-class and root budget. Rate is in modeled units/second;

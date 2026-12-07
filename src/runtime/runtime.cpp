@@ -375,6 +375,9 @@ state::state(runtime_config const &cfg, runtime_control &identity,
                            topology->placement.permits_per_core
                      : 1,
           {}, {}, {}, 1, true) {
+  std::copy(cfg.worker_resources.begin(), cfg.worker_resources.end(),
+            worker_resources.begin());
+  config.worker_resources = {};
   config.allowed_worker_cpus = {};
   control.offers_.generation = generation;
 }
@@ -579,6 +582,10 @@ auto state::initialize() noexcept -> std::expected<void, initialization_error> {
       if (agent.role == runtime_lane::cpu) {
         cpu_ready.wait(false, std::memory_order_acquire);
 
+        if (worker_resources[0] && !cpu_bound.load(std::memory_order_acquire))
+          return std::unexpected(initialization_error{
+              fail::invalid_configuration, runtime_field::worker_resources});
+
         if (!cpu_domain.avx2)
           return std::unexpected(
               initialization_error{fail::unsupported, runtime_field::cpu});
@@ -599,6 +606,11 @@ auto state::initialize() noexcept -> std::expected<void, initialization_error> {
             extra.started = true;
 
             worker.ready.wait(false, std::memory_order_acquire);
+            if (worker_resources[worker.lane] &&
+                !worker.bound.load(std::memory_order_acquire))
+              return std::unexpected(
+                  initialization_error{fail::invalid_configuration,
+                                       runtime_field::worker_resources});
             cpu_domain = kernels::intersect(cpu_domain, worker.capabilities);
 
             if (!cpu_domain.avx2)
@@ -654,6 +666,18 @@ auto state::initialize() noexcept -> std::expected<void, initialization_error> {
   return {};
 }
 
+void state::collect_worker(void *context, std::size_t lane,
+                           std::uint32_t free) noexcept {
+  auto &self = *static_cast<state *>(context);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+  for (unsigned i = 0; i != (free ? 16U : 4U); ++i) {
+    (void)self.worker_resources[lane]->collect(free ? 4U : 2U, 1);
+    if (std::chrono::steady_clock::now() >= deadline)
+      break;
+  }
+}
+
 void *state::entry(void *argument) noexcept {
   auto &thread = *static_cast<agent *>(argument);
 
@@ -677,6 +701,9 @@ void *state::entry(void *argument) noexcept {
   if (thread.role == runtime_lane::cpu) {
     self.cpu_domain =
         kernels::pin_worker(self.config.cpu).value_or(kernels::capabilities{});
+    if (self.worker_resources[0])
+      self.cpu_bound.store(self.worker_resources[0]->bind(),
+                           std::memory_order_release);
     self.cpu_ready.store(true, std::memory_order_release);
     self.cpu_ready.notify_one();
   } else if (thread.role == runtime_lane::io) {
@@ -690,12 +717,19 @@ void *state::entry(void *argument) noexcept {
   if (self.launch.load(std::memory_order_relaxed) == 2) {
     if (thread.role == runtime_lane::io)
       self.close_provider();
+    if (thread.role == runtime_lane::cpu &&
+        self.cpu_bound.load(std::memory_order_acquire))
+      self.worker_resources[0]->retire();
 
     return nullptr;
   }
 
   if (thread.role == runtime_lane::cpu) {
-    self.fabric.run(0);
+    if (self.worker_resources[0]) {
+      self.fabric.run(0, {&self, state::collect_worker});
+      self.worker_resources[0]->retire();
+    } else
+      self.fabric.run(0);
     self.cpu_retired.store(true, std::memory_order_release);
   } else {
     for (;;) {
@@ -727,14 +761,23 @@ void *state::cpu_entry(void *argument) noexcept {
 
   worker.capabilities =
       kernels::pin_worker(worker.cpu).value_or(kernels::capabilities{});
+  if (self.worker_resources[worker.lane])
+    worker.bound.store(self.worker_resources[worker.lane]->bind(),
+                       std::memory_order_release);
   worker.ready.store(true, std::memory_order_release);
   worker.ready.notify_one();
 
   self.launch.wait(0, std::memory_order_acquire);
 
   if (self.launch.load(std::memory_order_relaxed) == 1) {
-    self.fabric.run(worker.lane);
+    if (self.worker_resources[worker.lane]) {
+      self.fabric.run(worker.lane, {&self, state::collect_worker});
+      self.worker_resources[worker.lane]->retire();
+    } else
+      self.fabric.run(worker.lane);
     worker.retired.store(true, std::memory_order_release);
+  } else if (worker.bound.load(std::memory_order_acquire)) {
+    self.worker_resources[worker.lane]->retire();
   }
 
   return nullptr;
@@ -1266,6 +1309,21 @@ auto layout_for(runtime_config const &config,
       config.authorized_threads != threads)
     return std::unexpected(initialization_error{fail::invalid_configuration,
                                                 runtime_field::agent_mode});
+  if (!config.worker_resources.empty()) {
+    if (!owned || config.worker_resources.size() !=
+                      (topology_workers ? topology_workers : 1))
+      return std::unexpected(initialization_error{
+          fail::invalid_configuration, runtime_field::worker_resources});
+    for (std::size_t i = 0; i != config.worker_resources.size(); ++i) {
+      if (!config.worker_resources[i])
+        return std::unexpected(initialization_error{
+            fail::invalid_configuration, runtime_field::worker_resources});
+      for (std::size_t j = 0; j != i; ++j)
+        if (config.worker_resources[i] == config.worker_resources[j])
+          return std::unexpected(initialization_error{
+              fail::invalid_configuration, runtime_field::worker_resources});
+    }
+  }
   if (config.cpu < 0 || config.cpu >= CPU_SETSIZE)
     return std::unexpected(
         initialization_error{fail::invalid_configuration, runtime_field::cpu});
@@ -1496,6 +1554,11 @@ auto runtime_detail::state::make(
 
   const auto backing = config.backing.first(layout->bytes);
 
+  for (auto const &resource : config.worker_resources)
+    if (overlaps(backing, resource.get(), sizeof(*resource)))
+      return std::unexpected(initialization_error{
+          fail::overlapping_backing, runtime_field::worker_resources});
+
   auto const address = reinterpret_cast<std::uintptr_t>(backing.data());
   if (address % layout->alignment != 0)
     return std::unexpected(
@@ -1505,6 +1568,8 @@ auto runtime_detail::state::make(
         initialization_error{fail::overflow, runtime_field::backing});
   if (overlaps(backing, &config, sizeof(config)) ||
       overlaps(backing, config.control, sizeof(*config.control)) ||
+      overlaps(backing, config.worker_resources.data(),
+               config.worker_resources.size_bytes()) ||
       overlaps(backing, config.allowed_worker_cpus.data(),
                config.allowed_worker_cpus.size_bytes()) ||
       overlaps(backing, config.kernel_release.data(),
