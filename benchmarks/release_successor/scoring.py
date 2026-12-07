@@ -522,3 +522,99 @@ def aggregate_comparisons(coverage, reports):
                   "inconclusive" if problems or "inconclusive" in statuses or not statuses else "pass")
     return {"comparison_status": comparison, "eligibility_status": "inconclusive",
             "families": result}
+
+
+def check_matrix_independence(attempts, expected_attempts):
+    """Diagnose reuse across audited attempts; never establish release eligibility.
+
+    Each item is (cell tuple, slot, native audited pair, effective block digests,
+    arm observations). The caller must independently authenticate the audits,
+    block digests and observations, including their association with each capture.
+    Observations are either None or {host_id, boot_id, process_id, start_ns,
+    end_ns}; these are external observations, not capture-supplied claims. The
+    frozen native audit does not itself establish process or host identity.
+    expected_attempts is the independently derived ordered list of (cell, slot)
+    identities, including reserves. Missing or inconsistent evidence remains
+    unresolved. An empty reason list is not a qualification or release decision.
+    """
+    reasons = []
+    seen_attempts, block_owners, process_owners = set(), {}, {}
+    actual_attempts = []
+    if (not isinstance(expected_attempts, list) or not expected_attempts or
+        any(not isinstance(x, tuple) or len(x) != 2 or
+            not isinstance(x[0], tuple) or len(x[0]) != 3 or
+            any(not isinstance(v, str) or not v for v in x[0]) or
+            not isinstance(x[1], str) or not x[1] for x in expected_attempts) or
+        len(set(expected_attempts)) != len(expected_attempts)):
+        return ["invalid independent expected attempts"]
+    intervals, host_boot = [], set()
+    if not isinstance(attempts, list) or not attempts:
+        return ["missing audited attempts"]
+    for item in attempts:
+        if not isinstance(item, tuple) or len(item) != 5:
+            reasons.append("invalid audited attempt")
+            continue
+        cell, slot, pair, blocks, observations = item
+        if (not isinstance(cell, tuple) or len(cell) != 3 or
+            any(not isinstance(x, str) or not x for x in cell) or
+            not isinstance(slot, str) or not slot):
+            reasons.append("invalid attempt identity")
+            continue
+        key = (cell, slot)
+        actual_attempts.append(key)
+        if key in seen_attempts:
+            reasons.append(f"{key}: duplicate attempt")
+            continue
+        seen_attempts.add(key)
+        if (not isinstance(pair, dict) or not isinstance(pair.get("arms"), dict) or
+            not isinstance(blocks, (list, tuple)) or not blocks or
+            any(not _digest(x) for x in blocks)):
+            reasons.append(f"{key}: missing audit or effective blocks")
+            continue
+        effective = hashlib.sha256(b"".join(bytes.fromhex(x) for x in sorted(blocks))).hexdigest()
+        arms = pair["arms"]
+        for arm in ("fixed", "candidate"):
+            audit = arms.get(arm)
+            if (not isinstance(audit, dict) or audit.get("matched") is not True or
+                audit.get("observed_effective_work_sha256") != effective):
+                reasons.append(f"{key}/{arm}: missing or mismatched native effective-work audit")
+        for block in set(blocks):
+            owner = block_owners.setdefault(block, key)
+            if owner != key:
+                reasons.append(f"{key}: effective block reused from {owner}")
+        if not isinstance(observations, dict) or set(observations) != {"fixed", "candidate"}:
+            reasons.append(f"{key}: missing independent arm observations")
+            continue
+        for arm in ("fixed", "candidate"):
+            obs = observations[arm]
+            if (not isinstance(obs, dict) or set(obs) != {"host_id", "boot_id", "process_id", "start_ns", "end_ns"} or
+                any(not isinstance(obs[x], str) or not obs[x] for x in ("host_id", "boot_id", "process_id")) or
+                type(obs["start_ns"]) is not int or type(obs["end_ns"]) is not int or
+                obs["start_ns"] < 0 or obs["end_ns"] <= obs["start_ns"]):
+                reasons.append(f"{key}/{arm}: missing independent process, host, boot or interval")
+                continue
+            audit = arms.get(arm, {})
+            if (audit.get("started_monotonic_ns") != obs["start_ns"] or
+                audit.get("finished_monotonic_ns") != obs["end_ns"]):
+                reasons.append(f"{key}/{arm}: interval differs from native audit")
+                continue
+            host = (obs["host_id"], obs["boot_id"])
+            host_boot.add(host)
+            process = (*host, obs["process_id"])
+            owner = process_owners.setdefault(process, (key, arm))
+            if owner != (key, arm):
+                reasons.append(f"{key}/{arm}: process reused from {owner}")
+            intervals.append((host, obs["start_ns"], obs["end_ns"], key, arm))
+    if actual_attempts != expected_attempts:
+        reasons.append("attempt order or coverage differs from independent plan")
+    if len(host_boot) > 1:
+        reasons.append("host or boot differs across attempts")
+    intervals.sort(key=lambda x: (x[0], x[1], x[2]))
+    frontier = {}
+    for host, start, end, key, arm in intervals:
+        previous = frontier.get(host)
+        if previous and start < previous[0]:
+            reasons.append(f"{key}/{arm}: execution overlaps {previous[1]}")
+        if previous is None or end > previous[0]:
+            frontier[host] = (end, (key, arm))
+    return reasons
