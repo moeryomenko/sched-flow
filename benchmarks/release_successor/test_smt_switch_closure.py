@@ -66,6 +66,19 @@ class SwitchClosureTest(unittest.TestCase):
             result["tasks"], [{"tid": 17, "intervals": [[2, 10, 30], [3, 40, 100]]}]
         )
 
+    def test_empty_residency_identifies_coverage_and_source(self):
+        obj = copy.deepcopy(self.obj)
+        obj["coverage"][0]["initial_tid"] = 0
+        obj["coverage"][1]["final_tid"] = 0
+        obj["events"] = []
+        result = self.run_artifact(obj)
+        self.assertEqual(result["cpus"], [2, 3])
+        self.assertEqual(
+            result["switch_sha256"],
+            hashlib.sha256(json.dumps(obj).encode()).hexdigest(),
+        )
+        self.assertEqual(result["tasks"], [{"tid": 17, "intervals": []}])
+
     def test_rejects_loss_and_missing_or_bad_boundary(self):
         for change in (
             lambda o: o["coverage"][0].update(producer_loss=1),

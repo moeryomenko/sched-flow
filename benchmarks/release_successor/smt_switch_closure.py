@@ -214,6 +214,8 @@ def inspect(
             intervals[tid].append([cpu, begin, end_ns])
         return {
             "format": "smt-scheduler-current-residency-v1",
+            "switch_sha256": sha256,
+            "cpus": list(cpus),
             "run_id": run_id,
             "boot_id": boot_id,
             "start_ns": start_ns,
