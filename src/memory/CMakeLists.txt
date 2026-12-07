@@ -32,5 +32,5 @@ set_source_files_properties(resource.cpp PROPERTIES COMPILE_OPTIONS
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_sources(sched-flow-memory PRIVATE linux/virtual_memory.cpp)
+  target_sources(sched-flow-memory PRIVATE linux/virtual_memory.cpp linux/extent.cpp)
 endif()
