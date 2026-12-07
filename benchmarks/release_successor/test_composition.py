@@ -143,7 +143,7 @@ class CompositionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
                 composition.validate_real_metadata(**args)
 
-    def test_per_cell_roles_and_order(self):
+    def test_per_cell_roles_and_coverage(self):
         args = self.real_inputs()
         first = ("scan", "case", "load")
         second = ("file", "case", "load")
@@ -167,8 +167,8 @@ class CompositionTests(unittest.TestCase):
             swapped[second] = {"fixed": "file-candidate", "candidate": "file-fixed"}
             with self.assertRaisesRegex(ValueError, "arm binary role mismatch"):
                 composition.validate_real_metadata(**dict(args, arm_binary_roles=swapped))
-            with self.assertRaisesRegex(ValueError, "independent arm binary roles"):
-                composition.validate_real_metadata(**dict(args, arm_binary_roles={second: swapped[second], first: swapped[first]}))
+            reversed_roles = {second: args["arm_binary_roles"][second], first: args["arm_binary_roles"][first]}
+            composition.validate_real_metadata(**dict(args, arm_binary_roles=reversed_roles))
             with self.assertRaisesRegex(ValueError, "independent arm binary roles"):
                 composition.validate_real_metadata(**dict(args, arm_binary_roles={first: swapped[first]}))
 

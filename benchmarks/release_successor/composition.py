@@ -59,7 +59,7 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
 
     Key identities, trust hash and conditions hash must be independently
     authenticated. The two real key identities must be provisioned outside the
-    bundle and must exclude test keys. The ordered per-cell role mapping,
+    bundle and must exclude test keys. The per-cell role mapping,
     verifier and checkout are independently trusted. Qualification and
     effective-work audit remain separate requirements. The receipt is checked
     only after signed inputs authenticate; block digests are independent
@@ -97,7 +97,7 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
         trusted_checkout=trusted_checkout)
     verified_build = {key: receipt[key] for key in ("revision", "tree", "manifest_sha256")}
     if (not isinstance(arm_binary_roles, dict) or
-            tuple(arm_binary_roles) != expected_cells or
+            set(arm_binary_roles) != set(expected_cells) or
             any(not isinstance(roles, dict) or set(roles) != {"fixed", "candidate"}
                 or any(not isinstance(role, str) or role not in artifact_scope["binaries"]
                        for role in roles.values())
