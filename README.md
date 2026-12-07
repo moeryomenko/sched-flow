@@ -99,6 +99,27 @@ python3 -B -m unittest discover -s tests/format -v
 SCHED_FLOW_TEST_FORMATTER="$formatter" python3 -B -m unittest discover -s tests/format -v
 ```
 
+### Pre-commit formatting
+
+The Beads pre-commit hook also checks staged C and C++ paths. In this
+checkout the hook lives under `.beads/hooks`. For a checkout with no
+hook path configured, enable the tracked hooks with
+`git config --local core.hooksPath .beads/hooks`. Keep any existing
+custom hook chain and add `python3 -B tools/pre-commit-format.py` to it.
+
+After preparing the formatting database in this worktree, set the pinned
+formatter path for Git hooks:
+
+```sh
+git config --local schedflow.formatter "$formatter"
+```
+
+`SCHED_FLOW_FORMATTER` can override that setting for a single invocation.
+The hook checks without writing and blocks commits when staged C or C++
+needs formatting. Stage or set aside unstaged changes to tracked C/C++ and
+formatter configuration files so the check sees the staged source context.
+Commits without staged C or C++ files can run without the formatter.
+
 ## Consume the installed package
 
 ```cmake
