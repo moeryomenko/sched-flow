@@ -1,0 +1,31 @@
+# Offline authority validation
+
+`authority.validate_authority` takes exact trust, request and decision bytes,
+independently authenticated trust SHA-256, independently selected mode and
+phase, and a trusted Unix epoch nanosecond clock. It returns `None` on success
+and raises `InvalidAuthority` on rejection. Success is an offline signature and
+binding check only; it is not permission to dispatch or proof of lab, store,
+reservation, manifest, plan, cohort, qualification, or evidence validity.
+Callers must validate those records and the request attempts against their
+independently resolved inputs. For qualification and evidence acceptance the
+caller must also bind the supplied request to the selected phase and its inputs;
+the envelope phase alone does not do that. Enrollment, revocation, key custody,
+clock trust and independently authenticating the trust pin are operational
+responsibilities outside this module. Reissue decisions after request changes.
+
+The verifier uses the host `/usr/bin/openssl` executable with fixed arguments,
+private temporary files, DER Ed25519 public keys, and no shell. It requires an
+OpenSSL installation supporting Ed25519 `pkeyutl -verify -rawin`; absence or
+verification failure rejects the records. The executable and system providers
+must be provisioned and protected by the host operator. No dependency is
+fetched or vendored. See the [OpenSSL pkeyutl documentation](https://docs.openssl.org/3.5/man1/openssl-pkeyutl/),
+[RFC 8032](https://www.rfc-editor.org/rfc/rfc8032), and
+[RFC 8410](https://www.rfc-editor.org/rfc/rfc8410). Synthetic trust is accepted
+only when the independent caller explicitly selects synthetic mode; the module
+has no dispatcher and must not be used to authorize one.
+
+Run the focused tests with:
+
+```sh
+python3 -B -m unittest discover -s benchmarks/release_successor -p test_authority.py
+```
