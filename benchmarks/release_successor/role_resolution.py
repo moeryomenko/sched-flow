@@ -11,6 +11,7 @@ import re
 import threading
 
 import authority
+import evidence_acceptance
 import qualification
 import scoring
 
@@ -205,3 +206,52 @@ class RoleResolver:
             calibration_descriptor_sha256s=calibration_descriptor_sha256s,
             v2_manifest_bytes=v2_manifest_bytes, expected_cells=expected_cells,
             cell_identity=cell_identity)
+
+    def validate_evidence_acceptance(self, *, trust_bytes, expected_trust_sha256,
+                                     expected_mode, expected_phase, now_ns,
+                                     expected_original_request_sha256, expected_cells):
+        """Resolve authenticated snapshots and validate their acceptance bindings.
+
+        expected_cells is the independently established ordered list of cell
+        identity tuples. The caller must separately resolve every index-relative
+        path and audit descriptors, custody and the original request. Role-map
+        paths and index paths may differ; neither supplies authority.
+        """
+        if (not isinstance(expected_cells, list) or not expected_cells or
+                any(not isinstance(cell, tuple) or len(cell) != 3 or
+                    any(not isinstance(part, str) or not part for part in cell)
+                    for cell in expected_cells) or
+                len(set(expected_cells)) != len(expected_cells)):
+            raise ValueError("invalid expected cells")
+        acceptance, owner, custodian = self.load_signed_root(
+            trust_bytes, expected_trust_sha256, expected_mode=expected_mode,
+            expected_phase="evidence-acceptance", now_ns=now_ns)
+        trust = authority._parse(trust_bytes)
+        signed = authority._parse(acceptance)
+        original = self.read("request", expected_original_request_sha256)
+        manifest = self.read("phase-manifest", trust["phase_manifest_sha256"])
+        index_bytes = self.read("evidence-index", signed["evidence_index_sha256"])
+        parsed_manifest = authority._parse(manifest)
+        index = authority._parse(index_bytes)
+        try:
+            actual_cells = [tuple(cell[k] for k in ("family", "case", "load"))
+                            for cell in parsed_manifest["cells"]]
+            entries = index["entries"]
+            if actual_cells != expected_cells or not isinstance(entries, list) or len(entries) != len(expected_cells):
+                raise ValueError("cell coverage mismatch")
+            pins = [entry["sha256"] for entry in entries]
+            if len(set(pins)) != len(pins):
+                raise ValueError("duplicate descriptor pin")
+            descriptors = tuple(self.read(cell_role("evidence", *cell), pin)
+                                for cell, pin in zip(expected_cells, pins))
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid cell or index binding") from exc
+        evidence_acceptance.validate(
+            trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+            expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
+            original_request_bytes=original,
+            expected_original_request_sha256=expected_original_request_sha256,
+            phase_manifest_bytes=manifest, acceptance_request_bytes=acceptance,
+            owner_bytes=owner, custodian_bytes=custodian,
+            evidence_index_bytes=index_bytes, descriptor_sha256s=pins)
+        return original, manifest, acceptance, owner, custodian, index_bytes, descriptors

@@ -1,10 +1,12 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 import evidence_acceptance
+import role_resolution
 from test_authority import encoded, digest
 
 
@@ -86,6 +88,52 @@ class EvidenceAcceptanceTests(unittest.TestCase):
         self.resign(changed, encoded(acceptance))
         with self.assertRaises(ValueError):
             evidence_acceptance.validate(**changed)
+
+
+class RoleCompositionTests(EvidenceAcceptanceTests):
+    def test_composed_snapshots_and_mixed_cells(self):
+        for phase in ('calibration', 'held-out'):
+            args = self.inputs(phase)
+            cells = [('scan', 'case/a', 'load'), ('file', 'case', 'load')]
+            manifest = json.loads(args['phase_manifest_bytes'])
+            manifest['cells'] = [dict(zip(('family', 'case', 'load'), cell)) for cell in cells]
+            args['phase_manifest_bytes'] = encoded(manifest)
+            trust = json.loads(args['trust_bytes'])
+            trust['phase_manifest_sha256'] = digest(args['phase_manifest_bytes'])
+            args['trust_bytes'] = encoded(trust)
+            args['expected_trust_sha256'] = digest(args['trust_bytes'])
+            original = json.loads(args['original_request_bytes'])
+            original['manifest_sha256'] = trust['phase_manifest_sha256']
+            args['original_request_bytes'] = encoded(original)
+            args['expected_original_request_sha256'] = digest(args['original_request_bytes'])
+            descriptors = [b'descriptor one', b'descriptor two']
+            index = dict(format='release-evidence-index-v3', manifest_sha256=trust['phase_manifest_sha256'], entries=[dict(path='index/' + str(i), sha256=digest(data)) for i, data in enumerate(descriptors)])
+            args['evidence_index_bytes'] = encoded(index)
+            acceptance = encoded(dict(format='release-evidence-acceptance-request-v3', request_sha256=args['expected_original_request_sha256'], evidence_index_sha256=digest(args['evidence_index_bytes']), store_id='store'))
+            self.resign(args, acceptance)
+            objects = [('request', args['original_request_bytes']), ('phase-manifest', args['phase_manifest_bytes']), ('evidence-index', args['evidence_index_bytes']), ('evidence-acceptance-request', acceptance), ('evidence-owner-decision', args['owner_bytes']), ('evidence-custodian-decision', args['custodian_bytes'])]
+            objects += [(role_resolution.cell_role('evidence', *cell), data) for cell, data in zip(cells, descriptors)]
+            entries = []
+            for i, (role, data) in enumerate(objects):
+                path = 'object-' + str(i)
+                (self.root / path).write_bytes(data)
+                entries.append(dict(role=role, path=path, sha256=digest(data)))
+            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, fd)
+            def resolver(items=entries):
+                return role_resolution.RoleResolver(fd, encoded(dict(format='release-inputs-v3', objects=items)), max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=1000000)
+            kwargs = {key: args[key] for key in ('trust_bytes', 'expected_trust_sha256', 'expected_mode', 'expected_phase', 'now_ns', 'expected_original_request_sha256')}
+            kwargs['expected_cells'] = cells
+            result = resolver().validate_evidence_acceptance(**kwargs)
+            self.assertEqual(result[-1], tuple(descriptors))
+            for changed in (list(reversed(cells)), cells[:1], [cells[0]] * 2):
+                with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, expected_cells=changed))
+            swapped = [dict(x) for x in entries]
+            swapped[-2]['sha256'], swapped[-1]['sha256'] = swapped[-1]['sha256'], swapped[-2]['sha256']
+            swapped[-2]['path'], swapped[-1]['path'] = swapped[-1]['path'], swapped[-2]['path']
+            with self.assertRaises(ValueError): resolver(swapped).validate_evidence_acceptance(**kwargs)
+            with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, expected_original_request_sha256='f' * 64))
+            with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, now_ns=20))
 
 
 if __name__ == '__main__':
