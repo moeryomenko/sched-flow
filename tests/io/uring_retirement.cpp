@@ -1,4 +1,5 @@
 #include "native.hpp"
+#include <sched-flow/memory/resource.hpp>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace sched_flow::io;
@@ -967,7 +969,13 @@ void fixed_generations_and_retirement() {
   root_account root;
   unit_slot first{root}, second{root};
 
-  std::array<std::byte, 8> bytes{}, other{};
+  scheduler_resource backing;
+  std::vector<std::byte, allocator<std::byte>> bytes(
+      8, std::byte{0x5a}, allocator<std::byte>{backing});
+  check(backing.fixed_available() &&
+            backing.origin(bytes.data()) == allocation_origin::slab,
+        "fixed registration fixture did not use slab backing");
+  std::array<std::byte, 8> other{};
   const std::array requests{reserve_request{&first, bytes, 8},
                             reserve_request{&second, other, 8}};
 
@@ -1051,7 +1059,11 @@ void fixed_generations_and_retirement() {
   port.finish(service, 0, 2);
   drain(service, phase::delivery);
 
-  check(!first_result.transfer && !primary.remove_buffer(*buffer_key) &&
+  check(!first_result.transfer && !first.idle() &&
+            std::all_of(
+                bytes.begin(), bytes.end(),
+                [](std::byte value) { return value == std::byte{0x5a}; }) &&
+            !primary.remove_buffer(*buffer_key) &&
             !primary.update_file(*file_key, next),
         "target alone allowed registration or transfer retirement");
   port.finish(service, 1, -ENOENT);
@@ -1073,7 +1085,12 @@ void fixed_generations_and_retirement() {
         "foreign table lost independent registration");
   foreign.complete(std::exchange(registrations[1].retired_buffer, 0), 0, 0);
 
-  check(!first.idle(), "old backing released before its own tag");
+  check(
+      !first.idle() &&
+          backing.origin(bytes.data()) == allocation_origin::slab &&
+          std::all_of(bytes.begin(), bytes.end(),
+                      [](std::byte value) { return value == std::byte{0x5a}; }),
+      "old backing released before its own tag");
 
   primary.complete(std::exchange(script.retired_buffer, 0), 0, 0);
 
