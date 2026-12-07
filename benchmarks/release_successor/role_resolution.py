@@ -673,7 +673,7 @@ class RoleResolver:
                               expected_original_request_sha256, expected_cells,
                               build, artifact_scope, cell_bindings,
                               expected_conditions_sha256=None, expected_lab_conditions_sha256=None,
-                              trusted_custody_verifier=None):
+                              trusted_custody_verifier=None, population_audit=False):
         """Replay authenticated indexed cells as ordered v1 diagnostic reports.
 
         The caller independently establishes the ordered cells, build, artifact
@@ -683,8 +683,15 @@ class RoleResolver:
         attempts are checked before capture reads. Per-cell replay checks the
         remaining receipt schema, binary roles and scope validity before that
         cell's capture reads. Metadata is reread during replay and each read
-        counts against this resolver's existing total byte budget.
+        counts against this resolver's existing total byte budget. An explicit
+        population_audit returns a separate diagnostic alongside each unchanged
+        replay, only after real-mode custody verification. It cannot grant
+        authority, establish quality, or promote release status.
         """
+        if type(population_audit) is not bool:
+            raise ValueError("invalid population audit option")
+        if population_audit and expected_mode != "real":
+            raise ValueError("population audit requires real-mode custody")
         needs_custody = expected_mode == "real" or trusted_custody_verifier is not None
         if needs_custody and not callable(trusted_custody_verifier):
             raise ValueError("independently trusted custody verifier required")
@@ -760,12 +767,19 @@ class RoleResolver:
                 binding["capture_scope"])
             if reasons:
                 raise ValueError("invalid cell evidence: " + "; ".join(reasons))
-            prepared.append((key, cell, entry["sha256"], raw, binding))
-        return {key: self.replay_cell(
+            prepared.append((key, cell, entry["sha256"], raw, binding, plan))
+        reports = {key: self.replay_cell(
                     scorer=scorer, descriptor_bytes=raw, descriptor_sha256=pin,
                     cell=cell, phase=expected_phase, expected_cell=key,
                     manifest_sha256=trust["phase_manifest_sha256"],
                     build_receipt_sha256=trust["build_receipt_sha256"], build=build,
                     artifact_scope=artifact_scope, synthetic_test=expected_mode == "synthetic",
                     **binding)
-                for key, cell, pin, raw, binding in prepared}
+                for key, cell, pin, raw, binding, plan in prepared}
+        if not population_audit:
+            return reports
+        import metric_registry
+        return {key: {"replay": reports[key],
+                      "population_audit": metric_registry.audit_cell_populations(
+                          scorer, plan, reports[key])}
+                for key, cell, pin, raw, binding, plan in prepared}

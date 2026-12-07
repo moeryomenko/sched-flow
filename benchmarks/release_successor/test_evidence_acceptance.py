@@ -351,6 +351,8 @@ class SignedReplayControl(SigningFixture, unittest.TestCase):
             expected_original_request_sha256=digest(original), expected_cells=[key], build=None,
             artifact_scope=artifact, cell_bindings={key: dict(capture_scope=capture, capture_pins=pins,
                 arm_binary_roles={}, max_capture_bytes=1000000, max_total_bytes=20000000)})
+        with self.assertRaisesRegex(ValueError, "real-mode custody"):
+            resolver(entries).replay_accepted_cells(**args, population_audit=True)
         reports = resolver(entries).replay_accepted_cells(**args)
         self.assertEqual(list(reports), [key])
         self.assertEqual(reports[key]['format'], 'paired-score-report-v1')
@@ -393,6 +395,55 @@ class SignedReplayControl(SigningFixture, unittest.TestCase):
             resolver(altered_entries).validate_report_bindings(**(bindings | dict(matrix_sha256=digest(altered_matrix))))
         with self.assertRaises(ValueError):
             resolver([entry for entry in entries if entry['role'] != 'evidence-owner-decision']).replay_accepted_cells(**args)
+
+
+class PopulationAuditCompositionTests(unittest.TestCase):
+    def test_real_custody_and_replay_are_composed_before_audit(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import metric_registry
+        import scoring
+        key = ("scan", "case", "nominal")
+        h = "a" * 64
+        cell = dict(family=key[0], case=key[1], load=key[2], score_plan_sha256=h, qualification_sha256=None)
+        trust = encoded(dict(phase_manifest_sha256=h, build_receipt_sha256=h))
+        manifest = encoded(dict(cells=[cell]))
+        index = encoded(dict(entries=[dict(sha256=h)]))
+        scope = {"scope": "trusted"}
+        artifact = {"build": "trusted"}
+        descriptor = encoded(dict(artifact_scope=artifact, capture_scope=scope, score_plan_sha256=h,
+                                  qualification_sha256=None, receipts_sha256=h, attempts=[]))
+        accepted = (b"request", manifest, b"acceptance", b"owner", b"custodian", index, [descriptor])
+        plan = {"pinned": True}
+        report = {"format": "paired-score-report-v1"}
+        audit = {"status": "inconclusive", "population_complete": False}
+        resolver = object.__new__(role_resolution.RoleResolver)
+        resolver.validate_evidence_acceptance = Mock(return_value=accepted)
+        resolver._verify_network_custody = Mock(return_value={key: scope})
+        resolver.resolve_replay_inputs = Mock(return_value=(b"plan", b"receipts"))
+        resolver.replay_cell = Mock(return_value=report)
+        scorer = SimpleNamespace(decode_json=lambda raw: {})
+        args = dict(scorer=scorer, trust_bytes=trust, expected_trust_sha256=h,
+                    expected_mode="real", expected_phase="calibration", now_ns=1,
+                    expected_original_request_sha256=h, expected_cells=[key], build={},
+                    artifact_scope=artifact, cell_bindings={key: dict(capture_scope=scope,
+                        capture_pins={}, arm_binary_roles={}, max_capture_bytes=1, max_total_bytes=1)},
+                    trusted_custody_verifier=lambda **kwargs: None)
+        with patch.object(scoring, "validate_score_plan", return_value=plan), \
+             patch.object(scoring, "validate_evidence", return_value=[]), \
+             patch.object(metric_registry, "audit_cell_populations", return_value=audit) as check:
+            self.assertEqual(resolver.replay_accepted_cells(**args, population_audit=True),
+                             {key: {"replay": report, "population_audit": audit}})
+            check.assert_called_once_with(scorer, plan, report)
+            resolver._verify_network_custody.assert_called_once()
+            self.assertEqual(resolver.resolve_replay_inputs.call_count, 1)
+            self.assertEqual(resolver.replay_accepted_cells(**args), {key: report})
+            with self.assertRaises(ValueError):
+                resolver.replay_accepted_cells(**dict(args, trusted_custody_verifier=None), population_audit=True)
+            resolver._verify_network_custody.side_effect = ValueError("bad custody")
+            with self.assertRaisesRegex(ValueError, "bad custody"):
+                resolver.replay_accepted_cells(**args, population_audit=True)
+            self.assertEqual(check.call_count, 1)
 
 
 if __name__ == '__main__':
