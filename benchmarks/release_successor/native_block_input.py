@@ -9,8 +9,7 @@ import json
 import re
 
 import native_geometry
-import native_scan_binding
-import native_cpu_binding
+import native_tcp_binding
 import scoring
 
 ARMS = ("fixed", "candidate")
@@ -56,7 +55,8 @@ def load(
     *,
     distinct_blocks=False,
     scan_ledger=None,
-    cpu_adapter=None
+    cpu_adapter=None,
+    tcp_adapter=None
 ):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
@@ -72,7 +72,7 @@ def load(
     native_matrix cell input shape.
     Scan plans require an independently trusted scan_ledger validator. The
     caller authenticates ledger pins before calling this transport loader.
-    CPU plans likewise require a trusted CPU adapter and prior ledger pin checks.
+    CPU and TCP plans require their trusted adapters and prior ledger pin checks.
     Caller must authenticate these arguments, check arm authorization and use
     the exact intended directory; an index digest or path grants no authority.
     """
@@ -109,14 +109,14 @@ def load(
             or identity["cell"] != cell["plan"].get("cell")
         ):
             raise ValueError("matrix identity mismatch")
-        native_cpu_binding.family(cell["plan"], scan_ledger, cpu_adapter)
+        native_tcp_binding.family(cell["plan"], scan_ledger, cpu_adapter, tcp_adapter)
         plans.append(cell["plan"])
-    native_cpu_binding.validate_work(plans, scan_ledger, cpu_adapter)
+    native_tcp_binding.validate_work(plans, scan_ledger, cpu_adapter, tcp_adapter)
     native_geometry.validate_matrix(
         plans,
         limits,
-        lambda plan, block: native_cpu_binding.project(
-            plan, block, scan_ledger, cpu_adapter
+        lambda plan, block: native_tcp_binding.project(
+            plan, block, scan_ledger, cpu_adapter, tcp_adapter
         ),
     )
     requests, used, index_paths = [], set(), set()

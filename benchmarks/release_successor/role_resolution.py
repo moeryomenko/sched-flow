@@ -686,6 +686,8 @@ class RoleResolver:
         scan_ledger_pins=None,
         cpu_adapter=None,
         cpu_ledger_pins=None,
+        tcp_adapter=None,
+        tcp_ledger_pins=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -693,7 +695,7 @@ class RoleResolver:
         pins, ordered cells, plan-role pins, directory and resource bounds.
         Scan requires an independently trusted scan_ledger validator and
         independently authenticated ordered scan_ledger_pins for each cell.
-        CPU cells require a trusted adapter and independently pinned ledgers.
+        CPU and TCP cells require trusted adapters and independently pinned ledgers.
         Index locators are root-relative transport paths keyed by cell identity;
         block paths inside each index are also relative to that same root.
         Resolver and loader budgets partition the total: all metadata reads
@@ -806,6 +808,8 @@ class RoleResolver:
             scan_ledger_pins=scan_ledger_pins,
             cpu_adapter=cpu_adapter,
             cpu_ledger_pins=cpu_ledger_pins,
+            tcp_adapter=tcp_adapter,
+            tcp_ledger_pins=tcp_ledger_pins,
         )
         cells = [
             dict(plan=plan, indexes=index_locators[key])
@@ -839,6 +843,7 @@ class RoleResolver:
                 distinct_blocks=True,
                 scan_ledger=scan_ledger,
                 cpu_adapter=cpu_adapter,
+                tcp_adapter=tcp_adapter,
             )
             self._remaining += reserved - result["total_bytes"]
         return result
