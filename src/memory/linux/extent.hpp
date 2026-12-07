@@ -13,6 +13,11 @@ struct extent_statistics {
       padding{}, retained{};
 };
 
+struct purge_progress {
+  std::size_t inspected{}, advised{};
+  bool deferred{}, failed{};
+};
+
 // A synchronized, fixed-capacity arena. All methods may block and enter the
 // kernel; callers must hold no scheduler queue or core-permit lock. The arena
 // and its reservations must outlive all allocations and concurrent calls.
@@ -40,6 +45,15 @@ public:
   // Purges all free pages. Failed advice leaves accounting and ownership
   // intact.
   auto purge(reservation::advise_call call = nullptr) noexcept -> bool;
+  // Inspects at most budget pages once, starting at a round-robin cursor.
+  // Free pages are advised in contiguous runs; advised counts only successful
+  // advice. Failed runs are retried on a later pass. A busy or uninitialized
+  // arena returns deferred without waiting. Zero budget performs no work.
+  // This method allocates no memory; advice may enter the kernel. Callers must
+  // hold no scheduler queue or core-permit lock.
+  auto purge_incremental(std::size_t budget,
+                         reservation::advise_call call = nullptr) noexcept
+      -> purge_progress;
   // Releases the mapping only when no allocations remain.
   auto release() noexcept -> bool;
   auto statistics() noexcept -> extent_statistics;
@@ -53,6 +67,6 @@ private:
   std::mutex mutex_;
   reservation mapping_;
   page *pages_{};
-  std::size_t count_{}, page_size_{}, live_{}, requested_{};
+  std::size_t count_{}, page_size_{}, live_{}, requested_{}, purge_cursor_{};
 };
 } // namespace sched_flow::memory::linux_vm
