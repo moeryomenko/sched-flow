@@ -116,6 +116,9 @@ def assemble(plan, limits, contrast, pins, captures, budget):
                     raise ValueError("audited class offers mismatch")
                 for cls in counts:
                     counts[cls] += actual[cls]
+                # Keep the audit but release the expanded per-offer rows before
+                # retaining this block and beginning the next one.
+                del replay["offers"]
                 blocks.append({"sha256": pinned["arms"][arm][i], "replay": replay,
                                "payload": payload})
             arms[arm] = {"blocks": blocks, "scheduled_measurement_offers": counts}

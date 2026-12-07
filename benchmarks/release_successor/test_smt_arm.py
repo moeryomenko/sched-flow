@@ -53,7 +53,10 @@ class ArmTest(unittest.TestCase):
         arm = result["slots"][0]["arms"]["fixed"]
         self.assertEqual(arm["scheduled_measurement_offers"], {"ts": 1, "ves": 0})
         self.assertEqual(arm["blocks"][0]["payload"]["checked"], 1)
-        self.assertEqual(arm["blocks"][0]["replay"]["audit"]["status"], "unqualified")
+        block = arm["blocks"][0]
+        self.assertEqual(block["replay"]["audit"]["status"], "unqualified")
+        self.assertNotIn("offers", block["replay"])
+        self.assertTrue(block["replay"]["audit"]["cores"])
 
     def test_same_slot_repeated_blocks_are_kept_separate(self):
         args = list(data())

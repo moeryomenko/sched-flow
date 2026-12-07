@@ -102,7 +102,10 @@ supply all capture data without relying on capture-supplied names. The
 assembler preflights all bytes, record counts, slot coverage and bounds before
 replay, then validates each native block and scalar payload witness. It returns
 the per-block observations and the measurement-window offered counts per arm
-and slot. Counts are not latency samples or qualification populations.
+and slot. Counts are not latency samples or qualification populations. Replay
+expands one block at a time; per-offer rows are discarded after its audit.
+The externally supplied memory estimate is not independently audited here,
+and must account for per-block expansion, capture bytes and retained summaries.
 
 This path supports fixed-policy scalar-integer blocks only. The block descriptor
 contains fixed-arm controls; the independent contrast supplies the candidate
