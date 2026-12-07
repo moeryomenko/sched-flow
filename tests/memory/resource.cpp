@@ -38,7 +38,40 @@ private:
   mem::system_resource system_;
 };
 int main() {
+  auto extent =
+      mem::make_scheduler_resource({65536, std::size_t{2} * 1024 * 1024});
+  auto pressure = extent->relieve_pressure(1);
+#ifdef SCHED_FLOW_TEST_LINUX_VM
+  if (!pressure.supported || pressure.inspected != 1)
+    return 30;
+#endif
+  auto *extent_live = extent->try_allocate(8192, 4096);
+  if (!extent_live)
+    return 31;
+
+  static_cast<char *>(extent_live)[0] = 42;
+  pressure = extent->relieve_pressure(1024);
+
+  if (static_cast<char *>(extent_live)[0] != 42 || pressure.failed)
+    return 32;
+
+  extent->deallocate(extent_live, 8192, 4096);
+
+  auto *extent_reused = extent->try_allocate(8192, 4096);
+  if (!extent_reused || (pressure.supported && extent_reused != extent_live))
+    return 33;
+
+  extent->deallocate(extent_reused, 8192, 4096);
+
+  auto *overflow = extent->try_allocate(3 * 1024 * 1024, 64);
+  if (!overflow)
+    return 35;
+
+  extent->deallocate(overflow, 3 * 1024 * 1024, 64);
+
   auto fixed = mem::make_scheduler_resource(65536);
+  if (fixed->relieve_pressure(1).supported)
+    return 34;
 #ifdef SCHED_FLOW_TEST_LINUX_VM
   if (!fixed->fixed_available())
     return 20;
@@ -46,26 +79,35 @@ int main() {
   auto *first = fixed->try_allocate(32, 16);
   if (!first)
     return 14;
+
   std::thread remote([&] { fixed->deallocate(first, 32, 16); });
   remote.join();
+
   auto *reused = fixed->try_allocate(32, 16);
   if (fixed->fixed_available() && reused != first)
     return 15;
+
   auto fallback = mem::make_scheduler_resource(0);
   if (fallback->fixed_available())
     return 19;
+
   fixed->deallocate(reused, 32, 16);
+
   auto *large = fixed->try_allocate(100000, 64);
   if (!large || reinterpret_cast<std::uintptr_t>(large) % 64)
     return 16;
+
   fixed->deallocate(large, 100000, 64);
   std::weak_ptr<mem::scheduler_resource> fixed_weak = fixed;
   auto fixed_value =
       std::allocate_shared<int>(mem::retained_allocator<int>(fixed), 73);
   fixed.reset();
+
   if (fixed_weak.expired() || *fixed_value != 73)
     return 17;
+
   fixed_value.reset();
+
   if (!fixed_weak.expired())
     return 18;
 

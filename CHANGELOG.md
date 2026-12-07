@@ -8,6 +8,8 @@
 
 - Add opt-in bounded hosted worker resource maintenance.
 
+- Add optional bounded scheduler extent allocations and explicit incremental pressure relief.
+
 - Add an opt-in shared fixed scheduler memory resource with system fallback.
 
 - Add an owner-bound worker memory resource with remote deallocation.

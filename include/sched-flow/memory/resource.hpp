@@ -42,13 +42,29 @@ public:
   bool is_equal(const memory_resource &other) const noexcept override;
 };
 
+// Extent capacity is optional and rounded down to a 2 MiB multiple.
+struct scheduler_resource_options {
+  std::size_t slab_bytes = 1048576;
+  std::size_t extent_bytes = 0;
+};
+
+// Counts are pages; failed advice leaves ownership intact.
+struct pressure_progress {
+  std::size_t inspected{}, advised{};
+  bool supported{}, deferred{}, failed{};
+};
+
 // Shared fixed-capacity small-block resource with system fallback. Operations
 // are thread-safe and may block. The handle must outlive all allocations; use
 // retained_allocator when allocations can outlive their original owner.
 class scheduler_resource final : public memory_resource {
 public:
   explicit scheduler_resource(std::size_t slab_bytes = 1048576);
+  explicit scheduler_resource(scheduler_resource_options options);
   ~scheduler_resource() override;
+  // Inspect at most page_budget pages without waiting for the extent lock.
+  // May enter the kernel; never call under a scheduler queue or permit lock.
+  pressure_progress relieve_pressure(std::size_t page_budget) noexcept;
   bool fixed_available() const noexcept;
   scheduler_resource(const scheduler_resource &) = delete;
   scheduler_resource &operator=(const scheduler_resource &) = delete;
@@ -67,6 +83,8 @@ private:
 // unavailable slab reservations use the system allocator.
 std::shared_ptr<scheduler_resource>
 make_scheduler_resource(std::size_t slab_bytes = 1048576);
+std::shared_ptr<scheduler_resource>
+make_scheduler_resource(scheduler_resource_options options);
 
 memory_resource &default_resource() noexcept;
 namespace detail {

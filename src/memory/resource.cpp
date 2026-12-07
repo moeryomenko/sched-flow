@@ -9,6 +9,7 @@
 #include <typeinfo>
 #include <vector>
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
+#include "linux/extent.hpp"
 #include "worker_heap.hpp"
 #endif
 
@@ -52,6 +53,8 @@ memory_resource &default_resource() noexcept {
 struct scheduler_resource::state {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   linux_vm::reservation reservation;
+  linux_vm::extent_manager extent;
+  std::span<std::byte> extent_range;
   std::vector<detail::slab_directory::entry> entries;
   std::unique_ptr<detail::worker_slab[]> slabs;
   std::unique_ptr<detail::slab_directory> directory;
@@ -61,17 +64,29 @@ struct scheduler_resource::state {
   std::mutex mutex;
   system_resource system;
 
-  explicit state(std::size_t bytes) {
+  explicit state(scheduler_resource_options options) {
+    auto bytes = options.slab_bytes;
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
+    constexpr std::size_t extent_alignment = std::size_t{2} * 1024 * 1024;
+
+    auto const extent_bytes =
+        options.extent_bytes - options.extent_bytes % extent_alignment;
+    if (extent_bytes && extent.initialize(extent_bytes, extent_alignment))
+      extent_range = extent.range();
+
     constexpr auto segment = detail::slab_directory::segment_size;
     if (bytes < segment ||
         bytes > std::numeric_limits<std::size_t>::max() - segment)
       return;
+
     bytes -= bytes % segment;
+
     auto region = linux_vm::reservation::reserve(bytes, 65536);
     if (!region)
       return;
+
     reservation = std::move(*region);
+
     auto count = bytes / segment;
     entries.resize(count);
     slabs = std::make_unique<detail::worker_slab[]>(count);
@@ -86,8 +101,22 @@ struct scheduler_resource::state {
   }
 };
 scheduler_resource::scheduler_resource(std::size_t bytes)
-    : state_(std::make_unique<state>(bytes)) {}
+    : state_(std::make_unique<state>(scheduler_resource_options{bytes, 0})) {}
+scheduler_resource::scheduler_resource(scheduler_resource_options options)
+    : state_(std::make_unique<state>(options)) {}
 scheduler_resource::~scheduler_resource() = default;
+pressure_progress
+scheduler_resource::relieve_pressure(std::size_t budget) noexcept {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  if (!state_->extent_range.empty()) {
+    auto const p = state_->extent.purge_incremental(budget);
+    return {p.inspected, p.advised, true, p.deferred, p.failed};
+  }
+#else
+  (void)budget;
+#endif
+  return {};
+}
 bool scheduler_resource::fixed_available() const noexcept {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   return state_->heap != nullptr;
@@ -98,10 +127,17 @@ bool scheduler_resource::fixed_available() const noexcept {
 std::shared_ptr<scheduler_resource> make_scheduler_resource(std::size_t bytes) {
   return std::make_shared<scheduler_resource>(bytes);
 }
+std::shared_ptr<scheduler_resource>
+make_scheduler_resource(scheduler_resource_options options) {
+  return std::make_shared<scheduler_resource>(options);
+}
 void *
 scheduler_resource::try_allocate(std::size_t bytes, std::size_t alignment,
                                  allocation_properties properties) noexcept {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  if (bytes > 4096 && !state_->extent_range.empty())
+    if (auto *p = state_->extent.allocate(bytes, alignment))
+      return p;
   {
     std::lock_guard lock(state_->mutex);
     if (state_->heap)
@@ -116,10 +152,20 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
   if (!p)
     return;
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto const extent_base =
+      reinterpret_cast<std::uintptr_t>(state_->extent_range.data());
+
+  auto const extent_address = reinterpret_cast<std::uintptr_t>(p);
+  if (!state_->extent_range.empty() && extent_address >= extent_base &&
+      extent_address - extent_base < state_->extent_range.size()) {
+    state_->extent.deallocate(p);
+    return;
+  }
   {
     std::lock_guard lock(state_->mutex);
     auto range = state_->reservation.range();
     auto base = reinterpret_cast<std::uintptr_t>(range.data());
+
     auto address = reinterpret_cast<std::uintptr_t>(p);
     if (state_->heap && address >= base && address - base < range.size()) {
       state_->heap->deallocate(p);

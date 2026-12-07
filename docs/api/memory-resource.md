@@ -64,3 +64,17 @@ must outlive all its allocations; `retained_allocator` and a shared factory
 handle allow standard allocator-backed state to retain it. Deallocation must
 use the original size and alignment and occur exactly once. No ABI stability
 is promised.
+
+The `scheduler_resource_options` overload can opt into a bounded extent arena
+with `extent_bytes`, rounded down to a 2 MiB multiple. On Linux, allocations
+above 4 KiB try the arena before system fallback; unavailable reservations and
+other platforms use system fallback. The original size-only overload does not
+reserve an extent. The resource and retained allocators must outlive allocations.
+
+`relieve_pressure(page_budget)` inspects at most that many extent pages and
+returns inspected and successfully advised page counts, plus supported,
+deferred, and failed flags. It uses a nonwaiting lock attempt, does not allocate,
+and may enter the kernel. It only advises free pages; live allocations remain
+valid. A zero budget performs no inspection. Calls are thread-safe but must not
+be made while holding a scheduler queue or core-permit lock. Construction may
+throw `std::bad_alloc`; pressure reporting is `noexcept`.

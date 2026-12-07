@@ -57,6 +57,10 @@ public:
   // Releases the mapping only when no allocations remain.
   auto release() noexcept -> bool;
   auto statistics() noexcept -> extent_statistics;
+  // Only call after successful initialize and before release, with no races.
+  auto range() const noexcept -> std::span<std::byte> {
+    return mapping_.range();
+  }
 
 private:
   struct page {
