@@ -17,7 +17,8 @@ Each attempt has exactly `family`, `case`, `load`, `slot_id`,
 `descriptor_sha256`, `effective_block_sha256` (nonempty list), `order`
 (`fixed-first` or `candidate-first`), and `arms` (two labels in execution
 order, matching `order`). Slot tuples and block digests are unique
-across requests and phases. V1 plan IDs are local to a plan; choose distinct
+across distinct attempts, requests and phases; a digest can repeat within one
+attempt and its multiplicity and order are retained. V1 plan IDs are local to a plan; choose distinct
 slot IDs for the same cell across phases because reusing one is rejected.
 Request digests must identify exact request bytes;
 the model does not check this binding. An integrity conflict raises `Refused`
@@ -29,7 +30,7 @@ ordinal is the zero-based request attempt position. The nonempty ordered
 `effective_blocks` list must exactly match the reserved digests in the same
 order, on each arm; phase must match the claim. The row stores that list as
 compact ASCII JSON as an internal representation, not a wire commitment.
-The operation also enforces arm order. Schema version 3 rejects earlier
+The operation also enforces arm order. Schema version 4 rejects earlier
 synthetic databases; no migration or reset is provided. After synthetic capture and teardown,
 `captured(connection, handle, capture_sha256)` records the supplied hash.
 After the first arm it returns a live continuation, which must be supplied as

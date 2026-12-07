@@ -50,6 +50,16 @@ class ClaimsTest(unittest.TestCase):
             claims.claim(self.db, digest(2), "held-out", [attempt("other", 11)], {0})
         claims.claim(self.db, digest(2), "held-out", [attempt("other", 12)], {0})
 
+    def test_block_multiplicity_is_preserved_but_not_reused(self):
+        slot = attempt("one", 11)
+        slot["effective_block_sha256"].append(digest(11))
+        claims.claim(self.db, digest(1), "calibration", [slot], {0})
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(2), "held-out", [attempt("two", 11)], {0})
+        handle = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11), digest(11)])
+        claims.captured(self.db, handle, digest(30))
+        self.assertEqual(self.db.execute("SELECT digest FROM blocks ORDER BY position").fetchall(), [(digest(11),), (digest(11),)])
+
     def test_order_must_match_arms(self):
         invalid = attempt("one", 11)
         invalid["order"] = "candidate-first"

@@ -46,8 +46,8 @@ def initialize(db):
         PRIMARY KEY (request, ordinal), UNIQUE (family, case_name, load_name, slot)
     );
     CREATE TABLE blocks (
-        digest TEXT PRIMARY KEY, request TEXT NOT NULL, ordinal INTEGER NOT NULL,
-        position INTEGER NOT NULL, FOREIGN KEY (request, ordinal)
+        digest TEXT NOT NULL, request TEXT NOT NULL, ordinal INTEGER NOT NULL,
+        position INTEGER NOT NULL, PRIMARY KEY (request, ordinal, position), FOREIGN KEY (request, ordinal)
             REFERENCES attempts(request, ordinal)
     );
     CREATE TABLE arms (
@@ -57,7 +57,7 @@ def initialize(db):
         UNIQUE (request, ordinal, position),
         FOREIGN KEY (request, ordinal) REFERENCES attempts(request, ordinal)
     );
-    PRAGMA user_version = 3;
+    PRAGMA user_version = 4;
     """)
 
 
@@ -66,7 +66,7 @@ def connect(path):
     db = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA synchronous = EXTRA")
-    if db.execute("PRAGMA user_version").fetchone() != (3,):
+    if db.execute("PRAGMA user_version").fetchone() != (4,):
         db.close()
         raise Refused("not a synthetic claim store")
     return db
@@ -98,6 +98,9 @@ def claim(db, request_sha256, phase, attempts, primary_ordinals):
                 db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (request_sha256, ordinal, family, case, load, slot, descriptor, arms[0], int(ordinal in primary_ordinals)))
                 for position, block in enumerate(blocks):
+                    _digest(block)
+                    if db.execute("SELECT 1 FROM blocks WHERE digest = ? AND (request != ? OR ordinal != ?)", (block, request_sha256, ordinal)).fetchone():
+                        raise Refused("effective block already reserved")
                     db.execute("INSERT INTO blocks VALUES (?, ?, ?, ?)",
                                (_digest(block), request_sha256, ordinal, position))
     except sqlite3.IntegrityError as exc:

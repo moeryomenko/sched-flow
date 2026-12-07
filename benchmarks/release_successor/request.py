@@ -148,8 +148,8 @@ def validate(*, request_bytes, manifest_bytes, reservation_bytes, conditions_byt
                 for block in blocks:
                     digest(block)
                     if block in seen_blocks:
-                        raise Invalid("duplicate effective block")
-                    seen_blocks.add(block)
+                        raise Invalid("effective block reused across attempts")
+                seen_blocks.update(blocks)
                 aggregate = sha(b"".join(bytes.fromhex(b) for b in sorted(blocks)))
                 if aggregate != digest(descriptor["effective_work_sha256"]):
                     raise Invalid("effective-work mismatch")
