@@ -142,6 +142,16 @@ def normalize_native_observations(entries, arm, block_count):
                 report = lifecycle.get("shutdown_to_quiescence_ns", {})
                 if isinstance(report, dict):
                     count = report.get("n")
+        elif complete and metric == "peak-retained-bytes":
+            counts = arm.get("resource_observation_blocks", {})
+            resources = arm.get("resources", {})
+            blocks = counts.get(name, {}) if isinstance(counts, dict) else {}
+            resource = resources.get(name, {}) if isinstance(resources, dict) else {}
+            if (isinstance(blocks, dict) and type(blocks.get("peak_retained_bytes")) is int
+                    and blocks["peak_retained_bytes"] == block_count
+                    and isinstance(resource, dict) and type(resource.get("peak_retained_bytes")) is int
+                    and resource["peak_retained_bytes"] >= 0):
+                count = block_count
         elif complete and metric == "cpu-seconds-per-on-time":
             counts = arm.get("resource_observation_blocks", {})
             resources = arm.get("resources", {})
@@ -166,3 +176,64 @@ def normalize_native_observations(entries, arm, block_count):
         results.append({"requirement": entry, "count": count if valid else 0,
                         "exact": valid, "complete": valid})
     return results
+
+
+def audit_cell_populations(scorer, plan, replay):
+    """Audit selected native arm populations without promoting release status.
+
+    The caller must supply a pinned validated plan and the direct frozen replay
+    from independently authenticated captures. This function does not establish
+    capture provenance, independence, quality, authority, or eligibility.
+    """
+    entries = derive(scorer, plan)
+    if (not isinstance(replay, dict) or replay.get("format") != "paired-score-report-v1"
+            or replay.get("adapter") != "native-blocks" or replay.get("case") != plan["case"]
+            or replay.get("load") != plan["load"]):
+        raise ValueError("invalid frozen native replay")
+    groups = []
+    slots = {}
+    for group in ("primary", "reserve"):
+        rows, declared = replay.get(group), plan[group]
+        if not isinstance(rows, list) or len(rows) != len(declared):
+            raise ValueError("replay attempt coverage mismatch")
+        for row, slot in zip(rows, declared, strict=True):
+            if (not isinstance(row, dict) or row.get("id") != slot["id"]
+                    or row.get("order") != slot["order"] or slot["id"] in slots
+                    or not isinstance(row.get("arms"), dict)):
+                raise ValueError("replay attempt identity mismatch")
+            slots[slot["id"]] = slot
+        groups.append(rows)
+    primary, reserve = groups
+    selected = primary.copy()
+    for extra in reserve:
+        if extra.get("status") == "missing":
+            continue
+        eligible = [i for i, pair in enumerate(selected)
+                    if pair["order"] == extra["order"] and pair.get("replaceable")]
+        if eligible and extra.get("status") == "observed":
+            selected[eligible[0]] = extra
+    if replay.get("selected") != [pair["id"] for pair in selected]:
+        raise ValueError("selected attempts differ from frozen selection")
+    hard = []
+    for pair in primary + reserve:
+        for name, arm in pair["arms"].items():
+            if isinstance(arm, dict) and arm.get("matched") is True:
+                for reason in arm.get("hard_failures", []):
+                    hard.append({"pair": pair["id"], "arm": name, "reason": reason})
+    problems = []
+    for pair in selected:
+        if pair.get("status") != "observed":
+            problems.append({"pair": pair["id"], "reason": "attempt not observed"})
+            continue
+        block_count = slots[pair["id"]]["arm_descriptor"]["geometry"]["blocks"]
+        for name in ("fixed", "candidate"):
+            arm = pair["arms"].get(name)
+            if not isinstance(arm, dict) or arm.get("matched") is not True:
+                problems.append({"pair": pair["id"], "arm": name, "reason": "arm unmatched"})
+                continue
+            observations = normalize_native_observations(entries, arm, block_count)
+            for reason in validate_observations(entries, observations):
+                problems.append({"pair": pair["id"], "arm": name, "reason": reason})
+    return {"status": "fail" if hard else "inconclusive", "hard_failures": hard,
+            "population_complete": not problems, "problems": problems,
+            "selected": [pair["id"] for pair in selected]}

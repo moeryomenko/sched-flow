@@ -128,6 +128,53 @@ class RegistryTests(unittest.TestCase):
         bad["metric_observations"]["work"]["rejection"] = "missing"
         self.assertTrue(registry.validate_observations(entries, registry.normalize_native_observations(entries, bad, 1)))
 
+    def test_exact_retention_requires_every_boundary_block(self):
+        entry = next(e for e in self.derive(self.plan("memory", ["work"]))
+                     if e["metric"] == "peak-retained-bytes")
+        arm = {"matched": True, "audit": {"uncaptured_offers": 0, "classes": {"work": {}}},
+               "resource_observation_blocks": {"@run": {"peak_retained_bytes": 2}},
+               "resources": {"@run": {"peak_retained_bytes": 0}}}
+        self.assertEqual(registry.validate_observations([entry], registry.normalize_native_observations([entry], arm, 2)), [])
+        for changed in ({"peak_retained_bytes": 1}, {"sampled_peak_retained_bytes": 2}):
+            bad = copy.deepcopy(arm)
+            bad["resource_observation_blocks"]["@run"] = changed
+            self.assertTrue(registry.validate_observations([entry], registry.normalize_native_observations([entry], bad, 2)))
+        arm["resources"]["@run"] = {"sampled_peak_retained_bytes": 123}
+        self.assertTrue(registry.validate_observations([entry], registry.normalize_native_observations([entry], arm, 2)))
+
+    def test_cell_selection_floors_and_hard_veto(self):
+        entry = next(e for e in self.derive(self.plan("scan", ["work"])) if e["metric"] == "p99")
+        plan = self.plan("scan", ["work"])
+        slot = lambda name, order: {"id": name, "order": order, "arm_descriptor": {"geometry": {"blocks": 1}}}
+        plan["primary"] = [slot("p0", "fixed-first"), slot("p1", "candidate-first")]
+        plan["reserve"] = [slot("r0", "candidate-first"), slot("r1", "fixed-first")]
+        def arm(n=10000):
+            return {"matched": True, "audit": {"uncaptured_offers": 0, "classes": {"work": {
+                "score_tail_population": "offer_to_completion_ns", "exact_timing": {"offer_to_completion_ns": {"n": n}}}}}, "hard_failures": []}
+        def pair(name, order, status="observed", replaceable=False):
+            return {"id": name, "order": order, "status": status, "replaceable": replaceable,
+                    "arms": {"fixed": arm(), "candidate": arm()}}
+        replay = {"format": "paired-score-report-v1", "adapter": "native-blocks", "case": "case", "load": "nominal",
+                  "primary": [pair("p0", "fixed-first", "invalid", True), pair("p1", "candidate-first")],
+                  "reserve": [pair("r0", "candidate-first"), pair("r1", "fixed-first")], "selected": ["r1", "p1"]}
+        def audit(value):
+            with patch.object(registry, "derive", return_value=[entry]):
+                return registry.audit_cell_populations(score, plan, value)
+        result = audit(replay)
+        self.assertEqual(result["selected"], ["r1", "p1"])
+        self.assertTrue(result["population_complete"])
+        self.assertEqual(result["status"], "inconclusive")
+        bad = copy.deepcopy(replay)
+        bad["reserve"][1]["arms"]["candidate"] = arm(9999)
+        self.assertFalse(audit(bad)["population_complete"])
+        bad["primary"][1]["arms"]["fixed"]["matched"] = False
+        self.assertFalse(audit(bad)["population_complete"])
+        bad["reserve"][0]["arms"]["fixed"]["hard_failures"] = ["hard veto"]
+        self.assertEqual(audit(bad)["status"], "fail")
+        bad["selected"] = ["r0", "p1"]
+        with self.assertRaises(ValueError):
+            audit(bad)
+
 
 if __name__ == "__main__":
     unittest.main()
