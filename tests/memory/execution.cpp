@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 namespace ex = sched_flow::execution;
 namespace ext = sched_flow::ext;
@@ -80,7 +81,46 @@ void check_cancel(const Scheduler &scheduler,
   check(result == 2);
 }
 
+void check_fixed_lifetime() {
+  std::weak_ptr<mem::scheduler_resource> retained;
+  {
+    auto futures = [&] {
+      ex::fixed_thread_pool pool{2, 4};
+
+      ext::simple_counting_scope scope;
+
+      auto resource = mem::make_scheduler_resource();
+      retained = resource;
+      auto task = ext::spawn_future(
+          scope.get_token(),
+          mem::schedule_with_resource(pool.get_scheduler(), resource));
+      auto vector = ext::spawn_future(
+          scope.get_token(),
+          mem::schedule_with_resource(pool.get_vector_scheduler(), resource));
+      check(task.has_value() && vector.has_value());
+
+      resource.reset();
+
+      pool.finish();
+      pool.join();
+
+      bool done = false;
+      auto joined = ex::connect(scope.join(), join_receiver{&done});
+      ex::start(joined);
+
+      check(done);
+
+      return std::pair{std::move(*task), std::move(*vector)};
+    }();
+    check(!retained.expired());
+  }
+
+  check(retained.expired());
+}
+
 int main() {
+  check_fixed_lifetime();
+
   ex::fixed_thread_pool pool{1, 2};
   check_cancel(pool.get_scheduler(), {});
   check_cancel(pool.get_vector_scheduler(), {});
