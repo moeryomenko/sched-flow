@@ -1,8 +1,12 @@
 # Changelog
 
+## Unreleased
+
 - Add an opt-in shared fixed scheduler memory resource with system fallback.
 
-## Unreleased
+- Add an owner-bound worker memory resource with remote deallocation.
+
+- Add a typed object pool adapter for resource-backed object storage.
 
 - Add opt-in [memory resource bindings](docs/api/memory-execution.md) for
   scheduled senders and scope spawning.
@@ -221,5 +225,3 @@
   The caller continues to adopt control and deliver receivers; native
   cancellation can wait until the data issuer's next turn. `polling_options`
   and `polling_capabilities` add trailing fields.
-
-- Add an owner-bound worker memory resource with remote deallocation.
