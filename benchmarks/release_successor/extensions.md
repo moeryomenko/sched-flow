@@ -269,10 +269,12 @@ phase timing and custody checks remain necessary for any real acceptance.
 
 ## TCP parsed-input witness diagnostic
 
-The native I/O producer accepts `--input-witness` for TCP only. It records the
-parsed window, full seed and ordered offer IDs, times and deadlines, together
-with the versioned 257-byte frame recipe. The recipe and parsed seed and ID
-determine the generated frame bytes. Default producer output is unchanged.
+The native I/O producer accepts `--input-witness` for TCP and FILE. The TCP
+witness records the parsed window, full seed and ordered offer IDs, times and
+deadlines, together with the versioned 257-byte frame recipe. The recipe and
+parsed seed and ID determine the generated frame bytes. The FILE witness uses
+the affine binary32 source recipe, including the native operation deadlines.
+The default producer output omits these witness fields.
 
 `tcp_input_witness.inspect` checks independently pinned ledger and capture
 bytes, strict witness equality, geometry bounds and the frozen TCP accounting
@@ -320,9 +322,19 @@ arm's scheduled geometry can possibly reach their floors. Caller-selected
 requirements are not accepted. The result is a necessary bound only; observed
 sample counts, execution identity, custody and qualification remain separate.
 
-The supported exact class mappings are scan, chase, mixed, FILE, ordinary TCP
-and cancellation. Memory and shutdown use different scheduled and audited
-population names, and scalar SMT has no proven frozen whole-arm mapping; these
-families fail closed. A shutdown lifecycle has at most one observation per
-block, but its class mapping and actual observed lifecycle still require a
-separate bridge. Affine-chase is likewise unsupported by this gate.
+The gate supports scan, chase (including the affine-chase cases), mixed,
+FILE, ordinary TCP, cancellation, memory and shutdown. Memory bounds each
+frozen class by the authenticated offer's ordinal and action. Shutdown uses
+the full scheduled work count as a conservative upper bound for each phase
+and allows at most one lifecycle observation per block. Scalar SMT lacks a
+verified frozen whole-arm population mapping and is rejected by this gate.
+
+## FILE retained-byte diagnostic
+
+The FILE producer's optional `--retention-witness` includes the input witness
+and bracketed samples of its root account. An in-window atomic sample at
+the configured 8,192-byte ceiling proves the exact run-scoped peak. A lower
+sample or one whose bracket crosses the cutoff leaves the peak unavailable.
+With `retention=True`, the paired FILE audit reports a run-scoped peak for a
+slot and arm only when every promised block has exact evidence. The signed
+FILE snapshot adapter exposes the same check as `file_retention=True`.
