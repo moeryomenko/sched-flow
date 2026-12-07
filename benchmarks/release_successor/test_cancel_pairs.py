@@ -258,18 +258,36 @@ class CancelPairsTest(unittest.TestCase):
         cpu = min(os.sched_getaffinity(0))
         args["controls"]["cpu"] = cpu
         args["plan"]["geometry"]["placement"] = [cpu]
+        launched = []
         for i, slot in enumerate(args["plan"]["slots"]):
             trace = slot["blocks"][0]["trace"]
             wire = cancel_pairs._wire(trace, PRESSURE)
-            for arm, mode in cancel_pairs.CONTRAST.items():
+            order = (
+                ("fixed", "candidate")
+                if slot["order"] == "fixed-first"
+                else ("candidate", "fixed")
+            )
+            for arm in order:
+                mode = cancel_pairs.CONTRAST[arm]
                 command = [os.environ["SCHED_FLOW_PRESSURE_BINARY"], str(cpu)]
                 if mode == "retirement-first":
                     command.append(mode)
                 data = subprocess.run(
                     command, input=wire, capture_output=True, timeout=12, check=True
                 ).stdout
+                launched.append((slot["id"], arm))
                 args["captures"][i]["arms"][arm][0] = data
                 args["pins"][i]["arms"][arm][0] = digest(data)
+        expected = [
+            (slot["id"], arm)
+            for slot in args["plan"]["slots"]
+            for arm in (
+                ("fixed", "candidate")
+                if slot["order"] == "fixed-first"
+                else ("candidate", "fixed")
+            )
+        ]
+        self.assertEqual(launched, expected)
         report = cancel_pairs.assemble(**args)
         self.assertEqual(len(report["slots"]), 6)
         self.assertTrue(
