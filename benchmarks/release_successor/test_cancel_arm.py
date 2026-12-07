@@ -78,6 +78,7 @@ class CancelArmTests(unittest.TestCase):
 
     def test_exact_and_ambiguous(self):
         result = aggregate(self.pins, self.blocks)
+        self.assertNotIn("trace_loss_count", result["blocks"][0])
         self.assertEqual(
             (result["peak_retained_bytes"], result["exact_blocks"]), (64, 2)
         )

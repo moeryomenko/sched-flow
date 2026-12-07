@@ -51,7 +51,17 @@ def _bounded_trace(trace):
 
 
 def aggregate(
-    promised, blocks, *, cutoff_ns, cpu, policy, budget, pressure, native_policy
+    promised,
+    blocks,
+    *,
+    cutoff_ns,
+    cpu,
+    policy,
+    budget,
+    pressure,
+    native_policy,
+    allow_repeated_wires=False,
+    include_trace_loss=False
 ):
     """Audit each pinned ordinal and return an exact peak only for complete coverage.
 
@@ -70,6 +80,8 @@ def aggregate(
         or type(cpu) is not int
         or cpu < 0
         or policy not in ("cancel", "retirement-first")
+        or type(allow_repeated_wires) is not bool
+        or type(include_trace_loss) is not bool
         or type(budget) is not int
         or not 0 < budget <= MAX_TOTAL_BYTES
     ):
@@ -102,7 +114,7 @@ def aggregate(
                 or type(digest) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", digest) is None
                 or hashlib.sha256(data).hexdigest() != digest
-                or digest in seen
+                or (digest in seen and (field != "wire" or not allow_repeated_wires))
             ):
                 raise ValueError("invalid or duplicate cancellation artifact")
             seen.add(digest)
@@ -131,6 +143,13 @@ def aggregate(
             raw = json.loads(
                 block["capture"], object_pairs_hook=_object, parse_constant=_nonfinite
             )
+            loss_count = raw.get("lost_records")
+            if (
+                include_trace_loss
+                and loss_count is not None
+                and (type(loss_count) is not int or loss_count < 0)
+            ):
+                raise ValueError("invalid cancellation trace loss count")
             summary = _fn(pressure, "reconcile")(trace, raw)
             phases = _fn(native_policy, "cancel_phases")(trace, raw)
             effective, limits, exercised = _fn(native_policy, "inspect_policy")(
@@ -143,6 +162,7 @@ def aggregate(
                     phase_counts=phases,
                     dispositions=summary,
                     policy_exercised=exercised,
+                    **({"trace_loss_count": loss_count} if include_trace_loss else {}),
                     effective=effective,
                     limits=limits,
                 )
