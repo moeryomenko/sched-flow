@@ -104,6 +104,30 @@ class RegistryTests(unittest.TestCase):
         results = registry.normalize_native_observations(entries, arm, 1)
         self.assertEqual(len(registry.validate_observations(entries, results)), len(entries))
 
+    def test_native_population_counts_and_missing_states(self):
+        entries = [e for e in self.derive(self.plan("scan", ["work"]))
+                   if e["metric"] in ("rejection", "deadline-failure", "unfinished", "oldest-age-ns", "goodput")]
+        population = {"offered": 10, "rejected": 1, "due": 5, "deadline_failures": 1,
+                      "unfinished": 0, "oldest_accepted_unfinished_ns": None,
+                      "cutoff_admission_unknown": 0, "offers_without_deadline": 0,
+                      "completed": 5, "on_time": 4}
+        arm = {"matched": True, "audit": {"uncaptured_offers": 0, "duration_ns": 1,
+                                           "classes": {"work": population}},
+               "metric_observations": {"work": {e["frozen_key"]: "observed" for e in entries}}}
+        observations = registry.normalize_native_observations(entries, arm, 1)
+        self.assertEqual(registry.validate_observations(entries, observations), [])
+        for change in (lambda p: p.update(due=0),
+                       lambda p: p.update(offers_without_deadline=1),
+                       lambda p: p.update(cutoff_admission_unknown=1),
+                       lambda p: p.update(unfinished=1, oldest_accepted_unfinished_ns=None),
+                       lambda p: p.update(rejected=11)):
+            bad = copy.deepcopy(arm)
+            change(bad["audit"]["classes"]["work"])
+            self.assertTrue(registry.validate_observations(entries, registry.normalize_native_observations(entries, bad, 1)))
+        bad = copy.deepcopy(arm)
+        bad["metric_observations"]["work"]["rejection"] = "missing"
+        self.assertTrue(registry.validate_observations(entries, registry.normalize_native_observations(entries, bad, 1)))
+
 
 if __name__ == "__main__":
     unittest.main()

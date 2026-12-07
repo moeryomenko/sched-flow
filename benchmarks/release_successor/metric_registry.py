@@ -99,7 +99,36 @@ def normalize_native_observations(entries, arm, block_count):
         population = populations.get(name, {}) if scope == "class" else {}
         if not isinstance(population, dict):
             population = {}
-        if complete and metric in ("p99", "p99-99", "p99-999"):
+        if complete and metric in ("rejection", "deadline-failure", "unfinished", "oldest-age-ns", "goodput"):
+            status = arm.get("metric_observations", {})
+            status = status.get(name, {}) if isinstance(status, dict) else {}
+            frozen = entry["frozen_key"]
+            def natural(field):
+                value = population.get(field)
+                return type(value) is int and value >= 0
+            offered = population.get("offered")
+            if (isinstance(status, dict) and status.get(frozen) == "observed"
+                    and natural("offered") and offered > 0):
+                if metric == "rejection" and natural("rejected") and population["rejected"] <= offered:
+                    count = offered
+                elif (metric == "deadline-failure" and natural("due") and population["due"] > 0
+                      and population["due"] <= offered and natural("deadline_failures")
+                      and population["deadline_failures"] <= population["due"]
+                      and population.get("offers_without_deadline") == 0):
+                    count = population["due"]
+                elif (metric in ("unfinished", "oldest-age-ns") and natural("unfinished")
+                      and population["unfinished"] <= offered
+                      and population.get("cutoff_admission_unknown") == 0):
+                    oldest = population.get("oldest_accepted_unfinished_ns")
+                    if (population["unfinished"] == 0 and oldest is None) or (
+                            population["unfinished"] > 0 and type(oldest) is int and oldest >= 0):
+                        count = offered
+                elif (metric == "goodput" and natural("on_time") and natural("completed")
+                      and population["on_time"] <= population["completed"] <= offered
+                      and population.get("offers_without_deadline") == 0
+                      and type(audit.get("duration_ns")) is int and audit["duration_ns"] > 0):
+                    count = population["on_time"]
+        elif complete and metric in ("p99", "p99-99", "p99-999"):
             timing = population.get("exact_timing", {})
             key = ("stop_to_payload_return_ns" if entry["source"] == "stop-to-payload-return"
                    else "offer_to_completion_ns")
