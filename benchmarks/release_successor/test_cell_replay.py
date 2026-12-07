@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import scoring
@@ -20,6 +21,34 @@ def digest(value):
 
 
 class CellReplayTest(unittest.TestCase):
+    def test_index_bindings_rejected_before_replay(self):
+        keys = [("scan", "a", "load"), ("chase", "b", "load")]
+        cells = [dict(zip(("family", "case", "load"), key)) for key in keys]
+        manifest = encoded(dict(format="release-calibration-manifest-v3", cells=cells))
+        manifest_hash = digest(manifest)
+        descriptors = [encoded(dict(cell, phase="calibration", manifest_sha256=manifest_hash)) for cell in cells]
+        pins = [digest(raw) for raw in descriptors]
+        index = encoded(dict(format="release-evidence-index-v3", manifest_sha256=manifest_hash,
+                             entries=[dict(path=str(i), sha256=pin) for i, pin in enumerate(pins)]))
+        inputs = [dict(cell=cell, expected_cell=key, phase="calibration", manifest_sha256=manifest_hash,
+                       evidence_bytes=raw, evidence_sha256=pin)
+                  for cell, key, raw, pin in zip(cells, keys, descriptors, pins)]
+        args = dict(scorer=score, manifest_bytes=manifest, manifest_sha256=manifest_hash,
+                    index_bytes=index, index_sha256=digest(index), phase="calibration",
+                    expected_cells=keys, descriptor_sha256s=pins, cell_inputs=inputs)
+        with mock.patch.object(scoring, "replay_cell", side_effect=["first", "second"]) as replay:
+            self.assertEqual(list(scoring.replay_indexed_cells(**args).values()), ["first", "second"])
+            self.assertEqual([call.kwargs["expected_cell"] for call in replay.call_args_list], keys)
+        for change in ({"index_sha256": "0" * 64}, {"manifest_sha256": "0" * 64},
+                       {"descriptor_sha256s": pins[::-1]}, {"descriptor_sha256s": pins[:1]},
+                       {"expected_cells": keys[::-1]}, {"cell_inputs": inputs[::-1]},
+                       {"cell_inputs": inputs[:1]}, {"phase": "held-out"},
+                       {"cell_inputs": [inputs[0], inputs[1] | {"evidence_bytes": descriptors[0]}]}):
+            with self.subTest(change=change), mock.patch.object(scoring, "replay_cell") as replay:
+                with self.assertRaises(ValueError):
+                    scoring.replay_indexed_cells(**(args | change))
+                replay.assert_not_called()
+
     def test_synthetic_frozen_scorer_and_independent_pins(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -39,6 +68,23 @@ class CellReplayTest(unittest.TestCase):
             try:
                 args = dict(scorer=score, evidence_bytes=evidence_bytes, evidence_sha256=digest(evidence_bytes), plan_bytes=plan_bytes, plan_sha256=plan_hash, receipts_bytes=receipts_bytes, receipts_sha256=digest(receipts_bytes), cell=cell, phase="calibration", expected_cell=(cell["family"], cell["case"], cell["load"]), manifest_sha256="a" * 64, build_receipt_sha256="b" * 64, build=None, artifact_scope=artifact, capture_scope=capture, arm_binary_roles={}, directory_fd=fd, capture_pins=pins, max_capture_bytes=1000000, max_total_bytes=20000000, synthetic_test=True)
                 report = scoring.replay_cell(**args)
+                manifest = encoded({"format": "release-calibration-manifest-v3", "cells": [cell]})
+                index = encoded({"format": "release-evidence-index-v3", "manifest_sha256": digest(manifest),
+                                 "entries": [{"path": "descriptor", "sha256": digest(evidence_bytes)}]})
+                # Descriptor binds the actual independently pinned manifest bytes.
+                evidence["manifest_sha256"] = digest(manifest)
+                indexed_evidence = encoded(evidence)
+                index = encoded({"format": "release-evidence-index-v3", "manifest_sha256": digest(manifest),
+                                 "entries": [{"path": "descriptor", "sha256": digest(indexed_evidence)}]})
+                indexed_args = args | {"manifest_sha256": digest(manifest), "evidence_bytes": indexed_evidence,
+                                       "evidence_sha256": digest(indexed_evidence)}
+                indexed_args.pop("scorer")
+                result = scoring.replay_indexed_cells(scorer=score, manifest_bytes=manifest,
+                    manifest_sha256=digest(manifest), index_bytes=index, index_sha256=digest(index),
+                    phase="calibration", expected_cells=[args["expected_cell"]],
+                    descriptor_sha256s=[digest(indexed_evidence)], cell_inputs=[indexed_args])
+                self.assertEqual(result[args["expected_cell"]]["format"], "paired-score-report-v1")
+                evidence["manifest_sha256"] = "a" * 64
                 self.assertEqual(report, scoring.score_verified_spool(score, scoring.validate_score_plan(score, plan_bytes, plan_hash, cell, "calibration", args["expected_cell"], None, synthetic_test=True), receipts, fd, {key: value for key, value in pins.items() if value is not None}, 1000000, 20000000))
                 self.assertEqual(report["format"], "paired-score-report-v1")
                 key = args["expected_cell"]

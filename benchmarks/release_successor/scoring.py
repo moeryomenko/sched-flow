@@ -829,6 +829,62 @@ def replay_cell(*, scorer, evidence_bytes, evidence_sha256, plan_bytes,
         raise ValueError("invalid cell replay input") from error
 
 
+def replay_indexed_cells(*, scorer, manifest_bytes, manifest_sha256,
+                         index_bytes, index_sha256, phase, expected_cells,
+                         descriptor_sha256s, cell_inputs):
+    """Replay ordered cells after checking independently authenticated bindings.
+
+    The caller is the trusted resolver and authenticates both root pins, the
+    phase, ordered cells, descriptor pins and every per-cell input. Index paths
+    are checked as locators only and are never opened here. This diagnostic
+    mapping is neither a matrix score nor evidence of release eligibility.
+    """
+    def decode(raw, pin):
+        if type(raw) is not bytes or not _digest(pin) or hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError("root byte pin mismatch")
+        try:
+            return scorer.decode_json(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, TypeError) as error:
+            raise ValueError("invalid root JSON") from error
+
+    manifest = decode(manifest_bytes, manifest_sha256)
+    index = decode(index_bytes, index_sha256)
+    if (phase not in ("calibration", "held-out") or
+        not isinstance(expected_cells, list) or not expected_cells or
+        any(not isinstance(key, tuple) or len(key) != 3 or
+            any(not isinstance(part, str) or not part for part in key)
+            for key in expected_cells) or len(set(expected_cells)) != len(expected_cells)):
+        raise ValueError("invalid independent phase or cell coverage")
+    fmt = "release-calibration-manifest-v3" if phase == "calibration" else "release-manifest-v3"
+    if (not isinstance(manifest, dict) or manifest.get("format") != fmt or
+        not isinstance(manifest.get("cells"), list) or
+        len(manifest["cells"]) != len(expected_cells)):
+        raise ValueError("invalid phase manifest binding")
+    reasons = validate_evidence_index(index, manifest_sha256, descriptor_sha256s)
+    if reasons:
+        raise ValueError("invalid evidence index: " + "; ".join(reasons))
+    if not isinstance(cell_inputs, list) or len(cell_inputs) != len(expected_cells):
+        raise ValueError("cell input coverage mismatch")
+    # Check every descriptor and its cell binding before opening any capture.
+    for key, cell, pin, inputs in zip(expected_cells, manifest["cells"], descriptor_sha256s, cell_inputs):
+        if (not isinstance(cell, dict) or
+            tuple(cell.get(name) for name in ("family", "case", "load")) != key or
+            not isinstance(inputs, dict) or inputs.get("expected_cell") != key or
+            not _same(inputs.get("cell"), cell) or inputs.get("phase") != phase or
+            inputs.get("manifest_sha256") != manifest_sha256 or
+            inputs.get("evidence_sha256") != pin):
+            raise ValueError("cell or descriptor binding mismatch")
+        evidence = decode(inputs.get("evidence_bytes"), pin)
+        if (not isinstance(evidence, dict) or evidence.get("phase") != phase or
+            evidence.get("manifest_sha256") != manifest_sha256 or
+            tuple(evidence.get(name) for name in ("family", "case", "load")) != key):
+            raise ValueError("descriptor phase or cell mismatch")
+        if "scorer" in inputs:
+            raise ValueError("unexpected cell scorer")
+    return {key: replay_cell(scorer=scorer, **inputs)
+            for key, inputs in zip(expected_cells, cell_inputs)}
+
+
 def validate_report_bindings(matrix_bytes, matrix_sha256, manifest_sha256,
                              evidence_index_sha256, expected_cells,
                              cell_reports, replay_reports, cell_outcomes):
