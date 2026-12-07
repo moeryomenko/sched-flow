@@ -1,6 +1,7 @@
 #include <sched-flow/memory.hpp>
 #include <sched-flow/memory/object_pool.hpp>
 #include <sched-flow/memory/region.hpp>
+#include <sched-flow/memory/execution.hpp>
 #include <sched-flow/memory/resource.hpp>
 #include <sched-flow/memory/vector.hpp>
 #include <sched-flow/memory/worker.hpp>
@@ -17,6 +18,13 @@
 
 int main() {
   namespace mem = sched_flow::memory;
+
+  auto property =
+      mem::with_memory_resource(sched_flow::execution::empty_env{}, {});
+  if (mem::get_memory_resource(property) ||
+      &sched_flow::get_allocator(property).resource() !=
+          &mem::default_resource())
+    return 23;
 
   mem::worker_resource worker;
   if (worker.bind()) {

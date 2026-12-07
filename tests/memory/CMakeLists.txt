@@ -117,3 +117,9 @@ target_link_libraries(sched-flow-worker-resource-test PRIVATE sched_flow::memory
 set_target_properties(sched-flow-worker-resource-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 add_test(NAME sched-flow.worker-resource COMMAND sched-flow-worker-resource-test)
 set_tests_properties(sched-flow.worker-resource PROPERTIES LABELS "unit;integration" TIMEOUT 20)
+
+add_executable(sched-flow-memory-execution-test execution.cpp)
+target_link_libraries(sched-flow-memory-execution-test PRIVATE sched_flow::memory sched_flow::extensions sched_flow::hosted)
+set_target_properties(sched-flow-memory-execution-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+add_test(NAME sched-flow.memory-execution COMMAND sched-flow-memory-execution-test)
+set_tests_properties(sched-flow.memory-execution PROPERTIES LABELS "unit;integration" TIMEOUT 20)

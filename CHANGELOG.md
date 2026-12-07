@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Add opt-in [memory resource bindings](docs/api/memory-execution.md) for
+  scheduled senders and scope spawning.
+
 - Add a retained standard allocator adapter for shared resource lifetimes.
 
 - Add reusable aligned vector buffers backed by prepared arenas.
