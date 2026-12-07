@@ -269,3 +269,12 @@ p99 contrast uses the preregistered 1.10 ratio limit. Treat p99 and
 deadline misses as separate endpoints. This opt-in analysis applies to
 prospective comparisons. The output remains exploratory,
 development-only, and carries a null release score.
+
+The optional final argument `successor-v1`, after the background rate, selects
+a versioned development open-loop block with a 4 ms offer deadline. It
+requires a nonzero offered rate. Unversioned invocations retain the 10 ms
+deadline. The auditor checks the version and deadline together and derives
+outcomes from the recorded schedule and retirement timestamps. This block
+remains development-only; it does not establish whole-arm geometry, custody,
+or qualification population floors. The existing per-core trace limit
+remains one million offers.

@@ -198,6 +198,24 @@ class SaturatedAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "offer"):
             audit(rows + [rows[-1]])
 
+    def test_successor_deadline_is_versioned_and_audited(self):
+        rows = smoke()
+        rows[0].update(mode="open-loop", start_ns=19, end_ns=1_000_000_019,
+                       offered_per_core_per_second=1, offer_deadline_ns=4_000_000,
+                       open_loop_version=1)
+        rows[2]["retired_ns"] = 4_000_019
+        result = audit(rows)["cores"][0]["classes"]["ts"]
+        self.assertEqual(result["measurement_offers"], {"on_time": 1})
+        rows[2]["retired_ns"] += 1
+        result = audit(rows)["cores"][0]["classes"]["ts"]
+        self.assertEqual(result["measurement_offers"], {"retirement_timeout": 1})
+        for version, deadline in ((None, 4_000_000), (1, 10_000_000),
+                                  (2, 4_000_000), (True, 4_000_000)):
+            rows[0]["open_loop_version"] = version
+            rows[0]["offer_deadline_ns"] = deadline
+            with self.assertRaises(ValueError):
+                audit(rows)
+
     def test_open_loop_retirement_after_deadline_counts_as_timeout(self):
         rows = smoke()
         rows[0].update(mode="open-loop", start_ns=19, end_ns=1_000_000_019,

@@ -89,7 +89,8 @@ auto siblings() -> std::vector<core> {
   return result;
 }
 
-constexpr tick offer_deadline = 10'000'000;
+constexpr tick legacy_offer_deadline = 10'000'000;
+constexpr tick successor_offer_deadline = 4'000'000;
 enum class drop_reason {
   publication_rejected,
   backlog_rejected,
@@ -278,7 +279,8 @@ struct slot {
   bool in_use{}, allocation_ok{};
   std::uint64_t *permit_sequence{};
 
-  auto publish(sf::runtime_control &control, tick open_loop_cutoff) noexcept
+  auto publish(sf::runtime_control &control, tick open_loop_cutoff,
+               tick offer_deadline) noexcept
       -> std::optional<workers::publication> {
     workers::work work{
         {sf::cpu::admission::service_class::normal,
@@ -635,7 +637,8 @@ struct run_core {
   }
 
   void refill(unsigned vector_percent, unsigned steps, tick origin, tick start,
-              tick cutoff, unsigned seed, unsigned offered_rate) {
+              tick cutoff, unsigned seed, unsigned offered_rate,
+              tick offer_deadline) {
     unsigned pending{};
 
     for (auto &task : slots) {
@@ -724,7 +727,8 @@ struct run_core {
       task.done.store(false, std::memory_order_relaxed);
       task.dispatch_seen.store(false, std::memory_order_relaxed);
 
-      const auto status = task.publish(control, offered_rate ? cutoff : 0);
+      const auto status =
+          task.publish(control, offered_rate ? cutoff : 0, offer_deadline);
       if (!status) {
         if (task.item.submitted >= cutoff)
           drop(cutoff, drop_reason::cutoff);
@@ -1028,7 +1032,12 @@ struct contention {
 auto run(unsigned count, unsigned permits, unsigned vector_percent,
          unsigned warmup, unsigned seconds, unsigned steps, workload kind,
          unsigned footprint_kib, unsigned seed, unsigned offered_rate,
-         unsigned contention_rate, bool use_adaptive) -> int {
+         unsigned contention_rate, bool use_adaptive, bool successor) -> int {
+  require(!successor || offered_rate != 0,
+          "successor-v1 requires open-loop offers");
+  const tick offer_deadline =
+      successor ? successor_offer_deadline : legacy_offer_deadline;
+
   require(count == 1 || count == 2 || count == 4 || count == 7 || count == 8,
           "expected 1, 2, 4, 7 or 8 cores");
 
@@ -1133,7 +1142,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
     for (unsigned index = 0; index != cores.size(); ++index) {
       auto &runtime = *cores[index];
       runtime.refill(vector_percent, steps, origin, start, end, seed + index,
-                     offered_rate);
+                     offered_rate, offer_deadline);
 
       const auto sampled = now();
       if (sampled >= start && sampled < end) {
@@ -1195,7 +1204,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   std::cout << "{\"type\":\"trial\",\"scope\":\"development-only\",\"release_"
                "score\":null"
             << (use_adaptive ? ",\"controller_observation_version\":2" : "")
-            << ",\"mode\":\""
+            << (successor ? ",\"open_loop_version\":1" : "") << ",\"mode\":\""
             << (offered_rate                    ? "open-loop"
                 : warmup == 10 && seconds >= 30 ? "saturation"
                                                 : "smoke")
@@ -1237,15 +1246,19 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 7 || (argc >= 10 && argc <= 12),
+    require(argc == 7 || (argc >= 10 && argc <= 13),
             "usage: sched-flow-saturated-smt CORES POLICY VES_PERCENT WARMUP_S "
             "MEASURE_S STEPS [WORKLOAD FOOTPRINT_KIB SEED [OFFERED_PER_CORE_S "
-            "[BACKGROUND_MIB_S]]]");
+            "[BACKGROUND_MIB_S [successor-v1]]]]");
 
     const std::string_view policy{argv[2]};
     const bool adaptive = policy == "adaptive";
     require(adaptive || policy == "fixed1" || policy == "fixed2",
             "unknown policy");
+
+    const bool successor = argc == 13;
+    require(!successor || std::string_view{argv[12]} == "successor-v1",
+            "unknown open-loop version");
 
     return run(integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
                integer(argv[4]), integer(argv[5]), integer(argv[6]),
@@ -1253,7 +1266,7 @@ int main(int argc, char **argv) {
                argc >= 10 ? integer(argv[8]) : 0,
                argc >= 10 ? integer(argv[9]) : 42,
                argc >= 11 ? integer(argv[10]) : 0,
-               argc == 12 ? integer(argv[11]) : 0, adaptive);
+               argc >= 12 ? integer(argv[11]) : 0, adaptive, successor);
   } catch (cpu_fixture::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;

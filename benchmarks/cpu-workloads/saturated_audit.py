@@ -369,7 +369,11 @@ def audit(rows, environment=None):
         active.remove("ts")
 
     deadline_budget = integer(trial, "offer_deadline_ns", 1) if rate else 0
-    require(not rate or deadline_budget == 10_000_000, "unsupported open-loop deadline")
+    version = trial.get("open_loop_version")
+    require(version is None or (type(version) is int and version == 1 and rate),
+            "unsupported open-loop version")
+    expected_deadline = 4_000_000 if version == 1 else 10_000_000
+    require(not rate or deadline_budget == expected_deadline, "unsupported open-loop deadline")
     cores = {}
     drops = defaultdict(list)
     tasks = defaultdict(dict)
