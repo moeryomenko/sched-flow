@@ -249,3 +249,20 @@ These are opt-in diagnostics. The existing native matrix and signed evidence
 resolver do not accept scan through this path. Witnesses report producer-parsed
 inputs; they do not prove execution identity, independent custody, runtime
 phases, qualification or release authorization.
+
+## Synthetic signed scan snapshots
+
+The synthetic native resolver accepts scan cells only with an explicitly
+trusted frozen scan ledger validator and an independent `scan_ledger_pins` map.
+Each scan cell maps to the ordered `scan_arm` ledger-pin slots; the pins cover
+the canonical committed trace bytes, independently of the signed plan and
+arm-index pins. The signed plan must use native score-plan v2. Mixed scan and
+existing native cells retain matrix-wide effective-work checks, and all index
+metadata is checked before any block payload read. Metadata and block reads
+share the resolver's bounded budget.
+
+The resolver returns immutable pinned snapshots, not replay or authorization.
+The caller can pass those snapshots, independently authenticated plans, ledger
+pins and policy controls into `scan_matrix.assemble` for a diagnostic audit.
+The scan producer witness reports parsed input; independent process identity,
+phase timing and custody checks remain necessary for any real acceptance.
