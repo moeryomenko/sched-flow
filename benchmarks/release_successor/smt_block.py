@@ -120,4 +120,5 @@ def verified_block(raw, expected_sha256, committed, approved_policies):
     return {"format": "successor-smt-block-v1", "scope": SCOPE,
             "raw_sha256": expected_sha256, "controls": committed,
             "measurement_window_ns": (trial["start_ns"], trial["end_ns"]),
+            "scalar_payload_version": trial.get("scalar_payload_version"),
             "audit": report, "offers": offers}

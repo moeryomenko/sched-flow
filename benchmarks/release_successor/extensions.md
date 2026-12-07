@@ -74,3 +74,18 @@ event validation to the saturated development audit. It returns exact ordered
 per-offer records and the audited occupancy observations. The byte and record
 caps are implementation bounds, not population floors. The result remains
 development-only and grants no custody or qualification authority.
+
+## Scalar SMT payload witness
+
+For fixed-policy scalar-integer successor captures, the runner emits
+`scalar_payload_version: 1` and records each accepted task's actual scalar
+input and output. Legacy output and other workload schemas do not gain these
+fields. Two 64-bit values are retained per event within the existing bounded
+trace capacity; lab plans must budget the extra memory and output bytes.
+
+`smt_payload` computes the runner's unsigned recurrence and binds the planned
+schedule and payload controls to a digest, excluding the fixed policy contrast.
+Its verifier checks every accepted task in a previously verified SMT block.
+The emitted values are self-reported, not independent custody or proof of
+execution. Seed-only changes do not establish independent effective work;
+this projection alone cannot authorize a whole arm or qualification.

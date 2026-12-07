@@ -76,10 +76,39 @@ def digest(controls):
 
 def payload(controls, core_index, offer):
     """Calculate one planned input/output using C++ unsigned wraparound."""
-    plan = project(controls)
+    return _payload(project(controls), core_index, offer)
+
+
+def _payload(plan, core_index, offer):
     if (type(core_index) is not int or not 0 <= core_index < len(plan["schedule"]["cores"]) or
             type(offer) is not int or not 1 <= offer <= plan["schedule"]["offers_per_core"]):
         raise ValueError("invalid core or offer")
     seed = (plan["payload"]["seed"] + core_index) & MASK32
     value = step((offer + seed) & MASK64)
     return {"input": value, "output": expected(value, plan["payload"]["steps"])}
+
+
+def verify(block):
+    """Check every accepted payload witness from a direct verified block.
+
+    This checks emitted input/output against the plan; it does not prove
+    independent observation, custody, or actual execution of those values.
+    """
+    bound = smt_schedule.bind(block)
+    if type(block.get("scalar_payload_version")) is not int or block["scalar_payload_version"] != 1:
+        raise ValueError("scalar payload witness version required")
+    controls = block["controls"]
+    plan = project(controls)
+    indices = {core["primary"]: index for index, core in enumerate(bound["schedule"]["cores"])}
+    checked = 0
+    for row in block["offers"]:
+        if row["type"] != "task":
+            continue
+        expected_payload = _payload(plan, indices[row["core"]], row["offer"])
+        for field in ("input", "output"):
+            value = row.get("payload_" + field)
+            if type(value) is not int or value != expected_payload[field]:
+                raise ValueError("scalar payload witness mismatch")
+        checked += 1
+    return {"format": "successor-smt-scalar-payload-audit-v1", "checked": checked,
+            "plan_sha256": digest(controls), "schedule": bound}

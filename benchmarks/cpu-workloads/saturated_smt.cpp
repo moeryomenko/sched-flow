@@ -121,7 +121,7 @@ struct event {
   bool vector{}, valid{};
   unsigned phase{};
   std::size_t policy_observation_index{};
-  std::uint64_t units{};
+  std::uint64_t units{}, payload_input{}, payload_output{};
 };
 
 constexpr auto step(std::uint64_t input) noexcept -> std::uint64_t {
@@ -604,6 +604,12 @@ struct run_core {
         (item.entry_cpu == pair.first || item.entry_cpu == pair.second) &&
         item.entry_cpu == item.exit_cpu;
     item.valid = item.valid && placement && correct(task);
+
+    if (kind == workload::scalar) {
+      item.payload_input = task.input;
+      item.payload_output = task.output;
+    }
+
     ++completed;
     failed += !item.valid;
     slab += task.slab;
@@ -844,7 +850,7 @@ struct run_core {
 };
 
 void print(run_core const &runtime, tick origin, tick start, tick end,
-           unsigned rate) {
+           unsigned rate, bool scalar_witness) {
   std::cout << "{\"type\":\"core\",\"primary\":" << runtime.pair.first
             << ",\"peer\":" << runtime.pair.second
             << ",\"auxiliary_cpu\":" << runtime.auxiliary_cpu
@@ -950,6 +956,10 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
                       ? item.units
                       : 0)
               << ",\"valid\":" << std::boolalpha << item.valid;
+    if (scalar_witness)
+      std::cout << ",\"payload_input\":" << item.payload_input
+                << ",\"payload_output\":" << item.payload_output;
+
     if (runtime.adaptive) {
       std::cout << ",\"policy_observation_index\":"
                 << item.policy_observation_index;
@@ -1201,10 +1211,15 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
 
   placement.sample();
   placement.verify(coordinator);
+
+  const bool scalar_witness =
+      successor && !use_adaptive && kind == workload::scalar;
   std::cout << "{\"type\":\"trial\",\"scope\":\"development-only\",\"release_"
                "score\":null"
             << (use_adaptive ? ",\"controller_observation_version\":2" : "")
-            << (successor ? ",\"open_loop_version\":1" : "") << ",\"mode\":\""
+            << (successor ? ",\"open_loop_version\":1" : "")
+            << (scalar_witness ? ",\"scalar_payload_version\":1" : "")
+            << ",\"mode\":\""
             << (offered_rate                    ? "open-loop"
                 : warmup == 10 && seconds >= 30 ? "saturation"
                                                 : "smoke")
@@ -1232,7 +1247,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   bool valid = placement.verified && (!background || !background->migrated);
 
   for (auto const &runtime : cores) {
-    print(*runtime, origin, start, end, offered_rate);
+    print(*runtime, origin, start, end, offered_rate, scalar_witness);
     valid &= runtime->failed == 0 && runtime->trace_loss == 0 &&
              runtime->occupancy_violations == 0 &&
              runtime->occupancy_checks != 0 &&

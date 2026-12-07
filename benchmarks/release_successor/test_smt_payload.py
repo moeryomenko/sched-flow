@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from test_smt_block import fixture
+from test_smt_block import fixture, replay
 import smt_payload
 
 
@@ -26,6 +26,24 @@ class PayloadTest(unittest.TestCase):
         self.assertNotEqual(smt_payload.digest(controls), smt_payload.digest(changed))
         self.assertNotEqual(smt_payload.payload(controls, 0, 1), smt_payload.payload(changed, 0, 1))
         self.assertEqual(plan["schedule"]["offers_per_core"], 1)
+
+    def test_audited_payload_witness_and_tampering(self):
+        rows, controls = fixture()
+        rows[0]["scalar_payload_version"] = 1
+        expected = smt_payload.payload(controls, 0, 1)
+        rows[2].update(payload_input=expected["input"], payload_output=expected["output"])
+        block = replay(rows, controls)
+        self.assertEqual(smt_payload.verify(block)["checked"], 1)
+        for field in ("payload_input", "payload_output"):
+            bad = copy.deepcopy(block)
+            bad["offers"][0][field] ^= 1
+            with self.assertRaises(ValueError):
+                smt_payload.verify(bad)
+        for version in (None, True, 2):
+            bad = copy.deepcopy(block)
+            bad["scalar_payload_version"] = version
+            with self.assertRaises(ValueError):
+                smt_payload.verify(bad)
 
     def test_rejects_invalid_and_unsupported(self):
         _, controls = fixture()
