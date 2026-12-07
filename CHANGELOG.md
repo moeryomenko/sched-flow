@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add reusable aligned vector buffers backed by prepared arenas.
+
 - Add bounded scratch and flow memory resources with explicit lifetime guards.
 
 - Add memory resource, system fallback, and standard and PMR adapters.

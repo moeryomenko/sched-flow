@@ -1,6 +1,7 @@
 #include <sched-flow/memory.hpp>
 #include <sched-flow/memory/region.hpp>
 #include <sched-flow/memory/resource.hpp>
+#include <sched-flow/memory/vector.hpp>
 
 #include <array>
 
@@ -28,24 +29,31 @@ int main() {
     return 14;
 
   alignas(64) std::array<std::byte, 128> region_backing{};
+
   mem::scratch_resource scratch(region_backing);
   auto checkpoint = scratch.mark();
+
   auto *scratch_allocation = scratch.try_allocate(16, 16);
   if (!scratch_allocation || scratch.rewind(checkpoint))
     return 15;
+
   scratch.deallocate(scratch_allocation, 16, 16);
   if (!scratch.rewind(checkpoint))
     return 16;
 
   mem::flow_resource flow(region_backing);
   auto dependency = flow.retain();
+
   auto *flow_allocation = flow.try_allocate(8, 8);
   if (!flow_allocation || flow.reset())
     return 17;
+
   flow.deallocate(flow_allocation, 8, 8);
   if (flow.reset())
     return 18;
+
   dependency.reset();
+
   if (!flow.reset())
     return 19;
 
@@ -107,6 +115,14 @@ int main() {
   if (!ready || domain.used() != 32) {
     return 8;
   }
+
+  mem::vector_resource vectors(arena, ready->generation);
+
+  auto vector = vectors.try_acquire(24, 32);
+  if (!vector || vector->bytes().data() != backing.data())
+    return 20;
+
+  vector->reset();
 
   auto result = arena.try_reserve(ready->generation);
   if (!result || !arena.detach_returns() || domain.reclaim() != 0) {
