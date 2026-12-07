@@ -280,8 +280,8 @@ validator output, and minimum count is a nonnegative integer. It cannot turn
 an unobserved, sampled or lower-bound measurement into an exact observation.
 `independence_rules` is `{fresh_process: true, nonoverlap: true,
 distinct_effective_work: true, same_host_boot: true}`. The calibration evidence digest pins the exact calibration report bytes;
-`calibration_manifest_sha256` pins its provisional manifest, and the approval-request digest pins
-a separately authenticated owner and custodian qualification decision request.
+`calibration_manifest_sha256` pins its provisional manifest.
+The owner and custodian separately authenticate the qualification request.
 Those decisions use the decision envelope above with `phase` = `qualification`
 and `action` = `allow`; the request is a `release-qualification-request-v3`
 object with exactly `format`, `qualification_sha256`, `candidate_revision`,
