@@ -1,3 +1,4 @@
+#include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/resource.hpp>
 
 #include <bit>
@@ -6,6 +7,7 @@
 #include <mutex>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <typeinfo>
 #include <vector>
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
@@ -62,6 +64,8 @@ memory_resource &default_resource() noexcept {
   return instance;
 }
 struct scheduler_resource::state {
+  // The slot remains claimed until all slab backing has been destroyed.
+  cache_budget_domain::lease budget;
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   linux_vm::reservation reservation;
   linux_vm::extent_manager extent;
@@ -75,7 +79,9 @@ struct scheduler_resource::state {
   std::mutex mutex;
   system_resource system;
 
-  explicit state(scheduler_resource_options options) {
+  explicit state(scheduler_resource_options options,
+                 cache_budget_domain::lease grant = {})
+      : budget(std::move(grant)) {
     auto bytes = options.slab_bytes;
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
     constexpr std::size_t extent_alignment = std::size_t{2} * 1024 * 1024;
@@ -104,7 +110,8 @@ struct scheduler_resource::state {
     directory = std::make_unique<detail::slab_directory>(
         reservation.range().data(), entries);
     control = std::make_unique<detail::worker_heap_control>(
-        reservation, *directory, std::span{slabs.get(), count});
+        reservation, *directory, std::span{slabs.get(), count},
+        budget ? budget.capacity() : std::numeric_limits<std::size_t>::max());
     heap = std::make_unique<detail::worker_heap>(*control, this);
 #else
     (void)bytes;
@@ -115,6 +122,14 @@ scheduler_resource::scheduler_resource(std::size_t bytes)
     : state_(std::make_unique<state>(scheduler_resource_options{bytes, 0})) {}
 scheduler_resource::scheduler_resource(scheduler_resource_options options)
     : state_(std::make_unique<state>(options)) {}
+scheduler_resource::scheduler_resource(scheduler_resource_options options,
+                                       cache_budget_domain const &domain,
+                                       std::size_t slot) {
+  auto grant = domain.try_acquire(slot);
+  if (!grant)
+    throw std::invalid_argument("scheduler resource cache slot is unavailable");
+  state_ = std::make_unique<state>(options, std::move(grant));
+}
 scheduler_resource::~scheduler_resource() = default;
 pressure_progress
 scheduler_resource::relieve_pressure(std::size_t budget) noexcept {

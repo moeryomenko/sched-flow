@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/worker.hpp>
+#include <stdexcept>
 #if defined(SCHED_FLOW_MEMORY_LINUX_VM)
 #include "worker_heap.hpp"
 #include <array>
@@ -15,6 +17,8 @@ worker_resource *current_worker_resource() noexcept { return bound_worker; }
 #if defined(SCHED_FLOW_MEMORY_LINUX_VM)
 struct worker_resource::implementation {
   static constexpr std::size_t window = 16 * 1024 * 1024;
+  // The slot remains claimed until all slab backing has been destroyed.
+  cache_budget_domain::lease budget;
   linux_vm::reservation reservation;
   std::array<detail::slab_directory::entry, window / 16384> entries{};
   std::array<detail::worker_slab, 256> slabs{};
@@ -27,12 +31,29 @@ struct worker_resource::implementation {
       : reservation(std::move(r)),
         directory(reservation.range().data(), entries),
         control(reservation, directory, slabs) {}
+
+  implementation(cache_budget_domain::lease grant,
+                 linux_vm::reservation &&r) noexcept
+      : budget(std::move(grant)), reservation(std::move(r)),
+        directory(reservation.range().data(), entries),
+        control(reservation, directory, slabs, budget.capacity()) {}
 };
 worker_resource::worker_resource() {
   auto reservation =
       linux_vm::reservation::reserve(implementation::window, 65536);
   if (reservation)
     impl_ = std::make_unique<implementation>(std::move(*reservation));
+}
+worker_resource::worker_resource(cache_budget_domain const &domain,
+                                 std::size_t slot) {
+  auto grant = domain.try_acquire(slot);
+  if (!grant)
+    throw std::invalid_argument("worker resource cache slot is unavailable");
+  auto reservation =
+      linux_vm::reservation::reserve(implementation::window, 65536);
+  impl_ = std::make_unique<implementation>(
+      std::move(grant),
+      reservation ? std::move(*reservation) : linux_vm::reservation{});
 }
 worker_resource::~worker_resource() {
   if (!impl_)
@@ -48,7 +69,7 @@ worker_resource::~worker_resource() {
   }
 }
 bool worker_resource::bind() noexcept {
-  if (!impl_ || bound_worker)
+  if (!impl_ || impl_->reservation.range().empty() || bound_worker)
     return false;
   std::lock_guard lock(impl_->binding_mutex);
   if (impl_->heap)
@@ -105,8 +126,17 @@ std::size_t
 detail::worker_observation::collected(worker_resource const &) noexcept {
   return 0;
 }
-struct worker_resource::implementation {};
+struct worker_resource::implementation {
+  cache_budget_domain::lease budget;
+};
 worker_resource::worker_resource() = default;
+worker_resource::worker_resource(cache_budget_domain const &domain,
+                                 std::size_t slot) {
+  auto grant = domain.try_acquire(slot);
+  if (!grant)
+    throw std::invalid_argument("worker resource cache slot is unavailable");
+  impl_ = std::make_unique<implementation>(implementation{std::move(grant)});
+}
 worker_resource::~worker_resource() = default;
 bool worker_resource::bind() noexcept { return false; }
 void worker_resource::retire() noexcept {}

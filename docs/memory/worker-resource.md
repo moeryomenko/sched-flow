@@ -6,6 +6,18 @@ A successful `bind` establishes one exclusive owner session on the calling threa
 
 Any thread may call `deallocate` once for a live allocation after object destruction. The owner returns its own blocks directly; other threads publish remotely. The directory guard protects metadata through publication; its slab mutex provides release/acquire synchronization with collection. Publication linearizes when the block joins the pending list; reuse is possible only after collection. Retiring does not invalidate the directory or outstanding blocks. `collect(max_blocks, max_slabs)` is owner-only and bounds blocks and slab records per call. A successor can collect after retirement; callers must schedule repeated maintenance for progress. Zero budgets do no work. Collection, publication, binding, retirement, and slab refill may block; nonempty local slab allocation performs no global lookup, lock, atomic read-modify-write, syscall, or metadata allocation. Refills may make system calls. Deallocation allocates no metadata. Equality is resource identity. ABI stability is not promised.
 
+## Shared cache budget
+
+Constructing `worker_resource(budget_domain, slot)` opts into a fixed
+budget shared with other configured resources. A missing or already
+occupied slot throws `std::invalid_argument`; metadata failure can throw
+`std::bad_alloc`. When a new slab would exceed the resource's grant,
+`try_allocate` returns null. A successful bind can have a zero grant.
+Retirement keeps the grant and backing for adoption, including pending
+remote frees. Destruction releases the claim after the heap and backing
+are gone. See [Cache budgets](cache-budget.md) for sizing and
+ownership rules.
+
 ## Hosted maintenance
 
 The opt-in `fixed_thread_pool` constructor accepts one distinct, non-null,

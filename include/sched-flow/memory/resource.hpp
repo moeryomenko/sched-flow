@@ -42,6 +42,8 @@ public:
   bool is_equal(const memory_resource &other) const noexcept override;
 };
 
+class cache_budget_domain;
+
 // Extent capacity is optional and rounded down to a 2 MiB multiple.
 struct scheduler_resource_options {
   std::size_t slab_bytes = 1048576;
@@ -63,6 +65,10 @@ class scheduler_resource final : public memory_resource {
 public:
   explicit scheduler_resource(std::size_t slab_bytes = 1048576);
   explicit scheduler_resource(scheduler_resource_options options);
+  // Exclusively claims a domain slot until resource destruction. Throws
+  // std::invalid_argument for a missing or occupied slot.
+  scheduler_resource(scheduler_resource_options options,
+                     cache_budget_domain const &domain, std::size_t slot);
   ~scheduler_resource() override;
   // Inspect at most page_budget pages without waiting for the extent lock.
   // May enter the kernel; never call under a scheduler queue or permit lock.

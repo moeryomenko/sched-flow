@@ -6,6 +6,7 @@
 
 namespace sched_flow::memory {
 
+class cache_budget_domain;
 class worker_resource;
 namespace detail {
 struct worker_observation;
@@ -22,6 +23,9 @@ struct worker_observation;
 class worker_resource final : public memory_resource {
 public:
   worker_resource();
+  // Exclusively claims a domain slot until resource destruction. Throws
+  // std::invalid_argument for a missing or occupied slot.
+  worker_resource(cache_budget_domain const &domain, std::size_t slot);
   ~worker_resource() override;
   worker_resource(worker_resource const &) = delete;
   worker_resource &operator=(worker_resource const &) = delete;

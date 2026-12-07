@@ -1,10 +1,9 @@
 # Experimental capacity controller
 
-This private control-plane function returns proposals in caller-owned slots;
-it does not resize or reclaim caches, publish snapshots, gather signals, or
-change allocation behavior. It is not connected to the allocator. A future
-integration must enforce the budget on actual caches and coordinate reductions
-with their owners. No adaptive policy is enabled by default.
+This private control-plane function returns proposals in caller-owned slots.
+The [fixed cache budget domain](cache-budget.md) uses it at construction with
+adaptation disabled to assign immutable grants. The controller does not
+resize caches or collect pressure and demand signals from live resources.
 
 Each caller supplies a stable ordered list containing worker and transfer
 slots and normalized refill, overflow, backlog and utilization samples in

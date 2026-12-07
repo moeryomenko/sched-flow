@@ -1,4 +1,5 @@
 #include <sched-flow/memory.hpp>
+#include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/execution.hpp>
 #include <sched-flow/memory/object_pool.hpp>
 #include <sched-flow/memory/region.hpp>
@@ -34,6 +35,22 @@ int main() {
     worker.deallocate(p, 32, 16);
     worker.retire();
   }
+
+  constexpr std::array budget_slots{mem::cache_budget_slot{},
+                                    mem::cache_budget_slot{}};
+  mem::cache_budget_domain budget(0, budget_slots);
+  mem::worker_resource bounded_worker(budget, 0);
+  if (bounded_worker.bind()) {
+    if (bounded_worker.try_allocate(32, 16))
+      return 26;
+    bounded_worker.retire();
+  }
+  mem::scheduler_resource bounded_shared({}, budget, 1);
+  auto *bounded_allocation = bounded_shared.try_allocate(32, 16);
+  if (!bounded_allocation || bounded_shared.origin(bounded_allocation) !=
+                                 mem::allocation_origin::system)
+    return 27;
+  bounded_shared.deallocate(bounded_allocation, 32, 16);
 
   auto opted =
       mem::make_scheduler_resource({1048576, std::size_t{2} * 1024 * 1024});

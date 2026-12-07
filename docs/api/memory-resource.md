@@ -71,6 +71,16 @@ above 4 KiB try the arena before system fallback; unavailable reservations and
 other platforms use system fallback. The original size-only overload does not
 reserve an extent. The resource and retained allocators must outlive allocations.
 
+Constructing `scheduler_resource(options, budget_domain, slot)` opts its
+slab cache into a shared fixed budget. The resource exclusively claims
+that slot through destruction. Construction throws `std::invalid_argument`
+if the slot is missing or occupied, and may throw `std::bad_alloc` for
+metadata. Budget exhaustion uses the ordinary system fallback. Extent
+allocations and extent pressure relief have their existing behavior.
+
+See [Cache budgets](../memory/cache-budget.md) for sizing and
+ownership rules.
+
 `relieve_pressure(page_budget)` inspects at most that many extent pages and
 returns inspected and successfully advised page counts, plus supported,
 deferred, and failed flags. It uses a nonwaiting lock attempt, does not allocate,
