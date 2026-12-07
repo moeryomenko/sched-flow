@@ -4,8 +4,8 @@
 #include <limits>
 #include <memory>
 #include <memory_resource>
-#include <utility>
 #include <type_traits>
+#include <utility>
 
 namespace sched_flow::memory {
 
@@ -41,6 +41,32 @@ public:
                   std::size_t alignment) noexcept override;
   bool is_equal(const memory_resource &other) const noexcept override;
 };
+
+// Shared fixed-capacity small-block resource with system fallback. Operations
+// are thread-safe and may block. The handle must outlive all allocations; use
+// retained_allocator when allocations can outlive their original owner.
+class scheduler_resource final : public memory_resource {
+public:
+  explicit scheduler_resource(std::size_t slab_bytes = 1048576);
+  ~scheduler_resource() override;
+  bool fixed_available() const noexcept;
+  scheduler_resource(const scheduler_resource &) = delete;
+  scheduler_resource &operator=(const scheduler_resource &) = delete;
+  void *try_allocate(std::size_t bytes, std::size_t alignment,
+                     allocation_properties properties = {}) noexcept override;
+  void deallocate(void *pointer, std::size_t bytes,
+                  std::size_t alignment) noexcept override;
+  bool is_equal(const memory_resource &other) const noexcept override;
+
+private:
+  struct state;
+  std::unique_ptr<state> state_;
+};
+
+// May throw std::bad_alloc when constructing the resource. Unsupported or
+// unavailable slab reservations use the system allocator.
+std::shared_ptr<scheduler_resource>
+make_scheduler_resource(std::size_t slab_bytes = 1048576);
 
 memory_resource &default_resource() noexcept;
 namespace detail {

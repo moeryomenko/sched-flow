@@ -1,5 +1,7 @@
 # Changelog
 
+- Add an opt-in shared fixed scheduler memory resource with system fallback.
+
 ## Unreleased
 
 - Add a retained standard allocator adapter for shared resource lifetimes.

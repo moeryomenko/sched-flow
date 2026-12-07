@@ -46,3 +46,21 @@ headers and `try_allocate` remain usable with exceptions disabled. The existing
 memory feature manifest's exception-free capability describes the original
 caller-backed APIs and does not imply that these throwing entry points can be
 used safely without exception handling. ABI stability is not promised.
+
+## Scheduler resource
+
+`scheduler_resource` is an opt-in, shared resource. Its constructor and
+`make_scheduler_resource` accept a slab reservation size in bytes (default
+1 MiB); metadata setup can throw `std::bad_alloc`. Zero-size requests use
+the system allocation path. On Linux it reserves a
+bounded window for small allocations. `fixed_available()` reports whether
+the window and heap were established; individual requests can still fall
+back to the system allocator when the window is exhausted or unsuitable.
+Other platforms use the system allocator. Hints are ignored. Allocations
+and deallocations are thread-safe, may block on a mutex, and slab refill may
+enter the kernel. `try_allocate` returns null on allocation failure, while
+`allocate` throws `std::bad_alloc`. Equality is object identity. A resource
+must outlive all its allocations; `retained_allocator` and a shared factory
+handle allow standard allocator-backed state to retain it. Deallocation must
+use the original size and alignment and occur exactly once. No ABI stability
+is promised.

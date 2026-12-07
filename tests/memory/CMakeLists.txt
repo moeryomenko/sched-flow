@@ -53,6 +53,7 @@ add_test(NAME sched-flow.memory-resource COMMAND sched-flow-resource-test)
 set_tests_properties(sched-flow.memory-resource PROPERTIES LABELS unit TIMEOUT 20)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(sched-flow-resource-test PRIVATE SCHED_FLOW_TEST_LINUX_VM)
   add_executable(sched-flow-extent-test extent.cpp)
   target_link_libraries(sched-flow-extent-test PRIVATE sched_flow::memory)
   set_target_properties(sched-flow-extent-test PROPERTIES

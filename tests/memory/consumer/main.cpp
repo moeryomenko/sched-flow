@@ -17,6 +17,14 @@
 int main() {
   namespace mem = sched_flow::memory;
 
+  auto fixed = mem::make_scheduler_resource();
+  auto shared =
+      std::allocate_shared<int>(mem::retained_allocator<int>(fixed), 42);
+  fixed.reset();
+  if (*shared != 42)
+    return 23;
+  shared.reset();
+
   mem::system_resource resource;
   mem::object_pool<int> pool(resource);
   auto *pooled = pool.try_create(42);

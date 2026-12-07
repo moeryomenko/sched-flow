@@ -3,6 +3,7 @@
 #include <memory>
 #include <new>
 #include <sched-flow/memory/resource.hpp>
+#include <thread>
 #include <vector>
 
 namespace mem = sched_flow::memory;
@@ -37,6 +38,37 @@ private:
   mem::system_resource system_;
 };
 int main() {
+  auto fixed = mem::make_scheduler_resource(65536);
+#ifdef SCHED_FLOW_TEST_LINUX_VM
+  if (!fixed->fixed_available())
+    return 20;
+#endif
+  auto *first = fixed->try_allocate(32, 16);
+  if (!first)
+    return 14;
+  std::thread remote([&] { fixed->deallocate(first, 32, 16); });
+  remote.join();
+  auto *reused = fixed->try_allocate(32, 16);
+  if (fixed->fixed_available() && reused != first)
+    return 15;
+  auto fallback = mem::make_scheduler_resource(0);
+  if (fallback->fixed_available())
+    return 19;
+  fixed->deallocate(reused, 32, 16);
+  auto *large = fixed->try_allocate(100000, 64);
+  if (!large || reinterpret_cast<std::uintptr_t>(large) % 64)
+    return 16;
+  fixed->deallocate(large, 100000, 64);
+  std::weak_ptr<mem::scheduler_resource> fixed_weak = fixed;
+  auto fixed_value =
+      std::allocate_shared<int>(mem::retained_allocator<int>(fixed), 73);
+  fixed.reset();
+  if (fixed_weak.expired() || *fixed_value != 73)
+    return 17;
+  fixed_value.reset();
+  if (!fixed_weak.expired())
+    return 18;
+
   bool destroyed = false;
   auto resource = std::make_shared<observed_resource>(destroyed);
   std::weak_ptr<observed_resource> weak = resource;
