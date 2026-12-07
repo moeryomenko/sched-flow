@@ -144,8 +144,61 @@ class RoleCompositionTests(SigningFixture, unittest.TestCase):
         (self.root / "object-4").write_bytes(b"{}")
         with self.assertRaises(ValueError):
             resolver().resolve_signed_network_observations(**kwargs)
-        with self.assertRaisesRegex(ValueError, "independently verified network custody"):
+        with self.assertRaisesRegex(ValueError, "independently trusted custody verifier required"):
             resolver().replay_accepted_cells(scorer=None, build=None, artifact_scope={}, cell_bindings={}, **(kwargs | {"expected_mode": "real"}))
+
+    def test_v4_signed_custody_to_binder(self):
+        import copy
+        import test_capture_binding
+        fixture = test_capture_binding.CaptureBindingTest("test_valid_and_snapshot")
+        fixture.setUp()
+        base = fixture.args
+        cell = base["expected_cell"]
+        phase = "calibration"
+        h = "a" * 64
+        manifest = encoded(dict(format="release-calibration-manifest-v3", candidate_revision=base["candidate_revision"], candidate_tree=base["candidate_tree"], v2_manifest_sha256=h, cells=[dict(zip(("family", "case", "load"), cell))]))
+        reservation = json.loads(base["reservation_bytes"])
+        reservation["manifest_sha256"] = digest(manifest)
+        reservation_bytes = encoded(reservation)
+        self.trust.update(candidate_revision=base["candidate_revision"], candidate_tree=base["candidate_tree"], phase_manifest_sha256=digest(manifest), reservation_sha256=digest(reservation_bytes), build_receipt_sha256=base["build_receipt_sha256"])
+        original = encoded(dict(format="release-request-v3", phase=phase, store_id="store", manifest_sha256=digest(manifest), build_receipt_sha256=base["build_receipt_sha256"], reservation_sha256=digest(reservation_bytes), cohort_commitment_sha256=h, score_plan_sha256=h, evidence_index_sha256=None, attempts=[dict(family=cell[0], case=cell[1], load=cell[2], slot_id="slot")]))
+        evidence = copy.deepcopy(base["evidence"])
+        evidence.update(manifest_sha256=digest(manifest), score_plan_sha256=h, receipts_sha256=h, qualification_sha256=None)
+        descriptor = encoded(evidence)
+        evidence_index = encoded(dict(format="release-evidence-index-v3", manifest_sha256=digest(manifest), entries=[dict(path="descriptor", sha256=digest(descriptor))]))
+        records = []
+        entries = []
+        for arm in ("fixed", "candidate"):
+            record = copy.deepcopy(base["trusted_observations"][("slot", arm)])
+            record.update(request_sha256=digest(original), reservation_sha256=digest(reservation_bytes))
+            raw = encoded(record)
+            records.append(raw)
+            entries.append(dict(family=cell[0], case=cell[1], load=cell[2], slot_id="slot", arm=arm, capture_sha256=record["capture_sha256"], sha256=digest(raw), path=arm))
+        observation_index = encoded(dict(format="release-network-observation-index-v1", request_sha256=digest(original), entries=entries))
+        acceptance = encoded(dict(format="release-evidence-acceptance-request-v4", request_sha256=digest(original), evidence_index_sha256=digest(evidence_index), network_observation_index_sha256=digest(observation_index), store_id="store"))
+        objects = [("request", original), ("phase-manifest", manifest), ("evidence-index", evidence_index), ("evidence-acceptance-request", acceptance), ("evidence-owner-decision", self.signed("owner", acceptance)), ("evidence-custodian-decision", self.signed("custodian", acceptance)), (role_resolution.cell_role("evidence", *cell), descriptor), ("network-observation-index", observation_index), ("reservation", reservation_bytes), ("reservation-conditions", base["conditions_bytes"]), ("lab-conditions", base["lab_conditions_bytes"])]
+        transport = []
+        for number, (role, data) in enumerate(objects):
+            path = "descriptor" if role.startswith("evidence/") else "object-" + str(number)
+            (self.root / path).write_bytes(data)
+            transport.append(dict(role=role, path=path, sha256=digest(data)))
+        for arm, raw in zip(("fixed", "candidate"), records):
+            (self.root / arm).write_bytes(raw)
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        def resolver():
+            return role_resolution.RoleResolver(fd, encoded(dict(format="release-inputs-v3", objects=transport)), max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=1000000)
+        trust = encoded(self.trust)
+        calls = []
+        def verifier(*, observation_bytes, **identity):
+            calls.append(identity)
+            return dict(observation=json.loads(observation_bytes), capture_scope=copy.deepcopy(fixture.scope), boot_id="boot", namespace_id=None)
+        kwargs = dict(trust_bytes=trust, expected_trust_sha256=digest(trust), expected_mode="synthetic", expected_phase=phase, now_ns=10, expected_original_request_sha256=digest(original), expected_cells=[cell], expected_conditions_sha256=digest(base["conditions_bytes"]), expected_lab_conditions_sha256=digest(base["lab_conditions_bytes"]), trusted_custody_verifier=verifier)
+        self.assertEqual(resolver().verify_network_custody(**kwargs), {cell: fixture.scope})
+        self.assertEqual([item["arm"] for item in calls], ["fixed", "candidate"])
+        (self.root / "candidate").write_bytes(records[1] + b" ")
+        with self.assertRaises(ValueError):
+            resolver().verify_network_custody(**kwargs)
 
     def test_composed_snapshots_and_mixed_cells(self):
         for phase in ('calibration', 'held-out'):

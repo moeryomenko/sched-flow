@@ -1,6 +1,9 @@
 import copy
 import json
 import unittest
+from unittest import mock
+
+import role_resolution
 
 import capture_binding
 import request
@@ -108,6 +111,41 @@ class CaptureBindingTest(unittest.TestCase):
         args["trusted_namespaces"][("slot", "fixed")] = "wrong"
         with self.assertRaises(ValueError):
             capture_binding.bind(**args)
+
+    def test_signed_custody_composition_and_refusal(self):
+        args = self.args
+        cell = args["expected_cell"]
+        trust = dict(reservation_sha256=args["reservation_sha256"], phase_manifest_sha256=args["phase_manifest_sha256"], build_receipt_sha256=args["build_receipt_sha256"], candidate_revision=args["candidate_revision"], candidate_tree=args["candidate_tree"])
+        trust_bytes = request.canonical(trust)
+        descriptor = request.canonical(args["evidence"])
+        accepted = (args["request_bytes"], args["manifest_bytes"], b"acceptance", b"owner", b"custodian", b"index", (descriptor,))
+        snapshots = {(*cell, *key): request.canonical(value) for key, value in args["trusted_observations"].items()}
+        content = {"reservation": args["reservation_bytes"], "reservation-conditions": args["conditions_bytes"], "lab-conditions": args["lab_conditions_bytes"]}
+        resolver = object.__new__(role_resolution.RoleResolver)
+        kwargs = dict(trust_bytes=trust_bytes, expected_trust_sha256="0" * 64, expected_mode="synthetic", expected_phase="calibration", now_ns=5, expected_original_request_sha256=args["request_sha256"], expected_cells=[cell], expected_conditions_sha256=request.sha(args["conditions_bytes"]), expected_lab_conditions_sha256=args["expected_lab_conditions_sha256"])
+        def verifier(*, observation_bytes, **identity):
+            return dict(observation=request.parse(observation_bytes), capture_scope=copy.deepcopy(self.scope), boot_id="boot", namespace_id=None)
+        with mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted), mock.patch.object(resolver, "resolve_signed_network_observations", return_value=snapshots), mock.patch.object(resolver, "read", side_effect=lambda role, pin: content[role]):
+            self.assertEqual(resolver.verify_network_custody(**kwargs, trusted_custody_verifier=verifier), {cell: self.scope})
+            for refused in (None, lambda **_: None, lambda **_: {"observation": {}}):
+                with self.subTest(refused=refused), self.assertRaises(ValueError):
+                    resolver.verify_network_custody(**kwargs, trusted_custody_verifier=refused)
+            def wrong(*, observation_bytes, **identity):
+                result = verifier(observation_bytes=observation_bytes, **identity)
+                result["boot_id"] = "other"
+                return result
+            with self.assertRaises(ValueError):
+                resolver.verify_network_custody(**kwargs, trusted_custody_verifier=wrong)
+            def substituted(*, observation_bytes, **identity):
+                result = verifier(observation_bytes=observation_bytes, **identity)
+                result["observation"]["arm"] = "other"
+                return result
+            with self.assertRaises(ValueError):
+                resolver.verify_network_custody(**kwargs, trusted_custody_verifier=substituted)
+            with mock.patch.object(resolver, "verify_network_custody", wraps=resolver.verify_network_custody) as checked:
+                with self.assertRaises((ValueError, KeyError)):
+                    resolver.replay_accepted_cells(**kwargs, trusted_custody_verifier=verifier, scorer=None, build=None, artifact_scope={}, cell_bindings={})
+                checked.assert_called_once()
 
     def test_untrusted_or_wrong_observations_rejected(self):
         for field, value in (("family", "other"), ("arm", "candidate"),

@@ -15,6 +15,8 @@ import re
 import threading
 
 import authority
+import capture_binding
+import request
 import composition
 import evidence_acceptance
 import qualification
@@ -584,10 +586,73 @@ class RoleResolver:
             results[identity[:-1]] = snapshot
         return results
 
+    def verify_network_custody(self, *, trust_bytes, expected_trust_sha256,
+                               expected_mode, expected_phase, now_ns,
+                               expected_original_request_sha256, expected_cells,
+                               expected_conditions_sha256, expected_lab_conditions_sha256,
+                               trusted_custody_verifier):
+        """Check signed snapshots against an independently trusted custody verifier.
+
+        The verifier receives immutable observation bytes and their selected
+        identity. It must independently authenticate their provenance and
+        establish the actual boundary, host, boot and namespace; signatures or
+        capture claims alone are insufficient. It returns an observation and
+        independently observed scope, boot and namespace, or raises/refuses.
+        The caller is responsible for authenticating the verifier itself and
+        both conditions pins. No verifier or operational backend is supplied.
+        """
+        if not callable(trusted_custody_verifier):
+            raise ValueError("independently trusted custody verifier required")
+        kwargs = dict(trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+                      expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
+                      expected_original_request_sha256=expected_original_request_sha256,
+                      expected_cells=expected_cells)
+        accepted = self.validate_evidence_acceptance(**kwargs)
+        original, manifest, _, _, _, _, descriptors = accepted
+        observations = self.resolve_signed_network_observations(**kwargs)
+        trust = authority._parse(trust_bytes)
+        reservation = self.read("reservation", trust["reservation_sha256"])
+        conditions = self.read("reservation-conditions", expected_conditions_sha256)
+        lab = self.read("lab-conditions", expected_lab_conditions_sha256)
+        verified = {}
+        for cell, raw in zip(expected_cells, descriptors, strict=True):
+            items = {key[3:]: value for key, value in observations.items() if key[:3] == cell}
+            if not items:
+                raise ValueError("missing cell custody observations")
+            scopes, boots, records, namespaces = [], [], {}, {}
+            for key, snapshot in items.items():
+                result = trusted_custody_verifier(
+                    observation_bytes=snapshot, cell=cell, slot_id=key[0], arm=key[1],
+                    request_sha256=expected_original_request_sha256,
+                    reservation_sha256=trust["reservation_sha256"], phase=expected_phase)
+                if not isinstance(result, dict) or set(result) != {"observation", "capture_scope", "boot_id", "namespace_id"}:
+                    raise ValueError("custody verifier refused or returned incomplete evidence")
+                if request.canonical(authority._parse(snapshot)) != request.canonical(result["observation"]):
+                    raise ValueError("verified observation differs from signed snapshot")
+                records[key] = result["observation"]
+                scopes.append(result["capture_scope"])
+                boots.append(result["boot_id"])
+                namespaces[key] = result["namespace_id"]
+            if any(request.canonical(scope) != request.canonical(scopes[0]) for scope in scopes) or any(boot != boots[0] for boot in boots):
+                raise ValueError("inconsistent observed custody scope")
+            verified[cell] = capture_binding.bind(
+                reservation_bytes=reservation, reservation_sha256=trust["reservation_sha256"],
+                phase_manifest_sha256=trust["phase_manifest_sha256"],
+                build_receipt_sha256=trust["build_receipt_sha256"],
+                candidate_revision=trust["candidate_revision"], candidate_tree=trust["candidate_tree"],
+                phase=expected_phase, evidence=authority._parse(raw), trusted_capture_scope=scopes[0],
+                trusted_boot_id=boots[0], conditions_bytes=conditions, manifest_bytes=manifest,
+                request_bytes=original, request_sha256=expected_original_request_sha256,
+                expected_cell=cell, trusted_observations=records, trusted_namespaces=namespaces,
+                lab_conditions_bytes=lab, expected_lab_conditions_sha256=expected_lab_conditions_sha256)
+        return verified
+
     def replay_accepted_cells(self, *, scorer, trust_bytes, expected_trust_sha256,
                               expected_mode, expected_phase, now_ns,
                               expected_original_request_sha256, expected_cells,
-                              build, artifact_scope, cell_bindings):
+                              build, artifact_scope, cell_bindings,
+                              expected_conditions_sha256=None, expected_lab_conditions_sha256=None,
+                              trusted_custody_verifier=None):
         """Replay authenticated indexed cells as ordered v1 diagnostic reports.
 
         The caller independently establishes the ordered cells, build, artifact
@@ -599,8 +664,15 @@ class RoleResolver:
         cell's capture reads. Metadata is reread during replay and each read
         counts against this resolver's existing total byte budget.
         """
-        if expected_mode == "real":
-            raise ValueError("real accepted replay requires independently verified network custody")
+        verified_scopes = None
+        if expected_mode == "real" or trusted_custody_verifier is not None:
+            verified_scopes = self.verify_network_custody(
+                trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+                expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
+                expected_original_request_sha256=expected_original_request_sha256,
+                expected_cells=expected_cells, expected_conditions_sha256=expected_conditions_sha256,
+                expected_lab_conditions_sha256=expected_lab_conditions_sha256,
+                trusted_custody_verifier=trusted_custody_verifier)
         accepted = self.validate_evidence_acceptance(
             trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
             expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
@@ -623,6 +695,7 @@ class RoleResolver:
             if (not isinstance(binding, dict) or set(binding) != fields or
                     descriptor["artifact_scope"] != artifact_scope or
                     descriptor["capture_scope"] != binding["capture_scope"] or
+                    (verified_scopes is not None and verified_scopes[key] != binding["capture_scope"]) or
                     descriptor["score_plan_sha256"] != cell.get("score_plan_sha256") or
                     descriptor["qualification_sha256"] != cell.get("qualification_sha256") or
                     any(type(binding[n]) is not int or binding[n] < 0
