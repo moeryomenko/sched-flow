@@ -130,6 +130,45 @@ class RoleResolver:
             self._remaining -= len(data)
             return data
 
+    def validate_report_bindings(self, *, matrix_sha256, manifest_sha256,
+                                 evidence_index_sha256, expected_cells,
+                                 replay_reports, cell_outcomes):
+        """Resolve pinned reports and compare them with independent audit inputs.
+
+        The caller independently authenticates the matrix, phase manifest and
+        accepted evidence index digests, establishes ordered cell coverage and
+        supplies audited outcomes and actual frozen replay results. This checks
+        bindings only; it does not establish those inputs or release eligibility.
+        """
+        matrix_bytes = self.read("matrix-score", matrix_sha256)
+        matrix = authority._parse(matrix_bytes)
+        if (not isinstance(expected_cells, list) or not expected_cells or
+                any(not isinstance(cell, tuple) or len(cell) != 3 or
+                    any(not isinstance(part, str) or not part for part in cell)
+                    for cell in expected_cells) or
+                len(set(expected_cells)) != len(expected_cells)):
+            raise ValueError("invalid independent cell coverage")
+        if (not isinstance(matrix, dict) or
+                set(matrix) != {"format", "manifest_sha256", "evidence_index_sha256", "cells", "status"} or
+                matrix["format"] != "release-score-v3" or
+                not isinstance(manifest_sha256, str) or not _DIGEST.fullmatch(manifest_sha256) or
+                matrix["manifest_sha256"] != manifest_sha256 or
+                not isinstance(evidence_index_sha256, str) or not _DIGEST.fullmatch(evidence_index_sha256) or
+                matrix["evidence_index_sha256"] != evidence_index_sha256 or
+                not isinstance(matrix["cells"], list) or len(matrix["cells"]) != len(expected_cells)):
+            raise ValueError("invalid matrix report or root bindings")
+        reports = {}
+        for key, row in zip(expected_cells, matrix["cells"]):
+            if (not isinstance(row, dict) or
+                    set(row) != {"family", "case", "load", "status", "report_sha256", "reasons"} or
+                    tuple(row[name] for name in ("family", "case", "load")) != key):
+                raise ValueError("invalid matrix cell or order")
+            pin = row["report_sha256"]
+            reports[key] = (pin, self.read(cell_role("score-report", *key), pin))
+        return scoring.validate_report_bindings(
+            matrix_bytes, matrix_sha256, manifest_sha256, evidence_index_sha256,
+            expected_cells, reports, replay_reports, cell_outcomes)
+
     def resolve_replay_inputs(self, *, scorer, descriptor_bytes, cell, phase,
                               expected_cell, manifest_sha256, build, synthetic_test=False):
         """Resolve plan and receipts for an accepted descriptor and manifest cell.

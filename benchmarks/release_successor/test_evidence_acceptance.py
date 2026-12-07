@@ -248,6 +248,43 @@ class SignedReplayControl(SigningFixture, unittest.TestCase):
         reports = resolver(entries).replay_accepted_cells(**args)
         self.assertEqual(list(reports), [key])
         self.assertEqual(reports[key]['format'], 'paired-score-report-v1')
+        report_bytes = json.dumps(reports[key], default=float).encode("utf-8")
+        matrix = dict(format="release-score-v3", manifest_sha256=digest(manifest),
+            evidence_index_sha256=digest(index), status="inconclusive", cells=[dict(
+                family=key[0], case=key[1], load=key[2], status="inconclusive",
+                report_sha256=digest(report_bytes), reasons=[])])
+        matrix_bytes = encoded(matrix)
+        (self.root / "matrix").write_bytes(matrix_bytes)
+        (self.root / "report").write_bytes(report_bytes)
+        report_role = role_resolution.cell_role("score-report", *key)
+        report_entries = entries + [dict(role="matrix-score", path="matrix", sha256=digest(matrix_bytes)),
+                                    dict(role=report_role, path="report", sha256=digest(report_bytes))]
+        bindings = dict(matrix_sha256=digest(matrix_bytes), manifest_sha256=digest(manifest),
+            evidence_index_sha256=digest(index), expected_cells=[key], replay_reports=reports,
+            cell_outcomes={key: dict(status="inconclusive", reasons=[])})
+        self.assertEqual(resolver(report_entries).validate_report_bindings(**bindings), matrix)
+        for change in (dict(matrix_sha256="f" * 64), dict(manifest_sha256="f" * 64),
+                       dict(evidence_index_sha256="f" * 64), dict(expected_cells=[("file", key[1], key[2])]),
+                       dict(cell_outcomes={key: dict(status="pass", reasons=[])})):
+            with self.assertRaises(ValueError):
+                resolver(report_entries).validate_report_bindings(**(bindings | change))
+        with self.assertRaises(ValueError):
+            resolver(report_entries[:-1]).validate_report_bindings(**bindings)
+        (self.root / "report").write_bytes(report_bytes + b" ")
+        with self.assertRaises(ValueError):
+            resolver(report_entries).validate_report_bindings(**bindings)
+        (self.root / "report").write_bytes(report_bytes)
+        changed = json.loads(report_bytes)
+        changed["status"] = "substituted"
+        substituted = encoded(changed)
+        (self.root / "report").write_bytes(substituted)
+        matrix["cells"][0]["report_sha256"] = digest(substituted)
+        altered_matrix = encoded(matrix)
+        (self.root / "matrix").write_bytes(altered_matrix)
+        altered_entries = entries + [dict(role="matrix-score", path="matrix", sha256=digest(altered_matrix)),
+                                     dict(role=report_role, path="report", sha256=digest(substituted))]
+        with self.assertRaises(ValueError):
+            resolver(altered_entries).validate_report_bindings(**(bindings | dict(matrix_sha256=digest(altered_matrix))))
         with self.assertRaises(ValueError):
             resolver([entry for entry in entries if entry['role'] != 'evidence-owner-decision']).replay_accepted_cells(**args)
 
