@@ -51,6 +51,7 @@ class CompositionTests(unittest.TestCase):
         v2 = encoded({"quality": {}, "methodology_sha256": "a" * 64, "spec_sha256": "a" * 64})
         manifest = request.parse(args["manifest_bytes"])
         manifest["v2_manifest_sha256"] = phase_v2 or digest(v2)
+        manifest["spec_sha256"] = "a" * 64
         args["manifest_bytes"] = encoded(manifest)
         reservation = request.parse(args["reservation_bytes"])
         reservation["manifest_sha256"] = digest(args["manifest_bytes"])
@@ -81,9 +82,10 @@ class CompositionTests(unittest.TestCase):
         args["v2_manifest_bytes"] = v2
         args["scorer"] = test_plan_binding.score
         args["expected_cells"] = [("scan", "case", "load")]
-        args["verified_build"] = dict(revision=trust["candidate_revision"],
-                                      tree=trust["candidate_tree"],
-                                      manifest_sha256=digest(v2))
+        args.update(receipt_bytes=b"receipt", spec_bytes=b"spec",
+                    artifact_scope={"binaries": {"fixed-bin": "1" * 64, "candidate-bin": "2" * 64}},
+                    arm_binary_roles={"fixed": "fixed-bin", "candidate": "candidate-bin"},
+                    trusted_preflight=object(), trusted_checkout=object())
         return args
 
     def test_real_metadata_is_pinned_and_never_claims(self):
@@ -92,7 +94,9 @@ class CompositionTests(unittest.TestCase):
         # does not satisfy the frozen scorer or the complete phase manifest.
         with self.assertRaises(ValueError):
             composition.validate_real_metadata(**args)
-        with patch.object(composition.scoring, "validate_phase_manifest", return_value=[]):
+        receipt = dict(revision="1" * 40, tree="2" * 40, manifest_sha256=digest(args["v2_manifest_bytes"]))
+        with patch.object(composition.scoring, "validate_phase_manifest", return_value=[]), \
+             patch.object(composition.build_receipt, "validate_build_receipt", return_value=receipt):
             with self.assertRaisesRegex(ValueError, "invalid score plan binding"):
                 composition.validate_real_metadata(**args)
         for field in ("v2_manifest_bytes", "expected_real_owner_key_id",
@@ -110,10 +114,34 @@ class CompositionTests(unittest.TestCase):
         with self.assertRaises(authority.InvalidAuthority):
             composition.claim_synthetic(self.db, **{k: v for k, v in args.items()
                 if k not in ("v2_manifest_bytes", "expected_real_owner_key_id",
-                             "expected_real_custodian_key_id", "scorer", "expected_cells", "verified_build")})
+                             "expected_real_custodian_key_id", "scorer", "expected_cells", "receipt_bytes",
+                             "spec_bytes", "artifact_scope", "arm_binary_roles", "trusted_preflight", "trusted_checkout")})
         with self.assertRaises(TypeError):
             composition.claim_synthetic(self.db, expected_mode="real", **self.args)
         self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))
+
+    def test_real_receipt_and_role_bindings(self):
+        args = self.real_inputs()
+        receipt = dict(revision="1" * 40, tree="2" * 40, manifest_sha256=digest(args["v2_manifest_bytes"]))
+        plan = {"primary": [{"arm_descriptor": {"arms": {
+            "fixed": {"binary_sha256": "1" * 64},
+            "candidate": {"binary_sha256": "2" * 64}}}}], "reserve": []}
+        with patch.object(composition.scoring, "validate_phase_manifest", return_value=[]), \
+             patch.object(composition.build_receipt, "validate_build_receipt", return_value=receipt) as verifier, \
+             patch.object(composition.scoring, "validate_score_plan", return_value=plan) as validate:
+            composition.validate_real_metadata(**args)
+            self.assertEqual(verifier.call_args.args[1], request.parse(args["trust_bytes"])["build_receipt_sha256"])
+            self.assertEqual(validate.call_args.args[-1], receipt)
+            changed = dict(args, arm_binary_roles={"fixed": "candidate-bin", "candidate": "fixed-bin"})
+            with self.assertRaisesRegex(ValueError, "arm binary role mismatch"):
+                composition.validate_real_metadata(**changed)
+            verifier.reset_mock()
+            with self.assertRaises(ValueError):
+                composition.validate_real_metadata(**dict(args, owner_bytes=b"{}"))
+            verifier.assert_not_called()
+            verifier.side_effect = ValueError("build receipt pin mismatch")
+            with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                composition.validate_real_metadata(**args)
 
     def test_validate_and_claim(self):
         self.assertIsNone(composition.validate_synthetic(**self.args))

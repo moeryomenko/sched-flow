@@ -3,6 +3,7 @@
 import copy
 
 import authority
+import build_receipt
 import claims
 import request
 import scoring
@@ -52,13 +53,16 @@ def validate_synthetic(**inputs):
 
 def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
                            expected_real_custodian_key_id, scorer, expected_cells,
-                           verified_build, **inputs):
+                           receipt_bytes, spec_bytes, artifact_scope, arm_binary_roles,
+                           trusted_preflight, trusted_checkout, **inputs):
     """Check real-designated metadata only; never claim, dispatch, or report readiness.
 
     Key identities, trust hash and conditions hash must be independently
     authenticated. The two real key identities must be provisioned outside the
     bundle and must exclude test keys. Full R01 plan verification is a caller
-    prerequisite. Block digests are independent published pre-capture
+    prerequisite. The role mapping, verifier and checkout are independently
+    trusted, and the receipt is checked only after signed inputs authenticate.
+    Block digests are independent published pre-capture
     commitments; this function does not audit captured effective work.
     """
     if type(v2_manifest_bytes) is not bytes:
@@ -66,7 +70,8 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
     inputs = dict(inputs)
     inputs["plans"] = dict(inputs["plans"])
     expected_cells = tuple(tuple(cell) for cell in expected_cells)
-    verified_build = copy.deepcopy(verified_build)
+    artifact_scope = copy.deepcopy(artifact_scope)
+    arm_binary_roles = copy.deepcopy(arm_binary_roles)
     trust = request.parse(inputs["trust_bytes"])
     for key in (expected_real_owner_key_id, expected_real_custodian_key_id):
         request.digest(key)
@@ -85,15 +90,25 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
                                               inputs["expected_phase"], expected_cells)
     if reasons:
         raise ValueError(f"invalid phase manifest: {reasons}")
-    expected_build = {"revision": trust["candidate_revision"],
-                      "tree": trust["candidate_tree"],
-                      "manifest_sha256": trust["v2_manifest_sha256"]}
-    if verified_build != expected_build:
-        raise ValueError("independently verified build identity mismatch")
+    receipt = build_receipt.validate_build_receipt(
+        receipt_bytes, trust["build_receipt_sha256"], v2_manifest_bytes,
+        trust["v2_manifest_sha256"], spec_bytes, manifest["spec_sha256"],
+        manifest, artifact_scope, trusted_preflight=trusted_preflight,
+        trusted_checkout=trusted_checkout)
+    verified_build = {key: receipt[key] for key in ("revision", "tree", "manifest_sha256")}
+    if (not isinstance(arm_binary_roles, dict) or
+            set(arm_binary_roles) != {"fixed", "candidate"} or
+            any(not isinstance(role, str) or role not in artifact_scope["binaries"]
+                for role in arm_binary_roles.values())):
+        raise ValueError("invalid independent arm binary roles")
     for cell, identity in zip(manifest["cells"], expected_cells):
-        scoring.validate_score_plan(scorer, inputs["plans"][identity],
-                                    cell["score_plan_sha256"], cell,
-                                    inputs["expected_phase"], identity, verified_build)
+        plan = scoring.validate_score_plan(scorer, inputs["plans"][identity],
+                                           cell["score_plan_sha256"], cell,
+                                           inputs["expected_phase"], identity, verified_build)
+        for slot in plan["primary"] + plan["reserve"]:
+            for arm, role in arm_binary_roles.items():
+                if slot["arm_descriptor"]["arms"][arm]["binary_sha256"] != artifact_scope["binaries"][role]:
+                    raise ValueError("arm binary role mismatch")
 
 
 def claim_synthetic(db, **inputs):
