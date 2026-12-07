@@ -8,6 +8,8 @@ import native_capacity
 import scoring
 import test_native_file_cancel_binding
 import test_plan_binding
+import test_pressure_arm
+import test_native_role_resolver
 
 
 def frozen_fixture():
@@ -132,3 +134,166 @@ class NativeCapacityTest(unittest.TestCase):
         self.assertFalse(
             any(path.endswith("-index") or path.endswith("-block") for path in events)
         )
+
+
+class PressureCapacityTest(unittest.TestCase):
+    @staticmethod
+    def rule(scope, population, floor):
+        return dict(
+            scope=scope, population=population, metric="p99", minimum_count=floor
+        )
+
+    def test_frozen_pressure_plans_are_pinned_and_classes_checked(self):
+        for family in ("memory", "shutdown"):
+            with self.subTest(family=family):
+                plan = test_pressure_arm.data(family)[0]
+                plan["cell"][1] = family
+                key = tuple(plan["cell"])
+                frozen = frozen_fixture()
+                area = test_plan_binding.geometry(family, "nominal", None, None)
+                classes = sorted(
+                    area["populations"].keys() - {"quiescence", "native-cancel-ack"}
+                )
+                frozen.update(
+                    case=family,
+                    classes=classes,
+                    offers_per_class=dict.fromkeys(classes, 1),
+                    progress_budget_ns=dict.fromkeys(classes, 51000),
+                )
+                for slot in frozen["primary"]:
+                    descriptor = slot["arm_descriptor"]
+                    descriptor["case"] = family
+                    descriptor["geometry"].update(
+                        fixture=family, cutoff_ns=area["cutoff_ns"]
+                    )
+                    slot["ledger_sha256"] = test_plan_binding.commitment(descriptor)
+                test_plan_binding.score.validate_plan(frozen)
+                with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+                    native_capacity.validate([plan], **params(frozen, key))
+                forged = copy.deepcopy(frozen)
+                forged["classes"].pop()
+                with self.assertRaises(ValueError):
+                    native_capacity.validate([plan], **params(forged, key))
+                wrong = params(frozen, key)
+                wrong["frozen_plan_pins"][key] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "pin or bound"):
+                    native_capacity.validate([plan], **wrong)
+
+    def test_signed_pressure_rejects_before_indexes(self):
+        for family in ("memory", "shutdown"):
+            with self.subTest(family=family):
+                sample = test_pressure_arm.data(family)
+                # Resolver fixture expects captures in position four.
+                resolver_data = [
+                    sample[0],
+                    sample[1],
+                    sample[2],
+                    None,
+                    sample[3],
+                    sample[5],
+                ]
+                fixture = test_native_role_resolver.NativeRoleResolverTest(
+                    methodName="runTest"
+                )
+                with patch(
+                    "test_native_evidence.data", return_value=resolver_data
+                ), patch("test_native_role_resolver.data", return_value=resolver_data):
+                    fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                frozen = frozen_fixture()
+                area = test_plan_binding.geometry(family, "nominal", None, None)
+                classes = sorted(
+                    area["populations"].keys() - {"quiescence", "native-cancel-ack"}
+                )
+                frozen.update(
+                    case="case",
+                    classes=classes,
+                    offers_per_class=dict.fromkeys(classes, 1),
+                    progress_budget_ns=dict.fromkeys(classes, 51000),
+                )
+                for slot in frozen["primary"]:
+                    descriptor = slot["arm_descriptor"]
+                    descriptor["case"] = "case"
+                    descriptor["geometry"].update(
+                        fixture=family, cutoff_ns=area["cutoff_ns"]
+                    )
+                    slot["ledger_sha256"] = test_plan_binding.commitment(descriptor)
+                test_plan_binding.score.validate_plan(frozen)
+                seen = []
+                read = scoring.read_capture_snapshot
+
+                def observe(fd, path, pin, limit):
+                    seen.append(path)
+                    return read(fd, path, pin, limit)
+
+                with patch.object(
+                    scoring, "read_capture_snapshot", side_effect=observe
+                ):
+                    with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+                        fixture.resolve(
+                            fixture.resolver(),
+                            capacity_gate=params(frozen, fixture.key),
+                        )
+                self.assertTrue(seen)
+                self.assertFalse(
+                    any(
+                        path.endswith("-index") or path.endswith("-block")
+                        for path in seen
+                    )
+                )
+
+    def test_memory_uses_frozen_ordinal_and_action(self):
+        plan = test_pressure_arm.data("memory")[0]
+        expected = {
+            "fill/demand": 8,
+            "replace/demand": 2,
+            "replace/return": 2,
+            "release/return": 6,
+        }
+        self.assertEqual(
+            native_capacity._pressure_slot_maxima(plan, plan["slots"][0]), expected
+        )
+        for population, maximum in expected.items():
+            native_capacity._validate_pressure_capacity(
+                plan, [self.rule("class", population, maximum)]
+            )
+            with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+                native_capacity._validate_pressure_capacity(
+                    plan, [self.rule("class", population, maximum + 1)]
+                )
+        broken = copy.deepcopy(plan)
+        broken["slots"][0]["blocks"][0]["trace"]["offers"].reverse()
+        with self.assertRaises(ValueError):
+            native_capacity._validate_pressure_capacity(
+                broken, [self.rule("class", "fill/demand", 1)]
+            )
+
+    def test_shutdown_all_phases_are_possible_and_lifecycle_is_per_block(self):
+        plan = test_pressure_arm.data("shutdown")[0]
+        expected = dict.fromkeys(("open/work", "overlap/work", "sealed/work"), 24)
+        self.assertEqual(
+            native_capacity._pressure_slot_maxima(plan, plan["slots"][0]), expected
+        )
+        for population in expected:
+            native_capacity._validate_pressure_capacity(
+                plan, [self.rule("class", population, 24)]
+            )
+            with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+                native_capacity._validate_pressure_capacity(
+                    plan, [self.rule("class", population, 25)]
+                )
+        native_capacity._validate_pressure_capacity(
+            plan, [self.rule("lifecycle-v1", "@lifecycle", 1)]
+        )
+        with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+            native_capacity._validate_pressure_capacity(
+                plan, [self.rule("lifecycle-v1", "@lifecycle", 2)]
+            )
+
+    def test_no_pooling_and_bad_block_coverage(self):
+        plan = test_pressure_arm.data("memory")[0]
+        plan["slots"][-1]["blocks"] = []
+        with self.assertRaisesRegex(ValueError, "block coverage"):
+            native_capacity._validate_pressure_capacity(
+                plan, [self.rule("class", "fill/demand", 1)]
+            )
