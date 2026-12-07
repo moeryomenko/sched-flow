@@ -170,6 +170,60 @@ def validate_evidence_index(index, manifest_sha256, descriptor_sha256s):
     return reasons
 
 
+def validate_score_plan(scorer, plan_bytes, plan_sha256, cell, phase,
+                        expected_cell, build, *, synthetic_test=False):
+    """Validate pinned plan bytes and return the frozen scorer input.
+
+    The caller independently authenticates the cell identity and build.
+    A synthetic plan is accepted only for test logic and never qualifies a
+    release. Family-to-fixture and other absent projections require separate
+    qualification; passing this function does not establish them.
+    """
+    from decimal import Decimal
+
+    if (type(plan_bytes) is not bytes or not _digest(plan_sha256) or
+        hashlib.sha256(plan_bytes).hexdigest() != plan_sha256):
+        raise ValueError("score plan byte pin mismatch")
+    if (not isinstance(cell, dict) or cell.get("score_plan_sha256") != plan_sha256 or
+        not isinstance(expected_cell, tuple) or len(expected_cell) != 3 or
+        any(not isinstance(value, str) or not value for value in expected_cell) or
+        tuple(cell.get(key) for key in ("family", "case", "load")) != expected_cell):
+        raise ValueError("score plan cell mismatch")
+    if phase not in ("calibration", "held-out") or type(synthetic_test) is not bool:
+        raise ValueError("invalid phase or test mode")
+    try:
+        plan = scorer.decode_json(plan_bytes)
+        plan["absolute"] = scorer.decode_json(plan_bytes, parse_float=Decimal)["absolute"]
+        scorer.validate_plan(plan)
+        adapter = "synthetic-blocks" if synthetic_test else "native-blocks"
+        if plan["adapter"] != adapter:
+            raise ValueError("unsupported release score adapter")
+        for key in ("case", "load", "classes", "objective"):
+            if not _same(plan[key], cell[key]):
+                raise ValueError(f"score plan {key} mismatch")
+        primary, reserve = plan["primary"], plan["reserve"]
+        if (len(primary), len(reserve)) != ((6, 0) if phase == "calibration" else (16, 2)):
+            raise ValueError("score plan phase slot count mismatch")
+        if phase == "held-out" and {slot["order"] for slot in reserve} != {"fixed-first", "candidate-first"}:
+            raise ValueError("score plan reserve orders mismatch")
+        if synthetic_test:
+            if build is not None:
+                raise ValueError("synthetic build must be null")
+        elif (not isinstance(build, dict) or set(build) != {"revision", "tree", "manifest_sha256"}
+              or any(not isinstance(build[k], str) or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", build[k]) is None for k in ("revision", "tree"))
+              or not _digest(build["manifest_sha256"])):
+            raise ValueError("invalid independent build identity")
+        for slot in primary + reserve:
+            descriptor = slot["arm_descriptor"]
+            for key, expected in (("geometry", cell["geometry"]),
+                                  ("controls", cell["controls"]), ("build", build)):
+                if not _same(descriptor[key], expected):
+                    raise ValueError(f"score plan {key} mismatch")
+        return plan
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ValueError("invalid score plan binding") from error
+
+
 def validate_evidence(evidence, cell, phase, manifest_sha256, plan_sha256,
                       receipts_sha256, build_receipt_sha256, plan, receipts,
                       artifact_scope, capture_scope):
