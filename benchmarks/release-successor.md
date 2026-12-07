@@ -178,3 +178,113 @@ that supplied offline prerequisites passed; it is not release approval or
 permission to dispatch. Missing held-out evidence cannot produce a score pass.
 The handoff between R01, R02 and R03 is the exact versioned records above;
 implementations reject schema substitution and retain v1 scorer semantics.
+
+## Normative handoff clarification
+
+This section fixes the input and lifecycle details for implementations of the
+schemas above. Every digest named below resolves to bytes by the role map;
+no consumer may treat an unresolved digest as evidence. The role map is a
+`release-inputs-v3` JSON object with exactly `format` and `objects`. `objects`
+is an array of `{role, sha256, path}`; each role is unique, each path obeys
+the common path rules relative to the role map's directory, and each digest
+is verified against the exact opened bytes. Required singleton roles are
+`v2-manifest`, `v2-preflight`, `v3-manifest`, `build-receipt`, `reservation`,
+`request`, `owner-decision`, and `custodian-decision`. Cell roles are
+`qualification/<family>/<case>/<load>` and `score-plan/<family>/<case>/<load>`;
+post-capture roles add `evidence-index`, `evidence/<family>/<case>/<load>`,
+`receipts/<family>/<case>/<load>`, and `score-report/<family>/<case>/<load>`.
+A slash in a role separates components and is not a filesystem path. The
+corresponding manifest, request, descriptor or index digest must equal the
+role-map digest. Every referenced score-plan descriptor, ledger and raw
+capture is resolved according to its existing v1 interface and independently
+verified; role-map paths are locators only. Trust configuration is supplied
+outside this map, with its expected digest independently authenticated as
+specified above. Missing, duplicate, extra conflicting or unresolvable roles
+are invalid; optional post-capture roles are absent before capture. The map
+itself is transport, not a root of trust.
+
+A qualification is a separate `release-qualification-v3` JSON object with
+exactly `format`, `family`, `case`, `load`, `geometry`, `controls`, `classes`,
+`objective`, `required_metrics`, `observation_rules`, `independence_rules`,
+`calibration_evidence_sha256`, and `approval_request_sha256`. The family through objective
+values exactly equal the manifest cell. `required_metrics` is a nonempty sorted
+unique array of metric IDs required by the frozen v2 rules and this cell;
+`observation_rules` maps each ID to `{scope, source, minimum_count}`, where
+scope is `class` or `run`, source is an explicitly named native raw field or
+validator output, and minimum count is a nonnegative integer. It cannot turn
+an unobserved, sampled or lower-bound measurement into an exact observation.
+`independence_rules` is `{fresh_process: true, nonoverlap: true,
+distinct_effective_work: true, same_host_boot: true}`. The calibration digest
+pins the exact calibration report bytes, and the approval-request digest pins
+a separately authenticated owner and custodian qualification decision request.
+Those decisions use the decision envelope above with `phase` = `qualification`
+and `action` = `allow`; the request is a `release-qualification-request-v3`
+object with exactly `format`, `qualification_sha256`, `candidate_revision`,
+`candidate_tree`, and `store_id`. The qualification's
+`approval_request_sha256` must instead be null in the bytes hashed as
+`qualification_sha256`: the separately delivered qualification request and
+decisions bind that digest. This breaks the otherwise circular reference. The
+role map adds `qualification-request/<family>/<case>/<load>`,
+`qualification-owner-decision/<family>/<case>/<load>`, and
+`qualification-custodian-decision/<family>/<case>/<load>` and resolves each
+request and decision. A qualification does not itself prove the stated
+properties: the independent decision and actual audited evidence are both
+required. Calibration qualification may be provisional and is not sufficient
+for held-out readiness.
+
+The manifest is frozen after calibration and contains qualification and score
+plan digests, but no receipt or outcome digests. Score plans and qualification
+records do not contain the v3 manifest digest; build identity inside existing
+whole-arm descriptors remains the independently pinned build manifest, not
+the v3 release manifest. The request pins the completed v3 manifest and score
+plan and is signed after freeze. The resulting evidence descriptors pin the
+manifest, plan, qualification, build receipt and receipts only after capture;
+the evidence index pins descriptors and the score report pins the index. No
+object hashes itself or an object that depends on its own hash. The
+`evidence_index_sha256` in a pre-capture request is null and stays null; a
+post-capture evidence index is independently pinned by a new authenticated
+`release-evidence-acceptance-request-v3` with exactly `format`,
+`request_sha256`, `evidence_index_sha256`, and `store_id`, plus distinct
+owner and custodian decision envelopes with `phase` = `evidence-acceptance`.
+The map adds `evidence-acceptance-request`, `evidence-owner-decision`, and
+`evidence-custodian-decision` in post-capture mode. Capture-supplied host,
+cgroup, artifact and reservation claims are observations to cross-check
+against independent trust, authenticated reservation and trusted custody
+records; they cannot establish operational truth on their own.
+
+The reservation is `release-reservation-v3` with exactly `format`, `id`,
+`candidate_revision`, `candidate_tree`, `manifest_sha256`, `host_id`,
+`cgroup_id`, `cpus`, `memory_max_bytes`, `memory_swap_max_bytes`,
+`scratch_max_bytes`, `network`, `not_before_ns`, `expires_ns`, and
+`conditions_sha256`. Scope and time fields have the meanings above;
+`conditions_sha256` pins an independently supplied owner/custodian-approved
+lab conditions document, resolved by role `reservation-conditions`. The
+reservation is independently pinned in the trust configuration and signed
+indirectly by both decisions on the request. The cohort commitment is a
+`release-cohort-v3` object with exactly `format`, `phase`, `cohort_id`, and
+`attempts`; its attempts equal the request attempts byte-for-byte after
+canonicalization and expose commitments only, not sealed input. Role `cohort`
+resolves it and its hash equals `cohort_commitment_sha256`. Existing mock
+reservation and cohort schemas are synthetic test inputs only; they cannot
+substitute for these real authority records. The manifest does not pin the
+reservation, so the reservation can bind the already frozen manifest without
+a cycle. The release request's `score_plan_sha256` pins a canonical JSON
+array of `{family, case, load, sha256}` in manifest order, stored as role
+`score-plan-index`; each digest equals its manifest cell and role-map entry.
+
+R03 has two explicit modes. `pre-capture` checks frozen manifest, all plans,
+qualifications, independent pins, reservation, cohort commitments, both
+decisions and store readiness; it requires no receipts, evidence index,
+score report or held-out outcome. Its `score_status` is `not-run` and `ready`
+means only offline prerequisites are met. `post-capture` additionally checks
+the authenticated evidence acceptance, complete index, raw evidence, store
+records and R01 reports; `score_status` is `pass`, `fail` or `inconclusive`.
+A missing required post-capture input is blocked, never a pass. Neither mode
+grants operational permission. R02 implements offline authorization checking,
+a durable one-use claim and start/finish transaction model, and boundary tests
+using synthetic invocations. These tests must exercise concurrent claims,
+crash at each durable transition, replay, stale store and phase mismatch.
+No R02 implementation opens real held-out inputs or launches a real process;
+that boundary requires separate operational approval and a separately approved
+real dispatcher. Synthetic transactions must use an isolated synthetic store
+and cannot be promoted or interpreted as real claims or permissions.
