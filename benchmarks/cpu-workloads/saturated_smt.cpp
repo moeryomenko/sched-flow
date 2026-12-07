@@ -4,6 +4,8 @@
 #include "saturated_kernels.hpp"
 #include "state.hpp"
 
+#include <sched-flow/memory/resource.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -151,11 +153,20 @@ enum class workload {
   chase,
   stream,
   mixed,
-  phase
+  phase,
+  allocate_system,
+  allocate_fixed
 };
-constexpr std::array<std::string_view, 8> names{
-    "scalar-integer", "branch",        "avx2-fma", "avx512-fma",
-    "pointer-chase",  "vector-stream", "mixed",    "phase-switch"};
+constexpr std::array<std::string_view, 10> names{"scalar-integer",
+                                                 "branch",
+                                                 "avx2-fma",
+                                                 "avx512-fma",
+                                                 "pointer-chase",
+                                                 "vector-stream",
+                                                 "mixed",
+                                                 "phase-switch",
+                                                 "allocation-system",
+                                                 "allocation-fixed-fallback"};
 
 auto parse_workload(std::string_view name) -> workload {
   const auto found = std::ranges::find(names, name);
@@ -251,12 +262,13 @@ struct slot {
   unsigned steps{};
   workload kind{};
   memory_work const *memory{};
+  sf::memory::memory_resource *resource{};
   saturated::vector_data const *input_vector{};
   saturated::vector_data output_vector{};
   std::size_t offset{};
   std::uint64_t input{}, output{};
   std::atomic<bool> done{}, dispatch_seen{};
-  bool in_use{};
+  bool in_use{}, allocation_ok{};
   std::uint64_t *permit_sequence{};
 
   auto publish(sf::runtime_control &control, tick open_loop_cutoff) noexcept
@@ -312,6 +324,25 @@ struct slot {
             const auto *const data = self.memory->data.get() + self.offset;
             self.output = saturated::stream256(data, self.steps);
 
+            break;
+          }
+          case workload::allocate_system:
+          case workload::allocate_fixed: {
+            auto value = self.input;
+            for (unsigned index = 0; index != self.steps; ++index) {
+              auto *p =
+                  static_cast<std::uint64_t *>(self.resource->try_allocate(
+                      sizeof(std::uint64_t), alignof(std::uint64_t)));
+              if (!p) {
+                self.allocation_ok = false;
+                break;
+              }
+              *p = step(value);
+              value = *p;
+              self.resource->deallocate(p, sizeof(std::uint64_t),
+                                        alignof(std::uint64_t));
+              self.output = value;
+            }
             break;
           }
           case workload::mixed:
@@ -383,6 +414,8 @@ struct run_core {
   int auxiliary_cpu;
   workload kind;
   memory_work memory;
+  sf::memory::system_resource system_resource;
+  std::unique_ptr<sf::memory::scheduler_resource> fixed_resource;
   std::uint64_t branch_expected{};
   saturated::vector_data input_vector{}, reference_vector{};
   sf::memory::root_account root;
@@ -414,6 +447,11 @@ struct run_core {
            unsigned seed, bool use_adaptive, unsigned ves_percent)
       : pair(selected), auxiliary_cpu(helper_cpu), kind(selected_kind),
         memory(kind, bytes, steps, seed), vector_percent(ves_percent) {
+    if (kind == workload::allocate_fixed) {
+      fixed_resource = std::make_unique<sf::memory::scheduler_resource>();
+      if (!fixed_resource->fixed_available())
+        throw cpu_fixture::unsupported("fixed allocation resource unavailable");
+    }
     if (use_adaptive)
       adaptive.emplace(ves_percent);
 
@@ -488,6 +526,10 @@ struct run_core {
 
   bool correct(slot const &task) const noexcept {
     switch (task.kind) {
+    case workload::allocate_system:
+    case workload::allocate_fixed:
+      return task.allocation_ok &&
+             task.output == expected(task.input, task.steps);
     case workload::scalar:
       return task.output == expected(task.input, task.steps);
     case workload::branch:
@@ -627,9 +669,14 @@ struct run_core {
       task.input_vector = &input_vector;
       task.permit_sequence = &permit_sequence;
       task.memory = &memory;
+      task.resource =
+          kind == workload::allocate_fixed
+              ? static_cast<sf::memory::memory_resource *>(fixed_resource.get())
+              : &system_resource;
       task.offset = task.kind == workload::stream
                         ? task.input % (memory.elements - steps + 1)
                         : 0;
+      task.allocation_ok = true;
       task.done.store(false, std::memory_order_relaxed);
       task.dispatch_seen.store(false, std::memory_order_relaxed);
 

@@ -118,7 +118,7 @@ if(SCHED_FLOW_BUILD_SATURATED_SMT)
   set_source_files_properties(
     "${PROJECT_SOURCE_DIR}/benchmarks/cpu-workloads/saturated_avx512.cpp"
     PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma")
-  target_link_libraries(sched-flow-saturated-smt PRIVATE sched_flow::runtime
+  target_link_libraries(sched-flow-saturated-smt PRIVATE sched_flow::runtime sched_flow::memory
     sched-flow-operation-control PkgConfig::SchedFlowLiburing)
   target_include_directories(sched-flow-saturated-smt PRIVATE
     "${PROJECT_SOURCE_DIR}/src/runtime"

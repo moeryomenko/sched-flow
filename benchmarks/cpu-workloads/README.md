@@ -180,3 +180,24 @@ preflight. The start gate deliberately creates a short saturated episode.
 The receipt carries no release score, continuous-load claim, calibration
 result, or held-out cohort. The general CPU replay and release sample planner
 have separate input and support contracts.
+
+## Native allocation workload development smoke
+
+The optional `sched-flow-saturated-smt` target accepts the workloads
+`allocation-system` and `allocation-fixed-fallback`, with footprint 0. Both
+execute the same sequence of 8-byte allocations, writes, reads, and frees in
+each native TS or VES task. `STEPS` is the number of allocation cycles per
+task. Allocation failures and incorrect results invalidate the task. The fixed
+profile requires `fixed_available()` and can still fall back to the system
+allocator; the API does not expose per-allocation provenance. These workloads
+have distinct identities and are development-only, not release audit inputs.
+
+For example, after building with `SCHED_FLOW_BUILD_URING=ON` and
+`SCHED_FLOW_BUILD_SATURATED_SMT=ON`, run each profile with identical inputs:
+
+    sched-flow-saturated-smt 1 fixed2 50 0 1 32 allocation-system 0 42
+    sched-flow-saturated-smt 1 fixed2 50 0 1 32 allocation-fixed-fallback 0 42
+
+The runner requires available sibling CPUs and a working native provider; it
+returns 77 when the provider or topology is unsupported. A smoke run does not
+establish sustained saturation, allocation provenance, or performance.
