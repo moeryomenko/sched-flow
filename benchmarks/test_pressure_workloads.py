@@ -136,6 +136,28 @@ class InstalledPressureTests(unittest.TestCase):
             self.assertNotEqual(run(bad_wire).returncode, 0)
         result = run(wire)
         self.assertEqual(result.returncode, 0, result.stderr)
+        jitter = helper["make_input"]("nominal", 54_000_000, False, 40320)
+        jitter_wire = helper["wire"](jitter)
+        for load, spacing in (("nominal", 3_000_000), ("near-knee", 1_500_000),
+                              ("overload", 750_000)):
+            candidate = helper["make_input"](load, 18 * spacing, False,
+                                               helper["CAPACITY"] - 1)
+            parsed = subprocess.run([binary, cpu, "invalid-policy"],
+                                    input=helper["wire"](candidate), capture_output=True,
+                                    text=True, timeout=12)
+            self.assertIn("invalid pressure workload policy", parsed.stderr)
+        jitter_result = run(jitter_wire)
+        self.assertEqual(jitter_result.returncode, 0, jitter_result.stderr)
+        broken = jitter_wire.splitlines()
+        row = broken[3].split()
+        row[1] = "6000001"
+        broken[3] = " ".join(row)
+        self.assertIn("invalid pressure offer row bounds", run("\n".join(broken) + "\n").stderr)
+        broken = jitter_wire.splitlines()
+        header = broken[0].split()
+        header[1] = str(17 * 3_000_000 + 7 * (3_000_000 // 32))
+        broken[0] = " ".join(header)
+        self.assertIn("cutoff or seal", run("\n".join(broken) + "\n").stderr)
         capture = json.loads(result.stdout)
         self.assertEqual(capture["workload"], "memory")
         self.assertGreater(capture["capacity_rejections"], 0)

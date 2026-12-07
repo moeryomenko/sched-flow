@@ -111,8 +111,19 @@ auto read_input() -> input {
               (cancel ? spacing == 12ms || spacing == 9ms
                       : spacing == 1500us || spacing == 750us),
           "unsupported pressure arrival geometry");
+
+  bool varied_memory = false;
+
+  if (successor_memory) {
+    for (std::size_t index = 2; index != count; ++index)
+      varied_memory = varied_memory || ns{fixture.rows[index].planned} !=
+                                           spacing * static_cast<tick>(index);
+  }
+
   require(
-      ns{fixture.cutoff} <= spacing * (cancel ? 9 : count) &&
+      (!varied_memory ||
+       ns{fixture.cutoff} > spacing * 17 + ns{fixture.spacing / 32} * 7) &&
+          ns{fixture.cutoff} <= spacing * (cancel ? 9 : count) &&
           (!shutdown || ns{fixture.seal} == spacing * 4 ||
            ns{fixture.seal} == spacing * 7 ||
            ns{fixture.seal} == spacing * 10) &&
@@ -159,7 +170,8 @@ auto read_input() -> input {
 
       const auto quantum = ns{fixture.spacing / 32};
       const bool varied_slot =
-          successor_shutdown && index > 1 && expected != ns{fixture.seal};
+          (successor_shutdown && index > 1 && expected != ns{fixture.seal}) ||
+          (successor_memory && index > 1);
       const bool valid_offset = varied_slot
                                     ? offset >= 0ns && offset <= quantum * 7 &&
                                           offset.count() % quantum.count() == 0
