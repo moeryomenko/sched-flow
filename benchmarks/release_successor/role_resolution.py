@@ -404,7 +404,7 @@ class RoleResolver:
                                expected_mode, now_ns, heldout_manifest_bytes,
                                v2_manifest_bytes, expected_cells, cell_identity,
                                calibration_index_bytes,
-                               calibration_descriptor_sha256s):
+                               calibration_descriptor_sha256s, calibration_descriptors):
         """Resolve and validate one cell's signed qualification bindings.
 
         The caller supplies immutable held-out and v2 snapshots, an independently
@@ -442,6 +442,7 @@ class RoleResolver:
             heldout_manifest_bytes=heldout_manifest_bytes, calibration_manifest_bytes=manifest,
             calibration_report_bytes=report, calibration_index_bytes=calibration_index_bytes,
             calibration_descriptor_sha256s=calibration_descriptor_sha256s,
+            calibration_descriptors=calibration_descriptors,
             v2_manifest_bytes=v2_manifest_bytes, expected_cells=expected_cells,
             cell_identity=cell_identity)
 

@@ -12,7 +12,7 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
              request_bytes, owner_bytes, custodian_bytes, qualification_bytes,
              heldout_manifest_bytes, calibration_manifest_bytes,
              calibration_report_bytes, calibration_index_bytes,
-             calibration_descriptor_sha256s, v2_manifest_bytes, expected_cells,
+             calibration_descriptor_sha256s, calibration_descriptors, v2_manifest_bytes, expected_cells,
              cell_identity):
     """Raise ValueError on an invalid binding; return no qualification verdict.
 
@@ -20,9 +20,8 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     cells, cell identity and ordered calibration descriptor hashes must be
     independently supplied. The caller must resolve and audit the descriptors,
     captures and reports; index path syntax alone does not resolve files.
-    Descriptor digests do not prove both phases share the same build receipt.
-    The caller must compare the exact receipt pin and independently audit its
-    contents against both phases.
+    The caller must independently resolve and audit the exact receipt and
+    its contents, as well as the descriptor paths and underlying captures.
     """
     records = (trust_bytes, request_bytes, owner_bytes, custodian_bytes,
                qualification_bytes, heldout_manifest_bytes,
@@ -89,3 +88,30 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     reasons = scoring.validate_evidence_index(index, cal_hash, calibration_descriptor_sha256s)
     require(not reasons and len(calibration_descriptor_sha256s) == len(expected_cells),
             f"invalid calibration index: {reasons}")
+
+    require(isinstance(calibration_descriptors, (list, tuple)) and
+            len(calibration_descriptors) == len(expected_cells),
+            "calibration descriptor coverage mismatch")
+    fields = {"format", "family", "case", "load", "phase", "score_plan_sha256",
+              "receipts_sha256", "qualification_sha256", "build_receipt_sha256",
+              "manifest_sha256", "artifact_scope", "capture_scope", "attempts"}
+    for raw, pin, identity, cal_cell in zip(calibration_descriptors,
+                                             calibration_descriptor_sha256s,
+                                             expected_cells, calibration["cells"], strict=True):
+        require(type(raw) is bytes and authority._sha(raw) == pin,
+                "calibration descriptor digest mismatch")
+        descriptor = authority._parse(raw)
+        require(isinstance(descriptor, dict) and set(descriptor) == fields,
+                "invalid calibration descriptor fields")
+        artifact = descriptor["artifact_scope"]
+        require(descriptor["format"] == "release-evidence-v3" and
+                tuple(descriptor[k] for k in ("family", "case", "load")) == identity and
+                descriptor["phase"] == "calibration" and
+                descriptor["qualification_sha256"] is None and
+                descriptor["manifest_sha256"] == cal_hash and
+                descriptor["score_plan_sha256"] == cal_cell["score_plan_sha256"] and
+                descriptor["build_receipt_sha256"] == trust["build_receipt_sha256"] and
+                isinstance(artifact, dict) and
+                artifact.get("revision") == trust["candidate_revision"] and
+                artifact.get("tree") == trust["candidate_tree"],
+                "calibration descriptor identity or build mismatch")

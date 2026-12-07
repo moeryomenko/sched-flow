@@ -20,7 +20,15 @@ class QualificationTests(unittest.TestCase):
         calibration = fixture.manifest
         calibration['v2_manifest_sha256'] = test_authority.digest(v2)
         cal = test_authority.encoded(calibration)
-        hashes = ['a' * 64] * len(self.expected)
+        descriptors = [test_authority.encoded(dict(
+            format='release-evidence-v3', family=f, case=c, load=l, phase='calibration',
+            score_plan_sha256=calibration['cells'][i]['score_plan_sha256'],
+            receipts_sha256='d' * 64, qualification_sha256=None,
+            build_receipt_sha256=self.trust['build_receipt_sha256'],
+            manifest_sha256=test_authority.digest(cal),
+            artifact_scope=dict(revision=self.trust['candidate_revision'], tree=self.trust['candidate_tree']),
+            capture_scope={}, attempts=[])) for i, (f, c, l) in enumerate(self.expected)]
+        hashes = [test_authority.digest(raw) for raw in descriptors]
         index = test_authority.encoded(dict(format='release-evidence-index-v3', manifest_sha256=test_authority.digest(cal),
                              entries=[dict(path=str(i), sha256=h) for i, h in enumerate(hashes)]))
         report = test_authority.encoded(dict(format='release-score-v3', manifest_sha256=test_authority.digest(cal),
@@ -47,6 +55,7 @@ class QualificationTests(unittest.TestCase):
                          request_bytes=req, owner_bytes=self.sign('owner', req), custodian_bytes=self.sign('custodian', req),
                          qualification_bytes=q, heldout_manifest_bytes=held, calibration_manifest_bytes=cal,
                          calibration_report_bytes=report, calibration_index_bytes=index, calibration_descriptor_sha256s=hashes,
+                         calibration_descriptors=descriptors,
                          v2_manifest_bytes=v2, expected_cells=self.expected, cell_identity=self.expected[0])
 
     def sign(self, role, req):
@@ -79,7 +88,7 @@ class QualificationTests(unittest.TestCase):
                 max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=600000)
             kwargs = {k: data[k] for k in ('trust_bytes', 'expected_trust_sha256', 'expected_mode', 'now_ns',
                 'heldout_manifest_bytes', 'v2_manifest_bytes', 'expected_cells', 'calibration_index_bytes',
-                'calibration_descriptor_sha256s')}
+                'calibration_descriptor_sha256s', 'calibration_descriptors')}
             kwargs.update(overrides)
             return resolver.validate_qualification(cell_identity=cell, **kwargs)
         finally:
@@ -106,6 +115,59 @@ class QualificationTests(unittest.TestCase):
             self.resolve(calibration_descriptor_sha256s=['b' * 64] * len(self.expected))
         with self.assertRaises(ValueError):
             self.resolve(heldout_manifest_bytes=self.args['heldout_manifest_bytes'] + b' ')
+
+    def test_resigned_calibration_descriptor_mismatch(self):
+        import json
+
+        for field in ('build_receipt_sha256', 'family', 'phase', 'qualification_sha256',
+                      'manifest_sha256', 'score_plan_sha256', 'revision', 'tree'):
+            with self.subTest(field=field):
+                args = dict(self.args)
+                descriptors = list(args['calibration_descriptors'])
+                descriptor = json.loads(descriptors[0])
+                if field in ('revision', 'tree'):
+                    descriptor['artifact_scope'][field] = 'f' * 40
+                elif field == 'family':
+                    descriptor[field] = 'chase'
+                elif field == 'phase':
+                    descriptor[field] = 'held-out'
+                else:
+                    descriptor[field] = 'f' * 64
+                descriptors[0] = test_authority.encoded(descriptor)
+                hashes = [test_authority.digest(raw) for raw in descriptors]
+                index = json.loads(args['calibration_index_bytes'])
+                for entry, pin in zip(index['entries'], hashes):
+                    entry['sha256'] = pin
+                index_bytes = test_authority.encoded(index)
+                report = json.loads(args['calibration_report_bytes'])
+                report['evidence_index_sha256'] = test_authority.digest(index_bytes)
+                report_bytes = test_authority.encoded(report)
+                qual = json.loads(args['qualification_bytes'])
+                qual['calibration_evidence_sha256'] = test_authority.digest(report_bytes)
+                qual_bytes = test_authority.encoded(qual)
+                held = json.loads(args['heldout_manifest_bytes'])
+                held['cells'][0]['qualification_sha256'] = test_authority.digest(qual_bytes)
+                held_bytes = test_authority.encoded(held)
+                trust = json.loads(args['trust_bytes'])
+                trust['phase_manifest_sha256'] = test_authority.digest(held_bytes)
+                self.trust = trust
+                trust_bytes = test_authority.encoded(trust)
+                request = json.loads(args['request_bytes'])
+                request['qualification_sha256'] = test_authority.digest(qual_bytes)
+                request_bytes = test_authority.encoded(request)
+                args.update(calibration_descriptors=descriptors,
+                            calibration_descriptor_sha256s=hashes,
+                            calibration_index_bytes=index_bytes,
+                            calibration_report_bytes=report_bytes,
+                            qualification_bytes=qual_bytes,
+                            heldout_manifest_bytes=held_bytes,
+                            trust_bytes=trust_bytes,
+                            expected_trust_sha256=test_authority.digest(trust_bytes),
+                            request_bytes=request_bytes,
+                            owner_bytes=self.sign('owner', request_bytes),
+                            custodian_bytes=self.sign('custodian', request_bytes))
+                with self.assertRaisesRegex(ValueError, 'descriptor identity or build mismatch'):
+                    qualification.validate(**args)
 
     def test_binding_and_tampering(self):
         self.assertIsNone(qualification.validate(**self.args))
