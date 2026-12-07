@@ -89,3 +89,25 @@ Its verifier checks every accepted task in a previously verified SMT block.
 The emitted values are self-reported, not independent custody or proof of
 execution. Seed-only changes do not establish independent effective work;
 this projection alone cannot authorize a whole arm or qualification.
+
+## Offline scalar SMT arm assembly
+
+`smt_arm.assemble` takes one independently authenticated native geometry plan,
+ordered slot pins, ordered immutable capture bytes, fixed/candidate policy
+contrast, and independently authorized per-arm and combined budgets. Each
+slot entry in the pins and captures repeats its exact id, coordinate and order;
+each arm contains an ordered list of SHA-256 digests or corresponding bytes.
+The caller must authenticate phase, cell, slot, arm, and pin provenance and
+supply all capture data without relying on capture-supplied names. The
+assembler preflights all bytes, record counts, slot coverage and bounds before
+replay, then validates each native block and scalar payload witness. It returns
+the per-block observations and the measurement-window offered counts per arm
+and slot. Counts are not latency samples or qualification populations.
+
+This path supports fixed-policy scalar-integer blocks only. The block descriptor
+contains fixed-arm controls; the independent contrast supplies the candidate
+policy. Class offer counts, placement and phase lengths must match geometry.
+The slot reuse check excludes seed-only changes; even a passing check does not
+establish independently varied effective inputs, real saturation, custody,
+qualification, or release authority. It does not compare different plans;
+the caller must also reject reuse across cells and phases.
