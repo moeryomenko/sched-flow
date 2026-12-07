@@ -68,6 +68,36 @@ def natural(value):
     return value
 
 
+
+_NETWORK_FAMILIES = frozenset(("scan", "chase", "mixed-ts-ves", "saturated-smt",
+                               "file", "ordinary-tcp", "cancel", "memory", "shutdown"))
+
+
+def validate_network_conditions(conditions_bytes, cells, entitlement):
+    """Validate the signed ordered cell projection against a trusted manifest."""
+    conditions = fields(parse(conditions_bytes), "format cells")
+    if conditions["format"] != "release-network-conditions-v1" or not isinstance(cells, list) or not cells:
+        raise Invalid("invalid network conditions")
+    if entitlement not in ("none", "private-netns-ipv4-loopback"):
+        raise Invalid("invalid network entitlement")
+    expected = []
+    seen = set()
+    for cell in cells:
+        try:
+            key = (id_(cell["family"]), text(cell["case"]), text(cell["load"]))
+        except (KeyError, TypeError) as exc:
+            raise Invalid("invalid network cell") from exc
+        if key in seen or key[0] not in _NETWORK_FAMILIES:
+            raise Invalid("duplicate or unknown network cell")
+        seen.add(key)
+        mode = "private-netns-ipv4-loopback" if key[0] == "ordinary-tcp" else "none"
+        if mode != "none" and entitlement != mode:
+            raise Invalid("TCP requires private network scope")
+        expected.append(dict(zip(("family", "case", "load", "network"), (*key, mode))))
+    if conditions["cells"] != expected:
+        raise Invalid("network conditions mismatch")
+    return {tuple(row[k] for k in ("family", "case", "load")): row["network"] for row in expected}
+
 def validate(*, request_bytes, manifest_bytes, reservation_bytes, conditions_bytes,
              cohort_bytes, index_bytes, plans, effective_blocks, pins, now_ns):
     """Validate links only; plans and ordered block digests need independent audit.
@@ -110,6 +140,7 @@ def validate(*, request_bytes, manifest_bytes, reservation_bytes, conditions_byt
     natural(now_ns)
     if not reservation["not_before_ns"] <= now_ns < reservation["expires_ns"] or reservation["network"] not in ("none", "private-netns-ipv4-loopback"):
         raise Invalid("invalid reservation interval or network")
+    validate_network_conditions(conditions_bytes, manifest["cells"], reservation["network"])
     cohort = fields(parse(cohort_bytes), "format phase cohort_id attempts")
     if sha(cohort_bytes) != digest(request["cohort_commitment_sha256"]) or cohort["format"] != "release-cohort-v3" or cohort["phase"] != phase or canonical(cohort["attempts"]) != canonical(request["attempts"]):
         raise Invalid("cohort mismatch")

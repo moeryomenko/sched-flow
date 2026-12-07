@@ -9,10 +9,34 @@ import request
 class CaptureBindingTest(unittest.TestCase):
     def setUp(self):
         self.scope = dict(host_id="host", boot_id="boot", cgroup_id="group", cpus=[1, 2], memory_max_bytes=10, memory_swap_max_bytes=0, scratch_max_bytes=3, network="none")
-        reservation = dict(format="release-reservation-v3", id="reservation", candidate_revision="a" * 40, candidate_tree="b" * 40, manifest_sha256="c" * 64, host_id="host", cgroup_id="group", cpus=[1, 2], memory_max_bytes=10, memory_swap_max_bytes=0, scratch_max_bytes=3, network="none", not_before_ns=1, expires_ns=2, conditions_sha256="e" * 64)
-        raw = json.dumps(reservation).encode()
-        evidence = dict(format="release-evidence-v3", family="scan", phase="calibration", manifest_sha256="c" * 64, build_receipt_sha256="d" * 64, artifact_scope=dict(revision="a" * 40, tree="b" * 40), capture_scope=copy.deepcopy(self.scope))
-        self.args = dict(reservation_bytes=raw, reservation_sha256=request.sha(raw), phase_manifest_sha256="c" * 64, build_receipt_sha256="d" * 64, candidate_revision="a" * 40, candidate_tree="b" * 40, phase="calibration", evidence=evidence, trusted_capture_scope=self.scope, trusted_boot_id="boot")
+        cell = dict(family="scan", case="case", load="load")
+        manifest = request.canonical(dict(cells=[cell]))
+        conditions = request.canonical(dict(format="release-network-conditions-v1", cells=[cell | {"network": "none"}]))
+        reservation = dict(format="release-reservation-v3", id="reservation", candidate_revision="a" * 40, candidate_tree="b" * 40, manifest_sha256=request.sha(manifest), host_id="host", cgroup_id="group", cpus=[1, 2], memory_max_bytes=10, memory_swap_max_bytes=0, scratch_max_bytes=3, network="none", not_before_ns=1, expires_ns=2, conditions_sha256=request.sha(conditions))
+        raw = request.canonical(reservation)
+        pin = request.sha(raw)
+        attempts = [dict(slot_id="slot", fixed_sha256="1" * 64, candidate_sha256="2" * 64)]
+        evidence = dict(format="release-evidence-v3", **cell, phase="calibration", manifest_sha256=request.sha(manifest), build_receipt_sha256="d" * 64, artifact_scope=dict(revision="a" * 40, tree="b" * 40), capture_scope=copy.deepcopy(self.scope), attempts=attempts)
+        signed = request.canonical(dict(phase="calibration", reservation_sha256=pin, manifest_sha256=request.sha(manifest), attempts=[cell | {"slot_id": "slot"}]))
+        observations = {}
+        namespaces = {}
+        for arm in ("fixed", "candidate"):
+            observations[("slot", arm)] = dict(phase="calibration", request_sha256=request.sha(signed), reservation_sha256=pin, **cell, slot_id="slot", arm=arm, capture_sha256=attempts[0][arm + "_sha256"], candidate_revision="a" * 40, candidate_tree="b" * 40, network="none", namespace_id=None, isolation_verified=True, unexpected_access=False, loopback_only=False)
+            namespaces[("slot", arm)] = None
+        self.args = dict(reservation_bytes=raw, reservation_sha256=pin, phase_manifest_sha256=request.sha(manifest), build_receipt_sha256="d" * 64, candidate_revision="a" * 40, candidate_tree="b" * 40, phase="calibration", evidence=evidence, trusted_capture_scope=self.scope, trusted_boot_id="boot", conditions_bytes=conditions, manifest_bytes=manifest, request_bytes=signed, request_sha256=request.sha(signed), expected_cell=("scan", "case", "load"), trusted_observations=observations, trusted_namespaces=namespaces)
+
+    def rebind(self, args, reservation):
+        raw = request.canonical(reservation)
+        result = copy.deepcopy(args)
+        result.update(reservation_bytes=raw, reservation_sha256=request.sha(raw))
+        signed = request.parse(result["request_bytes"])
+        signed["reservation_sha256"] = request.sha(raw)
+        result["request_bytes"] = request.canonical(signed)
+        result["request_sha256"] = request.sha(result["request_bytes"])
+        for observation in result["trusted_observations"].values():
+            observation["reservation_sha256"] = request.sha(raw)
+            observation["request_sha256"] = result["request_sha256"]
+        return result
 
     def test_valid_and_snapshot(self):
         result = capture_binding.bind(**self.args)
@@ -44,7 +68,7 @@ class CaptureBindingTest(unittest.TestCase):
         raw = json.dumps(reservation).encode()
         evidence = copy.deepcopy(self.args["evidence"])
         evidence["capture_scope"] = copy.deepcopy(scope)
-        args = self.args | {"reservation_bytes": raw, "reservation_sha256": request.sha(raw), "trusted_capture_scope": scope, "evidence": evidence}
+        args = self.rebind(self.args, reservation) | {"trusted_capture_scope": scope, "evidence": evidence}
         capture_binding.bind(**args)
         for field, value in (("cpus", [False]), ("memory_max_bytes", True)):
             with self.subTest(source="evidence", field=field), self.assertRaises(ValueError):
@@ -54,22 +78,52 @@ class CaptureBindingTest(unittest.TestCase):
             with self.subTest(source="reservation", field=field), self.assertRaises(ValueError):
                 changed = reservation | {field: value}
                 altered = json.dumps(changed).encode()
-                capture_binding.bind(**(args | {"reservation_bytes": altered, "reservation_sha256": request.sha(altered)}))
+                capture_binding.bind(**self.rebind(args, changed))
 
-    def test_mixed_phase_network_conflict_fails_closed(self):
+    def test_mixed_phase_network_entitlement(self):
         reservation = request.parse(self.args["reservation_bytes"])
         reservation["network"] = "private-netns-ipv4-loopback"
-        raw = json.dumps(reservation).encode()
+        capture_binding.bind(**self.rebind(self.args, reservation))
+
+    def test_tcp_namespace_and_loopback(self):
+        args = copy.deepcopy(self.args)
+        cell = dict(family="ordinary-tcp", case="case", load="load")
+        args["expected_cell"] = ("ordinary-tcp", "case", "load")
+        args["manifest_bytes"] = request.canonical(dict(cells=[cell]))
+        args["phase_manifest_sha256"] = request.sha(args["manifest_bytes"])
+        args["conditions_bytes"] = request.canonical(dict(format="release-network-conditions-v1", cells=[cell | {"network": "private-netns-ipv4-loopback"}]))
+        reservation = request.parse(args["reservation_bytes"])
+        reservation.update(network="private-netns-ipv4-loopback", manifest_sha256=args["phase_manifest_sha256"], conditions_sha256=request.sha(args["conditions_bytes"]))
+        signed = request.parse(args["request_bytes"])
+        signed.update(manifest_sha256=args["phase_manifest_sha256"], attempts=[cell | {"slot_id": "slot"}])
+        args["request_bytes"] = request.canonical(signed)
+        args = self.rebind(args, reservation)
+        args["evidence"].update(**cell, manifest_sha256=args["phase_manifest_sha256"])
+        args["trusted_capture_scope"]["network"] = "private-netns-ipv4-loopback"
+        args["evidence"]["capture_scope"]["network"] = "private-netns-ipv4-loopback"
+        for key, observation in args["trusted_observations"].items():
+            observation.update(family="ordinary-tcp", network="private-netns-ipv4-loopback", namespace_id="ns-1", loopback_only=True)
+            args["trusted_namespaces"][key] = "ns-1"
+        capture_binding.bind(**args)
+        args["trusted_namespaces"][("slot", "fixed")] = "wrong"
         with self.assertRaises(ValueError):
-            capture_binding.bind(**(self.args | {"reservation_bytes": raw, "reservation_sha256": request.sha(raw)}))
+            capture_binding.bind(**args)
 
-    def test_tcp_exact_network(self):
-        reservation = request.parse(self.args["reservation_bytes"])
-        reservation["network"] = "private-netns-ipv4-loopback"
-        raw = json.dumps(reservation).encode()
-        scope = self.scope | {"network": reservation["network"]}
-        evidence = self.args["evidence"] | {"family": "ordinary-tcp", "capture_scope": scope}
-        capture_binding.bind(**(self.args | {"reservation_bytes": raw, "reservation_sha256": request.sha(raw), "trusted_capture_scope": scope, "evidence": evidence}))
+    def test_untrusted_or_wrong_observations_rejected(self):
+        for field, value in (("family", "other"), ("arm", "candidate"),
+                             ("request_sha256", "0" * 64), ("network", "private-netns-ipv4-loopback"),
+                             ("isolation_verified", False), ("unexpected_access", True)):
+            args = copy.deepcopy(self.args)
+            args["trusted_observations"][("slot", "fixed")][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                capture_binding.bind(**args)
+        args = copy.deepcopy(self.args)
+        del args["trusted_observations"][("slot", "candidate")]
+        with self.assertRaises(ValueError):
+            capture_binding.bind(**args)
+        args = self.args | {"conditions_bytes": self.args["conditions_bytes"] + b" "}
+        with self.assertRaises(ValueError):
+            capture_binding.bind(**args)
 
 
 if __name__ == "__main__":

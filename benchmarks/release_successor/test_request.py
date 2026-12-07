@@ -17,7 +17,7 @@ def fixture(repeat=False):
     cell = {"family": key[0], "case": key[1], "load": key[2], "score_plan_sha256": request.sha(plan)}
     revision, tree = "1" * 40, "2" * 40
     manifest = data({"format": "release-calibration-manifest-v3", "candidate_revision": revision, "candidate_tree": tree, "cells": [cell]})
-    conditions = b"conditions"
+    conditions = data({"format": "release-network-conditions-v1", "cells": [{"family": "scan", "case": "case", "load": "load", "network": "none"}]})
     reservation = data({"format": "release-reservation-v3", "id": "reservation", "candidate_revision": revision, "candidate_tree": tree, "manifest_sha256": request.sha(manifest), "host_id": "host", "cgroup_id": "group", "cpus": [1, 2], "memory_max_bytes": 1, "memory_swap_max_bytes": 0, "scratch_max_bytes": 1, "network": "none", "not_before_ns": 1, "expires_ns": 10, "conditions_sha256": request.sha(conditions)})
     attempt = {"family": "scan", "case": "case", "load": "load", "slot_id": "slot", "order": "fixed-first", "descriptor_sha256": slot["ledger_sha256"], "effective_block_sha256": blocks, "arms": ["fixed", "candidate"]}
     cohort = data({"format": "release-cohort-v3", "phase": "calibration", "cohort_id": "cohort", "attempts": [attempt]})
@@ -68,6 +68,18 @@ class BindingTest(unittest.TestCase):
         args["pins"]["request"] = request.sha(args["request_bytes"])
         with self.assertRaises(request.Invalid):
             request.validate(**args)
+
+    def test_ordered_mixed_network_conditions(self):
+        cells = [dict(family="scan", case="c", load="l"), dict(family="ordinary-tcp", case="c", load="l")]
+        entries = [cells[0] | {"network": "none"}, cells[1] | {"network": "private-netns-ipv4-loopback"}]
+        def conditions(rows):
+            return data(dict(format="release-network-conditions-v1", cells=rows))
+        request.validate_network_conditions(conditions(entries), cells, "private-netns-ipv4-loopback")
+        for rows in (entries[::-1], entries[:1], entries + entries[:1], [entries[0], entries[1] | {"network": "none"}], [entries[0] | {"network": "invalid"}, entries[1]]):
+            with self.subTest(rows=rows), self.assertRaises(request.Invalid):
+                request.validate_network_conditions(conditions(rows), cells, "private-netns-ipv4-loopback")
+        with self.assertRaises(request.Invalid):
+            request.validate_network_conditions(conditions(entries), cells, "none")
 
     def test_duplicate_json_rejected(self):
         with self.assertRaises(request.Invalid):
