@@ -61,3 +61,11 @@ Never treat this model or its database as proof of those properties.
 
 Run the isolated tests with `python3 -m unittest discover -s
 benchmarks/release_successor -p test_claims.py`.
+
+The isolated process test calls `os._exit` immediately after each public
+claim, first start, first capture, second start, and second capture returns.
+On reopening the test database, it checks the committed rows, duplicate claim
+refusal, replay refusal, and the incomplete-attempt fence. This observes
+process interruption after committed API transitions on the tested host; it
+does not simulate power loss or interrupt SQLite inside a transaction. Real
+recovery remains blocked pending external fencing and fresh authorization.

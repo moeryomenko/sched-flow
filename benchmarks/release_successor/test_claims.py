@@ -1,5 +1,7 @@
 import concurrent.futures
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -141,6 +143,59 @@ class ClaimsTest(unittest.TestCase):
             claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)], continuation)
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "calibration", 2, "fixed", [digest(13)])
+
+    def test_abrupt_exit_after_each_committed_transition(self):
+        script = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import claims
+from test_claims import attempt, digest
+path, boundary = sys.argv[2:]
+db = claims.connect(path, "store")
+claims.claim(db, digest(1), "calibration", [attempt("one", 11), attempt("later", 12)], {0, 1}, expected_store_id="store")
+if boundary == "claim": os._exit(73)
+first = claims.start(db, digest(1), "calibration", 0, "fixed", [digest(11)])
+if boundary == "first-start": os._exit(73)
+continuation = claims.captured(db, first, digest(30))
+if boundary == "first-capture": os._exit(73)
+second = claims.start(db, digest(1), "calibration", 0, "candidate", [digest(11)], continuation)
+if boundary == "second-start": os._exit(73)
+claims.captured(db, second, digest(31))
+os._exit(73)
+"""
+        expected = {
+            "claim": [],
+            "first-start": [("fixed", None)],
+            "first-capture": [("fixed", digest(30))],
+            "second-start": [("fixed", digest(30)), ("candidate", None)],
+            "second-capture": [("fixed", digest(30)), ("candidate", digest(31))],
+        }
+        for boundary, arms in expected.items():
+            with self.subTest(boundary=boundary):
+                path = Path(self.directory.name) / (boundary + ".db")
+                db = sqlite3.connect(path)
+                claims.initialize(db, "store")
+                db.close()
+                process = subprocess.run([sys.executable, "-B", "-c", script,
+                                          str(Path(__file__).parent), str(path), boundary],
+                                         timeout=10, check=False)
+                self.assertEqual(process.returncode, 73)
+                db = claims.connect(path, "store")
+                try:
+                    self.assertEqual(db.execute("SELECT arm, capture_sha256 FROM arms ORDER BY sequence").fetchall(), arms)
+                    with self.assertRaises(claims.Refused):
+                        claims.claim(db, digest(1), "calibration", [attempt("one", 11)], {0}, expected_store_id="store")
+                    if boundary in ("first-start", "first-capture", "second-start"):
+                        for ordinal, arm, block in ((0, "fixed", 11), (0, "candidate", 11), (1, "fixed", 12)):
+                            with self.assertRaises(claims.Refused):
+                                claims.start(db, digest(1), "calibration", ordinal, arm, [digest(block)])
+                    elif boundary == "second-capture":
+                        with self.assertRaises(claims.Refused):
+                            claims.start(db, digest(1), "calibration", 0, "fixed", [digest(11)])
+                    else:
+                        claims.start(db, digest(1), "calibration", 0, "fixed", [digest(11)])
+                finally:
+                    db.close()
 
     def test_stale_schema_rejected(self):
         self.db.execute("PRAGMA user_version = 1")
