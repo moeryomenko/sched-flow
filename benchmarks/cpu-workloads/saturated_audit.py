@@ -143,19 +143,21 @@ def audit_policy_observations(windows, changes, samples, active, start, boundari
         elapsed = high - applied_at
         if not usable:
             good = bad = 0
-            invalid = 0 if eligible and cohort is None else invalid + 1
+            if not eligible or cohort is not None:
+                invalid += 1
             if limit == 2 and invalid >= 3 and elapsed >= POLICY_DWELL_NS:
                 decisions.append("insufficient")
         else:
             invalid = 0
-            rate = cohort["units"] / (high - cohort["start_ns"])
             if limit == 1:
                 if not blocked and elapsed >= POLICY_DWELL_NS:
-                    baseline = (rate, {cls: cohort[f"{cls}_p99_ns"] for cls in active})
+                    baseline = (cohort["units"],
+                                {cls: cohort[f"{cls}_p99_ns"] for cls in active})
                     decisions.append("explore")
             else:
                 require(baseline is not None, "pooled guard lacks a one-permit baseline")
-                improves = rate >= baseline[0] * 1.05 and all(
+                # Each cohort samples exactly three nominal windows.
+                improves = 20 * cohort["units"] >= 21 * baseline[0] and all(
                     cohort[f"{cls}_p99_ns"] <= baseline[1][cls] * 1.10 for cls in active
                 )
                 good, bad = (good + 1, 0) if improves else (0, bad + 1)

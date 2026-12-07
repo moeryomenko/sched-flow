@@ -23,10 +23,75 @@ auto finish_window(controller &policy, controller::time start, unsigned phase,
 
   return policy.observe(start + controller::window + overrun, phase, backlog);
 }
+void check_exposure(controller::time baseline_delay,
+                    controller::time probe_delay, std::uint64_t probe_units,
+                    bool expected_retained) {
+  controller policy(50);
+
+  constexpr auto window = controller::window;
+
+  policy.begin(0);
+
+  controller::time start = 0;
+
+  std::optional<controller::request> request;
+  for (unsigned index = 0; index != 5; ++index) {
+    request = finish_window(policy, start, 0, 100, 1'000'000, true, 60,
+                            baseline_delay);
+    start += window + baseline_delay;
+  }
+
+  check(request && request->limit == 2);
+  policy.applied(start, request.value());
+
+  start += window;
+  for (unsigned index = 0; index != 5; ++index) {
+    request = finish_window(policy, start, 0, probe_units, 1'000'000, true, 60,
+                            probe_delay);
+    start += window + probe_delay;
+  }
+
+  const auto observation = policy.take_observation();
+  check(observation && observation->guard &&
+        observation->retained == expected_retained);
+  check(expected_retained
+            ? !request
+            : request && request->limit == 1 &&
+                  request->why == controller::reason::guard_failed);
+}
+void check_intermittent_starvation() {
+  controller policy(50);
+
+  constexpr auto window = controller::window;
+
+  policy.begin(0);
+  for (unsigned index = 0; index != 4; ++index)
+    check(!finish_window(policy, index * window, 0, 100, 1'000'000));
+
+  const auto raise = finish_window(policy, 4 * window, 0, 100, 1'000'000);
+  check(raise && raise->limit == 2);
+
+  policy.applied(5 * window, raise.value());
+  for (unsigned index = 6; index != 14; ++index)
+    check(!finish_window(policy, index * window, 0, 120, 1'000'000,
+                         index % 3 != 2));
+
+  const auto reduce =
+      finish_window(policy, 14 * window, 0, 120, 1'000'000, false);
+  check(reduce && reduce->limit == 1 &&
+        reduce->why == controller::reason::insufficient);
+}
 } // namespace
 
 int main() {
   constexpr auto window = controller::window;
+
+  // A slow observer cannot make equal exposure look 10% faster.
+  check_exposure(window / 10, 0, 100, false);
+  // A slow observer cannot hide a 5% gain at the exact threshold.
+  check_exposure(0, window / 10, 105, true);
+
+  check_intermittent_starvation();
 
   controller policy(50);
 

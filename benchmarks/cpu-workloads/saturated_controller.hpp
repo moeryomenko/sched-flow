@@ -146,7 +146,9 @@ public:
     if (!sample || !current_observation.usable) {
       good_ = bad_ = 0;
 
-      invalid_ = eligible && !sample ? 0 : invalid_ + 1;
+      if (!eligible || sample)
+        ++invalid_;
+
       if (limit_ == 2 && invalid_ >= 3 && now - applied_at_ >= dwell)
         return request{1, reason::insufficient};
 
@@ -155,11 +157,9 @@ public:
 
     invalid_ = 0;
 
-    const auto rate = static_cast<double>(sample->units) /
-                      static_cast<double>(now - sample->start);
     if (limit_ == 1) {
       if (!blocked_ && now - applied_at_ >= dwell) {
-        baseline_rate_ = rate;
+        baseline_units_ = sample->units;
         baseline_p99_ = sample->p99;
 
         return request{2, reason::explore};
@@ -168,7 +168,12 @@ public:
       return {};
     }
 
-    bool improves = rate >= baseline_rate_ * 1.05;
+    // Cohorts sample equal exposure (three nominal windows). Observation
+    // delay is excluded. Compare integer work counts at the exact 5% boundary.
+    const auto minimum_gain =
+        baseline_units_ / 20 + (baseline_units_ % 20 != 0);
+    bool improves = sample->units >= baseline_units_ &&
+                    sample->units - baseline_units_ >= minimum_gain;
 
     for (unsigned cls = 0; cls != required_.size(); ++cls)
       if (required_[cls])
@@ -273,7 +278,7 @@ private:
   std::array<window_samples, cohort_windows> history_;
   std::vector<time> scratch_;
   std::size_t next_{}, filled_{};
-  double baseline_rate_{};
+  std::uint64_t baseline_units_{};
   std::array<time, 2> baseline_p99_{};
   std::optional<observation> observed_;
   unsigned phase_{}, limit_{1}, good_{}, bad_{}, invalid_{};

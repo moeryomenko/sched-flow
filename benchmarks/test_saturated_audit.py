@@ -97,6 +97,45 @@ class SaturatedAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "marked tasks"):
             replay(windows, latencies=corrupt_samples)
 
+    def test_pooled_guard_normalizes_exposure_and_counts_interrupted_rebuilds(self):
+        window_ns = 100_000_000
+        for baseline_delay, probe_delay, probe_units, outcome in (
+                (10_000_000, 0, 100, "guard_failed"),
+                (0, 10_000_000, 105, None),
+                (0, 0, 120, "insufficient")):
+            with self.subTest(outcome=outcome):
+                windows = []
+                samples = {}
+                live = []
+                transitions = []
+                start = 0
+                for index in range(14 if outcome == "insufficient" else 10):
+                    explore = index < 5
+                    delay = baseline_delay if explore else probe_delay
+                    units = 100 if explore else probe_units
+                    backlog = not (outcome == "insufficient" and index in (7, 10, 13))
+                    observed = start + window_ns + delay
+                    samples[index] = [("ts", start, start + 10, units, 0, start)] * 60
+                    live = (live + [start])[-3:] if backlog else []
+                    usable = len(live) == 3
+                    cohort = (dict(start_ns=live[0], units=180 * units, ts_samples=180,
+                                   ts_p99_ns=10, ves_samples=0, ves_p99_ns=0)
+                              if usable else None)
+                    windows.append(dict(
+                        start_ns=start, observed_ns=observed, phase=0,
+                        limit=1 if explore else 2, units=60 * units, backlog=backlog,
+                        overflow=False, eligible=backlog, usable=usable,
+                        retained=outcome is None and index == 9, guard_cohort=cohort,
+                        ts_samples=60, ves_samples=0, ts_p99_ns=10, ves_p99_ns=0))
+                    start = observed
+                    if index == 4:
+                        transitions.append((1, observed, "limit", 2, "explore"))
+                        start += window_ns
+                        live.clear()
+                if outcome:
+                    transitions.append((2, start, "limit", 1, outcome))
+                audit_policy_observations(windows, transitions, samples, {"ts"}, 0, [])
+
     def test_pooled_observation_discards_partial_phase_window(self):
         window = 100_000_000
         boundary = 150_000_000

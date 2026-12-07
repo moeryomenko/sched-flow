@@ -76,16 +76,21 @@ retired work, no sample overflow, and an observation within 110 ms. The
 first 100 ms after an applied change is excluded. Both permit states use
 three contiguous eligible windows in the same workload phase and state.
 The controller computes nearest-rank p99 from the combined retirement
-latencies, with at least 100 raw samples per active class. It divides
-total useful units by the observed cohort span. A new baseline is chosen
-at exploration once dwell permits it.
+latencies, with at least 100 raw samples per active class. Each cohort
+counts retirements from the first 100 ms of each window, for 300 ms of
+sampled exposure. Retirements in the gap between the nominal window end
+and a late observation still count in the trial, but the controller
+excludes both their work and the gap from its rate. Equal sampled
+exposure lets the guard compare cohort useful-unit counts directly.
+A new baseline is chosen at exploration once dwell permits it.
 
 Three consecutive guard decisions are required. The controller seeks at
 least 5% more useful work per second and allows a maximum 10% p99 increase
 per class. The rolling cohorts overlap, so their decisions are correlated.
 Three adverse decisions trigger fallback after dwell. Three unusable
-decisions also trigger fallback, with clean windows rebuilding a partial
-cohort exempt from the unusable count. Starvation, late observation,
+decisions without a usable cohort also trigger fallback. Clean windows
+rebuilding a partial cohort neither add to nor reset the unusable count.
+Starvation, late observation,
 sample overflow, a permit change or a new phase clears cohort history.
 The controller holds fallback for the phase and refreshes the baseline
 when the phase changes.
