@@ -1,9 +1,11 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <sched-flow/memory/cache_budget.hpp>
+#include <sched-flow/memory/resource.hpp>
 #include <sched-flow/memory/worker.hpp>
 #include <stdexcept>
 #include <thread>
@@ -178,12 +180,31 @@ int main() {
 
   auto *p = resource.try_allocate(32, 16);
   check(p);
+
+  auto *guard = static_cast<char *>(resource.try_allocate(32, 16));
+  check(guard);
+  guard[0] = 73;
+
   std::thread producer([&] { resource.deallocate(p, 32, 16); });
   producer.join();
+
+  // The pending remote free remains in the slab while extent reclaim runs.
+  constexpr auto block_size = std::size_t{128} * 1024;
+  auto extents =
+      sched_flow::memory::make_scheduler_resource({0, 16 * block_size});
+  auto *released = extents->try_allocate(block_size, 4096);
+  check(released);
+  static_cast<char *>(released)[0] = 41;
+  extents->deallocate(released, block_size, 4096);
+  auto const progress = extents->relieve_pressure(512);
+
+  check(progress.supported && progress.advised > 0 && !progress.failed &&
+        !progress.deferred && guard[0] == 73);
 
   check(resource.collect(0, 1) == 0);
   check(resource.collect(1, 256) == 1);
   check(resource.try_allocate(32, 16) == p);
+  resource.deallocate(guard, 32, 16);
   resource.retire();
 
   check(sched_flow::memory::current_worker_resource() == nullptr);

@@ -6,9 +6,13 @@
 #include <memory>
 #include <string_view>
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
+
 namespace mem = sched_flow::memory;
 
-// Fixed, deliberately small schedule: eight 128 KiB blocks, release alternating
+// Fixed, deliberately small schedule: eight 128 KiB blocks, release interior
 // blocks, scan the extent, verify survivors, refill, then release everything.
 int main(int argc, char **argv) {
   if (argc != 2 || (std::string_view{argv[1]} != "system" &&
@@ -23,23 +27,39 @@ int main(int argc, char **argv) {
 
   constexpr std::size_t alignment = alignof(std::max_align_t);
 
+  constexpr std::size_t scan_budget = 512;
+
+  constexpr std::array<std::size_t, 4> interior{1, 3, 5, 6};
+
+  std::size_t live_pages = 0;
+
   std::shared_ptr<mem::scheduler_resource> fixed;
 
   std::shared_ptr<mem::memory_resource> resource;
-
   if (std::string_view{argv[1]} == "fixed") {
-    fixed =
-        mem::make_scheduler_resource({1048576, std::size_t{2} * 1024 * 1024});
-    if (!fixed->fixed_available()) {
-      std::cerr << "fixed resource unavailable\n";
+#ifdef __linux__
+    auto const page_size = ::sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 ||
+        block_size % static_cast<std::size_t>(page_size) != 0) {
+      std::cerr << "fixed fixture requires base pages dividing 128 KiB\n";
       return 1;
     }
 
+    live_pages = ceiling / static_cast<std::size_t>(page_size);
+    if (live_pages > scan_budget) {
+      std::cerr << "fixed fixture live set exceeds the base-page scan budget\n";
+      return 1;
+    }
+
+    fixed = mem::make_scheduler_resource({ceiling, 2 * ceiling});
+#else
+    std::cerr << "fixed extent reclaim requires Linux\n";
+    return 77;
+#endif
     resource = fixed;
   } else {
     resource = std::make_shared<mem::system_resource>();
   }
-
   std::array<std::byte *, 8> blocks{};
 
   std::size_t requested = 0, successes = 0, failures = 0, live = 0, peak = 0;
@@ -82,6 +102,8 @@ int main(int argc, char **argv) {
 
       break;
     }
+    if (fixed && origin != mem::allocation_origin::extent)
+      valid = false;
 
     ++successes;
 
@@ -113,18 +135,22 @@ int main(int argc, char **argv) {
 
   verify();
 
-  for (std::size_t i = 0; i < blocks.size(); i += 2)
+  if (fixed && live != ceiling)
+    valid = false;
+
+  for (auto const i : interior)
     release(i);
 
   const auto before_purge = live;
 
   mem::pressure_progress progress{};
   if (fixed)
-    progress = fixed->relieve_pressure(512);
+    // Scan only the touched half, where the guards flank the freed blocks.
+    progress = fixed->relieve_pressure(live_pages);
 
   verify();
 
-  for (std::size_t i = 0; i < blocks.size(); i += 2)
+  for (auto const i : interior)
     allocate(i);
 
   verify();
@@ -150,5 +176,10 @@ int main(int argc, char **argv) {
 
   std::cout << ",\"data_valid\":" << (valid ? "true" : "false") << "}\n";
 
-  return valid && live == 0 && !progress.failed ? 0 : 1;
+  auto const reclaimed =
+      !fixed ||
+      (progress.supported && !progress.deferred && !progress.failed &&
+       progress.inspected == live_pages && progress.advised == live_pages / 2);
+
+  return valid && live == 0 && reclaimed ? 0 : 1;
 }

@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -37,7 +38,94 @@ private:
   bool &destroyed_;
   mem::system_resource system_;
 };
+#ifdef SCHED_FLOW_TEST_LINUX_VM
+int test_fragmented_extent_fallback() {
+  constexpr auto block = std::size_t{256} * 1024;
+  constexpr std::size_t capacity = 8 * block;
+  auto resource = mem::make_scheduler_resource({0, capacity});
+  // A disabled slab heap does not prevent allocation from the extent arena.
+  if (resource->fixed_available() || !resource->relieve_pressure(0).supported)
+    return 40;
+
+  std::array<void *, 8> slots{};
+
+  std::uintptr_t base = 0;
+
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    slots[i] = resource->try_allocate(block, block);
+
+    auto const address = reinterpret_cast<std::uintptr_t>(slots[i]);
+    if (i == 0)
+      base = address;
+    if (!slots[i] || address % block || address - base != i * block)
+      return 41;
+  }
+
+  auto outside_arena = [base](void *p) {
+    auto const address = reinterpret_cast<std::uintptr_t>(p);
+    return p && address % block == 0 && address - base >= capacity;
+  };
+
+  auto *overflow = resource->try_allocate(block, block);
+  if (!outside_arena(overflow))
+    return 48;
+
+  resource->deallocate(overflow, block, block);
+  auto const full = resource->relieve_pressure(capacity);
+
+  if (full.inspected == 0 || full.advised != 0 || full.failed || full.deferred)
+    return 42;
+
+  for (auto const i : {1U, 3U, 5U}) {
+    resource->deallocate(slots[i], block, block);
+    slots[i] = nullptr;
+  }
+
+  auto const fragmented = resource->relieve_pressure(capacity);
+
+  if (fragmented.advised == 0 || fragmented.failed || fragmented.deferred)
+    return 43;
+
+  auto *fallback = resource->try_allocate(2 * block, block);
+  if (!outside_arena(fallback))
+    return 44;
+
+  static_cast<char *>(fallback)[0] = 51;
+
+  auto const during_fallback = resource->relieve_pressure(capacity);
+
+  if (during_fallback.advised != fragmented.advised || during_fallback.failed ||
+      during_fallback.deferred || static_cast<char *>(fallback)[0] != 51)
+    return 45;
+
+  resource->deallocate(fallback, 2 * block, block);
+  resource->deallocate(slots[2], block, block);
+  slots[2] = nullptr;
+
+  auto *merged = resource->try_allocate(3 * block, block);
+  if (reinterpret_cast<std::uintptr_t>(merged) != base + block)
+    return 46;
+
+  resource->deallocate(merged, 3 * block, block);
+
+  for (auto *slot : slots)
+    if (slot)
+      resource->deallocate(slot, block, block);
+
+  auto const empty = resource->relieve_pressure(capacity);
+
+  if (empty.advised != full.inspected || empty.failed || empty.deferred)
+    return 47;
+
+  return 0;
+}
+#endif
+
 int main() {
+#ifdef SCHED_FLOW_TEST_LINUX_VM
+  if (auto const status = test_fragmented_extent_fallback())
+    return status;
+#endif
   auto extent =
       mem::make_scheduler_resource({65536, std::size_t{2} * 1024 * 1024});
   if (extent->origin(nullptr) != mem::allocation_origin::null)
