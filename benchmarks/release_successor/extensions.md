@@ -307,3 +307,22 @@ Index metadata remains resident, so this bounds payload residency only.
 The resolver reserves the loader's byte allowance before running callbacks
 outside its lock. Failed streams retain the reservation. This diagnostic route
 does not establish custody, release eligibility or operational authority.
+
+## Synthetic pre-acquisition capacity gate
+
+The synthetic resolver optionally accepts `capacity_gate` with an independently
+trusted frozen scorer, exact per-cell frozen plan bytes and independent pins,
+and per-plan and cumulative byte bounds. After signed native metadata is
+validated and before any arm index or payload read, the gate validates each
+frozen plan, matches its cell, fixture and classes to the signed native plan,
+derives the verifier-owned metric registry entries, and checks whether each
+arm's scheduled geometry can possibly reach their floors. Caller-selected
+requirements are not accepted. The result is a necessary bound only; observed
+sample counts, execution identity, custody and qualification remain separate.
+
+The supported exact class mappings are scan, chase, mixed, FILE, ordinary TCP
+and cancellation. Memory and shutdown use different scheduled and audited
+population names, and scalar SMT has no proven frozen whole-arm mapping; these
+families fail closed. A shutdown lifecycle has at most one observation per
+block, but its class mapping and actual observed lifecycle still require a
+separate bridge. Affine-chase is likewise unsupported by this gate.

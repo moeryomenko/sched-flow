@@ -694,6 +694,7 @@ class RoleResolver:
         io_ledger_pins=None,
         io_bindings=None,
         stream_sink=None,
+        capacity_gate=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -711,6 +712,9 @@ class RoleResolver:
         and keep any effects rollback-safe and results unpublished until success.
         It runs outside the resolver lock against a reserved byte allowance;
         failures retain that allowance and never return a completed result.
+        An opt-in capacity gate derives verifier-owned requirements from
+        independently pinned frozen plans before any arm-index reads. Its
+        success is necessary only and grants no qualification authority.
         """
         if (
             expected_phase not in ("calibration", "held-out")
@@ -826,6 +830,19 @@ class RoleResolver:
             io_ledger_pins=io_ledger_pins,
             io_bindings=io_bindings,
         )
+        capacity = None
+        if capacity_gate is not None:
+            import native_capacity
+
+            if type(capacity_gate) is not dict or set(capacity_gate) != {
+                "scorer",
+                "frozen_plan_bytes",
+                "frozen_plan_pins",
+                "max_plan_bytes",
+                "max_total_plan_bytes",
+            }:
+                raise ValueError("invalid capacity gate")
+            capacity = native_capacity.validate(binding["plans"], **capacity_gate)
         cells = [
             dict(plan=plan, indexes=index_locators[key])
             for key, plan in zip(expected_cells, binding["plans"], strict=True)
@@ -871,10 +888,14 @@ class RoleResolver:
             if stream_sink is None:
                 result = load_reserved(loader_bounds)
                 self._remaining += reserved - result["total_bytes"]
+                if capacity is not None:
+                    result["capacity"] = capacity
                 return result
         result = load_reserved(loader_bounds)
         with self._lock:
             self._remaining += reserved - result["total_bytes"]
+        if capacity is not None:
+            result["capacity"] = capacity
         return result
 
     def validate_qualification(
