@@ -183,10 +183,9 @@ class ShutdownStreamTest(unittest.TestCase):
             self.assertIsNone(result["distribution"])
             self.assertEqual(result["reasons"], sorted(reasons))
 
-    def test_signed_chunked_disk_path(self):
+    def chunked_disk_options(self, f):
         from test_authority import encoded, digest
 
-        f, sample, pressure = self.fixture()
         descriptor = json.loads(f.fixture["descriptor_bytes"][0])
         for attempt, slot in zip(descriptor["attempts"], f.locators, strict=True):
             for arm in ("fixed", "candidate"):
@@ -219,6 +218,11 @@ class ShutdownStreamTest(unittest.TestCase):
             ),
             disk_scratch=dict(directory=str(f.root), max_bytes=1048576),
         )
+        return options
+
+    def test_signed_chunked_disk_path(self):
+        f, sample, pressure = self.fixture()
+        options = self.chunked_disk_options(f)
         with patch.object(
             shutdown_lifecycle_ranks,
             "_observe",
@@ -226,6 +230,22 @@ class ShutdownStreamTest(unittest.TestCase):
         ):
             result = self.run_stream(f, sample, pressure, resolver_options=options)
         self.assertEqual(result["distribution"]["n"], 1)
+        self.assertFalse(list(f.root.glob("sched-index-*")))
+
+    @unittest.skipUnless(
+        os.environ.get("SCHED_FLOW_PRESSURE_BINARY"), "native pressure binary required"
+    )
+    def test_native_signed_chunked_disk_matches_batch(self):
+        f, sample, pressure = self.fixture(native=True)
+        options = self.chunked_disk_options(f)
+        test = test_shutdown_lifecycle_ranks.ShutdownLifecycleTest()
+        test.pressure = pressure
+        for arm in ("fixed", "candidate"):
+            actual = self.run_stream(
+                f, sample, pressure, resolver_options=options, arm=arm
+            )
+            expected = test.inspect(sample, f.root, arm=arm)
+            self.assertEqual(actual, expected)
         self.assertFalse(list(f.root.glob("sched-index-*")))
 
     def test_synthetic_ten_thousand_observation_geometry(self):
