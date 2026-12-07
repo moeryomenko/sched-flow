@@ -3,6 +3,7 @@
 
 #include <sched-flow/hosted.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <latch>
@@ -65,44 +66,74 @@ auto pool_cpus(pool_size size, fixed_pool_placement placement)
 } // namespace
 
 struct fixed_thread_pool::impl {
-  explicit impl(pool_size size, std::vector<int> cpus)
+  explicit impl(pool_size size, std::vector<int> cpus,
+                std::vector<std::shared_ptr<memory::worker_resource>> resources)
       : storage(size, !cpus.empty()),
         fabric(storage.slots, storage.cores(), storage.lanes,
                {admission::mode::observe, {}, {}}, kernels::maximum_charge,
                static_cast<std::uint32_t>(size.threads), {}, {}),
+        resources(std::move(resources)),
         started(static_cast<std::ptrdiff_t>(size.threads)) {
+    if (cpus.empty() && this->resources.empty()) {
+      threads.reserve(size.threads);
+      try {
+        for (std::size_t index = 0; index != size.threads; ++index)
+          threads.emplace_back([this, index] { fabric.run(index); });
+      } catch (...) {
+        join();
+        throw;
+      }
+      return;
+    }
     std::vector<std::optional<kernels::capabilities>> detected(cpus.size());
 
+    std::vector<unsigned char> bound(size.threads);
     threads.reserve(size.threads);
     try {
       for (std::size_t index = 0; index != size.threads; ++index) {
-        if (cpus.empty()) {
-          threads.emplace_back([this, index] { fabric.run(index); });
-        } else {
-          threads.emplace_back([this, index, cpu = cpus[index], &detected] {
-            detected[index] = kernels::pin_worker(cpu);
-
-            started.count_down();
-            launch.wait(false, std::memory_order_acquire);
+        threads.emplace_back([this, index, &cpus, &detected, &bound] {
+          if (!cpus.empty())
+            detected[index] = kernels::pin_worker(cpus[index]);
+          bool const is_bound =
+              !this->resources.empty() && this->resources[index]->bind();
+          bound[index] = is_bound;
+          started.count_down();
+          launch.wait(false, std::memory_order_acquire);
+          if (is_bound) {
+            workers::fabric::maintenance_hook hook{
+                this, +[](void *context, std::size_t lane,
+                          std::uint32_t free) noexcept {
+                  auto &self = *static_cast<impl *>(context);
+                  auto const deadline = std::chrono::steady_clock::now() +
+                                        std::chrono::milliseconds(1);
+                  auto const slabs = free ? 16U : 4U;
+                  auto const blocks = free ? 4U : 2U;
+                  for (unsigned i = 0; i != slabs; ++i) {
+                    (void)self.resources[lane]->collect(blocks, 1);
+                    if (std::chrono::steady_clock::now() >= deadline)
+                      break;
+                  }
+                }};
+            fabric.run(index, hook);
+            this->resources[index]->retire();
+          } else {
             fabric.run(index);
-          });
-        }
+          }
+        });
       }
-
+      started.wait();
+      if (!this->resources.empty() &&
+          std::find(bound.begin(), bound.end(), 0) != bound.end())
+        throw std::runtime_error("cannot bind worker resource");
       if (!cpus.empty()) {
-        started.wait();
-
         domain = {true, true, true};
-
         for (auto const &worker : detected) {
           if (!worker)
             throw std::runtime_error("cannot certify a pinned CPU worker");
-
           domain = kernels::intersect(domain, *worker);
         }
-
-        open_launch();
       }
+      open_launch();
     } catch (...) {
       join();
       throw;
@@ -128,6 +159,7 @@ struct fixed_thread_pool::impl {
 
   backing storage;
   workers::fabric fabric;
+  std::vector<std::shared_ptr<memory::worker_resource>> resources;
   std::vector<std::thread> threads;
   std::latch started;
   std::atomic<bool> launch{};
@@ -144,7 +176,28 @@ fixed_thread_pool::fixed_thread_pool(std::size_t workers, std::size_t capacity,
     throw std::invalid_argument("invalid fixed thread pool size");
 
   pool_size const size{workers, capacity};
-  impl_ = std::make_unique<impl>(size, pool_cpus(size, placement));
+  impl_ = std::make_unique<impl>(
+      size, pool_cpus(size, placement),
+      std::vector<std::shared_ptr<memory::worker_resource>>{});
+}
+
+fixed_thread_pool::fixed_thread_pool(
+    std::size_t workers, std::size_t capacity, fixed_pool_placement placement,
+    std::span<std::shared_ptr<memory::worker_resource> const> resources) {
+  if (workers == 0 || workers > cpu::workers::fabric::max_lanes ||
+      capacity == 0 || capacity > cpu::workers::fabric::max_slots ||
+      resources.size() != workers)
+    throw std::invalid_argument("invalid fixed thread pool resources");
+  for (std::size_t i = 0; i != resources.size(); ++i) {
+    if (!resources[i] || std::find(resources.begin(), resources.begin() + i,
+                                   resources[i]) != resources.begin() + i)
+      throw std::invalid_argument("invalid fixed thread pool resources");
+  }
+  pool_size const size{workers, capacity};
+  impl_ = std::make_unique<impl>(
+      size, pool_cpus(size, placement),
+      std::vector<std::shared_ptr<memory::worker_resource>>(resources.begin(),
+                                                            resources.end()));
 }
 
 fixed_thread_pool::~fixed_thread_pool() = default;

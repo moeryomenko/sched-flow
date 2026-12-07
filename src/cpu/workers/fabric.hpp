@@ -178,7 +178,13 @@ public:
                                    admission::tick now) noexcept;
   [[nodiscard]] drive_result drive_steady(std::size_t worker) noexcept;
   // Runtime-owned: an explicitly started worker uses the steady-clock mode.
+  struct maintenance_hook {
+    void *context{};
+    // The fabric lock and ledger gate are released before this callback.
+    void (*run)(void *, std::size_t, std::uint32_t) noexcept {};
+  };
   void run(std::size_t worker) noexcept;
+  void run(std::size_t worker, maintenance_hook hook) noexcept;
 
   struct parking {
     bool parked;
@@ -244,7 +250,8 @@ private:
   void spend_permit(readiness &current, std::size_t core) const noexcept;
   void release_wake(std::size_t worker) noexcept;
   void update_timer(std::optional<admission::tick> due) noexcept;
-  void park(std::size_t worker, std::unique_lock<std::mutex> &lock) noexcept;
+  void park(std::size_t worker, std::unique_lock<std::mutex> &lock,
+            bool maintenance = false) noexcept;
   [[nodiscard]] auto timer_for(std::size_t worker) const noexcept
       -> std::optional<admission::tick>;
   [[nodiscard]] bool retired() const noexcept;

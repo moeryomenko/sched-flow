@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sched-flow/execution.hpp>
+#include <sched-flow/memory/worker.hpp>
 #include <sched-flow/stop_token.hpp>
 
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <ratio>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -677,6 +679,11 @@ public:
   fixed_thread_pool(std::size_t workers, std::size_t capacity);
   fixed_thread_pool(std::size_t workers, std::size_t capacity,
                     fixed_pool_placement placement);
+  // Each resource is retained through join and must be distinct and unbound.
+  // Its owner may allocate on the corresponding worker; other threads may free.
+  fixed_thread_pool(
+      std::size_t workers, std::size_t capacity, fixed_pool_placement placement,
+      std::span<std::shared_ptr<memory::worker_resource> const> resources);
   ~fixed_thread_pool();
   fixed_thread_pool(fixed_thread_pool const &) = delete;
   auto operator=(fixed_thread_pool const &) -> fixed_thread_pool & = delete;

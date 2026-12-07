@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in bounded hosted worker resource maintenance.
+
 - Add an opt-in shared fixed scheduler memory resource with system fallback.
 
 - Add an owner-bound worker memory resource with remote deallocation.

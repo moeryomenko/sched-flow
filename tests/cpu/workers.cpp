@@ -1,5 +1,6 @@
 #include "callback_retirement.hpp"
 #include "fabric.hpp"
+#include <sched-flow/hosted.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1217,6 +1218,49 @@ void grant_funded_vector_yield_reacquires_admission() {
   fabric.finish();
   check(fabric.drive(0, admission::tick{1200ms}).retired);
 }
+void hosted_resource_lifetime() {
+#if defined(__linux__)
+  auto resource = std::make_shared<sched_flow::memory::worker_resource>();
+  std::array resources{resource};
+  sched_flow::execution::fixed_thread_pool pool{
+      1, 1, sched_flow::execution::fixed_pool_placement::portable, resources};
+  check(!resource->bind());
+  pool.finish();
+  pool.join();
+  check(resource->bind());
+  resource->retire();
+#endif
+}
+
+void idle_maintenance_reenters_fabric() {
+  admission::configuration_policy policy{};
+  std::array<admission::core_state, 1> cores{admission::core_state{1}};
+  std::array<workers::slot, 1> queue{};
+  std::array lanes{workers::lane{0, true}};
+  workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
+  struct state {
+    workers::fabric *fabric;
+    std::atomic<unsigned> calls{};
+    std::atomic<unsigned> available{};
+  } probe{&fabric};
+  workers::fabric::maintenance_hook hook{
+      &probe,
+      +[](void *context, std::size_t worker, std::uint32_t free) noexcept {
+        auto &s = *static_cast<state *>(context);
+        (void)s.fabric->inspect_parking(worker);
+        s.available.store(free, std::memory_order_relaxed);
+        s.calls.fetch_add(1, std::memory_order_release);
+      }};
+  std::thread driver([&] { fabric.run(0, hook); });
+  auto const limit = workers::fabric::clock::now() + 2s;
+  while (probe.calls.load(std::memory_order_acquire) == 0 &&
+         workers::fabric::clock::now() < limit)
+    std::this_thread::yield();
+  check(probe.calls.load(std::memory_order_acquire) != 0);
+  check(probe.available.load(std::memory_order_relaxed) == 1);
+  fabric.finish();
+  driver.join();
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1233,6 +1277,10 @@ int main(int argc, char **argv) {
   }
 
   check(argc == 1);
+
+  hosted_resource_lifetime();
+
+  idle_maintenance_reenters_fabric();
 
   refill();
 
