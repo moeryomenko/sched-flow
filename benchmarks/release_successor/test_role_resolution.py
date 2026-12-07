@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import role_resolution as r
 
@@ -65,6 +66,77 @@ class Tests(unittest.TestCase):
             resolve(receipts, descriptor_changes={"score_plan_sha256": "f" * 64})
         with self.assertRaises(ValueError):
             resolve(receipts, descriptor_changes={"manifest_sha256": "b" * 64})
+
+    def test_pre_capture_resolves_signed_metadata_only(self):
+        import authority
+        import composition
+        import test_composition
+        helper = test_composition.CompositionTests("test_real_metadata_is_pinned_and_never_claims")
+        helper.setUp()
+        self.addCleanup(helper.doCleanups)
+        args = helper.real_inputs()
+        trust = json.loads(args["trust_bytes"])
+        manifest = json.loads(args["manifest_bytes"])
+        signed = json.loads(args["request_bytes"])
+        # Fixture manifest pins placeholder spec and methodology digests.
+        manifest["spec_sha256"] = self.pin
+        manifest["methodology_sha256"] = self.pin
+        args["manifest_bytes"] = json.dumps(manifest).encode()
+        trust["phase_manifest_sha256"] = hashlib.sha256(args["manifest_bytes"]).hexdigest()
+        trust["v2_preflight_sha256"] = self.pin
+        args["trust_bytes"] = json.dumps(trust).encode()
+        cells = args["expected_cells"]
+        content = {
+            "v2-manifest": args["v2_manifest_bytes"], "v2-preflight": b"abc",
+            "phase-manifest": args["manifest_bytes"], "methodology": b"abc", "spec": b"abc",
+            "build-receipt": args["receipt_bytes"], "reservation": args["reservation_bytes"],
+            "reservation-conditions": args["conditions_bytes"], "cohort": args["cohort_bytes"],
+            "score-plan-index": args["index_bytes"], "request": args["request_bytes"],
+            "owner-decision": args["owner_bytes"], "custodian-decision": args["custodian_bytes"],
+            r.cell_role("score-plan", *cells[0]): args["plans"][cells[0]],
+        }
+        # Use a transport fixture with trust pins matching its exact bytes.
+        trust["v2_manifest_sha256"] = hashlib.sha256(content["v2-manifest"]).hexdigest()
+        trust["build_receipt_sha256"] = hashlib.sha256(content["build-receipt"]).hexdigest()
+        trust["reservation_sha256"] = hashlib.sha256(content["reservation"]).hexdigest()
+        signed["cohort_commitment_sha256"] = hashlib.sha256(content["cohort"]).hexdigest()
+        signed["score_plan_sha256"] = hashlib.sha256(content["score-plan-index"]).hexdigest()
+        content["request"] = json.dumps(signed).encode()
+        entries = []
+        for number, (role, data) in enumerate(content.items()):
+            path = f"object-{number}"
+            (self.root / path).write_bytes(data)
+            entries.append(dict(role=role, path=path, sha256=hashlib.sha256(data).hexdigest()))
+        obj = self.resolver(entries, file=1000000, total=10000000)
+        call = dict(trust_bytes=json.dumps(trust).encode(), expected_trust_sha256="f" * 64,
+                    expected_phase="calibration", now_ns=5, expected_cells=cells,
+                    expected_conditions_sha256=hashlib.sha256(content["reservation-conditions"]).hexdigest(),
+                    effective_blocks=args["effective_blocks"], expected_real_owner_key_id="1" * 64,
+                    expected_real_custodian_key_id="2" * 64, scorer=args["scorer"],
+                    artifact_scope=args["artifact_scope"], arm_binary_roles=args["arm_binary_roles"],
+                    trusted_preflight=object(), trusted_checkout=object())
+        # Signature and downstream validator are separately covered with real keys.
+        with patch.object(obj, "load_signed_root", return_value=(content["request"], b"owner", b"custodian")), \
+             patch.object(r.scoring, "validate_phase_manifest", return_value=[]), \
+             patch.object(composition, "validate_real_metadata") as validate:
+            obj.validate_pre_capture_metadata(**call)
+            self.assertEqual(validate.call_args.kwargs["plans"], args["plans"])
+            self.assertEqual(validate.call_args.kwargs["cohort_bytes"], content["cohort"])
+            changed = dict(call, expected_conditions_sha256="f" * 64)
+            with self.assertRaises(ValueError):
+                obj.validate_pre_capture_metadata(**changed)
+            validate.assert_called_once()
+        obj = self.resolver(entries, file=1000000, total=10000000)
+        with patch.object(obj, "load_signed_root", return_value=(content["request"], b"owner", b"custodian")), \
+             patch.object(r.scoring, "validate_phase_manifest", return_value=["invalid"]), \
+             patch.object(obj, "read", wraps=obj.read) as reads:
+            with self.assertRaisesRegex(ValueError, "invalid phase manifest"):
+                obj.validate_pre_capture_metadata(**call)
+            self.assertEqual([item.args[0] for item in reads.call_args_list],
+                             ["phase-manifest", "v2-manifest"])
+        extra = entries + [dict(role="matrix-score", path="file", sha256=self.pin)]
+        with self.assertRaises(ValueError):
+            self.resolver(extra, file=1000000, total=10000000).validate_pre_capture_metadata(**call)
 
     def test_pins_and_bounds(self):
         obj = self.resolver()

@@ -15,6 +15,7 @@ import re
 import threading
 
 import authority
+import composition
 import evidence_acceptance
 import qualification
 import scoring
@@ -165,6 +166,66 @@ class RoleResolver:
             data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
             self._remaining -= len(data)
             return data
+
+    def validate_pre_capture_metadata(self, *, trust_bytes, expected_trust_sha256,
+                                      expected_phase, now_ns, expected_cells,
+                                      expected_conditions_sha256, effective_blocks,
+                                      expected_real_owner_key_id,
+                                      expected_real_custodian_key_id, scorer,
+                                      artifact_scope, arm_binary_roles,
+                                      trusted_preflight, trusted_checkout):
+        """Validate role-resolved pre-capture metadata on the trusted host.
+
+        The caller independently authenticates trust and conditions pins, key
+        identities, expected cells, published commitments, and binary roles.
+        The injected scorer, preflight module, its loaded dependencies and host
+        are trusted independently. The v2-preflight role digest checks source
+        bytes only and does not authenticate the injected module identity.
+        Qualification, custody and operational authorization remain separate.
+        """
+        self.require_phase_roles(phase=expected_phase, scope="pre-capture",
+                                 cells=expected_cells)
+        signed, owner, custodian = self.load_signed_root(
+            trust_bytes, expected_trust_sha256, expected_mode="real",
+            expected_phase=expected_phase, now_ns=now_ns)
+        trust = authority._parse(trust_bytes)
+        record = authority._parse(signed)
+        manifest_bytes = self.read("phase-manifest", trust["phase_manifest_sha256"])
+        manifest = authority._parse(manifest_bytes)
+        v2_bytes = self.read("v2-manifest", trust["v2_manifest_sha256"])
+        v2 = authority._parse(v2_bytes)
+        reasons = scoring.validate_phase_manifest(
+            manifest, v2, trust["v2_manifest_sha256"], expected_phase, expected_cells)
+        if reasons:
+            raise ValueError(f"invalid phase manifest: {reasons}")
+        self.read("v2-preflight", trust["v2_preflight_sha256"])
+        self.read("methodology", manifest["methodology_sha256"])
+        spec_bytes = self.read("spec", manifest["spec_sha256"])
+        receipt_bytes = self.read("build-receipt", trust["build_receipt_sha256"])
+        reservation_bytes = self.read("reservation", trust["reservation_sha256"])
+        conditions_bytes = self.read("reservation-conditions", expected_conditions_sha256)
+        cohort_bytes = self.read("cohort", record["cohort_commitment_sha256"])
+        index_bytes = self.read("score-plan-index", record["score_plan_sha256"])
+        cells = manifest["cells"]
+        if [tuple(cell[k] for k in ("family", "case", "load")) for cell in cells] != expected_cells:
+            raise ValueError("phase cell coverage mismatch")
+        plans = {identity: self.read(cell_role("score-plan", *identity),
+                                    cell["score_plan_sha256"])
+                 for identity, cell in zip(expected_cells, cells, strict=True)}
+        composition.validate_real_metadata(
+            trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+            owner_bytes=owner, custodian_bytes=custodian,
+            expected_phase=expected_phase, now_ns=now_ns, request_bytes=signed,
+            manifest_bytes=manifest_bytes, reservation_bytes=reservation_bytes,
+            conditions_bytes=conditions_bytes, cohort_bytes=cohort_bytes,
+            index_bytes=index_bytes, plans=plans, effective_blocks=effective_blocks,
+            expected_conditions_sha256=expected_conditions_sha256,
+            v2_manifest_bytes=v2_bytes, expected_real_owner_key_id=expected_real_owner_key_id,
+            expected_real_custodian_key_id=expected_real_custodian_key_id,
+            scorer=scorer, expected_cells=expected_cells, receipt_bytes=receipt_bytes,
+            spec_bytes=spec_bytes, artifact_scope=artifact_scope,
+            arm_binary_roles=arm_binary_roles, trusted_preflight=trusted_preflight,
+            trusted_checkout=trusted_checkout)
 
     def validate_report_bindings(self, *, matrix_sha256, manifest_sha256,
                                  evidence_index_sha256, expected_cells,
