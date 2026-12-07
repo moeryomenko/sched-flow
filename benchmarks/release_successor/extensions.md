@@ -61,3 +61,16 @@ Operational custody and isolation require independent evidence from the lab.
 The code supplies no operational verifier or lab credentials. Synthetic
 signature and custody controls exercise verification logic only. Calibration,
 held-out operation, and G4 adoption require their existing separate approvals.
+
+## Development SMT block replay
+
+`release_successor/smt_block.py` exposes `verified_block` for bounded offline
+replay. The caller must independently authenticate the raw SHA-256, exact
+controls and ordered placements, and supply its approved policy set. The
+explicit `development-open-loop-saturation-v1` scope identifies the intended
+measurement population; it is not evidence that saturation was achieved.
+The adapter checks the successor deadline and phase lengths and delegates
+event validation to the saturated development audit. It returns exact ordered
+per-offer records and the audited occupancy observations. The byte and record
+caps are implementation bounds, not population floors. The result remains
+development-only and grants no custody or qualification authority.
