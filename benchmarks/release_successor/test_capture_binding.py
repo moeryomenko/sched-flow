@@ -37,6 +37,25 @@ class CaptureBindingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture_binding.bind(**(self.args | {"evidence": evidence}))
 
+    def test_boolean_scope_values_are_not_integers(self):
+        scope = self.scope | {"cpus": [0], "memory_max_bytes": 1}
+        reservation = request.parse(self.args["reservation_bytes"])
+        reservation.update(cpus=[0], memory_max_bytes=1)
+        raw = json.dumps(reservation).encode()
+        evidence = copy.deepcopy(self.args["evidence"])
+        evidence["capture_scope"] = copy.deepcopy(scope)
+        args = self.args | {"reservation_bytes": raw, "reservation_sha256": request.sha(raw), "trusted_capture_scope": scope, "evidence": evidence}
+        capture_binding.bind(**args)
+        for field, value in (("cpus", [False]), ("memory_max_bytes", True)):
+            with self.subTest(source="evidence", field=field), self.assertRaises(ValueError):
+                changed = copy.deepcopy(evidence)
+                changed["capture_scope"][field] = value
+                capture_binding.bind(**(args | {"evidence": changed}))
+            with self.subTest(source="reservation", field=field), self.assertRaises(ValueError):
+                changed = reservation | {field: value}
+                altered = json.dumps(changed).encode()
+                capture_binding.bind(**(args | {"reservation_bytes": altered, "reservation_sha256": request.sha(altered)}))
+
     def test_mixed_phase_network_conflict_fails_closed(self):
         reservation = request.parse(self.args["reservation_bytes"])
         reservation["network"] = "private-netns-ipv4-loopback"

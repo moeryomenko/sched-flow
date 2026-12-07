@@ -64,11 +64,13 @@ def bind(*, reservation_bytes, reservation_sha256, phase_manifest_sha256,
         request.natural(scope[name])
     if scope["boot_id"] != trusted_boot_id:
         raise ValueError("boot identity mismatch")
-    if any(scope[name] != reservation[name] for name in names - {"boot_id"}):
+    if any(request.canonical(scope[name]) != request.canonical(reservation[name])
+           for name in names - {"boot_id"}):
         raise ValueError("reservation scope mismatch")
     family = evidence.get("family")
     request.id_(family)
     network = "private-netns-ipv4-loopback" if family == "ordinary-tcp" else "none"
-    if scope["network"] != network or evidence.get("capture_scope") != scope:
+    if (scope["network"] != network or
+        request.canonical(evidence.get("capture_scope")) != request.canonical(scope)):
         raise ValueError("capture scope mismatch")
     return scope
