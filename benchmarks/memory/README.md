@@ -71,3 +71,30 @@ environment. Build provenance, adapter behavior, declared dimensions, and
 metric validity require independent evidence. The runner does not interpret
 external metrics or verify the adapter's claims. The fixed raw fixture has its
 own explicitly documented dimensions and does not accept matrix configurations.
+
+## Hosted scheduler smoke fixture
+
+This opt-in installed-package consumer alternates TS and VES schedules using
+`spawn_future` and the same explicit resource environment in both modes. It
+waits for each operation before submitting the next, retries scheduler busy
+and queue-full errors up to 1000 times, and fails if a future does not complete.
+`fixed` fails if the fixed resource is unavailable. Counts distinguish completed
+operations, scheduler attempts and rejections. `operations_ns` includes waiting
+and retries; `total_ns` also includes pool shutdown and scope joining. The queue
+capacity is 1024. This serial development fixture is not a saturation test and
+its timing is not a qualified performance result.
+
+```sh
+cmake -S benchmarks/memory -B /tmp/memory-bench -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSCHED_FLOW_MEMORY_SCHEDULER_BENCH=ON \
+  -DCMAKE_PREFIX_PATH=/path/to/installed/sched-flow
+cmake --build /tmp/memory-bench --parallel 4
+sha256sum /tmp/memory-bench/sched-flow-memory-scheduler
+/tmp/memory-bench/sched-flow-memory-scheduler system 2 100
+/tmp/memory-bench/sched-flow-memory-scheduler fixed 2 100
+```
+
+Record the binary hash, source revision, compiler, flags, package build and
+host details alongside output. This CLI is not the JSON capture adapter above.
+It does not establish ISA, SMT placement, pressure, working set, latency
+percentiles, randomized repetitions, confidence intervals, or release gates.
