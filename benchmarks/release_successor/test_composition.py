@@ -84,7 +84,7 @@ class CompositionTests(unittest.TestCase):
         args["expected_cells"] = [("scan", "case", "load")]
         args.update(receipt_bytes=b"receipt", spec_bytes=b"spec",
                     artifact_scope={"binaries": {"fixed-bin": "1" * 64, "candidate-bin": "2" * 64}},
-                    arm_binary_roles={"fixed": "fixed-bin", "candidate": "candidate-bin"},
+                    arm_binary_roles={("scan", "case", "load"): {"fixed": "fixed-bin", "candidate": "candidate-bin"}},
                     trusted_preflight=object(), trusted_checkout=object())
         return args
 
@@ -132,7 +132,7 @@ class CompositionTests(unittest.TestCase):
             composition.validate_real_metadata(**args)
             self.assertEqual(verifier.call_args.args[1], request.parse(args["trust_bytes"])["build_receipt_sha256"])
             self.assertEqual(validate.call_args.args[-1], receipt)
-            changed = dict(args, arm_binary_roles={"fixed": "candidate-bin", "candidate": "fixed-bin"})
+            changed = dict(args, arm_binary_roles={("scan", "case", "load"): {"fixed": "candidate-bin", "candidate": "fixed-bin"}})
             with self.assertRaisesRegex(ValueError, "arm binary role mismatch"):
                 composition.validate_real_metadata(**changed)
             verifier.reset_mock()
@@ -142,6 +142,35 @@ class CompositionTests(unittest.TestCase):
             verifier.side_effect = ValueError("build receipt pin mismatch")
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
                 composition.validate_real_metadata(**args)
+
+    def test_per_cell_roles_and_order(self):
+        args = self.real_inputs()
+        first = ("scan", "case", "load")
+        second = ("file", "case", "load")
+        manifest = request.parse(args["manifest_bytes"])
+        manifest["cells"].append(dict(manifest["cells"][0], family="file"))
+        args["manifest_bytes"] = encoded(manifest)
+        args["expected_cells"] = [first, second]
+        args["plans"] = {first: b"first", second: b"second"}
+        args["artifact_scope"]["binaries"].update({"file-fixed": "3" * 64, "file-candidate": "4" * 64})
+        args["arm_binary_roles"][second] = {"fixed": "file-fixed", "candidate": "file-candidate"}
+        receipt = dict(revision="1" * 40, tree="2" * 40, manifest_sha256=digest(args["v2_manifest_bytes"]))
+        def plan(a, b):
+            return {"primary": [{"arm_descriptor": {"arms": {
+                "fixed": {"binary_sha256": a * 64}, "candidate": {"binary_sha256": b * 64}}}}], "reserve": []}
+        with patch.object(composition, "_check"), \
+             patch.object(composition.scoring, "validate_phase_manifest", return_value=[]), \
+             patch.object(composition.build_receipt, "validate_build_receipt", return_value=receipt), \
+             patch.object(composition.scoring, "validate_score_plan", side_effect=lambda *v: plan("1", "2") if v[5] == first else plan("3", "4")):
+            composition.validate_real_metadata(**args)
+            swapped = dict(args["arm_binary_roles"])
+            swapped[second] = {"fixed": "file-candidate", "candidate": "file-fixed"}
+            with self.assertRaisesRegex(ValueError, "arm binary role mismatch"):
+                composition.validate_real_metadata(**dict(args, arm_binary_roles=swapped))
+            with self.assertRaisesRegex(ValueError, "independent arm binary roles"):
+                composition.validate_real_metadata(**dict(args, arm_binary_roles={second: swapped[second], first: swapped[first]}))
+            with self.assertRaisesRegex(ValueError, "independent arm binary roles"):
+                composition.validate_real_metadata(**dict(args, arm_binary_roles={first: swapped[first]}))
 
     def test_validate_and_claim(self):
         self.assertIsNone(composition.validate_synthetic(**self.args))

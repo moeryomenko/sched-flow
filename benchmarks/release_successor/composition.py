@@ -59,11 +59,11 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
 
     Key identities, trust hash and conditions hash must be independently
     authenticated. The two real key identities must be provisioned outside the
-    bundle and must exclude test keys. Full R01 plan verification is a caller
-    prerequisite. The role mapping, verifier and checkout are independently
-    trusted, and the receipt is checked only after signed inputs authenticate.
-    Block digests are independent published pre-capture
-    commitments; this function does not audit captured effective work.
+    bundle and must exclude test keys. The ordered per-cell role mapping,
+    verifier and checkout are independently trusted. Qualification and
+    effective-work audit remain separate requirements. The receipt is checked
+    only after signed inputs authenticate; block digests are independent
+    published pre-capture commitments.
     """
     if type(v2_manifest_bytes) is not bytes:
         raise ValueError("v2 manifest must be immutable bytes")
@@ -97,16 +97,18 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
         trusted_checkout=trusted_checkout)
     verified_build = {key: receipt[key] for key in ("revision", "tree", "manifest_sha256")}
     if (not isinstance(arm_binary_roles, dict) or
-            set(arm_binary_roles) != {"fixed", "candidate"} or
-            any(not isinstance(role, str) or role not in artifact_scope["binaries"]
-                for role in arm_binary_roles.values())):
+            tuple(arm_binary_roles) != expected_cells or
+            any(not isinstance(roles, dict) or set(roles) != {"fixed", "candidate"}
+                or any(not isinstance(role, str) or role not in artifact_scope["binaries"]
+                       for role in roles.values())
+                for roles in arm_binary_roles.values())):
         raise ValueError("invalid independent arm binary roles")
     for cell, identity in zip(manifest["cells"], expected_cells):
         plan = scoring.validate_score_plan(scorer, inputs["plans"][identity],
                                            cell["score_plan_sha256"], cell,
                                            inputs["expected_phase"], identity, verified_build)
         for slot in plan["primary"] + plan["reserve"]:
-            for arm, role in arm_binary_roles.items():
+            for arm, role in arm_binary_roles[identity].items():
                 if slot["arm_descriptor"]["arms"][arm]["binary_sha256"] != artifact_scope["binaries"][role]:
                     raise ValueError("arm binary role mismatch")
 
