@@ -196,7 +196,13 @@ does not attribute CPU to individual classes. Memory has no such witness.
 `native_evidence.validate` is a synthetic-only binding prerequisite. It checks
 existing dual-signed evidence-acceptance records, exact independently supplied
 score-plan role pins and signed ordered plan index, and a distinct
-`successor-native-score-plan-v1` envelope containing the native geometry plan.
+`successor-native-score-plan-v2` envelope containing the native geometry plan,
+ordered classes, objective and evidence format. Each signed manifest cell must
+carry a `successor-native-cell-contract-v1` extension containing the same
+complete plan, classes, objective and evidence format. Canonical exact
+comparison covers geometry and every ordered committed block control. The
+existing v1 synthetic diagnostic envelope remains supported without a cell
+contract; a strict resolver must explicitly require v2. Mixed versions fail.
 Its `successor-native-evidence-v1` descriptor carries `phase`, `cell`,
 `score_plan_sha256`, `manifest_sha256`, and ordered `attempts`. Each attempt
 has `slot_id`, `order`, `descriptor_sha256`, `fixed_index_sha256` and
@@ -210,3 +216,80 @@ not integrate with `RoleResolver`, validate original-request operational
 authority, establish custody, read files, or permit real-mode use. A future
 resolver integration must preserve those independent checks and cannot turn
 synthetic results into qualification or release authorization.
+
+## Standalone scan diagnostic
+
+`scan_diagnostic.project` bounds a frozen scan ledger and projects its actual
+source recipe and ordered offsets and offer times. Equivalent seed values whose
+unused high bits change do not establish distinct work. `scan_diagnostic.inspect`
+audits bounded, pinned capture bytes through the frozen native scan reconciler,
+including its fixed/observe policy, cache, placement and resource checks.
+
+The default producer output omits the input witness. The optional
+`--input-witness` records parsed window, seed, sizes and ordered offer rows.
+`inspect_witnessed` checks those fields against an independently pinned
+ledger. This verifies reported parser input only; it does not establish
+execution identity, custody, runtime phases, qualification or release
+authorization. The diagnostic remains outside matrix and signed resolution.
+
+## Opt-in scan whole-arm and mixed matrix diagnostic
+
+`scan_arm.assemble` audits ordered fixed and candidate scan captures using
+committed scan plans, independently pinned canonical JSON ledgers and pinned
+capture bytes. It verifies producer-parsed input witnesses and the frozen
+fixed/observe policy checks. `scan_matrix.assemble` combines scan, saturated
+SMT and pressure diagnostics; it checks the entire matrix's ordered geometry,
+effective-work uniqueness, pins and byte bounds before decoding captures.
+Scan cells extend the pressure-shaped matrix cell with `ledger_pins`: an
+ordered slot list containing `id`, `coordinate`, `order`, and `blocks`, where
+each block pin hashes the canonical ASCII JSON rendering of its committed
+trace (sorted keys, compact separators, non-finite numbers rejected).
+
+These are opt-in diagnostics. The existing native matrix and signed evidence
+resolver do not accept scan through this path. Witnesses report producer-parsed
+inputs; they do not prove execution identity, independent custody, runtime
+phases, qualification or release authorization.
+
+## Synthetic signed scan snapshots
+
+The synthetic native resolver accepts scan cells only with an explicitly
+trusted frozen scan ledger validator and an independent `scan_ledger_pins` map.
+Each scan cell maps to the ordered `scan_arm` ledger-pin slots; the pins cover
+the canonical committed trace bytes, independently of the signed plan and
+arm-index pins. The signed plan must use native score-plan v2. Mixed scan and
+existing native cells retain matrix-wide effective-work checks, and all index
+metadata is checked before any block payload read. Metadata and block reads
+share the resolver's bounded budget.
+
+The resolver returns immutable pinned snapshots, not replay or authorization.
+The caller can pass those snapshots, independently authenticated plans, ledger
+pins and policy controls into `scan_matrix.assemble` for a diagnostic audit.
+The scan producer witness reports parsed input; independent process identity,
+phase timing and custody checks remain necessary for any real acceptance.
+
+## TCP parsed-input witness diagnostic
+
+The native I/O producer accepts `--input-witness` for TCP only. It records the
+parsed window, full seed and ordered offer IDs, times and deadlines, together
+with the versioned 257-byte frame recipe. The recipe and parsed seed and ID
+determine the generated frame bytes. Default producer output is unchanged.
+
+`tcp_input_witness.inspect` checks independently pinned ledger and capture
+bytes, strict witness equality, geometry bounds and the frozen TCP accounting
+and backend audit. A multishot fallback is reported as such. The result records
+producer-reported parser input only; it does not establish process identity,
+namespace isolation, independent custody or release qualification.
+
+## Synthetic signed FILE and cancellation snapshots
+
+The synthetic resolver accepts FILE and cancellation cells only with their
+independently trusted frozen adapters, ordered canonical ledger pins and an
+independent per-cell controls and contrast binding. Every signed v2 block must
+use the same CPU and family contrast, and the independent binding must match.
+Mixed plans retain matrix-wide effective-work checks, and index metadata is
+validated before block payload reads under the shared resolver byte budget.
+
+`native_file_cancel_binding.assemble` checks those independent bindings again
+before passing immutable snapshots to the paired family audit. These diagnostics
+do not establish execution identity, independent custody, phase timing or
+release qualification.

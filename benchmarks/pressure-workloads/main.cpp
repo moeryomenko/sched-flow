@@ -67,12 +67,15 @@ auto read_input() -> input {
   require(static_cast<bool>(std::cin >> fixture.mode >> fixture.cutoff >>
                             fixture.seal >> timeout >> no_observers >> count),
           "invalid pressure input header");
+  const bool successor_cancel = fixture.mode == "cancel-successor-v1";
   const bool successor_memory = fixture.mode == "memory-successor-v1";
 
   const bool successor_shutdown = fixture.mode == "shutdown-successor-v1";
-  if (successor_memory || successor_shutdown)
+  if (successor_cancel || successor_memory || successor_shutdown)
     fixture.successor_format = fixture.mode;
-  if (successor_memory)
+  if (successor_cancel)
+    fixture.mode = "cancel";
+  else if (successor_memory)
     fixture.mode = "memory";
   else if (successor_shutdown)
     fixture.mode = "shutdown";

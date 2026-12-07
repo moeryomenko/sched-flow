@@ -9,7 +9,8 @@ import json
 import re
 
 import native_geometry
-import native_matrix
+import native_tcp_binding
+import native_file_cancel_binding
 import scoring
 
 ARMS = ("fixed", "candidate")
@@ -45,7 +46,21 @@ def _digest(value):
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def load(directory_fd, expected, cells, arm_pins, limits, bounds):
+def load(
+    directory_fd,
+    expected,
+    cells,
+    arm_pins,
+    limits,
+    bounds,
+    *,
+    distinct_blocks=False,
+    scan_ledger=None,
+    cpu_adapter=None,
+    tcp_adapter=None,
+    file_adapter=None,
+    cancel_pressure=None
+):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
     cells is an ordered list of {plan, indexes}. Each indexes entry repeats a
@@ -54,11 +69,18 @@ def load(directory_fd, expected, cells, arm_pins, limits, bounds):
     independently authenticated SHA-256 of that exact index file. bounds has
     index_bytes, block_bytes and total_bytes; total includes indexes and blocks,
     counting every read including allowed repetitions. All index metadata is
-    validated before the first block read. Returned ordered pin and capture
-    lists match the existing native_matrix cell input shape. The caller must
-    authenticate these arguments, check arm authorization and use the exact
-    intended directory; a digest or path in an index grants no authority.
+    validated before the first block read. With distinct_blocks, every block
+    locator and digest must be unique; the default permits repetition within
+    an arm. Returned ordered pin and capture lists match the existing
+    native_matrix cell input shape.
+    Scan plans require an independently trusted scan_ledger validator. The
+    caller authenticates ledger pins before calling this transport loader.
+    CPU and TCP plans require their trusted adapters and prior ledger pin checks.
+    Caller must authenticate these arguments, check arm authorization and use
+    the exact intended directory; an index digest or path grants no authority.
     """
+    if type(distinct_blocks) is not bool:
+        raise ValueError("invalid distinct block policy")
     expected, cells, arm_pins, limits, bounds = copy.deepcopy(
         (expected, cells, arm_pins, limits, bounds)
     )
@@ -90,9 +112,31 @@ def load(directory_fd, expected, cells, arm_pins, limits, bounds):
             or identity["cell"] != cell["plan"].get("cell")
         ):
             raise ValueError("matrix identity mismatch")
-        native_matrix._family(cell["plan"])
+        native_file_cancel_binding.family(
+            cell["plan"],
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
+        )
         plans.append(cell["plan"])
-    native_geometry.validate_matrix(plans, limits, native_matrix._project)
+    native_file_cancel_binding.validate_work(
+        plans, scan_ledger, cpu_adapter, tcp_adapter, file_adapter, cancel_pressure
+    )
+    native_geometry.validate_matrix(
+        plans,
+        limits,
+        lambda plan, block: native_file_cancel_binding.project(
+            plan,
+            block,
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
+        ),
+    )
     requests, used, index_paths = [], set(), set()
     for cell in cells:
         plan = cell["plan"]
@@ -171,11 +215,14 @@ def load(directory_fd, expected, cells, arm_pins, limits, bounds):
                 raise ValueError("invalid block pin")
             name = _path(block["path"])
             if name in index_paths or (
-                name in owners and owners[name] != (identity, block["sha256"])
+                name in owners
+                and (distinct_blocks or owners[name] != (identity, block["sha256"]))
             ):
-                raise ValueError("block path reused outside its arm")
-            if block["sha256"] in digests and digests[block["sha256"]] != identity:
-                raise ValueError("block digest reused outside its arm")
+                raise ValueError("block path reused")
+            if block["sha256"] in digests and (
+                distinct_blocks or digests[block["sha256"]] != identity
+            ):
+                raise ValueError("block digest reused")
             owners[name] = (identity, block["sha256"])
             digests[block["sha256"]] = identity
         indexes[identity] = value["blocks"]

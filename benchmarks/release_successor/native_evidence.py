@@ -8,7 +8,10 @@ raw-stream hash semantics; this separate format binds arm index hashes.
 import authority
 import evidence_acceptance
 import native_geometry
-import native_matrix
+import native_scan_binding
+import native_cpu_binding
+import native_tcp_binding
+import native_file_cancel_binding
 import request
 
 
@@ -20,7 +23,17 @@ def validate(
     plan_pins,
     plan_index_bytes,
     descriptor_bytes,
-    limits
+    limits,
+    scan_ledger=None,
+    scan_ledger_pins=None,
+    cpu_adapter=None,
+    cpu_ledger_pins=None,
+    tcp_adapter=None,
+    tcp_ledger_pins=None,
+    file_adapter=None,
+    cancel_pressure=None,
+    io_ledger_pins=None,
+    io_bindings=None
 ):
     """Verify synthetic signatures and bind native metadata to exact plans.
 
@@ -28,6 +41,10 @@ def validate(
     excluding descriptor_sha256s. expected_cells is the independently obtained
     ordered list of (family, case, load) tuples. plan_bytes and descriptor_bytes
     follow that order; plan_pins is an independently authenticated role pin map.
+    Scan requires an independently trusted scan_ledger validator and ordered
+    independently authenticated scan_ledger_pins for every scan cell. CPU
+    cells require a trusted CPU adapter and independently pinned ledgers. TCP
+    cells require a trusted TCP adapter and independently pinned ledgers.
     Caller independently validates original-request authorization, scope and
     custody; this synthetic-only method grants no authority for real reads.
     """
@@ -86,7 +103,7 @@ def validate(
         or original.get("score_plan_sha256") != request.sha(plan_index_bytes)
     ):
         raise ValueError("signed score-plan index mismatch")
-    plans, descriptors = [], []
+    plans, descriptors, versions = [], [], set()
     for key, cell, raw_plan, raw_descriptor in zip(
         expected_cells, cells, plan_bytes, descriptor_bytes
     ):
@@ -98,12 +115,30 @@ def validate(
         ):
             raise ValueError("independent score-plan pin mismatch")
         envelope = authority._parse(raw_plan)
-        if (
-            type(envelope) is not dict
-            or set(envelope) != {"format", "plan"}
-            or envelope["format"] != "successor-native-score-plan-v1"
-        ):
+        if type(envelope) is not dict:
             raise ValueError("successor-native score plan required")
+        version = envelope.get("format")
+        if version == "successor-native-score-plan-v1":
+            if set(envelope) != {"format", "plan"} or "native_contract" in cell:
+                raise ValueError("mixed native metadata versions")
+        elif version == "successor-native-score-plan-v2":
+            fields = {"format", "plan", "classes", "objective", "evidence_format"}
+            if (
+                set(envelope) != fields
+                or type(envelope["objective"]) is not str
+                or not envelope["objective"]
+                or type(envelope["classes"]) is not list
+                or not envelope["classes"]
+                or any(
+                    type(value) is not str or not value for value in envelope["classes"]
+                )
+                or envelope["classes"] != sorted(set(envelope["classes"]))
+                or envelope["evidence_format"] != "successor-native-evidence-v1"
+            ):
+                raise ValueError("invalid successor-native score plan")
+        else:
+            raise ValueError("successor-native score plan required")
+        versions.add(version)
         plan = envelope["plan"]
         if (
             type(plan) is not dict
@@ -111,7 +146,40 @@ def validate(
             or plan.get("cell") != list(key)
         ):
             raise ValueError("native plan identity mismatch")
-        native_matrix._family(plan)
+        if (
+            native_file_cancel_binding.family(
+                plan,
+                scan_ledger,
+                cpu_adapter,
+                tcp_adapter,
+                file_adapter,
+                cancel_pressure,
+            )
+            in ("scan", "cpu", "tcp", "file", "cancel")
+            and version != "successor-native-score-plan-v2"
+        ):
+            raise ValueError("native family requires strict native plan v2")
+        if version == "successor-native-score-plan-v2":
+            geometry = plan.get("geometry")
+            if (
+                type(geometry) is not dict
+                or type(geometry.get("offers_per_block")) is not dict
+                or sorted(geometry["offers_per_block"]) != envelope["classes"]
+            ):
+                raise ValueError("native class coverage mismatch")
+            expected_contract = {
+                "format": "successor-native-cell-contract-v1",
+                "plan": plan,
+                "classes": envelope["classes"],
+                "objective": envelope["objective"],
+                "evidence_format": envelope["evidence_format"],
+            }
+            contract = cell.get("native_contract")
+            try:
+                if request.canonical(contract) != request.canonical(expected_contract):
+                    raise ValueError("native manifest contract mismatch")
+            except (TypeError, OverflowError) as error:
+                raise ValueError("invalid native manifest contract") from error
         descriptor = authority._parse(raw_descriptor)
         fields = {
             "format",
@@ -133,13 +201,49 @@ def validate(
             raise ValueError("native evidence identity mismatch")
         plans.append(plan)
         descriptors.append(descriptor)
-    native_geometry.validate_matrix(plans, limits, native_matrix._project)
+    if len(versions) != 1:
+        raise ValueError("mixed native metadata versions")
+    native_file_cancel_binding.validate_work(
+        plans, scan_ledger, cpu_adapter, tcp_adapter, file_adapter, cancel_pressure
+    )
+    projected = native_geometry.validate_matrix(
+        plans,
+        limits,
+        lambda plan, block: native_file_cancel_binding.project(
+            plan,
+            block,
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
+        ),
+    )
+    if scan_ledger is not None or scan_ledger_pins is not None:
+        native_scan_binding.validate_pins(plans, scan_ledger_pins)
+    if cpu_adapter is not None or cpu_ledger_pins is not None:
+        native_cpu_binding.validate_pins(plans, cpu_ledger_pins)
+    if tcp_adapter is not None or tcp_ledger_pins is not None:
+        native_tcp_binding.validate_pins(plans, tcp_ledger_pins)
+    if (
+        file_adapter is not None
+        or cancel_pressure is not None
+        or io_ledger_pins is not None
+        or io_bindings is not None
+    ):
+        native_file_cancel_binding.validate_pins_and_controls(
+            plans, io_ledger_pins, io_bindings
+        )
     signed_attempts, expected_attempts, arm_pins = original.get("attempts"), [], {}
-    for key, plan, descriptor in zip(expected_cells, plans, descriptors):
+    for key, plan, descriptor, slot_projections in zip(
+        expected_cells, plans, descriptors, projected, strict=True
+    ):
         attempts = descriptor["attempts"]
         if type(attempts) is not list or len(attempts) != len(plan["slots"]):
             raise ValueError("native attempt coverage mismatch")
-        for slot, attempt in zip(plan["slots"], attempts):
+        for slot, attempt, blocks in zip(
+            plan["slots"], attempts, slot_projections, strict=True
+        ):
             fields = {
                 "slot_id",
                 "order",
@@ -156,10 +260,6 @@ def validate(
                 or attempt["descriptor_sha256"] != slot_hash
             ):
                 raise ValueError("native attempt descriptor mismatch")
-            blocks = [
-                native_geometry._digest(native_matrix._project(plan, block))
-                for block in slot["blocks"]
-            ]
             arms = (
                 ["fixed", "candidate"]
                 if slot["order"] == "fixed-first"
@@ -173,7 +273,7 @@ def validate(
                     slot_id=slot["id"],
                     order=slot["order"],
                     descriptor_sha256=slot_hash,
-                    effective_block_sha256=blocks,
+                    effective_block_sha256=list(blocks),
                     arms=arms,
                 )
             )
