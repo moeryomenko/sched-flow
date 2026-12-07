@@ -6,10 +6,14 @@ of the recovery protocol. It does not open inputs, start processes, or verify
 requests, signatures, reservations, capture bytes, teardown, or eligibility
 for reserves. Callers must validate the complete frozen request independently.
 
-Create a fresh SQLite database with `initialize(connection)`, close it, then
-use `connect(path)` for each operation and close each connection when done.
-The caller owns store creation and its private directory. `claim(connection,
-request_sha256, phase, attempts, primary_ordinals)` atomically reserves the ordered complete
+Create a fresh SQLite database with `initialize(connection, store_id)`, close it, then
+use `connect(path, expected_store_id)` for each operation and close each connection when done.
+The caller owns store creation and its private directory. Each write checks the
+synthetic marker, schema version and store identity in its transaction. The
+composition passes the independently authenticated request store ID. Raw
+SQLite connections are rejected. The marker is a local guard, not an
+authenticated identity: copied or forged databases cannot be distinguished. `claim(connection,
+request_sha256, phase, attempts, primary_ordinals, expected_store_id=...)` atomically reserves the ordered complete
 attempt list, including reserves, and each ordered effective-block digest.
 `primary_ordinals` is a set of zero-based positions independently derived from
 the validated plans; this synthetic model cannot verify that classification.
@@ -30,7 +34,7 @@ ordinal is the zero-based request attempt position. The nonempty ordered
 `effective_blocks` list must exactly match the reserved digests in the same
 order, on each arm; phase must match the claim. The row stores that list as
 compact ASCII JSON as an internal representation, not a wire commitment.
-The operation also enforces arm order. Schema version 4 rejects earlier
+The operation also enforces arm order. Schema version 5 rejects earlier
 synthetic databases; no migration or reset is provided. After synthetic capture and teardown,
 `captured(connection, handle, capture_sha256)` records the supplied hash.
 After the first arm it returns a live continuation, which must be supplied as

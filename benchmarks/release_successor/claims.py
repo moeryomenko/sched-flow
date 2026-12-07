@@ -33,11 +33,30 @@ def _transaction(db):
         raise
 
 
-def initialize(db):
+class _SyntheticConnection(sqlite3.Connection):
+    pass
+
+
+def _verify(db, expected_store_id):
+    if not isinstance(db, _SyntheticConnection) or db.store_id != expected_store_id:
+        raise Refused("synthetic store identity mismatch")
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()
+        marker = db.execute("SELECT format, store_id FROM synthetic_store").fetchall()
+    except sqlite3.Error as exc:
+        raise Refused("invalid synthetic store") from exc
+    if version != (5,) or marker != [("release-synthetic-store-v1", expected_store_id)]:
+        raise Refused("invalid synthetic store marker or identity")
+
+
+def initialize(db, store_id):
     """Initialize an empty, caller-owned synthetic database connection."""
+    if not isinstance(store_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", store_id):
+        raise Refused("invalid synthetic store ID")
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA synchronous = EXTRA")
     db.executescript("""
+    CREATE TABLE synthetic_store (format TEXT NOT NULL, store_id TEXT NOT NULL);
     CREATE TABLE claims (request TEXT PRIMARY KEY, phase TEXT NOT NULL);
     CREATE TABLE attempts (
         request TEXT NOT NULL REFERENCES claims, ordinal INTEGER NOT NULL,
@@ -57,22 +76,27 @@ def initialize(db):
         UNIQUE (request, ordinal, position),
         FOREIGN KEY (request, ordinal) REFERENCES attempts(request, ordinal)
     );
-    PRAGMA user_version = 4;
+    PRAGMA user_version = 5;
     """)
+    with db:
+        db.execute("INSERT INTO synthetic_store VALUES (?, ?)", ("release-synthetic-store-v1", store_id))
 
 
-def connect(path):
+def connect(path, expected_store_id):
     """Open an existing synthetic store; the caller must close the connection."""
-    db = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
+    db = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5, factory=_SyntheticConnection)
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA synchronous = EXTRA")
-    if db.execute("PRAGMA user_version").fetchone() != (4,):
+    db.store_id = expected_store_id
+    try:
+        _verify(db, expected_store_id)
+    except BaseException:
         db.close()
-        raise Refused("not a synthetic claim store")
+        raise
     return db
 
 
-def claim(db, request_sha256, phase, attempts, primary_ordinals):
+def claim(db, request_sha256, phase, attempts, primary_ordinals, *, expected_store_id):
     """Reserve every supplied attempt and ordered effective block atomically."""
     _digest(request_sha256)
     if phase not in ("calibration", "held-out") or not attempts:
@@ -82,6 +106,7 @@ def claim(db, request_sha256, phase, attempts, primary_ordinals):
         raise Refused("invalid primary ordinals")
     try:
         with _transaction(db):
+            _verify(db, expected_store_id)
             db.execute("INSERT INTO claims VALUES (?, ?)", (request_sha256, phase))
             for ordinal, attempt in enumerate(attempts):
                 if set(attempt) != {"family", "case", "load", "slot_id", "descriptor_sha256", "effective_block_sha256", "arms", "order"}:
@@ -133,6 +158,7 @@ def start(db, request_sha256, phase, ordinal, arm, effective_blocks, continuatio
     if type(ordinal) is not int or ordinal < 0:
         raise Refused("invalid ordinal")
     with _transaction(db):
+        _verify(db, db.store_id if isinstance(db, _SyntheticConnection) else None)
         row = db.execute("SELECT first_arm, is_primary FROM attempts JOIN claims USING (request) WHERE request = ? AND ordinal = ? AND phase = ?", (request_sha256, ordinal, phase)).fetchone()
         if row is None:
             raise Refused("unknown attempt")
@@ -166,6 +192,7 @@ def captured(db, started, capture_sha256):
     if not isinstance(started, _Started) or started.db is not db or started.used:
         raise Refused("invalid live started handle")
     with _transaction(db):
+        _verify(db, db.store_id if isinstance(db, _SyntheticConnection) else None)
         changed = db.execute("UPDATE arms SET capture_sha256 = ? WHERE sequence = ? AND capture_sha256 IS NULL", (capture_sha256, started.sequence)).rowcount
         if changed != 1:
             raise Refused("unknown or completed arm")

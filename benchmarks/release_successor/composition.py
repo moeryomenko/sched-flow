@@ -53,4 +53,4 @@ def claim_synthetic(db, **inputs):
     """Validate the immutable byte snapshot, then claim the synthetic database."""
     record, primary = _check(**inputs)
     claims.claim(db, request.sha(inputs["request_bytes"]), record["phase"],
-                 record["attempts"], primary)
+                 record["attempts"], primary, expected_store_id=record["store_id"])

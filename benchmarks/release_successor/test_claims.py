@@ -25,37 +25,37 @@ class ClaimsTest(unittest.TestCase):
         self.path = Path(self.directory.name) / "test.db"
         db = sqlite3.connect(self.path)
         try:
-            claims.initialize(db)
+            claims.initialize(db, "store")
         finally:
             db.close()
-        self.db = claims.connect(self.path)
+        self.db = claims.connect(self.path, "store")
         self.addCleanup(lambda: self.db.close())
 
     def test_atomic_all_slots_and_blocks(self):
-        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11), attempt("reserve", 12)], {0})
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11), attempt("reserve", 12)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(2), "held-out", [attempt("other", 13), attempt("third", 12)], {0})
+            claims.claim(self.db, digest(2), "held-out", [attempt("other", 13), attempt("third", 12)], {0}, expected_store_id="store")
         self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (1,))
-        claims.claim(self.db, digest(2), "held-out", [attempt("other", 13)], {0})
+        claims.claim(self.db, digest(2), "held-out", [attempt("other", 13)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(3), "held-out", [attempt("reserve", 14)], {0})
+            claims.claim(self.db, digest(3), "held-out", [attempt("reserve", 14)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(1), "calibration", [attempt("new", 15)], {0})
+            claims.claim(self.db, digest(1), "calibration", [attempt("new", 15)], {0}, expected_store_id="store")
 
     def test_cross_phase_slot_and_block_reuse_are_rejected(self):
-        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0})
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(2), "held-out", [attempt("one", 12)], {0})
+            claims.claim(self.db, digest(2), "held-out", [attempt("one", 12)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(2), "held-out", [attempt("other", 11)], {0})
-        claims.claim(self.db, digest(2), "held-out", [attempt("other", 12)], {0})
+            claims.claim(self.db, digest(2), "held-out", [attempt("other", 11)], {0}, expected_store_id="store")
+        claims.claim(self.db, digest(2), "held-out", [attempt("other", 12)], {0}, expected_store_id="store")
 
     def test_block_multiplicity_is_preserved_but_not_reused(self):
         slot = attempt("one", 11)
         slot["effective_block_sha256"].append(digest(11))
-        claims.claim(self.db, digest(1), "calibration", [slot], {0})
+        claims.claim(self.db, digest(1), "calibration", [slot], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(2), "held-out", [attempt("two", 11)], {0})
+            claims.claim(self.db, digest(2), "held-out", [attempt("two", 11)], {0}, expected_store_id="store")
         handle = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11), digest(11)])
         claims.captured(self.db, handle, digest(30))
         self.assertEqual(self.db.execute("SELECT digest FROM blocks ORDER BY position").fetchall(), [(digest(11),), (digest(11),)])
@@ -64,17 +64,17 @@ class ClaimsTest(unittest.TestCase):
         invalid = attempt("one", 11)
         invalid["order"] = "candidate-first"
         with self.assertRaises(claims.Refused):
-            claims.claim(self.db, digest(1), "calibration", [invalid], {0})
+            claims.claim(self.db, digest(1), "calibration", [invalid], {0}, expected_store_id="store")
         self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))
 
     def test_concurrent_claim(self):
         barrier = threading.Barrier(2)
         def worker(n):
-            db = claims.connect(self.path)
+            db = claims.connect(self.path, "store")
             try:
                 barrier.wait()
                 try:
-                    claims.claim(db, digest(n), "calibration", [attempt("slot", n + 20)], {0})
+                    claims.claim(db, digest(n), "calibration", [attempt("slot", n + 20)], {0}, expected_store_id="store")
                     return True
                 except claims.Refused:
                     return False
@@ -85,10 +85,10 @@ class ClaimsTest(unittest.TestCase):
         self.assertEqual(sorted(result), [False, True])
 
     def test_started_is_spent_after_interruption(self):
-        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0})
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0}, expected_store_id="store")
         started = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11)])
         self.db.close()
-        self.db = claims.connect(self.path)
+        self.db = claims.connect(self.path, "store")
         with self.assertRaises(claims.Refused):
             claims.captured(self.db, started, digest(30))
         for arm in ("fixed", "candidate"):
@@ -99,7 +99,7 @@ class ClaimsTest(unittest.TestCase):
     def test_start_requires_ordered_frozen_blocks_and_phase(self):
         slot = attempt("one", 11)
         slot["effective_block_sha256"].append(digest(12))
-        claims.claim(self.db, digest(1), "calibration", [slot], {0})
+        claims.claim(self.db, digest(1), "calibration", [slot], {0}, expected_store_id="store")
         for phase, blocks in (("held-out", [digest(11), digest(12)]),
                               ("calibration", [digest(12), digest(11)]),
                               ("calibration", [digest(11)])):
@@ -107,7 +107,7 @@ class ClaimsTest(unittest.TestCase):
                 claims.start(self.db, digest(1), phase, 0, "fixed", blocks)
         self.assertEqual(self.db.execute("SELECT count(*) FROM arms").fetchone(), (0,))
         self.db.close()
-        self.db = claims.connect(self.path)
+        self.db = claims.connect(self.path, "store")
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(12), digest(11)])
         handle = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11), digest(12)])
@@ -118,17 +118,17 @@ class ClaimsTest(unittest.TestCase):
                          [('["' + digest(11) + '","' + digest(12) + '"]',)] * 2)
 
     def test_second_start_is_spent_after_interruption(self):
-        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0})
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)], {0}, expected_store_id="store")
         first = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11)])
         continuation = claims.captured(self.db, first, digest(30))
         claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)], continuation)
         self.db.close()
-        self.db = claims.connect(self.path)
+        self.db = claims.connect(self.path, "store")
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)])
 
     def test_reserve_and_incomplete_attempt_block_progress(self):
-        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11), attempt("reserve", 12), attempt("later", 13)], {0, 2})
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11), attempt("reserve", 12), attempt("later", 13)], {0, 2}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "calibration", 1, "fixed", [digest(12)])
         first = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11)])
@@ -136,7 +136,7 @@ class ClaimsTest(unittest.TestCase):
             claims.start(self.db, digest(1), "calibration", 2, "fixed", [digest(13)])
         continuation = claims.captured(self.db, first, digest(30))
         self.db.close()
-        self.db = claims.connect(self.path)
+        self.db = claims.connect(self.path, "store")
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)], continuation)
         with self.assertRaises(claims.Refused):
@@ -145,10 +145,10 @@ class ClaimsTest(unittest.TestCase):
     def test_stale_schema_rejected(self):
         self.db.execute("PRAGMA user_version = 1")
         with self.assertRaises(claims.Refused):
-            claims.connect(self.path)
+            claims.connect(self.path, "store")
 
     def test_order_and_capture(self):
-        claims.claim(self.db, digest(1), "held-out", [attempt("one", 11)], {0})
+        claims.claim(self.db, digest(1), "held-out", [attempt("one", 11)], {0}, expected_store_id="store")
         with self.assertRaises(claims.Refused):
             claims.start(self.db, digest(1), "held-out", 0, "candidate", [digest(11)])
         first = claims.start(self.db, digest(1), "held-out", 0, "fixed", [digest(11)])

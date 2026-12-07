@@ -37,9 +37,9 @@ class CompositionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         path = Path(self.temp.name) / "claims.db"
         db = sqlite3.connect(path)
-        claims.initialize(db)
+        claims.initialize(db, "store")
         db.close()
-        self.db = claims.connect(path)
+        self.db = claims.connect(path, "store")
         self.addCleanup(self.db.close)
 
     def test_validate_and_claim(self):
@@ -49,6 +49,33 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT is_primary FROM attempts").fetchall(), [(1,)])
         with self.assertRaises(claims.Refused):
             composition.claim_synthetic(self.db, **self.args)
+
+    def test_wrong_and_raw_stores_are_not_written(self):
+        other_path = Path(self.temp.name) / "other.db"
+        raw = sqlite3.connect(other_path)
+        claims.initialize(raw, "other")
+        raw.close()
+        other = claims.connect(other_path, "other")
+        try:
+            with self.assertRaises(claims.Refused):
+                composition.claim_synthetic(other, **self.args)
+            self.assertEqual(other.execute("SELECT count(*) FROM claims").fetchone(), (0,))
+        finally:
+            other.close()
+        foreign = sqlite3.connect(other_path)
+        try:
+            with self.assertRaises(claims.Refused):
+                composition.claim_synthetic(foreign, **self.args)
+            self.assertEqual(foreign.execute("SELECT count(*) FROM claims").fetchone(), (0,))
+            foreign.execute("DELETE FROM synthetic_store")
+            foreign.commit()
+            with self.assertRaises(claims.Refused):
+                composition.claim_synthetic(foreign, **self.args)
+            self.assertEqual(foreign.execute("SELECT count(*) FROM claims").fetchone(), (0,))
+        finally:
+            foreign.close()
+        with self.assertRaises(claims.Refused):
+            claims.connect(other_path, "store")
 
     def test_invalid_inputs_never_claim(self):
         for field in ("owner_bytes", "custodian_bytes", "cohort_bytes", "conditions_bytes", "request_bytes"):
