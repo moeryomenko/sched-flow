@@ -105,6 +105,50 @@ def validate_plan(plan, limits, project):
         raise ValueError("malformed successor plan") from error
 
 
+def validate_population_capacity(plan, requirements):
+    """Reject geometry that cannot reach the verifier-derived floors in one arm.
+
+    Call after validating the exact plan and deriving applicable requirements.
+    Scheduled offers only bound potential observations. Raw replay still has
+    to prove every required population separately for each captured arm.
+    """
+    if not isinstance(requirements, list) or not requirements:
+        raise ValueError("missing applicable population requirements")
+    try:
+        geometry = plan["geometry"]
+        blocks = geometry["blocks"]
+        offers = geometry["offers_per_block"]
+        if not _positive(blocks) or not isinstance(offers, dict):
+            raise ValueError("invalid population geometry")
+        keys = set()
+        for rule in requirements:
+            scope, population, metric, floor = (
+                rule[key] for key in ("scope", "population", "metric", "minimum_count")
+            )
+            if (not isinstance(population, str) or not population
+                    or not isinstance(metric, str) or not metric
+                    or type(floor) is not int or floor < 0):
+                raise ValueError("invalid applicable population requirement")
+            identity = (scope, population, metric)
+            if identity in keys:
+                raise ValueError("duplicate applicable population requirement")
+            keys.add(identity)
+            if scope == "class":
+                offered = offers.get(population)
+                if not _positive(offered):
+                    raise ValueError(f"unplanned class population: {population}")
+                upper = blocks * offered
+            elif (scope, population) in (("lifecycle-v1", "@lifecycle"), ("run", "@run")):
+                # One lifecycle duration or run resource observation per block.
+                upper = blocks
+            else:
+                raise ValueError("unknown applicable population scope")
+            if upper < floor:
+                raise ValueError(f"population cannot reach floor: {scope}/{population}/{metric}")
+    except (KeyError, TypeError) as error:
+        raise ValueError("invalid applicable population requirement or geometry") from error
+
+
 def validate_matrix(plans, limits, project):
     """Reject effective block reuse across independently authenticated plans."""
     if not isinstance(plans, list) or not plans:

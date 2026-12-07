@@ -54,6 +54,29 @@ class GeometryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.validate_plan(plan, LIMITS, project)
 
+    def test_population_floors_are_per_arm_and_per_class(self):
+        plan = fixture()
+        plan["geometry"]["blocks"] = 100
+        plan["geometry"]["offers_per_block"] = {"normal": 100, "small": 1}
+        rule = {"scope": "class", "population": "normal", "metric": "p99",
+                "minimum_count": 10_000}
+        self.assertIsNone(native.validate_population_capacity(plan, [rule]))
+        for changes in ({"minimum_count": 10_001}, {"population": "small"},
+                        {"population": "unknown"}, {"minimum_count": True}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                native.validate_population_capacity(plan, [dict(rule, **changes)])
+
+    def test_lifecycle_counts_only_one_observation_per_block(self):
+        plan = fixture()
+        plan["geometry"]["blocks"] = 100
+        plan["geometry"]["offers_per_block"]["normal"] = 1_000_000
+        rule = {"scope": "lifecycle-v1", "population": "@lifecycle",
+                "metric": "lifecycle-p99", "minimum_count": 10_000}
+        with self.assertRaisesRegex(ValueError, "cannot reach"):
+            native.validate_population_capacity(plan, [rule])
+        plan["geometry"]["blocks"] = 10_000
+        self.assertIsNone(native.validate_population_capacity(plan, [rule]))
+
     def test_cross_phase_effective_reuse(self):
         held = fixture()
         calibration = fixture("calibration")
