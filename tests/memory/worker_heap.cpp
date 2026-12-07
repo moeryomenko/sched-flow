@@ -91,6 +91,12 @@ int main() {
       block = heap.allocate(32, 16);
       check(block);
     }
+    m::worker_heap::deallocate_remote(directory, blocks[0]);
+    m::worker_heap::deallocate_remote(directory, blocks[1]);
+    check(heap.collect_remote(1, 1) == 1);
+    check(heap.allocate(32, 16) == blocks[0]);
+    check(heap.collect_remote(1, 1) == 1);
+    check(heap.allocate(32, 16) == blocks[1]);
     std::atomic<bool> start{false};
     std::atomic<unsigned> done{0};
     std::array<std::thread, 4> producers;

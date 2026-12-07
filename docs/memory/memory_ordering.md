@@ -16,7 +16,8 @@ owner-only outstanding count. The mutex serializes producers and collection,
 so no compare-and-swap or ABA-sensitive operation occurs. An allocation is
 not reusable until collected. A producer delayed before publication retains a
 live allocation counted as outstanding, so collection cannot make it reusable.
-Repeated calls scan records round-robin. Each call examines at most
+Publication appends to a FIFO, so later producers cannot overtake an older
+pending block. Repeated calls scan records round-robin. Each call examines at most
 `max_slabs` records and transfers at most `max_blocks` blocks; mutex waiting is
 not time bounded. An idle owner must be scheduled to collect: ownership transfer
 and collection by a successor are deferred to M08.

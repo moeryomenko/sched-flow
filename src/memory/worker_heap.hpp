@@ -31,6 +31,7 @@ struct worker_slab {
   worker_slab *next{};
   std::mutex remote_mutex;
   free_node *remote_pending{};
+  free_node *remote_tail{};
 };
 
 // Exclusive worker identity is supplied by the caller and is independent of
@@ -91,9 +92,13 @@ public:
     auto *slab = static_cast<worker_slab *>(guard.get());
     assert(slab);
     std::lock_guard lock(slab->remote_mutex);
-    slab->remote_pending =
-        std::construct_at(static_cast<worker_slab::free_node *>(p),
-                          worker_slab::free_node{slab->remote_pending});
+    auto *node = std::construct_at(static_cast<worker_slab::free_node *>(p),
+                                   worker_slab::free_node{nullptr});
+    if (slab->remote_tail)
+      slab->remote_tail->next = node;
+    else
+      slab->remote_pending = node;
+    slab->remote_tail = node;
   }
 
   // Owner-only; examines at most max_slabs and collects at most max_blocks.
@@ -113,6 +118,8 @@ public:
       while (slab.remote_pending && collected < max_blocks) {
         auto *node = slab.remote_pending;
         slab.remote_pending = node->next;
+        if (!slab.remote_pending)
+          slab.remote_tail = nullptr;
         bool const was_full = slab.free == nullptr;
         node->next = slab.free;
         slab.free = node;
@@ -179,6 +186,7 @@ private:
     slab->free = nullptr;
     slab->next = nullptr;
     slab->remote_pending = nullptr;
+    slab->remote_tail = nullptr;
     if (!directory_.insert(data, cls.slab_size, slab)) {
       slab->base = nullptr;
       // If permission restoration fails, the unused range remains reserved
