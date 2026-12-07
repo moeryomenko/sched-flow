@@ -12,7 +12,7 @@ from test_whole_arm_score import fixture
 from test_authority import encoded, digest
 
 
-class EvidenceAcceptanceTests(unittest.TestCase):
+class SigningFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -55,6 +55,7 @@ class EvidenceAcceptanceTests(unittest.TestCase):
     def resign(self, args, acceptance):
         args.update(acceptance_request_bytes=acceptance, owner_bytes=self.signed('owner', acceptance), custodian_bytes=self.signed('custodian', acceptance))
 
+class EvidenceAcceptanceTests(SigningFixture, unittest.TestCase):
     def test_valid_both_phases_and_reuse(self):
         for phase in ('calibration', 'held-out'):
             args = self.inputs(phase)
@@ -92,7 +93,7 @@ class EvidenceAcceptanceTests(unittest.TestCase):
             evidence_acceptance.validate(**changed)
 
 
-class RoleCompositionTests(EvidenceAcceptanceTests):
+class RoleCompositionTests(SigningFixture, unittest.TestCase):
     def test_composed_snapshots_and_mixed_cells(self):
         for phase in ('calibration', 'held-out'):
             args = self.inputs(phase)
@@ -184,7 +185,7 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
             with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**kwargs)
 
 
-class SignedReplayControl(EvidenceAcceptanceTests):
+class SignedReplayControl(SigningFixture, unittest.TestCase):
     def test_signed_single_cell_synthetic_matrix(self):
         # One synthetic cell exercises the composition; it is not a release matrix.
         captures = self.root / 'nested' / 'captures'
