@@ -122,62 +122,23 @@ def inspect(
     for block, raw, pin in zip(
         slot["blocks"], captured["arms"][arm], pinned["arms"][arm], strict=True
     ):
-        trace = block["trace"]
-        audit = pressure_replay.bind(
-            trace,
-            pressure_arm._controls(trace, "shutdown", plan["cell"][2]),
+        sample, block_reasons, timed_out, observed, late = _observe(
+            block,
             raw,
             pin,
+            plan["cell"][2],
+            arm,
+            policy_controls,
             pressure=pressure,
             native_blocks=native_blocks,
             native_policy=native_policy,
-            contrast=dict(version=1, arm=arm, controls=policy_controls),
-            include_populations=True,
         )
-        capture = json.loads(
-            raw,
-            object_pairs_hook=pressure_replay._object,
-            parse_constant=pressure_replay._nonfinite,
-        )
-        if type(capture.get("lost_records")) is not int or capture["lost_records"] != 0:
-            reasons.add("trace loss unavailable or nonzero")
-        if audit["policy_contrast"]["exercised"] is not True:
-            reasons.add("policy not exercised")
-        if audit["populations"].get("unsubmitted", 0) != 0:
-            reasons.add("unsubmitted offers")
-        if capture["timed_out"] is True:
-            hard_timeout = True
-            reasons.add("shutdown timed out before quiescence")
-        else:
-            seal, quiet = capture["seal_start_ns"], capture["quiescent_ns"]
-            if (
-                type(seal) is not int
-                or type(quiet) is not int
-                or not 0 <= seal <= quiet
-            ):
-                raise ValueError("invalid audited lifecycle timestamp")
-            samples.append(quiet - seal)
-        frozen_trace = dict(
-            version=2,
-            mode="shutdown",
-            cutoff_ns=trace["cutoff_ns"],
-            offers=trace["offers"],
-        )
-        normalize = (
-            native_blocks["normalize"]
-            if isinstance(native_blocks, dict)
-            else native_blocks.normalize
-        )
-        for offer, row in zip(
-            trace["offers"], normalize("shutdown", frozen_trace, capture), strict=True
-        ):
-            if offer["offer_ns"] < trace["cutoff_ns"]:
-                arrival = row.get("arrival", row["submit"])
-                if arrival is not None:
-                    if type(arrival) is not int or arrival < offer["offer_ns"]:
-                        raise ValueError("invalid shutdown producer timing")
-                    lag_total[row["population"]] += 1
-                    lag_late[row["population"]] += arrival - offer["offer_ns"] > 250000
+        reasons.update(block_reasons)
+        hard_timeout |= timed_out
+        lag_total.update(observed)
+        lag_late.update(late)
+        if sample is not None:
+            samples.append(sample)
     if any(100 * lag_late[k] > n for k, n in lag_total.items()):
         reasons.add("producer-lag-p99")
     report = dict(
@@ -202,3 +163,75 @@ def inspect(
         "observed" if distribution["p99"] is not None else "insufficient-population"
     )
     return report
+
+
+def _observe(
+    block,
+    raw,
+    pin,
+    load,
+    arm,
+    policy_controls,
+    *,
+    pressure,
+    native_blocks,
+    native_policy
+):
+    """Audit and extract one shutdown lifecycle without retaining raw bytes."""
+    reasons, lag_total, lag_late = set(), Counter(), Counter()
+    hard_timeout = False
+    trace = block["trace"]
+    audit = pressure_replay.bind(
+        trace,
+        pressure_arm._controls(trace, "shutdown", load),
+        raw,
+        pin,
+        pressure=pressure,
+        native_blocks=native_blocks,
+        native_policy=native_policy,
+        contrast=dict(version=1, arm=arm, controls=policy_controls),
+        include_populations=True,
+    )
+    capture = json.loads(
+        raw,
+        object_pairs_hook=pressure_replay._object,
+        parse_constant=pressure_replay._nonfinite,
+    )
+    if type(capture.get("lost_records")) is not int or capture["lost_records"] != 0:
+        reasons.add("trace loss unavailable or nonzero")
+    if audit["policy_contrast"]["exercised"] is not True:
+        reasons.add("policy not exercised")
+    if audit["populations"].get("unsubmitted", 0) != 0:
+        reasons.add("unsubmitted offers")
+    if capture["timed_out"] is True:
+        hard_timeout = True
+        sample = None
+        reasons.add("shutdown timed out before quiescence")
+    else:
+        seal, quiet = capture["seal_start_ns"], capture["quiescent_ns"]
+        if type(seal) is not int or type(quiet) is not int or not 0 <= seal <= quiet:
+            raise ValueError("invalid audited lifecycle timestamp")
+        sample = quiet - seal
+    frozen_trace = dict(
+        version=2,
+        mode="shutdown",
+        cutoff_ns=trace["cutoff_ns"],
+        offers=trace["offers"],
+    )
+    normalize = (
+        native_blocks["normalize"]
+        if isinstance(native_blocks, dict)
+        else native_blocks.normalize
+    )
+    for offer, row in zip(
+        trace["offers"], normalize("shutdown", frozen_trace, capture), strict=True
+    ):
+        if offer["offer_ns"] < trace["cutoff_ns"]:
+            arrival = row.get("arrival", row["submit"])
+            if arrival is not None:
+                if type(arrival) is not int or arrival < offer["offer_ns"]:
+                    raise ValueError("invalid shutdown producer timing")
+                lag_total[row["population"]] += 1
+                lag_late[row["population"]] += arrival - offer["offer_ns"] > 250000
+
+    return sample, reasons, hard_timeout, lag_total, lag_late
