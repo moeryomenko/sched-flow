@@ -55,23 +55,43 @@ int main() {
       check(s && s->owner == &owner && s->outstanding == 1);
     }
 
+    auto *contents = static_cast<unsigned char *>(p);
+    for (std::size_t i = 0; i < 32; ++i)
+      contents[i] = static_cast<unsigned char>(i);
+
     cpu_set_t oldset;
     CPU_ZERO(&oldset);
     if (sched_getaffinity(0, sizeof(oldset), &oldset) == 0) {
-      int cpu = -1;
-      for (int i = 0; i < CPU_SETSIZE; ++i)
-        if (CPU_ISSET(i, &oldset))
-          cpu = i;
-      if (cpu >= 0) {
+      std::array<int, 2> cpus{-1, -1};
+      for (int i = 0; i < CPU_SETSIZE && cpus[1] < 0; ++i) {
+        if (CPU_ISSET(i, &oldset)) {
+          if (cpus[0] < 0)
+            cpus[0] = i;
+          else
+            cpus[1] = i;
+        }
+      }
+      if (cpus[1] >= 0) {
         cpu_set_t one;
         CPU_ZERO(&one);
-        CPU_SET(cpu, &one);
+        CPU_SET(cpus[0], &one);
         check(sched_setaffinity(0, sizeof(one), &one) == 0);
+        check(sched_getcpu() == cpus[0]);
+        CPU_ZERO(&one);
+        CPU_SET(cpus[1], &one);
+        check(sched_setaffinity(0, sizeof(one), &one) == 0);
+        check(sched_getcpu() == cpus[1]);
+      }
+      for (std::size_t i = 0; i < 32; ++i)
+        check(contents[i] == static_cast<unsigned char>(i));
+      {
+        auto ref = directory.lookup(p);
+        auto *s = static_cast<m::worker_slab *>(ref.get());
+        check(s && s->owner == &owner && s->outstanding == 1);
       }
       heap.deallocate(p);
       p = heap.allocate(32, 16);
       check(p);
-
       check(sched_setaffinity(0, sizeof(oldset), &oldset) == 0);
     }
     heap.deallocate(p);
