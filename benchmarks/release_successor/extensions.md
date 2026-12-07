@@ -338,3 +338,17 @@ sample or one whose bracket crosses the cutoff leaves the peak unavailable.
 With `retention=True`, the paired FILE audit reports a run-scoped peak for a
 slot and arm only when every promised block has exact evidence. The signed
 FILE snapshot adapter exposes the same check as `file_retention=True`.
+
+## Memory retained-byte diagnostic
+
+The single-block memory audit binds the successor wire and capture to
+independent pins and replays the native root-account lease transitions. An
+accepted demand that reaches the 3,145,728-byte root cap and finishes before
+the cutoff proves that run's exact peak; lower or cutoff-ambiguous evidence
+remains unavailable. This does not establish a class peak or score an arm.
+
+The paired pressure audit accepts `retention=True` and independently pinned
+ordered memory input wires via `ledger_pins`. It reports a separate peak for
+each slot and arm only when every promised block has a distinct capture and
+an exact single-block result. The ordinary output remains unchanged unless
+this diagnostic is requested. Neither form confers qualification authority.

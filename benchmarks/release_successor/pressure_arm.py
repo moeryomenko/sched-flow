@@ -6,9 +6,11 @@ This module establishes neither custody nor qualification.
 
 import copy
 import hashlib
+import json
 import re
 
 import memory_input
+import memory_retention as memory_retention_audit
 import native_geometry
 import pressure_replay
 import shutdown_input
@@ -63,7 +65,9 @@ def assemble(
     *,
     pressure,
     native_blocks,
-    native_policy
+    native_policy,
+    retention=False,
+    ledger_pins=None,
 ):
     """Audit ordered capture bytes, retaining actual per-arm populations.
 
@@ -71,10 +75,14 @@ def assemble(
     list of digests (pins) or bytes (captures). All byte checks precede JSON
     parsing. Callers must independently authenticate every input and module.
     """
-    plan, pins, captures, policy_controls = copy.deepcopy(
-        (plan, pins, captures, policy_controls)
+    if type(retention) is not bool or (not retention and ledger_pins is not None):
+        raise ValueError("invalid memory retention option")
+    plan, pins, captures, policy_controls, ledger_pins = copy.deepcopy(
+        (plan, pins, captures, policy_controls, ledger_pins)
     )
     _preflight(plan, limits, pins, captures, budget, policy_controls)
+    if retention:
+        _retention_pins(plan, ledger_pins, pins)
     return _replay(
         plan,
         pins,
@@ -83,7 +91,45 @@ def assemble(
         pressure=pressure,
         native_blocks=native_blocks,
         native_policy=native_policy,
+        retention=retention,
     )
+
+
+def _retention_pins(plan, ledger_pins, pins):
+    """Check every independently supplied ordered memory wire pin."""
+    if (
+        plan["cell"][0] != "memory"
+        or type(ledger_pins) is not list
+        or len(ledger_pins) != len(plan["slots"])
+    ):
+        raise ValueError("memory retention ledger pin coverage mismatch")
+    seen = set()
+    for captured in pins:
+        for arm in ARMS:
+            for digest in captured["arms"][arm]:
+                if digest in seen:
+                    raise ValueError("memory retention capture reused")
+                seen.add(digest)
+    for slot, entry in zip(plan["slots"], ledger_pins, strict=True):
+        if (
+            type(entry) is not dict
+            or set(entry) != {"id", "coordinate", "order", "blocks"}
+            or any(
+                type(entry[k]) is not type(slot[k]) or entry[k] != slot[k]
+                for k in ("id", "coordinate", "order")
+            )
+            or type(entry["blocks"]) is not list
+            or len(entry["blocks"]) != len(slot["blocks"])
+        ):
+            raise ValueError("memory retention ledger pin identity mismatch")
+        for block, pin in zip(slot["blocks"], entry["blocks"], strict=True):
+            wire = memory_input.wire(block["trace"]).encode("ascii")
+            if (
+                not 0 < len(wire) <= memory_retention_audit.MAX_WIRE_BYTES
+                or type(pin) is not str
+                or hashlib.sha256(wire).hexdigest() != pin
+            ):
+                raise ValueError("memory retention ledger pin mismatch")
 
 
 def _preflight(plan, limits, pins, captures, budget, policy_controls):
@@ -149,13 +195,23 @@ def _preflight(plan, limits, pins, captures, budget, policy_controls):
 
 
 def _replay(
-    plan, pins, captures, policy_controls, *, pressure, native_blocks, native_policy
+    plan,
+    pins,
+    captures,
+    policy_controls,
+    *,
+    pressure,
+    native_blocks,
+    native_policy,
+    retention=False,
 ):
     output = []
     for slot, pinned, captured in zip(plan["slots"], pins, captures):
         arms = {}
+        retention_arms = {}
         for arm in ARMS:
             blocks = []
+            peaks = []
             for index, descriptor in enumerate(slot["blocks"]):
                 trace = descriptor["trace"]
                 raw, digest = captured["arms"][arm][index], pinned["arms"][arm][index]
@@ -170,14 +226,43 @@ def _replay(
                     contrast=dict(version=1, arm=arm, controls=policy_controls),
                     include_populations=True,
                 )
+                if retention:
+                    decoded = json.loads(
+                        raw,
+                        object_pairs_hook=pressure_replay._object,
+                        parse_constant=pressure_replay._nonfinite,
+                    )
+                    peak = memory_retention_audit._inspect_audited(
+                        trace, decoded, plan["geometry"]["measurement_ns"], arm, summary
+                    )["peak_retained_bytes"]
+                    peaks.append(peak)
                 blocks.append(dict(sha256=digest, replay=summary))
             arms[arm] = blocks
+            if retention:
+                retention_arms[arm] = dict(
+                    exact_blocks=sum(peak is not None for peak in peaks),
+                    blocks=len(peaks),
+                    peak_retained_bytes=(
+                        max(peaks) if all(peak is not None for peak in peaks) else None
+                    ),
+                )
         output.append(
             dict(
                 id=slot["id"],
                 coordinate=slot["coordinate"],
                 order=slot["order"],
                 arms=arms,
+                **(
+                    {
+                        "retention": {
+                            "format": "memory-arm-retention-diagnostic-v1",
+                            "cutoff_ns": plan["geometry"]["measurement_ns"],
+                            "arms": retention_arms,
+                        }
+                    }
+                    if retention
+                    else {}
+                ),
             )
         )
     return dict(

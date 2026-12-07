@@ -88,6 +88,20 @@ def inspect(
             object_pairs_hook=pressure_replay._object,
             parse_constant=pressure_replay._nonfinite,
         )
+        return _inspect_audited(trace, raw, cutoff_ns, arm, report)
+    except (
+        KeyError,
+        TypeError,
+        IndexError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ) as error:
+        raise ValueError("malformed memory retention capture") from error
+
+
+def _inspect_audited(trace, raw, cutoff_ns, arm, report):
+    """Use a pinned trace and raw capture already audited by pressure_replay."""
+    try:
         samples, events = raw["samples"], raw["events"]
         if (
             raw["unit_bytes"] != UNIT_BYTES
