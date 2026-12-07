@@ -11,7 +11,7 @@ class CaptureBindingTest(unittest.TestCase):
         self.scope = dict(host_id="host", boot_id="boot", cgroup_id="group", cpus=[1, 2], memory_max_bytes=10, memory_swap_max_bytes=0, scratch_max_bytes=3, network="none")
         cell = dict(family="scan", case="case", load="load")
         manifest = request.canonical(dict(cells=[cell]))
-        conditions = request.canonical(dict(format="release-network-conditions-v1", cells=[cell | {"network": "none"}]))
+        conditions = request.canonical(dict(format="release-network-conditions-v1", lab_conditions_sha256=request.sha(b"lab"), cells=[cell | {"network": "none"}]))
         reservation = dict(format="release-reservation-v3", id="reservation", candidate_revision="a" * 40, candidate_tree="b" * 40, manifest_sha256=request.sha(manifest), host_id="host", cgroup_id="group", cpus=[1, 2], memory_max_bytes=10, memory_swap_max_bytes=0, scratch_max_bytes=3, network="none", not_before_ns=1, expires_ns=2, conditions_sha256=request.sha(conditions))
         raw = request.canonical(reservation)
         pin = request.sha(raw)
@@ -23,7 +23,7 @@ class CaptureBindingTest(unittest.TestCase):
         for arm in ("fixed", "candidate"):
             observations[("slot", arm)] = dict(phase="calibration", request_sha256=request.sha(signed), reservation_sha256=pin, **cell, slot_id="slot", arm=arm, capture_sha256=attempts[0][arm + "_sha256"], candidate_revision="a" * 40, candidate_tree="b" * 40, network="none", namespace_id=None, isolation_verified=True, unexpected_access=False, loopback_only=False)
             namespaces[("slot", arm)] = None
-        self.args = dict(reservation_bytes=raw, reservation_sha256=pin, phase_manifest_sha256=request.sha(manifest), build_receipt_sha256="d" * 64, candidate_revision="a" * 40, candidate_tree="b" * 40, phase="calibration", evidence=evidence, trusted_capture_scope=self.scope, trusted_boot_id="boot", conditions_bytes=conditions, manifest_bytes=manifest, request_bytes=signed, request_sha256=request.sha(signed), expected_cell=("scan", "case", "load"), trusted_observations=observations, trusted_namespaces=namespaces)
+        self.args = dict(reservation_bytes=raw, reservation_sha256=pin, phase_manifest_sha256=request.sha(manifest), build_receipt_sha256="d" * 64, candidate_revision="a" * 40, candidate_tree="b" * 40, phase="calibration", evidence=evidence, trusted_capture_scope=self.scope, trusted_boot_id="boot", conditions_bytes=conditions, lab_conditions_bytes=b"lab", expected_lab_conditions_sha256=request.sha(b"lab"), manifest_bytes=manifest, request_bytes=signed, request_sha256=request.sha(signed), expected_cell=("scan", "case", "load"), trusted_observations=observations, trusted_namespaces=namespaces)
 
     def rebind(self, args, reservation):
         raw = request.canonical(reservation)
@@ -91,7 +91,7 @@ class CaptureBindingTest(unittest.TestCase):
         args["expected_cell"] = ("ordinary-tcp", "case", "load")
         args["manifest_bytes"] = request.canonical(dict(cells=[cell]))
         args["phase_manifest_sha256"] = request.sha(args["manifest_bytes"])
-        args["conditions_bytes"] = request.canonical(dict(format="release-network-conditions-v1", cells=[cell | {"network": "private-netns-ipv4-loopback"}]))
+        args["conditions_bytes"] = request.canonical(dict(format="release-network-conditions-v1", lab_conditions_sha256=request.sha(b"lab"), cells=[cell | {"network": "private-netns-ipv4-loopback"}]))
         reservation = request.parse(args["reservation_bytes"])
         reservation.update(network="private-netns-ipv4-loopback", manifest_sha256=args["phase_manifest_sha256"], conditions_sha256=request.sha(args["conditions_bytes"]))
         signed = request.parse(args["request_bytes"])

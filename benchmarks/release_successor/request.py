@@ -75,11 +75,12 @@ _NETWORK_FAMILIES = frozenset(("scan", "chase", "mixed-ts-ves", "saturated-smt",
 
 def validate_network_conditions(conditions_bytes, cells, entitlement):
     """Validate the signed ordered cell projection against a trusted manifest."""
-    conditions = fields(parse(conditions_bytes), "format cells")
+    conditions = fields(parse(conditions_bytes), "format lab_conditions_sha256 cells")
     if conditions["format"] != "release-network-conditions-v1" or not isinstance(cells, list) or not cells:
         raise Invalid("invalid network conditions")
     if entitlement not in ("none", "private-netns-ipv4-loopback"):
         raise Invalid("invalid network entitlement")
+    digest(conditions["lab_conditions_sha256"])
     expected = []
     seen = set()
     for cell in cells:
@@ -99,14 +100,14 @@ def validate_network_conditions(conditions_bytes, cells, entitlement):
     return {tuple(row[k] for k in ("family", "case", "load")): row["network"] for row in expected}
 
 def validate(*, request_bytes, manifest_bytes, reservation_bytes, conditions_bytes,
-             cohort_bytes, index_bytes, plans, effective_blocks, pins, now_ns):
+             cohort_bytes, index_bytes, plans, effective_blocks, pins, now_ns, lab_conditions_bytes):
     """Validate links only; plans and ordered block digests need independent audit.
 
     plans and effective_blocks map (family, case, load) to exact plan bytes and
     per-slot ordered digests respectively. pins independently supplies request,
     manifest, reservation, conditions, build receipt, store, phase, revision and tree. Raises Invalid.
     """
-    fields(pins, "request manifest reservation conditions build_receipt store_id phase revision tree")
+    fields(pins, "request manifest reservation conditions lab_conditions build_receipt store_id phase revision tree")
     for value, name in ((request_bytes, "request"), (manifest_bytes, "manifest"),
                         (reservation_bytes, "reservation"), (conditions_bytes, "conditions")):
         if sha(value) != digest(pins[name]):
@@ -141,6 +142,10 @@ def validate(*, request_bytes, manifest_bytes, reservation_bytes, conditions_byt
     if not reservation["not_before_ns"] <= now_ns < reservation["expires_ns"] or reservation["network"] not in ("none", "private-netns-ipv4-loopback"):
         raise Invalid("invalid reservation interval or network")
     validate_network_conditions(conditions_bytes, manifest["cells"], reservation["network"])
+    if (type(lab_conditions_bytes) is not bytes or
+            sha(lab_conditions_bytes) != digest(pins["lab_conditions"]) or
+            parse(conditions_bytes)["lab_conditions_sha256"] != pins["lab_conditions"]):
+        raise Invalid("independent lab conditions mismatch")
     cohort = fields(parse(cohort_bytes), "format phase cohort_id attempts")
     if sha(cohort_bytes) != digest(request["cohort_commitment_sha256"]) or cohort["format"] != "release-cohort-v3" or cohort["phase"] != phase or canonical(cohort["attempts"]) != canonical(request["attempts"]):
         raise Invalid("cohort mismatch")

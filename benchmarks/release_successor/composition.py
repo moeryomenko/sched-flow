@@ -12,10 +12,10 @@ import scoring
 def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
            expected_phase, now_ns, request_bytes, manifest_bytes, reservation_bytes,
            conditions_bytes, cohort_bytes, index_bytes, plans, effective_blocks,
-           expected_conditions_sha256, expected_mode):
+           expected_conditions_sha256, expected_lab_conditions_sha256, lab_conditions_bytes, expected_mode):
     # Snapshot all mutable caller inputs before either validator runs.
     raw = (trust_bytes, owner_bytes, custodian_bytes, request_bytes, manifest_bytes,
-           reservation_bytes, conditions_bytes, cohort_bytes, index_bytes)
+           reservation_bytes, conditions_bytes, lab_conditions_bytes, cohort_bytes, index_bytes)
     if any(type(value) is not bytes for value in raw):
         raise ValueError("records must be immutable bytes")
     plans = dict(plans)
@@ -30,13 +30,15 @@ def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
             "manifest": trust["phase_manifest_sha256"],
             "reservation": trust["reservation_sha256"],
             "conditions": expected_conditions_sha256,
+            "lab_conditions": expected_lab_conditions_sha256,
             "build_receipt": trust["build_receipt_sha256"],
             "store_id": trust["store_id"], "phase": expected_phase,
             "revision": trust["candidate_revision"], "tree": trust["candidate_tree"]}
     request.validate(request_bytes=request_bytes, manifest_bytes=manifest_bytes,
                      reservation_bytes=reservation_bytes, conditions_bytes=conditions_bytes,
                      cohort_bytes=cohort_bytes, index_bytes=index_bytes, plans=plans,
-                     effective_blocks=effective_blocks, pins=pins, now_ns=now_ns)
+                     effective_blocks=effective_blocks, pins=pins, now_ns=now_ns,
+                     lab_conditions_bytes=lab_conditions_bytes)
     manifest = request.parse(manifest_bytes)
     primary, ordinal = set(), 0
     for cell in manifest["cells"]:

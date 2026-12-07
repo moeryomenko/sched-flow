@@ -13,6 +13,7 @@ def bind(*, reservation_bytes, reservation_sha256, phase_manifest_sha256,
          build_receipt_sha256, candidate_revision, candidate_tree, phase,
          evidence, trusted_capture_scope, trusted_boot_id, conditions_bytes,
          manifest_bytes, request_bytes, request_sha256, expected_cell, trusted_observations,
+         lab_conditions_bytes, expected_lab_conditions_sha256,
          trusted_namespaces):
     """Return a snapshot of the trusted scope after all bindings match.
 
@@ -53,6 +54,10 @@ def bind(*, reservation_bytes, reservation_sha256, phase_manifest_sha256,
     if (signed_request.get("phase") != phase or signed_request.get("reservation_sha256") != reservation_sha256 or
             signed_request.get("manifest_sha256") != phase_manifest_sha256):
         raise ValueError("request identity mismatch")
+    if (type(lab_conditions_bytes) is not bytes or
+            request.sha(lab_conditions_bytes) != request.digest(expected_lab_conditions_sha256) or
+            request.parse(conditions_bytes).get("lab_conditions_sha256") != expected_lab_conditions_sha256):
+        raise ValueError("lab conditions mismatch")
     manifest = request.parse(manifest_bytes)
     modes = request.validate_network_conditions(conditions_bytes, manifest.get("cells"), reservation["network"])
     if not isinstance(expected_cell, tuple) or expected_cell not in modes:

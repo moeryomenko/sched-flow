@@ -90,7 +90,7 @@ class Tests(unittest.TestCase):
             "v2-manifest": args["v2_manifest_bytes"], "v2-preflight": b"abc",
             "phase-manifest": args["manifest_bytes"], "methodology": b"abc", "spec": b"abc",
             "build-receipt": args["receipt_bytes"], "reservation": args["reservation_bytes"],
-            "reservation-conditions": args["conditions_bytes"], "cohort": args["cohort_bytes"],
+            "reservation-conditions": args["conditions_bytes"], "lab-conditions": args["lab_conditions_bytes"], "cohort": args["cohort_bytes"],
             "score-plan-index": args["index_bytes"], "request": args["request_bytes"],
             "owner-decision": args["owner_bytes"], "custodian-decision": args["custodian_bytes"],
             r.cell_role("score-plan", *cells[0]): args["plans"][cells[0]],
@@ -111,6 +111,7 @@ class Tests(unittest.TestCase):
         call = dict(trust_bytes=json.dumps(trust).encode(), expected_trust_sha256="f" * 64,
                     expected_phase="calibration", now_ns=5, expected_cells=cells,
                     expected_conditions_sha256=hashlib.sha256(content["reservation-conditions"]).hexdigest(),
+                    expected_lab_conditions_sha256=hashlib.sha256(content["lab-conditions"]).hexdigest(),
                     effective_blocks=args["effective_blocks"], expected_real_owner_key_id="1" * 64,
                     expected_real_custodian_key_id="2" * 64, scorer=args["scorer"],
                     artifact_scope=args["artifact_scope"], arm_binary_roles=args["arm_binary_roles"],
@@ -186,7 +187,7 @@ class Tests(unittest.TestCase):
     def test_phase_role_coverage(self):
         cells = [("family", "é/a", "e\u0301"), ("other", "case", "load")]
         roots = {"v2-manifest", "v2-preflight", "phase-manifest", "methodology",
-                 "spec", "build-receipt", "reservation", "reservation-conditions",
+                 "spec", "build-receipt", "reservation", "reservation-conditions", "lab-conditions",
                  "cohort", "score-plan-index", "request", "owner-decision",
                  "custodian-decision"}
         held = {"qualification", "qualification-request", "qualification-owner-decision",

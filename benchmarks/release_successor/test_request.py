@@ -17,13 +17,14 @@ def fixture(repeat=False):
     cell = {"family": key[0], "case": key[1], "load": key[2], "score_plan_sha256": request.sha(plan)}
     revision, tree = "1" * 40, "2" * 40
     manifest = data({"format": "release-calibration-manifest-v3", "candidate_revision": revision, "candidate_tree": tree, "cells": [cell]})
-    conditions = data({"format": "release-network-conditions-v1", "cells": [{"family": "scan", "case": "case", "load": "load", "network": "none"}]})
+    lab_conditions_bytes = b"conditions"
+    conditions = data({"format": "release-network-conditions-v1", "lab_conditions_sha256": request.sha(lab_conditions_bytes), "cells": [{"family": "scan", "case": "case", "load": "load", "network": "none"}]})
     reservation = data({"format": "release-reservation-v3", "id": "reservation", "candidate_revision": revision, "candidate_tree": tree, "manifest_sha256": request.sha(manifest), "host_id": "host", "cgroup_id": "group", "cpus": [1, 2], "memory_max_bytes": 1, "memory_swap_max_bytes": 0, "scratch_max_bytes": 1, "network": "none", "not_before_ns": 1, "expires_ns": 10, "conditions_sha256": request.sha(conditions)})
     attempt = {"family": "scan", "case": "case", "load": "load", "slot_id": "slot", "order": "fixed-first", "descriptor_sha256": slot["ledger_sha256"], "effective_block_sha256": blocks, "arms": ["fixed", "candidate"]}
     cohort = data({"format": "release-cohort-v3", "phase": "calibration", "cohort_id": "cohort", "attempts": [attempt]})
     index = data([{"family": "scan", "case": "case", "load": "load", "sha256": request.sha(plan)}])
     req = data({"format": "release-request-v3", "phase": "calibration", "store_id": "store", "manifest_sha256": request.sha(manifest), "build_receipt_sha256": "0" * 64, "reservation_sha256": request.sha(reservation), "cohort_commitment_sha256": request.sha(cohort), "score_plan_sha256": request.sha(index), "evidence_index_sha256": None, "attempts": [attempt]})
-    return dict(request_bytes=req, manifest_bytes=manifest, reservation_bytes=reservation, conditions_bytes=conditions, cohort_bytes=cohort, index_bytes=index, plans={key: plan}, effective_blocks={key: {"slot": blocks}}, pins={"request": request.sha(req), "manifest": request.sha(manifest), "reservation": request.sha(reservation), "conditions": request.sha(conditions), "build_receipt": "0" * 64, "store_id": "store", "phase": "calibration", "revision": revision, "tree": tree}, now_ns=5)
+    return dict(lab_conditions_bytes=lab_conditions_bytes, request_bytes=req, manifest_bytes=manifest, reservation_bytes=reservation, conditions_bytes=conditions, cohort_bytes=cohort, index_bytes=index, plans={key: plan}, effective_blocks={key: {"slot": blocks}}, pins={"request": request.sha(req), "manifest": request.sha(manifest), "reservation": request.sha(reservation), "conditions": request.sha(conditions), "lab_conditions": request.sha(lab_conditions_bytes), "build_receipt": "0" * 64, "store_id": "store", "phase": "calibration", "revision": revision, "tree": tree}, now_ns=5)
 
 
 class BindingTest(unittest.TestCase):
@@ -44,6 +45,17 @@ class BindingTest(unittest.TestCase):
             args["now_ns"] = now
             with self.assertRaises(request.Invalid):
                 request.validate(**args)
+
+    def test_lab_conditions_require_independent_bytes_and_pin(self):
+        for field in ("lab_conditions_bytes",):
+            args = fixture()
+            args[field] += b" "
+            with self.assertRaises(request.Invalid):
+                request.validate(**args)
+        args = fixture()
+        args["pins"]["lab_conditions"] = "f" * 64
+        with self.assertRaises(request.Invalid):
+            request.validate(**args)
 
     def test_cohort_index_and_blocks(self):
         for field in ("cohort_bytes", "index_bytes"):
@@ -73,7 +85,7 @@ class BindingTest(unittest.TestCase):
         cells = [dict(family="scan", case="c", load="l"), dict(family="ordinary-tcp", case="c", load="l")]
         entries = [cells[0] | {"network": "none"}, cells[1] | {"network": "private-netns-ipv4-loopback"}]
         def conditions(rows):
-            return data(dict(format="release-network-conditions-v1", cells=rows))
+            return data(dict(format="release-network-conditions-v1", lab_conditions_sha256=request.sha(b"conditions"), cells=rows))
         request.validate_network_conditions(conditions(entries), cells, "private-netns-ipv4-loopback")
         for rows in (entries[::-1], entries[:1], entries + entries[:1], [entries[0], entries[1] | {"network": "none"}], [entries[0] | {"network": "invalid"}, entries[1]]):
             with self.subTest(rows=rows), self.assertRaises(request.Invalid):

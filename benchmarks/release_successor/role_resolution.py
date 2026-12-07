@@ -23,9 +23,9 @@ import scoring
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _SINGLETONS = frozenset((
     "v2-manifest", "v2-preflight", "phase-manifest", "methodology", "spec",
-    "build-receipt", "reservation", "reservation-conditions", "cohort",
+    "build-receipt", "reservation", "reservation-conditions", "lab-conditions", "cohort",
     "score-plan-index", "request", "owner-decision", "custodian-decision",
-    "matrix-score", "evidence-index", "evidence-acceptance-request",
+    "matrix-score", "evidence-index", "network-observation-index", "evidence-acceptance-request",
     "evidence-owner-decision", "evidence-custodian-decision",
 ))
 _CELL = frozenset((
@@ -62,7 +62,7 @@ def required_phase_roles(phase, scope, cells):
                 for cell in cells) or len(set(cells)) != len(cells)):
         raise ValueError("invalid independent phase, scope or cells")
     roles = ["v2-manifest", "v2-preflight", "phase-manifest", "methodology",
-             "spec", "build-receipt", "reservation", "reservation-conditions",
+             "spec", "build-receipt", "reservation", "reservation-conditions", "lab-conditions",
              "cohort", "score-plan-index", "request", "owner-decision",
              "custodian-decision"]
     kinds = ["score-plan"]
@@ -169,7 +169,7 @@ class RoleResolver:
 
     def validate_pre_capture_metadata(self, *, trust_bytes, expected_trust_sha256,
                                       expected_phase, now_ns, expected_cells,
-                                      expected_conditions_sha256, effective_blocks,
+                                      expected_conditions_sha256, expected_lab_conditions_sha256, effective_blocks,
                                       expected_real_owner_key_id,
                                       expected_real_custodian_key_id, scorer,
                                       artifact_scope, arm_binary_roles,
@@ -204,6 +204,7 @@ class RoleResolver:
         receipt_bytes = self.read("build-receipt", trust["build_receipt_sha256"])
         reservation_bytes = self.read("reservation", trust["reservation_sha256"])
         conditions_bytes = self.read("reservation-conditions", expected_conditions_sha256)
+        lab_conditions_bytes = self.read("lab-conditions", expected_lab_conditions_sha256)
         cohort_bytes = self.read("cohort", record["cohort_commitment_sha256"])
         index_bytes = self.read("score-plan-index", record["score_plan_sha256"])
         cells = manifest["cells"]
@@ -217,9 +218,10 @@ class RoleResolver:
             owner_bytes=owner, custodian_bytes=custodian,
             expected_phase=expected_phase, now_ns=now_ns, request_bytes=signed,
             manifest_bytes=manifest_bytes, reservation_bytes=reservation_bytes,
-            conditions_bytes=conditions_bytes, cohort_bytes=cohort_bytes,
+            conditions_bytes=conditions_bytes, lab_conditions_bytes=lab_conditions_bytes, cohort_bytes=cohort_bytes,
             index_bytes=index_bytes, plans=plans, effective_blocks=effective_blocks,
             expected_conditions_sha256=expected_conditions_sha256,
+            expected_lab_conditions_sha256=expected_lab_conditions_sha256,
             v2_manifest_bytes=v2_bytes, expected_real_owner_key_id=expected_real_owner_key_id,
             expected_real_custodian_key_id=expected_real_custodian_key_id,
             scorer=scorer, expected_cells=expected_cells, receipt_bytes=receipt_bytes,
@@ -525,6 +527,63 @@ class RoleResolver:
             evidence_index_bytes=index_bytes, descriptor_sha256s=pins)
         return original, manifest, acceptance, owner, custodian, index_bytes, descriptors
 
+    def resolve_signed_network_observations(self, *, trust_bytes, expected_trust_sha256,
+                                            expected_mode, expected_phase, now_ns,
+                                            expected_original_request_sha256, expected_cells):
+        """Resolve byte snapshots pinned by v4 decisions; this proves no isolation.
+
+        The independently authenticated trust and request pins establish signed
+        endorsement only. Callers must separately authenticate observation
+        provenance and establish that the observed boundaries were enforced.
+        """
+        accepted = self.validate_evidence_acceptance(
+            trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+            expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
+            expected_original_request_sha256=expected_original_request_sha256,
+            expected_cells=expected_cells)
+        original, _, acceptance_bytes, _, _, _, descriptors = accepted
+        acceptance = authority._parse(acceptance_bytes)
+        if acceptance.get("format") != "release-evidence-acceptance-request-v4":
+            raise ValueError("signed network observations require v4 acceptance")
+        raw = self.read("network-observation-index", acceptance["network_observation_index_sha256"])
+        index = authority._parse(raw)
+        authority._fields(index, "format request_sha256 entries")
+        if index["format"] != "release-network-observation-index-v1" or index["request_sha256"] != authority._sha(original) or not isinstance(index["entries"], list):
+            raise ValueError("invalid network observation index")
+        expected = []
+        for cell, descriptor in zip(expected_cells, descriptors, strict=True):
+            attempts = authority._parse(descriptor).get("attempts")
+            if not isinstance(attempts, list):
+                raise ValueError("invalid evidence attempts")
+            for attempt in attempts:
+                if not isinstance(attempt, dict):
+                    raise ValueError("invalid evidence attempt")
+                for arm in ("fixed", "candidate"):
+                    if attempt.get(arm + "_sha256") is not None:
+                        expected.append((*cell, attempt.get("slot_id"), arm, attempt[arm + "_sha256"]))
+        entries = index["entries"]
+        if not expected or len(entries) != len(expected) or len(set(expected)) != len(expected):
+            raise ValueError("network observation coverage mismatch")
+        index_parent = self._entries["network-observation-index"][1].split("/")[:-1]
+        results = {}
+        for entry, identity in zip(entries, expected, strict=True):
+            authority._fields(entry, "family case load slot_id arm capture_sha256 sha256 path")
+            if tuple(entry[k] for k in ("family", "case", "load", "slot_id", "arm", "capture_sha256")) != identity:
+                raise ValueError("network observation identity mismatch")
+            authority._hex(entry["sha256"])
+            path = entry["path"]
+            if (not isinstance(path, str) or not path or path.startswith("/") or
+                    "\\" in path or "\x00" in path or
+                    any(part in ("", ".", "..") for part in path.split("/"))):
+                raise ValueError("invalid network observation path")
+            with self._lock:
+                snapshot = scoring.read_capture_snapshot(
+                    self._directory_fd, "/".join((*index_parent, path)), entry["sha256"],
+                    min(self._max_file, self._remaining))
+                self._remaining -= len(snapshot)
+            results[identity[:-1]] = snapshot
+        return results
+
     def replay_accepted_cells(self, *, scorer, trust_bytes, expected_trust_sha256,
                               expected_mode, expected_phase, now_ns,
                               expected_original_request_sha256, expected_cells,
@@ -540,6 +599,8 @@ class RoleResolver:
         cell's capture reads. Metadata is reread during replay and each read
         counts against this resolver's existing total byte budget.
         """
+        if expected_mode == "real":
+            raise ValueError("real accepted replay requires independently verified network custody")
         accepted = self.validate_evidence_acceptance(
             trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
             expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,

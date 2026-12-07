@@ -94,6 +94,59 @@ class EvidenceAcceptanceTests(SigningFixture, unittest.TestCase):
 
 
 class RoleCompositionTests(SigningFixture, unittest.TestCase):
+    def test_v4_signed_network_observation_snapshots(self):
+        args = self.inputs("calibration")
+        cell = ("scan", "case", "load")
+        manifest = json.loads(args["phase_manifest_bytes"])
+        manifest["cells"] = [dict(zip(("family", "case", "load"), cell))]
+        manifest_bytes = encoded(manifest)
+        trust = json.loads(args["trust_bytes"])
+        trust["phase_manifest_sha256"] = digest(manifest_bytes)
+        args["trust_bytes"] = encoded(trust)
+        args["expected_trust_sha256"] = digest(args["trust_bytes"])
+        original = json.loads(args["original_request_bytes"])
+        original["manifest_sha256"] = digest(manifest_bytes)
+        original_bytes = encoded(original)
+        args["expected_original_request_sha256"] = digest(original_bytes)
+        descriptor = encoded(dict(format="release-evidence-v3", family=cell[0], case=cell[1], load=cell[2], phase="calibration", manifest_sha256=digest(manifest_bytes), build_receipt_sha256=trust["build_receipt_sha256"], score_plan_sha256="a" * 64, receipts_sha256="a" * 64, qualification_sha256=None, artifact_scope={}, capture_scope={}, attempts=[dict(slot_id="slot", fixed_sha256="1" * 64, candidate_sha256="2" * 64)]))
+        evidence_index = encoded(dict(format="release-evidence-index-v3", manifest_sha256=digest(manifest_bytes), entries=[dict(path="descriptor", sha256=digest(descriptor))]))
+        observations = [encoded(dict(arm=arm, sample=arm)) for arm in ("fixed", "candidate")]
+        entries = [dict(family=cell[0], case=cell[1], load=cell[2], slot_id="slot", arm=arm, capture_sha256=pin * 64, sha256=digest(raw), path=arm) for arm, pin, raw in zip(("fixed", "candidate"), ("1", "2"), observations)]
+        observation_index = encoded(dict(format="release-network-observation-index-v1", request_sha256=digest(original_bytes), entries=entries))
+        acceptance = encoded(dict(format="release-evidence-acceptance-request-v4", request_sha256=digest(original_bytes), evidence_index_sha256=digest(evidence_index), network_observation_index_sha256=digest(observation_index), store_id="store"))
+        objects = [("request", original_bytes), ("phase-manifest", manifest_bytes), ("evidence-index", evidence_index), ("evidence-acceptance-request", acceptance), ("evidence-owner-decision", self.signed("owner", acceptance)), ("evidence-custodian-decision", self.signed("custodian", acceptance)), (role_resolution.cell_role("evidence", *cell), descriptor), ("network-observation-index", observation_index)]
+        transport = []
+        for number, (role, data) in enumerate(objects):
+            path = "descriptor" if role.startswith("evidence/") else "object-" + str(number)
+            (self.root / path).write_bytes(data)
+            transport.append(dict(role=role, path=path, sha256=digest(data)))
+        for arm, raw in zip(("fixed", "candidate"), observations):
+            (self.root / arm).write_bytes(raw)
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        def resolver():
+            return role_resolution.RoleResolver(fd, encoded(dict(format="release-inputs-v3", objects=transport)), max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=1000000)
+        kwargs = {key: args[key] for key in ("trust_bytes", "expected_trust_sha256", "expected_mode", "expected_phase", "now_ns", "expected_original_request_sha256")}
+        kwargs["expected_cells"] = [cell]
+        resolved = resolver().resolve_signed_network_observations(**kwargs)
+        self.assertEqual(list(resolved.values()), observations)
+        (self.root / "fixed").write_bytes(observations[0] + b" ")
+        with self.assertRaises(ValueError):
+            resolver().resolve_signed_network_observations(**kwargs)
+        (self.root / "fixed").write_bytes(observations[0])
+        swapped_index = encoded(dict(format="release-network-observation-index-v1", request_sha256=digest(original_bytes), entries=list(reversed(entries))))
+        swapped_acceptance = encoded(dict(format="release-evidence-acceptance-request-v4", request_sha256=digest(original_bytes), evidence_index_sha256=digest(evidence_index), network_observation_index_sha256=digest(swapped_index), store_id="store"))
+        for number, data in ((3, swapped_acceptance), (4, self.signed("owner", swapped_acceptance)), (5, self.signed("custodian", swapped_acceptance)), (7, swapped_index)):
+            (self.root / ("object-" + str(number))).write_bytes(data)
+            transport[number]["sha256"] = digest(data)
+        with self.assertRaises(ValueError):
+            resolver().resolve_signed_network_observations(**kwargs)
+        (self.root / "object-4").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            resolver().resolve_signed_network_observations(**kwargs)
+        with self.assertRaisesRegex(ValueError, "independently verified network custody"):
+            resolver().replay_accepted_cells(scorer=None, build=None, artifact_scope={}, cell_bindings={}, **(kwargs | {"expected_mode": "real"}))
+
     def test_composed_snapshots_and_mixed_cells(self):
         for phase in ('calibration', 'held-out'):
             args = self.inputs(phase)

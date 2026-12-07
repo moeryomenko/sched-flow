@@ -35,7 +35,7 @@ class CompositionTests(unittest.TestCase):
             message.write_bytes(encoded(payload))
             subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(helper.keys[role][0]), "-in", str(message), "-out", str(signature)], check=True)
             return encoded(dict(format="release-decision-v3", role=role, key_id=helper.trust[role + "_key_id"], payload=payload, signature=signature.read_bytes().hex()))
-        self.args = dict(inputs, trust_bytes=trust, expected_trust_sha256=digest(trust), owner_bytes=decision("owner"), custodian_bytes=decision("custodian"), expected_phase="calibration", expected_conditions_sha256=pins["conditions"])
+        self.args = dict(inputs, trust_bytes=trust, expected_trust_sha256=digest(trust), owner_bytes=decision("owner"), custodian_bytes=decision("custodian"), expected_phase="calibration", expected_conditions_sha256=pins["conditions"], expected_lab_conditions_sha256=pins["lab_conditions"])
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         path = Path(self.temp.name) / "claims.db"

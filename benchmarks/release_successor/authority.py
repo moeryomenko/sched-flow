@@ -157,9 +157,13 @@ def validate_authority(trust_bytes, expected_trust_sha256, request_bytes,
         if request["candidate_revision"] != trust["candidate_revision"] or request["candidate_tree"] != trust["candidate_tree"]:
             _fail("candidate mismatch")
     else:
-        _fields(request, "format request_sha256 evidence_index_sha256 store_id")
-        if request["format"] != "release-evidence-acceptance-request-v3":
-            _fail("request format mismatch")
+        if request.get("format") == "release-evidence-acceptance-request-v4":
+            _fields(request, "format request_sha256 evidence_index_sha256 network_observation_index_sha256 store_id")
+            _hex(request["network_observation_index_sha256"])
+        else:
+            _fields(request, "format request_sha256 evidence_index_sha256 store_id")
+            if request["format"] != "release-evidence-acceptance-request-v3":
+                _fail("request format mismatch")
         _hex(request["request_sha256"])
         _hex(request["evidence_index_sha256"])
     if request["store_id"] != trust["store_id"]:
