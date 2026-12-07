@@ -17,7 +17,8 @@ All v3 JSON is UTF-8, strict JSON with duplicate and unknown members rejected,
 no non-finite numbers, integers in stated units and lowercase 64-hex SHA-256.
 Files are hashed as exact bytes. Canonical object commitments use the ASCII
 JSON algorithm in whole-arms.md; arrays preserve order. IDs are nonempty ASCII
-`[a-z0-9][a-z0-9-]{0,127}`. A path is relative to its containing index, with
+`[a-z0-9][a-z0-9-]{0,127}`. Existing v1 `case` and `load` strings are
+exempt from this ID grammar and retain their exact validated v1 values. A path is relative to its containing index, with
 no absolute paths, `..`, symlinks or non-regular files; readers open beneath
 an already trusted directory, verify bytes and reject replacement during read.
 These paths are locators, not authority. Records below have exactly the named
@@ -140,6 +141,25 @@ authenticated and phase-bound; a calibration pin cannot authorize held-out.
 The reservation schema's manifest field likewise refers to the selected phase
 manifest. These software contracts do not approve lab adoption or dispatch.
 
+### Build receipt resolution
+
+`build-receipt` is the exact v2 `freeze-receipt` JSON, independently pinned
+by `build_receipt_sha256`. Its top-level fields are `revision`, `tree`,
+`manifest_sha256`, and `files`; each file entry has `path` and `sha256`.
+Its manifest pin is the v2 manifest, not either phase manifest. Apply the
+existing `validate_freeze` checks in `release_preflight.py`, including exact
+required file roles, Git identity, static artifact and dependency validation,
+and rehash after inspection. The `files` binary role names map directly to
+`artifact_scope.binaries` keys, and the required library role names map
+directly to `artifact_scope.dependencies` keys; values must equal the receipt
+digests. The remaining receipt entries are provenance inputs, including
+`frozen-spec`, whose digest equals the independently resolved `spec` role.
+Unlike role-map paths, v2 receipt paths are absolute and retain the existing
+v2 validation rules; they are used only inside the trusted inspection host,
+not interpreted as bundle-relative paths or supplied as authority by capture.
+The receipt is independently pinned and its claims are checked against the
+actual files; static consistency does not authenticate execution.
+
 ## R02: custody and the real boundary
 
 The offline authority request has `format` = `release-request-v3`, `phase`,
@@ -222,13 +242,14 @@ no consumer may treat an unresolved digest as evidence. The role map is a
 is an array of `{role, sha256, path}`; each role is unique, each path obeys
 the common path rules relative to the role map's directory, and each digest
 is verified against the exact opened bytes. Required singleton roles are
-`v2-manifest`, `v2-preflight`, `phase-manifest`, `build-receipt`, `reservation`,
+`v2-manifest`, `v2-preflight`, `phase-manifest`, `methodology`, `spec`,
+`build-receipt`, `reservation`,
 `request`, `owner-decision`, and `custodian-decision`. Cell roles are `score-plan/<family>/<case>/<load>` and, for held-out,
 `qualification/<family>/<case>/<load>`;
-post-capture roles add `evidence-index`, `evidence/<family>/<case>/<load>`,
+post-capture roles add `matrix-score`, `evidence-index`, `evidence/<family>/<case>/<load>`,
 `receipts/<family>/<case>/<load>`, and `score-report/<family>/<case>/<load>`.
 For each cell role, encode each UTF-8 component as lowercase hex of its exact
-bytes; `/` separates encoded components. This is reversible and preserves v1
+bytes, with no normalization or alternative encoding; `/` separates encoded components. This is reversible and preserves v1
 case and load values, including embedded slashes. The
 corresponding manifest, request, descriptor or index digest must equal the
 role-map digest. Every referenced score-plan descriptor, ledger and raw
@@ -237,13 +258,20 @@ verified; role-map paths are locators only. Trust configuration is supplied
 outside this map, with its expected digest independently authenticated as
 specified above. Missing, duplicate, extra conflicting or unresolvable roles
 are invalid; optional post-capture roles are absent before capture. The map
-itself is transport, not a root of trust.
+itself is transport, not a root of trust. `methodology` resolves the exact
+README bytes pinned by `methodology_sha256`, and `spec` resolves the exact
+frozen specification bytes pinned by `spec_sha256`. `matrix-score` resolves
+the complete `release-score-v3` report, not a cell report. Its cell
+`report_sha256` values resolve through the corresponding `score-report` roles.
+The role map is never self-hashed. Independent pins and signed requests bind
+the root objects; each child digest resolves through its role or the existing
+v1 score-plan and receipts paths, and no digest is accepted solely from the
+same untrusted bundle.
 
 A qualification is a separate `release-qualification-v3` JSON object with
 exactly `format`, `family`, `case`, `load`, `geometry`, `controls`, `classes`,
 `objective`, `required_metrics`, `observation_rules`, `independence_rules`,
-`calibration_evidence_sha256`, `calibration_manifest_sha256`, and
-`approval_request_sha256`. The family through objective
+`calibration_evidence_sha256`, and `calibration_manifest_sha256`. The family through objective
 values exactly equal the manifest cell. `required_metrics` is a nonempty sorted
 unique array of metric IDs required by the frozen v2 rules and this cell;
 `observation_rules` maps each ID to `{scope, source, minimum_count}`, where
@@ -257,10 +285,8 @@ a separately authenticated owner and custodian qualification decision request.
 Those decisions use the decision envelope above with `phase` = `qualification`
 and `action` = `allow`; the request is a `release-qualification-request-v3`
 object with exactly `format`, `qualification_sha256`, `candidate_revision`,
-`candidate_tree`, and `store_id`. The qualification's
-`approval_request_sha256` must instead be null in the bytes hashed as
-`qualification_sha256`: the separately delivered qualification request and
-decisions bind that digest. This breaks the otherwise circular reference. The
+`candidate_tree`, and `store_id`. The qualification contains no request or decision backreference; the
+authenticated request binds its exact digest. The
 role map adds `qualification-request/<family>/<case>/<load>`,
 `qualification-owner-decision/<family>/<case>/<load>`, and
 `qualification-custodian-decision/<family>/<case>/<load>` and resolves each
