@@ -59,6 +59,35 @@ class CellReplayTest(unittest.TestCase):
                     scoring.replay_indexed_cells(**(args | change))
                 replay.assert_not_called()
 
+    def test_accepted_matrix_preflights_every_binding(self):
+        keys = [("scan", "a", "load"), ("chase", "b", "load")]
+        cells = [dict(zip(("family", "case", "load"), key), score_plan_sha256="c" * 64) for key in keys]
+        scope = {"test": 1}
+        capture = {"host": "trusted"}
+        attempt = dict(slot_id="s", order="fixed-first", descriptor_sha256="d" * 64, fixed_sha256="e" * 64, candidate_sha256=None)
+        descriptors = [encoded(dict(cell, artifact_scope=scope, capture_scope=capture, qualification_sha256=None, receipts_sha256="f" * 64, attempts=[attempt])) for cell in cells]
+        manifest = encoded(dict(cells=cells))
+        index = encoded(dict(entries=[dict(sha256=digest(raw)) for raw in descriptors]))
+        trust = encoded(dict(phase_manifest_sha256=digest(manifest), build_receipt_sha256="b" * 64))
+        accepted = (b"request", manifest, b"accept", b"owner", b"custodian", index, descriptors)
+        binding = dict(capture_scope=capture, capture_pins={("s", "fixed"): "e" * 64, ("s", "candidate"): None}, arm_binary_roles={}, max_capture_bytes=10, max_total_bytes=20)
+        args = dict(scorer=score, trust_bytes=trust, expected_trust_sha256="a" * 64, expected_mode="synthetic", expected_phase="calibration", now_ns=1, expected_original_request_sha256="0" * 64, expected_cells=keys, build=None, artifact_scope=scope, cell_bindings={key: copy.deepcopy(binding) for key in keys})
+        resolver = object.__new__(role_resolution.RoleResolver)
+        with mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted), mock.patch.object(resolver, "resolve_replay_inputs", return_value=(b"plan", b"{}")), mock.patch.object(scoring, "validate_score_plan", return_value={}), mock.patch.object(scoring, "validate_evidence", return_value=[]), mock.patch.object(resolver, "replay_cell", side_effect=["first", "second"]) as replay:
+            self.assertEqual(list(resolver.replay_accepted_cells(**args).values()), ["first", "second"])
+            self.assertEqual([call.kwargs["expected_cell"] for call in replay.call_args_list], keys)
+            self.assertTrue(all(call.kwargs["synthetic_test"] for call in replay.call_args_list))
+        changes = [{keys[0]: binding}, {**args["cell_bindings"], ("extra", "x", "x"): binding}, {**args["cell_bindings"], keys[1]: binding | {"synthetic_test": True}}, {**args["cell_bindings"], keys[1]: binding | {"capture_pins": {}}}, {**args["cell_bindings"], keys[1]: binding | {"capture_scope": {"host": "other"}}}]
+        for bindings in changes:
+            with self.subTest(bindings=bindings), mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted), mock.patch.object(resolver, "resolve_replay_inputs", return_value=(b"plan", b"{}")), mock.patch.object(scoring, "validate_score_plan", return_value={}), mock.patch.object(scoring, "validate_evidence", return_value=[]), mock.patch.object(resolver, "replay_cell") as replay:
+                with self.assertRaises(ValueError):
+                    resolver.replay_accepted_cells(**(args | {"cell_bindings": bindings}))
+                replay.assert_not_called()
+        with mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted), mock.patch.object(resolver, "resolve_replay_inputs", return_value=(b"plan", b"{}")), mock.patch.object(scoring, "validate_score_plan", return_value={}), mock.patch.object(scoring, "validate_evidence", side_effect=[[], ["attempt plan mismatch"]]), mock.patch.object(resolver, "replay_cell") as replay:
+            with self.assertRaises(ValueError):
+                resolver.replay_accepted_cells(**args)
+            replay.assert_not_called()
+
     def test_synthetic_frozen_scorer_and_independent_pins(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

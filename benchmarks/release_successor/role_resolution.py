@@ -384,3 +384,91 @@ class RoleResolver:
             owner_bytes=owner, custodian_bytes=custodian,
             evidence_index_bytes=index_bytes, descriptor_sha256s=pins)
         return original, manifest, acceptance, owner, custodian, index_bytes, descriptors
+
+    def replay_accepted_cells(self, *, scorer, trust_bytes, expected_trust_sha256,
+                              expected_mode, expected_phase, now_ns,
+                              expected_original_request_sha256, expected_cells,
+                              build, artifact_scope, cell_bindings):
+        """Replay authenticated indexed cells as ordered v1 diagnostic reports.
+
+        The caller independently establishes the ordered cells, build, artifact
+        scope and each cell's capture scope, pins and resource bounds. This
+        method establishes neither custody nor release eligibility. All cell
+        identities, scopes, capture pins, plans, receipt bindings and ordered
+        attempts are checked before capture reads. Per-cell replay checks the
+        remaining receipt schema, binary roles and scope validity before that
+        cell's capture reads. Metadata is reread during replay and each read
+        counts against this resolver's existing total byte budget.
+        """
+        accepted = self.validate_evidence_acceptance(
+            trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+            expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
+            expected_original_request_sha256=expected_original_request_sha256,
+            expected_cells=expected_cells)
+        _, manifest_bytes, _, _, _, index_bytes, descriptors = accepted
+        trust = authority._parse(trust_bytes)
+        manifest = authority._parse(manifest_bytes)
+        index = authority._parse(index_bytes)
+        if (not isinstance(cell_bindings, dict) or set(cell_bindings) != set(expected_cells)
+                or len(descriptors) != len(expected_cells)):
+            raise ValueError("cell binding coverage mismatch")
+        fields = {"capture_scope", "capture_pins", "arm_binary_roles",
+                  "max_capture_bytes", "max_total_bytes"}
+        prepared = []
+        for key, cell, entry, raw in zip(expected_cells, manifest["cells"],
+                                          index["entries"], descriptors):
+            binding = cell_bindings[key]
+            descriptor = authority._parse(raw)
+            if (not isinstance(binding, dict) or set(binding) != fields or
+                    descriptor["artifact_scope"] != artifact_scope or
+                    descriptor["capture_scope"] != binding["capture_scope"] or
+                    descriptor["score_plan_sha256"] != cell.get("score_plan_sha256") or
+                    descriptor["qualification_sha256"] != cell.get("qualification_sha256") or
+                    any(type(binding[n]) is not int or binding[n] < 0
+                        for n in ("max_capture_bytes", "max_total_bytes"))):
+                raise ValueError("cell input binding mismatch")
+            attempts = descriptor["attempts"]
+            pins = binding["capture_pins"]
+            if not isinstance(attempts, list) or not isinstance(pins, dict):
+                raise ValueError("invalid attempt bindings")
+            expected_pins = {}
+            for attempt in attempts:
+                if (not isinstance(attempt, dict) or
+                        set(attempt) != {"slot_id", "order", "descriptor_sha256",
+                                         "fixed_sha256", "candidate_sha256"} or
+                        not isinstance(attempt["slot_id"], str) or not attempt["slot_id"]):
+                    raise ValueError("invalid attempt")
+                for arm in ("fixed", "candidate"):
+                    pin_key = (attempt["slot_id"], arm)
+                    pin = attempt[arm + "_sha256"]
+                    if (pin_key in expected_pins or
+                            (pin is not None and (not isinstance(pin, str) or
+                                                  not _DIGEST.fullmatch(pin)))):
+                        raise ValueError("invalid attempt pin")
+                    expected_pins[pin_key] = pin
+            if pins != expected_pins:
+                raise ValueError("capture pin coverage or binding mismatch")
+            plan_bytes, receipts_bytes = self.resolve_replay_inputs(
+                scorer=scorer, descriptor_bytes=raw, cell=cell, phase=expected_phase,
+                expected_cell=key, manifest_sha256=trust["phase_manifest_sha256"],
+                build=build, synthetic_test=expected_mode == "synthetic")
+            plan = scoring.validate_score_plan(
+                scorer, plan_bytes, cell["score_plan_sha256"], cell, expected_phase,
+                key, build, synthetic_test=expected_mode == "synthetic")
+            receipts = scorer.decode_json(receipts_bytes)
+            reasons = scoring.validate_evidence(
+                descriptor, cell, expected_phase, trust["phase_manifest_sha256"],
+                cell["score_plan_sha256"], descriptor["receipts_sha256"],
+                trust["build_receipt_sha256"], plan, receipts, artifact_scope,
+                binding["capture_scope"])
+            if reasons:
+                raise ValueError("invalid cell evidence: " + "; ".join(reasons))
+            prepared.append((key, cell, entry["sha256"], raw, binding))
+        return {key: self.replay_cell(
+                    scorer=scorer, descriptor_bytes=raw, descriptor_sha256=pin,
+                    cell=cell, phase=expected_phase, expected_cell=key,
+                    manifest_sha256=trust["phase_manifest_sha256"],
+                    build_receipt_sha256=trust["build_receipt_sha256"], build=build,
+                    artifact_scope=artifact_scope, synthetic_test=expected_mode == "synthetic",
+                    **binding)
+                for key, cell, pin, raw, binding in prepared}
