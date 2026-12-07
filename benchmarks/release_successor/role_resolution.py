@@ -507,7 +507,8 @@ class RoleResolver:
             reserved = loader_bounds["total_bytes"]
             self._remaining -= reserved
             result = native_block_input.load(self._directory_fd, expected, cells,
-                                             binding["arm_index_pins"], limits, loader_bounds)
+                                             binding["arm_index_pins"], limits, loader_bounds,
+                                             distinct_blocks=True)
             self._remaining += reserved - result["total_bytes"]
         return result
 

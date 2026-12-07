@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import role_resolution
+import native_block_input
 import scoring
 from test_authority import encoded, digest
 import test_native_evidence
@@ -192,3 +193,95 @@ class NativeRoleResolverTest(SigningFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resolve(resolver)
             self.assertGreaterEqual(before - resolver._remaining, resolver._max_file)
+
+    def prepare_two_blocks(self, duplicate=None):
+        import copy
+        import native_geometry
+        import native_matrix
+        import request
+        f, a = self.fixture, self.fixture["acceptance_args"]
+        envelope = json.loads(f["plan_bytes"][0])
+        plan = envelope["plan"]
+        plan["geometry"]["blocks"] = 2
+        for field in ("blocks", "offers", "duration_ns", "file_bytes", "record_bytes"):
+            f["limits"][field] *= 2
+        for slot in plan["slots"]:
+            slot["blocks"].append(copy.deepcopy(slot["blocks"][0]))
+        raw_plan = encoded(envelope)
+        f["plan_bytes"][0] = raw_plan
+        f["plan_pins"][self.key] = digest(raw_plan)
+        manifest = json.loads(a["phase_manifest_bytes"])
+        manifest["cells"][0]["score_plan_sha256"] = digest(raw_plan)
+        manifest["cells"][0]["native_contract"]["plan"] = plan
+        a["phase_manifest_bytes"] = encoded(manifest)
+        trust = json.loads(a["trust_bytes"])
+        trust["phase_manifest_sha256"] = digest(a["phase_manifest_bytes"])
+        a["trust_bytes"] = encoded(trust)
+        a["expected_trust_sha256"] = digest(a["trust_bytes"])
+        f["plan_index_bytes"] = request.canonical([dict(family=self.key[0],
+            case=self.key[1], load=self.key[2], sha256=digest(raw_plan))])
+        original = json.loads(a["original_request_bytes"])
+        original.update(manifest_sha256=digest(a["phase_manifest_bytes"]),
+                        score_plan_sha256=digest(f["plan_index_bytes"]))
+        descriptor = json.loads(f["descriptor_bytes"][0])
+        descriptor.update(manifest_sha256=digest(a["phase_manifest_bytes"]),
+                          score_plan_sha256=digest(raw_plan))
+        for slot, signed, attempt in zip(plan["slots"], original["attempts"], descriptor["attempts"]):
+            slot_hash = request.sha(request.canonical(slot))
+            signed["descriptor_sha256"] = slot_hash
+            signed["effective_block_sha256"] = [native_geometry._digest(
+                native_matrix._project(plan, block)) for block in slot["blocks"]]
+            attempt["descriptor_sha256"] = slot_hash
+            for arm in ("fixed", "candidate"):
+                stem = slot["id"] + "-" + arm
+                index_path = self.root / (stem + "-index")
+                index = json.loads(index_path.read_bytes())
+                first = index["blocks"][0]
+                first_data = (self.root / first["path"]).read_bytes()
+                repeated = slot["id"] == "s0" and arm == "fixed"
+                if repeated and duplicate == "path":
+                    name, second_data = first["path"], first_data
+                else:
+                    name = stem + "-second-block"
+                    second_data = first_data if repeated and duplicate == "digest" else first_data + b" "
+                    (self.root / name).write_bytes(second_data)
+                index["blocks"].append(dict(ordinal=1, path=name, sha256=digest(second_data)))
+                raw_index = encoded(index)
+                index_path.write_bytes(raw_index)
+                attempt[arm + "_index_sha256"] = digest(raw_index)
+        a["original_request_bytes"] = encoded(original)
+        a["expected_original_request_sha256"] = digest(a["original_request_bytes"])
+        f["descriptor_bytes"][0] = encoded(descriptor)
+        self.resign_descriptor(f)
+
+    def test_signed_distinct_blocks_and_duplicate_rejection_before_payload(self):
+        for duplicate in ("path", "digest", None):
+            with self.subTest(duplicate=duplicate):
+                # Restore a fresh signed single-block fixture for each case.
+                self.setUp()
+                self.prepare_two_blocks(duplicate)
+                resolver = self.resolver()
+                seen = []
+                read = scoring.read_capture_snapshot
+                def observe(fd, path, pin, limit):
+                    seen.append(path)
+                    return read(fd, path, pin, limit)
+                with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
+                    if duplicate:
+                        with self.assertRaisesRegex(ValueError, "reused"):
+                            self.resolve(resolver)
+                        self.assertTrue(any(path.endswith("-index") for path in seen))
+                        self.assertFalse(any(path.endswith("-block") for path in seen))
+                        plan = json.loads(self.fixture["plan_bytes"][0])["plan"]
+                        descriptor = json.loads(self.fixture["descriptor_bytes"][0])
+                        pins = {(plan["phase"], *self.key, attempt["slot_id"], arm):
+                                attempt[arm + "_index_sha256"]
+                                for attempt in descriptor["attempts"] for arm in ("fixed", "candidate")}
+                        legacy = native_block_input.load(self.fd,
+                            [dict(phase=plan["phase"], cell=plan["cell"])],
+                            [dict(plan=plan, indexes=self.locators)], pins, self.fixture["limits"],
+                            dict(index_bytes=20000, block_bytes=10000, total_bytes=500000))
+                        self.assertEqual(len(legacy["cells"][0]["captures"][0]["arms"]["fixed"]), 2)
+                    else:
+                        result = self.resolve(resolver)
+                        self.assertEqual(len(result["cells"][0]["captures"][0]["arms"]["fixed"]), 2)
