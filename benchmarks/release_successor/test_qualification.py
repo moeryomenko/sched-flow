@@ -1,8 +1,10 @@
 import copy
+import os
 import subprocess
 import unittest
 
 import qualification
+import role_resolution
 import scoring
 import test_authority
 import test_scoring
@@ -54,6 +56,56 @@ class QualificationTests(unittest.TestCase):
         message.write_bytes(test_authority.encoded(payload))
         subprocess.run(['/usr/bin/openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(self.keys[role][0]), '-in', str(message), '-out', str(signature)], check=True)
         return test_authority.encoded(dict(format='release-decision-v3', role=role, key_id=self.trust[role + '_key_id'], payload=payload, signature=signature.read_bytes().hex()))
+
+    def resolve(self, *, cell=None, replacements=None, **overrides):
+        cell = cell or self.args['cell_identity']
+        data = self.args
+        roles = {
+            role_resolution.cell_role('qualification-request', *cell): data['request_bytes'],
+            role_resolution.cell_role('qualification-owner-decision', *cell): data['owner_bytes'],
+            role_resolution.cell_role('qualification-custodian-decision', *cell): data['custodian_bytes'],
+            role_resolution.cell_role('qualification', *cell): data['qualification_bytes'],
+            role_resolution.cell_role('calibration-report', *cell): data['calibration_report_bytes'],
+            role_resolution.cell_role('calibration-manifest', *cell): data['calibration_manifest_bytes'],
+        }
+        roles.update(replacements or {})
+        entries = []
+        for i, (role, value) in enumerate(roles.items()):
+            (self.root / str(i)).write_bytes(value)
+            entries.append(dict(role=role, sha256=test_authority.digest(value), path=str(i)))
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            resolver = role_resolution.RoleResolver(fd, test_authority.encoded(dict(format='release-inputs-v3', objects=entries)),
+                max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=600000)
+            kwargs = {k: data[k] for k in ('trust_bytes', 'expected_trust_sha256', 'expected_mode', 'now_ns',
+                'heldout_manifest_bytes', 'v2_manifest_bytes', 'expected_cells', 'calibration_index_bytes',
+                'calibration_descriptor_sha256s')}
+            kwargs.update(overrides)
+            return resolver.validate_qualification(cell_identity=cell, **kwargs)
+        finally:
+            os.close(fd)
+
+    def test_role_bound_qualification(self):
+        self.assertIsNone(self.resolve())
+        other = self.expected[1]
+        req = test_authority.encoded(dict(format='release-qualification-request-v3', qualification_sha256='b' * 64,
+            candidate_revision=self.trust['candidate_revision'], candidate_tree=self.trust['candidate_tree'], store_id='store'))
+        swaps = {
+            role_resolution.cell_role('qualification-request', *self.expected[0]): req,
+            role_resolution.cell_role('qualification-owner-decision', *self.expected[0]): self.sign('owner', req),
+            role_resolution.cell_role('qualification-custodian-decision', *self.expected[0]): self.sign('custodian', req),
+        }
+        with self.assertRaises(ValueError):
+            self.resolve(replacements=swaps)
+        with self.assertRaises(ValueError):
+            self.resolve(cell=other)
+        for kind in ('qualification', 'calibration-report', 'calibration-manifest'):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.resolve(replacements={role_resolution.cell_role(kind, *self.expected[0]): b'{}'})
+        with self.assertRaises(ValueError):
+            self.resolve(calibration_descriptor_sha256s=['b' * 64] * len(self.expected))
+        with self.assertRaises(ValueError):
+            self.resolve(heldout_manifest_bytes=self.args['heldout_manifest_bytes'] + b' ')
 
     def test_binding_and_tampering(self):
         self.assertIsNone(qualification.validate(**self.args))

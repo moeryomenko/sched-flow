@@ -11,6 +11,7 @@ import re
 import threading
 
 import authority
+import qualification
 import scoring
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -159,3 +160,48 @@ class RoleResolver:
                 expected_mode=expected_mode, expected_phase=expected_phase,
                 now_ns=now_ns)
             return tuple(staged)
+
+    def validate_qualification(self, *, trust_bytes, expected_trust_sha256,
+                               expected_mode, now_ns, heldout_manifest_bytes,
+                               v2_manifest_bytes, expected_cells, cell_identity,
+                               calibration_index_bytes,
+                               calibration_descriptor_sha256s):
+        """Resolve and validate one cell's signed qualification bindings.
+
+        The caller supplies immutable held-out and v2 snapshots, an independently
+        resolved calibration index snapshot and ordered descriptor digests, and
+        the expected cell matrix. The index has no qualification role: its
+        provenance and the descriptor audits remain the caller's responsibility.
+        This validates bindings only, not measurements or release eligibility.
+        """
+        request, owner, custodian = self.load_signed_root(
+            trust_bytes, expected_trust_sha256, expected_mode=expected_mode,
+            expected_phase="qualification", now_ns=now_ns, cell=cell_identity)
+        trust = authority._parse(trust_bytes)
+        if (type(heldout_manifest_bytes) is not bytes or type(v2_manifest_bytes) is not bytes or
+                trust.get("phase") != "held-out" or
+                authority._sha(heldout_manifest_bytes) != trust.get("phase_manifest_sha256") or
+                authority._sha(v2_manifest_bytes) != trust.get("v2_manifest_sha256")):
+            raise ValueError("manifest pin mismatch")
+        held = authority._parse(heldout_manifest_bytes)
+        req = authority._parse(request)
+        try:
+            cells = [item for item in held["cells"] if tuple(item[k] for k in
+                     ("family", "case", "load")) == cell_identity]
+            if len(cells) != 1 or cells[0]["qualification_sha256"] != req["qualification_sha256"]:
+                raise ValueError("qualification cell pin mismatch")
+            qbytes = self.read(cell_role("qualification", *cell_identity), req["qualification_sha256"])
+            qual = authority._parse(qbytes)
+            report = self.read(cell_role("calibration-report", *cell_identity), qual["calibration_evidence_sha256"])
+            manifest = self.read(cell_role("calibration-manifest", *cell_identity), qual["calibration_manifest_sha256"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid qualification binding") from exc
+        qualification.validate(
+            trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
+            expected_mode=expected_mode, now_ns=now_ns, request_bytes=request,
+            owner_bytes=owner, custodian_bytes=custodian, qualification_bytes=qbytes,
+            heldout_manifest_bytes=heldout_manifest_bytes, calibration_manifest_bytes=manifest,
+            calibration_report_bytes=report, calibration_index_bytes=calibration_index_bytes,
+            calibration_descriptor_sha256s=calibration_descriptor_sha256s,
+            v2_manifest_bytes=v2_manifest_bytes, expected_cells=expected_cells,
+            cell_identity=cell_identity)
