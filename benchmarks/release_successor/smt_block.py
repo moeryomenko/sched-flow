@@ -195,6 +195,16 @@ def verified_block(raw, expected_sha256, committed, approved_policies):
     return {
         **(
             {
+                "thread_link": {
+                    key: trial.get(key)
+                    for key in ("thread_link_version", "thread_clock", "thread_pid")
+                }
+            }
+            if "thread_link_version" in trial
+            else {}
+        ),
+        **(
+            {
                 "mixed_payload_version": mixed,
                 "mixed_cycles": [row.get("mixed_cycle") for row in core_rows],
             }

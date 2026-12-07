@@ -13,6 +13,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
+#include <limits>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -20,6 +22,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <vector>
 
 namespace sf = sched_flow;
@@ -36,8 +40,19 @@ constexpr unsigned slot_count = queue_depth + 4;
 constexpr std::size_t trace_capacity = 1'000'000;
 constexpr unsigned root_bytes = 4096;
 
+bool monotonic_mode = false;
+
 auto now() noexcept -> tick {
-  return cpu_fixture::since(clock_type::time_point{});
+  if (!monotonic_mode)
+    return cpu_fixture::since(clock_type::time_point{});
+
+  timespec stamp{};
+  if (::clock_gettime(CLOCK_MONOTONIC, &stamp) != 0 || stamp.tv_sec < 0 ||
+      stamp.tv_nsec < 0 || stamp.tv_nsec >= 1'000'000'000 ||
+      stamp.tv_sec >
+          (std::numeric_limits<tick>::max() - stamp.tv_nsec) / 1'000'000'000)
+    std::_Exit(1);
+  return static_cast<tick>(stamp.tv_sec) * 1'000'000'000 + stamp.tv_nsec;
 }
 
 auto integer(std::string_view text) -> unsigned {
@@ -118,6 +133,7 @@ struct event {
   tick scheduled{}, settled{}, policy_sample{};
   tick submitted{}, accepted{}, dispatched{}, started{}, ended{}, retired{};
   int entry_cpu{-1}, exit_cpu{-1};
+  int process_id{}, thread_id{}, thread_exit_id{};
   bool vector{}, valid{};
   unsigned phase{};
   std::size_t policy_observation_index{};
@@ -276,7 +292,7 @@ struct slot {
   std::size_t offset{};
   std::uint64_t input{}, output{};
   std::atomic<bool> done{}, dispatch_seen{};
-  bool in_use{}, allocation_ok{};
+  bool in_use{}, allocation_ok{}, thread_link{};
   std::uint64_t *permit_sequence{};
 
   auto publish(sf::runtime_control &control, tick open_loop_cutoff,
@@ -292,6 +308,12 @@ struct slot {
           auto &self = *static_cast<slot *>(context);
 
           self.item.entry_cpu = ::sched_getcpu();
+          if (self.thread_link) {
+            self.item.process_id = ::getpid();
+            self.item.thread_id = static_cast<int>(::syscall(SYS_gettid));
+            if (self.item.process_id <= 0 || self.item.thread_id <= 0)
+              std::_Exit(1);
+          }
           self.item.started = now();
 
           switch (self.kind) {
@@ -389,6 +411,11 @@ struct slot {
           }
 
           self.item.ended = now();
+          if (self.thread_link) {
+            self.item.thread_exit_id = static_cast<int>(::syscall(SYS_gettid));
+            if (self.item.thread_exit_id != self.item.thread_id)
+              std::_Exit(1);
+          }
           self.item.exit_cpu = ::sched_getcpu();
         },
         +[](void *context, workers::outcome outcome) noexcept {
@@ -452,6 +479,7 @@ struct run_core {
   int auxiliary_cpu;
   workload kind;
   bool mixed_witness;
+  bool thread_link;
   memory_work memory;
   sf::memory::system_resource system_resource;
   std::unique_ptr<sf::memory::scheduler_resource> fixed_resource;
@@ -485,10 +513,10 @@ struct run_core {
   run_core(core selected, int helper_cpu, unsigned permits,
            workload selected_kind, std::size_t bytes, unsigned steps,
            unsigned seed, bool use_adaptive, unsigned ves_percent,
-           bool witness_mixed)
+           bool witness_mixed, bool witness_thread)
       : pair(selected), auxiliary_cpu(helper_cpu), kind(selected_kind),
-        mixed_witness(witness_mixed), memory(kind, bytes, steps, seed),
-        vector_percent(ves_percent) {
+        mixed_witness(witness_mixed), thread_link(witness_thread),
+        memory(kind, bytes, steps, seed), vector_percent(ves_percent) {
     if (kind == workload::allocate_fixed) {
       fixed_resource = std::make_unique<sf::memory::scheduler_resource>();
       if (!fixed_resource->fixed_available())
@@ -706,6 +734,7 @@ struct run_core {
                                 ? 0U
                                 : static_cast<unsigned>((phase_stamp - start) /
                                                         5'000'000'000ULL)};
+      task.thread_link = thread_link;
 
       task.kind = kind;
       if (kind == workload::mixed)
@@ -853,7 +882,8 @@ struct run_core {
 };
 
 void print(run_core const &runtime, tick origin, tick start, tick end,
-           unsigned rate, bool scalar_witness, bool mixed_witness) {
+           unsigned rate, bool scalar_witness, bool mixed_witness,
+           bool thread_link) {
   std::cout << "{\"type\":\"core\",\"primary\":" << runtime.pair.first
             << ",\"peer\":" << runtime.pair.second
             << ",\"auxiliary_cpu\":" << runtime.auxiliary_cpu
@@ -977,6 +1007,11 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
       std::cout << ",\"payload_input\":" << item.payload_input
                 << ",\"payload_output\":" << item.payload_output;
 
+    if (thread_link)
+      std::cout << ",\"thread_pid\":" << item.process_id
+                << ",\"thread_tid\":" << item.thread_id
+                << ",\"thread_exit_tid\":" << item.thread_exit_id;
+
     if (runtime.adaptive) {
       std::cout << ",\"policy_observation_index\":"
                 << item.policy_observation_index;
@@ -1060,7 +1095,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
          unsigned warmup, unsigned seconds, unsigned steps, workload kind,
          unsigned footprint_kib, unsigned seed, unsigned offered_rate,
          unsigned contention_rate, bool use_adaptive, bool successor,
-         bool mixed_witness) -> int {
+         bool mixed_witness, bool thread_link) -> int {
   require(!successor || offered_rate != 0,
           "successor-v1 requires open-loop offers");
   require(!mixed_witness || (successor && !use_adaptive &&
@@ -1144,7 +1179,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
 
     cores.push_back(std::make_unique<run_core>(
         pair, helper_cpu, permits, kind, bytes, steps, seed + index,
-        use_adaptive, vector_percent, mixed_witness));
+        use_adaptive, vector_percent, mixed_witness, thread_link));
   }
 
   std::optional<contention> background;
@@ -1235,13 +1270,19 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
 
   const bool scalar_witness =
       successor && !use_adaptive && kind == workload::scalar;
+
   std::cout << "{\"type\":\"trial\",\"scope\":\"development-only\",\"release_"
                "score\":null"
             << (use_adaptive ? ",\"controller_observation_version\":2" : "")
             << (successor ? ",\"open_loop_version\":1" : "")
             << (scalar_witness ? ",\"scalar_payload_version\":1" : "")
-            << (mixed_witness ? ",\"mixed_payload_version\":1" : "")
-            << ",\"mode\":\""
+            << (mixed_witness ? ",\"mixed_payload_version\":1" : "");
+  if (thread_link)
+    std::cout
+        << ",\"thread_link_version\":1,\"thread_clock\":\"CLOCK_MONOTONIC\""
+        << ",\"thread_pid\":" << ::getpid();
+
+  std::cout << ",\"mode\":\""
             << (offered_rate                    ? "open-loop"
                 : warmup == 10 && seconds >= 30 ? "saturation"
                                                 : "smoke")
@@ -1270,7 +1311,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
 
   for (auto const &runtime : cores) {
     print(*runtime, origin, start, end, offered_rate, scalar_witness,
-          mixed_witness);
+          mixed_witness, thread_link);
     valid &= runtime->failed == 0 && runtime->trace_loss == 0 &&
              runtime->occupancy_violations == 0 &&
              runtime->occupancy_checks != 0 &&
@@ -1295,11 +1336,16 @@ int main(int argc, char **argv) {
             "unknown policy");
 
     const bool successor = argc == 13;
+    const bool thread_link =
+        successor && std::string_view{argv[12]} == "successor-mixed-tid-v1";
     const bool mixed_witness =
-        successor && std::string_view{argv[12]} == "successor-mixed-v1";
+        successor &&
+        (std::string_view{argv[12]} == "successor-mixed-v1" || thread_link);
     require(!successor || std::string_view{argv[12]} == "successor-v1" ||
                 mixed_witness,
             "unknown open-loop version");
+
+    monotonic_mode = thread_link;
 
     return run(
         integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
@@ -1307,7 +1353,7 @@ int main(int argc, char **argv) {
         argc >= 10 ? parse_workload(argv[7]) : workload::scalar,
         argc >= 10 ? integer(argv[8]) : 0, argc >= 10 ? integer(argv[9]) : 42,
         argc >= 11 ? integer(argv[10]) : 0, argc >= 12 ? integer(argv[11]) : 0,
-        adaptive, successor, mixed_witness);
+        adaptive, successor, mixed_witness, thread_link);
   } catch (cpu_fixture::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;

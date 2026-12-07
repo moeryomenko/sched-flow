@@ -365,3 +365,15 @@ or contradictory evidence. The graph can be obtained from an independently
 observed planning run of the exact executable, subject to caller provenance.
 This mixed workload is scalar plus pointer chase, not proof of vector
 instructions, scheduler eligibility, continuous residency or qualification.
+
+## SMT payload thread linkage
+
+The optional `successor-mixed-tid-v1` producer mode records Linux PID and
+TID values at payload execution endpoints. It uses `CLOCK_MONOTONIC` directly
+for both payload timestamps and the measurement window, rather than assuming
+a relationship to the default C++ steady clock. The pinned mixed-block reader
+checks the version, clock, process identity, thread identity, timing and task
+coverage. PID/TID and clock values are relative to the producer's namespaces.
+External switch evidence needs an independently authenticated common PID and
+time namespace or an exact mapping. This linkage does not prove continuous
+CPU residency or confer qualification authority.
