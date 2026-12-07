@@ -20,6 +20,8 @@ import capture_binding
 import request
 import composition
 import evidence_acceptance
+import native_block_input
+import native_evidence
 import qualification
 import scoring
 
@@ -404,6 +406,103 @@ class RoleResolver:
                 expected_mode=expected_mode, expected_phase=expected_phase,
                 now_ns=now_ns)
             return tuple(staged)
+
+    def resolve_native_synthetic(self, *, trust_bytes, expected_trust_sha256,
+                                 expected_phase, now_ns,
+                                 expected_original_request_sha256, expected_cells,
+                                 plan_pins, index_locators, limits, bounds):
+        """Resolve synthetic native snapshots; establish no operational authority.
+
+        The caller independently authenticates the trust and original-request
+        pins, ordered cells, plan-role pins, directory and resource bounds.
+        Index locators are root-relative transport paths keyed by cell identity;
+        block paths inside each index are also relative to that same root.
+        Resolver and loader budgets partition the total: all metadata reads
+        consume this resolver's budget, then loader reads consume the remainder.
+        """
+        if (expected_phase not in ("calibration", "held-out") or
+                type(expected_cells) is not list or not expected_cells or
+                any(type(c) is not tuple or len(c) != 3 or
+                    any(type(x) is not str or not x for x in c)
+                    for c in expected_cells) or len(set(expected_cells)) != len(expected_cells) or
+                type(plan_pins) is not dict or set(plan_pins) != set(expected_cells) or
+                type(index_locators) is not dict or set(index_locators) != set(expected_cells)):
+            raise ValueError("invalid independent native inputs")
+        roles = ["request", "phase-manifest", "evidence-index", "score-plan-index",
+                 "evidence-acceptance-request", "evidence-owner-decision",
+                 "evidence-custodian-decision"]
+        roles.extend(cell_role(kind, *cell) for cell in expected_cells
+                     for kind in ("score-plan", "evidence"))
+        self.require_roles(roles)
+        acceptance, owner, custodian = self.load_signed_root(
+            trust_bytes, expected_trust_sha256, expected_mode="synthetic",
+            expected_phase="evidence-acceptance", now_ns=now_ns)
+        trust = authority._parse(trust_bytes)
+        signed = authority._parse(acceptance)
+        original = self.read("request", expected_original_request_sha256)
+        manifest = self.read("phase-manifest", trust["phase_manifest_sha256"])
+        index_bytes = self.read("evidence-index", signed["evidence_index_sha256"])
+        index = authority._parse(index_bytes)
+        try:
+            entries = index["entries"]
+            if type(entries) is not list or len(entries) != len(expected_cells):
+                raise ValueError("native descriptor coverage mismatch")
+            pins = [entry["sha256"] for entry in entries]
+            reasons = scoring.validate_evidence_index(index, trust["phase_manifest_sha256"], pins)
+            if reasons or len(set(pins)) != len(pins):
+                raise ValueError("invalid native evidence index")
+            descriptors = []
+            parent = self._entries["evidence-index"][1].split("/")[:-1]
+            for cell, entry, pin in zip(expected_cells, entries, pins, strict=True):
+                descriptor = self.read(cell_role("evidence", *cell), pin)
+                path = native_block_input._path(entry["path"])
+                with self._lock:
+                    indexed = scoring.read_capture_snapshot(
+                        self._directory_fd, "/".join((*parent, path)), pin,
+                        min(self._max_file, self._remaining))
+                    self._remaining -= len(indexed)
+                if indexed != descriptor:
+                    raise ValueError("descriptor snapshots differ")
+                descriptors.append(descriptor)
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid native evidence index") from exc
+        record = authority._parse(original)
+        plan_index = self.read("score-plan-index", record["score_plan_sha256"])
+        plans = [self.read(cell_role("score-plan", *cell), plan_pins[cell])
+                 for cell in expected_cells]
+        for raw in plans:
+            envelope = authority._parse(raw)
+            if type(envelope) is not dict or envelope.get("format") != "successor-native-score-plan-v2":
+                raise ValueError("strict native score plan v2 required")
+        binding = native_evidence.validate(
+            acceptance_args=dict(trust_bytes=trust_bytes,
+                expected_trust_sha256=expected_trust_sha256, expected_mode="synthetic",
+                expected_phase=expected_phase, now_ns=now_ns,
+                original_request_bytes=original,
+                expected_original_request_sha256=expected_original_request_sha256,
+                phase_manifest_bytes=manifest, acceptance_request_bytes=acceptance,
+                owner_bytes=owner, custodian_bytes=custodian,
+                evidence_index_bytes=index_bytes),
+            expected_cells=expected_cells, plan_bytes=plans, plan_pins=plan_pins,
+            plan_index_bytes=plan_index, descriptor_bytes=descriptors, limits=limits)
+        cells = [dict(plan=plan, indexes=index_locators[key]) for key, plan in
+                 zip(expected_cells, binding["plans"], strict=True)]
+        expected = [dict(phase=expected_phase, cell=list(key)) for key in expected_cells]
+        if type(bounds) is not dict or type(bounds.get("total_bytes")) is not int:
+            raise ValueError("invalid native loader bounds")
+        # Serialize the loader against resolver reads and charge every byte read.
+        with self._lock:
+            loader_bounds = dict(bounds)
+            loader_bounds["total_bytes"] = min(bounds["total_bytes"], self._remaining)
+            for name in ("index_bytes", "block_bytes"):
+                if type(loader_bounds.get(name)) is int:
+                    loader_bounds[name] = min(loader_bounds[name], self._max_file)
+            reserved = loader_bounds["total_bytes"]
+            self._remaining -= reserved
+            result = native_block_input.load(self._directory_fd, expected, cells,
+                                             binding["arm_index_pins"], limits, loader_bounds)
+            self._remaining += reserved - result["total_bytes"]
+        return result
 
     def validate_qualification(self, *, trust_bytes, expected_trust_sha256,
                                expected_mode, now_ns, heldout_manifest_bytes,
