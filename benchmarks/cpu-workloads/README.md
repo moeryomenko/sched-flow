@@ -189,7 +189,11 @@ execute the same sequence of 16-byte allocations, two-word writes and reads,
 and frees in each native TS or VES task. `STEPS` is the number of allocation cycles per
 task. Allocation failures and incorrect results invalidate the task. The fixed
 profile requires `fixed_available()` and can still fall back to the system
-allocator; the API does not expose per-allocation provenance. These workloads
+allocator. Each core reports successful allocations by slab, extent, and system
+origin, plus failed allocation attempts; counts include warmup and drain tasks.
+The system count in the fixed profile identifies fallback. Provenance lookup
+and per-task counting add overhead to these development captures, so do not
+use their timing for qualification measurements. These workloads
 have distinct identities and are development-only, not release audit inputs.
 
 For example, after building with `SCHED_FLOW_BUILD_URING=ON` and
@@ -200,4 +204,4 @@ For example, after building with `SCHED_FLOW_BUILD_URING=ON` and
 
 The runner requires available sibling CPUs and a working native provider; it
 returns 77 when the provider or topology is unsupported. A smoke run does not
-establish sustained saturation, allocation provenance, or performance.
+establish sustained saturation or performance.

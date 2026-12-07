@@ -268,6 +268,8 @@ struct slot {
   workload kind{};
   memory_work const *memory{};
   sf::memory::memory_resource *resource{};
+  sf::memory::scheduler_resource *provenance_resource{};
+  std::uint64_t slab{}, extent{}, system{}, allocation_failures{};
   saturated::vector_data const *input_vector{};
   saturated::vector_data output_vector{};
   std::size_t offset{};
@@ -339,8 +341,25 @@ struct slot {
                   static_cast<allocation_payload *>(self.resource->try_allocate(
                       sizeof(allocation_payload), alignof(allocation_payload)));
               if (!p) {
+                ++self.allocation_failures;
                 self.allocation_ok = false;
                 break;
+              }
+              const auto origin = self.provenance_resource
+                                      ? self.provenance_resource->origin(p)
+                                      : sf::memory::allocation_origin::system;
+              switch (origin) {
+              case sf::memory::allocation_origin::slab:
+                ++self.slab;
+                break;
+              case sf::memory::allocation_origin::extent:
+                ++self.extent;
+                break;
+              case sf::memory::allocation_origin::system:
+                ++self.system;
+                break;
+              case sf::memory::allocation_origin::null:
+                std::terminate();
               }
               const auto first = step(value);
               const auto second = step(first);
@@ -447,6 +466,7 @@ struct run_core {
   std::uint64_t accepted{}, completed{}, failed{}, rejected{}, busy{},
       trace_loss{};
   std::uint64_t open_offers{}, overload{}, missed{};
+  std::uint64_t slab{}, extent{}, system{}, allocation_failures{};
   std::uint64_t occupancy_checks{}, observed_limit{}, occupancy_violations{};
   unsigned next_slot{};
   tick next_occupancy_sample{};
@@ -575,6 +595,10 @@ struct run_core {
     item.valid = item.valid && placement && correct(task);
     ++completed;
     failed += !item.valid;
+    slab += task.slab;
+    extent += task.extent;
+    system += task.system;
+    allocation_failures += task.allocation_failures;
 
     if (adaptive && item.valid) {
       item.policy_observation_index = window_count;
@@ -685,6 +709,8 @@ struct run_core {
       task.offset = task.kind == workload::stream
                         ? task.input % (memory.elements - steps + 1)
                         : 0;
+      task.provenance_resource = fixed_resource.get();
+      task.slab = task.extent = task.system = task.allocation_failures = 0;
       task.allocation_ok = true;
       task.done.store(false, std::memory_order_relaxed);
       task.dispatch_seen.store(false, std::memory_order_relaxed);
@@ -821,8 +847,15 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
             << ",\"permit_events\":" << runtime.permit_sequence
             << ",\"occupancy_checks\":" << runtime.occupancy_checks
             << ",\"occupancy_at_limit\":" << runtime.observed_limit
-            << ",\"occupancy_violations\":" << runtime.occupancy_violations
-            << "}\n";
+            << ",\"occupancy_violations\":" << runtime.occupancy_violations;
+  if (runtime.kind == workload::allocate_system ||
+      runtime.kind == workload::allocate_fixed)
+    std::cout << ",\"allocation_provenance\":{\"slab\":" << runtime.slab
+              << ",\"extent\":" << runtime.extent
+              << ",\"system\":" << runtime.system << ",\"successes\":"
+              << runtime.slab + runtime.extent + runtime.system
+              << ",\"failures\":" << runtime.allocation_failures << "}";
+  std::cout << "}\n";
 
   constexpr std::array<std::string_view, 4> reasons{
       "explore", "guard_failed", "phase_reset", "insufficient"};

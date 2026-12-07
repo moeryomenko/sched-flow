@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
   }
   std::array<std::byte *, 8> blocks{};
   std::size_t requested = 0, successes = 0, failures = 0, live = 0, peak = 0;
+  std::size_t slab = 0, extent = 0, system = 0;
   bool valid = true;
   auto allocate = [&](std::size_t i) {
     requested += block_size;
@@ -46,6 +47,22 @@ int main(int argc, char **argv) {
     if (!p) {
       ++failures;
       return;
+    }
+    const auto origin =
+        fixed ? fixed->origin(p) : mem::allocation_origin::system;
+    switch (origin) {
+    case mem::allocation_origin::slab:
+      ++slab;
+      break;
+    case mem::allocation_origin::extent:
+      ++extent;
+      break;
+    case mem::allocation_origin::system:
+      ++system;
+      break;
+    case mem::allocation_origin::null:
+      valid = false;
+      break;
     }
     ++successes;
     live += block_size;
@@ -87,6 +104,8 @@ int main(int argc, char **argv) {
   std::cout << "{\"mode\":\"" << argv[1] << "\",\"ceiling_bytes\":" << ceiling
             << ",\"requested_bytes\":" << requested
             << ",\"successes\":" << successes << ",\"failures\":" << failures
+            << ",\"allocation_provenance\":{\"slab\":" << slab
+            << ",\"extent\":" << extent << ",\"system\":" << system << "}"
             << ",\"peak_live_bytes\":" << peak
             << ",\"live_before_purge_bytes\":" << before_purge
             << ",\"final_live_bytes\":" << live << ",\"pressure\":";
