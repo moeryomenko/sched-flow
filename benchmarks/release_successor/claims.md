@@ -12,8 +12,9 @@ The caller owns store creation and its private directory. `claim(connection,
 request_sha256, phase, attempts)` atomically reserves the ordered complete
 attempt list, including reserves, and each ordered effective-block digest.
 Each attempt has exactly `family`, `case`, `load`, `slot_id`,
-`descriptor_sha256`, `effective_block_sha256` (nonempty list), and `arms`
-(two labels in execution order). Slot tuples and block digests are unique
+`descriptor_sha256`, `effective_block_sha256` (nonempty list), `order`
+(`fixed-first` or `candidate-first`), and `arms` (two labels in execution
+order, matching `order`). Slot tuples and block digests are unique
 across requests and phases. Request digests must identify exact request bytes;
 the model does not check this binding. An integrity conflict raises `Refused`
 and rolls back the entire claim.

@@ -80,12 +80,13 @@ def claim(db, request_sha256, phase, attempts):
         with _transaction(db):
             db.execute("INSERT INTO claims VALUES (?, ?)", (request_sha256, phase))
             for ordinal, attempt in enumerate(attempts):
-                if set(attempt) != {"family", "case", "load", "slot_id", "descriptor_sha256", "effective_block_sha256", "arms"}:
+                if set(attempt) != {"family", "case", "load", "slot_id", "descriptor_sha256", "effective_block_sha256", "arms", "order"}:
                     raise Refused("invalid attempt fields")
                 family, case, load, slot = (_text(attempt[k]) for k in ("family", "case", "load", "slot_id"))
                 descriptor = _digest(attempt["descriptor_sha256"])
                 arms = attempt["arms"]
-                if arms not in (["fixed", "candidate"], ["candidate", "fixed"]):
+                if (arms not in (["fixed", "candidate"], ["candidate", "fixed"])
+                        or attempt["order"] != f"{arms[0]}-first"):
                     raise Refused("invalid arm order")
                 blocks = attempt["effective_block_sha256"]
                 if not isinstance(blocks, list) or not blocks:

@@ -15,7 +15,7 @@ def digest(n):
 def attempt(slot, block):
     return {"family": "scan", "case": "case", "load": "load", "slot_id": slot,
             "descriptor_sha256": digest(10), "effective_block_sha256": [digest(block)],
-            "arms": ["fixed", "candidate"]}
+            "arms": ["fixed", "candidate"], "order": "fixed-first"}
 
 
 class ClaimsTest(unittest.TestCase):
@@ -41,6 +41,13 @@ class ClaimsTest(unittest.TestCase):
             claims.claim(self.db, digest(3), "held-out", [attempt("reserve", 14)])
         with self.assertRaises(claims.Refused):
             claims.claim(self.db, digest(1), "calibration", [attempt("new", 15)])
+
+    def test_order_must_match_arms(self):
+        invalid = attempt("one", 11)
+        invalid["order"] = "candidate-first"
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(1), "calibration", [invalid])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))
 
     def test_concurrent_claim(self):
         barrier = threading.Barrier(2)
