@@ -38,11 +38,11 @@ def _expected_witness(wire):
                 count=int(count), rows=rows)
 
 
-def bind(trace, controls, capture_bytes, expected_sha256, *, pressure):
+def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_blocks, native_policy):
     """Return frozen reconciliation summary after exact witness and digest checks.
 
-    pressure is the independently pinned frozen pressure module or its runpy
-    dictionary. The caller supplies immutable raw capture bytes and authenticates
+    pressure, native_blocks and native_policy are independently pinned frozen
+    modules or their runpy dictionaries. The caller supplies immutable raw capture bytes and authenticates
     their SHA-256 separately. No input is opened or workload run here.
     """
     if not isinstance(capture_bytes, bytes) or not isinstance(expected_sha256, str):
@@ -69,39 +69,13 @@ def bind(trace, controls, capture_bytes, expected_sha256, *, pressure):
                         "offers": trace["offers"]}
         reconcile = pressure["reconcile"] if isinstance(pressure, dict) else pressure.reconcile
         summary = reconcile(frozen_trace, capture)
-        def natural(value):
-            if type(value) is not int or value < 0:
-                raise ValueError("invalid pressure observation")
-            return value
-        if mode == "memory":
-            samples = capture["samples"]
-            if not isinstance(samples, list) or not samples:
-                raise ValueError("missing memory samples")
-            charge = [natural(s["retained_bytes"]) + natural(s["reserved_bytes"]) for s in samples]
-            retained = [natural(s["retained_bytes"]) for s in samples]
-            if (max(charge) != natural(capture["peak_charge_bytes"]) or
-                    max(retained) != natural(capture["peak_retained_bytes"]) or
-                    max(charge) > natural(capture["retention_cap_bytes"])):
-                raise ValueError("memory sampled charge mismatch")
-            rss = [sample.get("process_rss_bytes") for sample in samples]
-            for value in rss:
-                if value is not None:
-                    natural(value)
-            incremental = (max(value for value in rss if value is not None) - rss[0]
-                           if rss[0] is not None else None)
-            if capture.get("incremental_sampled_process_rss_bytes") != incremental:
-                raise ValueError("memory sampled RSS mismatch")
-            rejected = [offer for offer, event in zip(trace["offers"], capture["events"], strict=True)
-                        if event["status"] == "rejected"]
-            if (any(offer["kind"] != "demand" for offer in rejected) or
-                    natural(capture["capacity_rejections"]) != len(rejected)):
-                raise ValueError("memory capacity observations disagree")
-        else:
-            quiescent, joined, reclaimed = (natural(capture[key]) for key in
-                                             ("quiescent_ns", "joined_ns", "reclaimed_ns"))
-            if not quiescent <= joined <= reclaimed:
-                raise ValueError("invalid shutdown retirement chronology")
-            natural(capture["reclamation"]["bytes_after_reclaim"])
+        resources = (native_blocks["pressure_resources"] if isinstance(native_blocks, dict)
+                     else native_blocks.pressure_resources)
+        resources(mode, capture)
+        if mode == "shutdown":
+            chronology = (native_policy["shutdown_chronology"] if isinstance(native_policy, dict)
+                          else native_policy.shutdown_chronology)
+            chronology(trace, capture)
         return summary
     except (KeyError, TypeError, IndexError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("malformed successor pressure capture") from error
