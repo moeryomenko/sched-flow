@@ -83,3 +83,12 @@ target_compile_options(sched-flow-slab-test PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>")
 add_test(NAME sched-flow.slab COMMAND sched-flow-slab-test)
 set_tests_properties(sched-flow.slab PROPERTIES LABELS unit TIMEOUT 20)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(sched-flow-worker-heap-test worker_heap.cpp)
+  target_link_libraries(sched-flow-worker-heap-test PRIVATE sched_flow::memory Threads::Threads)
+  set_target_properties(sched-flow-worker-heap-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-worker-heap-test PRIVATE "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>")
+  add_test(NAME sched-flow.worker-heap COMMAND sched-flow-worker-heap-test)
+  set_tests_properties(sched-flow.worker-heap PROPERTIES LABELS unit TIMEOUT 20)
+endif()

@@ -1,0 +1,84 @@
+#include "../../src/memory/worker_heap.hpp"
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <sched.h>
+#include <vector>
+namespace m = sched_flow::memory::detail;
+namespace vm = sched_flow::memory::linux_vm;
+void check(bool v) {
+  if (!v)
+    std::abort();
+}
+int main() {
+  constexpr std::size_t window_size = std::size_t{16} * 1024 * 1024;
+  auto reservation = vm::reservation::reserve(window_size, 65536);
+  check(reservation.has_value());
+  std::array<m::slab_directory::entry, window_size / 16384> entries{};
+  std::array<m::worker_slab, 256> slabs{};
+  m::slab_directory directory(reservation->range().data(), entries);
+  int owner = 0, conflict = 0;
+  check(directory.insert(reservation->range().data(), 16384, &conflict));
+  {
+    m::worker_heap heap(&owner, *reservation, directory, slabs);
+    check(!heap.allocate(16, 16));
+    check(directory.erase(reservation->range().data(), 16384, &conflict));
+    check(!heap.allocate(0, 1));
+    check(!heap.allocate(4097, 1));
+    check(!heap.allocate(1, 3));
+    std::vector<void *> blocks;
+    for (std::size_t n = 1; n <= 4096; ++n) {
+      auto p = heap.allocate(n, 16);
+      check(p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0);
+      blocks.push_back(p);
+    }
+    for (auto p : blocks)
+      heap.deallocate(p);
+    auto p = heap.allocate(32, 16);
+    check(p);
+    {
+      auto ref = directory.lookup(p);
+      auto *s = static_cast<m::worker_slab *>(ref.get());
+      check(s && s->owner == &owner && s->outstanding == 1);
+    }
+    cpu_set_t oldset;
+    CPU_ZERO(&oldset);
+    if (sched_getaffinity(0, sizeof(oldset), &oldset) == 0) {
+      int cpu = -1;
+      for (int i = 0; i < CPU_SETSIZE; ++i)
+        if (CPU_ISSET(i, &oldset))
+          cpu = i;
+      if (cpu >= 0) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpu, &one);
+        check(sched_setaffinity(0, sizeof(one), &one) == 0);
+      }
+      heap.deallocate(p);
+      p = heap.allocate(32, 16);
+      check(p);
+      check(sched_setaffinity(0, sizeof(oldset), &oldset) == 0);
+    }
+    heap.deallocate(p);
+  }
+  for (auto const &slot : entries)
+    check(!slot.metadata);
+  {
+    std::array<m::worker_slab, 1> one_slab{};
+    m::worker_heap heap(&owner, *reservation, directory, one_slab);
+    std::vector<void *> full;
+    while (auto p = heap.allocate(4096, 4096)) {
+      check(reinterpret_cast<std::uintptr_t>(p) % 4096 == 0);
+      full.push_back(p);
+    }
+    check(full.size() == 16);
+    check(!heap.allocate(4096, 4096));
+    heap.deallocate(full.back());
+    full.pop_back();
+    auto p = heap.allocate(4096, 4096);
+    check(p);
+    heap.deallocate(p);
+    for (auto block : full)
+      heap.deallocate(block);
+  }
+}
