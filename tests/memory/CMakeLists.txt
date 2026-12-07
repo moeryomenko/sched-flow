@@ -51,3 +51,15 @@ target_link_libraries(sched-flow-resource-test PRIVATE sched_flow::memory)
 set_target_properties(sched-flow-resource-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
 add_test(NAME sched-flow.memory-resource COMMAND sched-flow-resource-test)
 set_tests_properties(sched-flow.memory-resource PROPERTIES LABELS unit TIMEOUT 20)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(sched-flow-linux-vm-test virtual_memory.cpp)
+  target_link_libraries(sched-flow-linux-vm-test PRIVATE sched_flow::memory)
+  set_target_properties(sched-flow-linux-vm-test PROPERTIES
+    CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+  target_compile_options(sched-flow-linux-vm-test PRIVATE
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+    "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>")
+  add_test(NAME sched-flow.linux-vm COMMAND sched-flow-linux-vm-test)
+  set_tests_properties(sched-flow.linux-vm PROPERTIES LABELS unit TIMEOUT 20)
+endif()

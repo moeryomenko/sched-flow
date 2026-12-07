@@ -30,3 +30,7 @@ target_sources(sched-flow-memory
 set_source_files_properties(resource.cpp PROPERTIES COMPILE_OPTIONS
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fexceptions>;$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHsc>"
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(sched-flow-memory PRIVATE linux/virtual_memory.cpp)
+endif()
