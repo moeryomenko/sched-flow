@@ -35,10 +35,14 @@ int main() {
     worker.retire();
   }
 
-  auto opted = mem::make_scheduler_resource({1048576, std::size_t{2} * 1024 * 1024});
+  auto opted =
+      mem::make_scheduler_resource({1048576, std::size_t{2} * 1024 * 1024});
   auto *large = opted->try_allocate(8192, 64);
   if (!large)
     return 24;
+  if (opted->origin(nullptr) != mem::allocation_origin::null ||
+      opted->origin(large) == mem::allocation_origin::null)
+    return 25;
   (void)opted->relieve_pressure(1);
   opted->deallocate(large, 8192, 64);
   auto fixed = mem::make_scheduler_resource();

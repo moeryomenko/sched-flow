@@ -54,6 +54,8 @@ struct pressure_progress {
   bool supported{}, deferred{}, failed{};
 };
 
+enum class allocation_origin { null, slab, extent, system };
+
 // Shared fixed-capacity small-block resource with system fallback. Operations
 // are thread-safe and may block. The handle must outlive all allocations; use
 // retained_allocator when allocations can outlive their original owner.
@@ -66,6 +68,9 @@ public:
   // May enter the kernel; never call under a scheduler queue or permit lock.
   pressure_progress relieve_pressure(std::size_t page_budget) noexcept;
   bool fixed_available() const noexcept;
+  // Pointer must be null or a live allocation from this resource. The caller
+  // must prevent concurrent deallocation. Does not allocate, block, or throw.
+  [[nodiscard]] allocation_origin origin(const void *pointer) const noexcept;
   scheduler_resource(const scheduler_resource &) = delete;
   scheduler_resource &operator=(const scheduler_resource &) = delete;
   void *try_allocate(std::size_t bytes, std::size_t alignment,

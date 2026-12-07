@@ -15,6 +15,17 @@
 
 namespace sched_flow::memory {
 namespace detail {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+constexpr bool range_contains(std::uintptr_t base, std::size_t size,
+                              std::uintptr_t address) noexcept {
+  return size != 0 && address >= base && address - base < size;
+}
+static_assert(!range_contains(100, 0, 100));
+static_assert(!range_contains(100, 10, 99));
+static_assert(range_contains(100, 10, 100));
+static_assert(range_contains(100, 10, 109));
+static_assert(!range_contains(100, 10, 110));
+#endif
 [[noreturn]] void throw_bad_allocation() { throw std::bad_alloc(); }
 } // namespace detail
 
@@ -124,6 +135,22 @@ bool scheduler_resource::fixed_available() const noexcept {
   return false;
 #endif
 }
+allocation_origin scheduler_resource::origin(const void *p) const noexcept {
+  if (!p)
+    return allocation_origin::null;
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto contains = [p](std::span<std::byte> range) noexcept {
+    auto const base = reinterpret_cast<std::uintptr_t>(range.data());
+    auto const address = reinterpret_cast<std::uintptr_t>(p);
+    return detail::range_contains(base, range.size(), address);
+  };
+  if (contains(state_->extent_range))
+    return allocation_origin::extent;
+  if (contains(state_->reservation.range()))
+    return allocation_origin::slab;
+#endif
+  return allocation_origin::system;
+}
 std::shared_ptr<scheduler_resource> make_scheduler_resource(std::size_t bytes) {
   return std::make_shared<scheduler_resource>(bytes);
 }
@@ -152,25 +179,15 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
   if (!p)
     return;
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
-  auto const extent_base =
-      reinterpret_cast<std::uintptr_t>(state_->extent_range.data());
-
-  auto const extent_address = reinterpret_cast<std::uintptr_t>(p);
-  if (!state_->extent_range.empty() && extent_address >= extent_base &&
-      extent_address - extent_base < state_->extent_range.size()) {
+  auto const allocation = origin(p);
+  if (allocation == allocation_origin::extent) {
     state_->extent.deallocate(p);
     return;
   }
-  {
+  if (allocation == allocation_origin::slab) {
     std::lock_guard lock(state_->mutex);
-    auto range = state_->reservation.range();
-    auto base = reinterpret_cast<std::uintptr_t>(range.data());
-
-    auto address = reinterpret_cast<std::uintptr_t>(p);
-    if (state_->heap && address >= base && address - base < range.size()) {
-      state_->heap->deallocate(p);
-      return;
-    }
+    state_->heap->deallocate(p);
+    return;
   }
 #endif
   state_->system.deallocate(p, bytes, alignment);

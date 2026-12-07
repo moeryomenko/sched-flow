@@ -78,3 +78,13 @@ and may enter the kernel. It only advises free pages; live allocations remain
 valid. A zero budget performs no inspection. Calls are thread-safe but must not
 be made while holding a scheduler queue or core-permit lock. Construction may
 throw `std::bad_alloc`; pressure reporting is `noexcept`.
+
+`allocation_origin` names `null`, `slab`, `extent`, and `system`.
+`origin(pointer)` returns the route used for a live allocation obtained from
+that same resource, or `null` for a null pointer. Invalid, stale, interior,
+and foreign pointers are outside its contract; it does not validate ownership
+or liveness. The caller must prevent deallocation while querying the pointer
+and keep the resource alive. Concurrent queries and other resource operations
+are safe under that condition. The query reads immutable reservation ranges,
+does not allocate or block, and is `noexcept`. On platforms without fixed
+reservations every live allocation has `system` origin.
