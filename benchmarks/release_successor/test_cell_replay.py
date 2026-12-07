@@ -8,6 +8,8 @@ from unittest import mock
 from pathlib import Path
 
 import scoring
+import role_resolution
+import shutil
 from test_plan_binding import prepare, score
 from test_whole_arm_score import fixture
 
@@ -76,6 +78,39 @@ class CellReplayTest(unittest.TestCase):
             try:
                 args = dict(scorer=score, evidence_bytes=evidence_bytes, evidence_sha256=digest(evidence_bytes), plan_bytes=plan_bytes, plan_sha256=plan_hash, receipts_bytes=receipts_bytes, receipts_sha256=digest(receipts_bytes), cell=cell, phase="calibration", expected_cell=(cell["family"], cell["case"], cell["load"]), manifest_sha256="a" * 64, build_receipt_sha256="b" * 64, build=None, artifact_scope=artifact, capture_scope=capture, arm_binary_roles={}, directory_fd=fd, capture_pins=pins, max_capture_bytes=1000000, max_total_bytes=20000000, synthetic_test=True)
                 report = scoring.replay_cell(**args)
+                nested = directory / "nested" / "receipts-dir"
+                nested.mkdir(parents=True)
+                for receipt in receipts["pairs"].values():
+                    for arm in ("fixed", "candidate"):
+                        if arm in receipt:
+                            source = receipt[arm]["path"]
+                            target = nested / source
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(directory / source, target)
+                (nested / "receipts.json").write_bytes(receipts_bytes)
+                (directory / "plan.json").write_bytes(plan_bytes)
+                (directory / "evidence.json").write_bytes(evidence_bytes)
+                identity = args["expected_cell"]
+                entries = [dict(role=role_resolution.cell_role(kind, *identity), sha256=pin, path=path)
+                           for kind, pin, path in (("evidence", digest(evidence_bytes), "evidence.json"),
+                                                   ("score-plan", plan_hash, "plan.json"),
+                                                   ("receipts", digest(receipts_bytes), "nested/receipts-dir/receipts.json"))]
+                role_map = encoded(dict(format="release-inputs-v3", objects=entries))
+                def resolver():
+                    return role_resolution.RoleResolver(fd, role_map, max_map_bytes=100000,
+                                                       max_file_bytes=1000000, max_total_bytes=4000000)
+                role_args = {key: args[key] for key in ("scorer", "cell", "phase", "expected_cell", "manifest_sha256", "build_receipt_sha256", "build", "artifact_scope", "capture_scope", "arm_binary_roles", "capture_pins", "max_capture_bytes", "max_total_bytes", "synthetic_test")}
+                role_args.update(descriptor_bytes=evidence_bytes, descriptor_sha256=digest(evidence_bytes))
+                self.assertEqual(resolver().replay_cell(**role_args), report)
+                with self.assertRaises(ValueError):
+                    resolver().replay_cell(**(role_args | {"descriptor_sha256": "0" * 64}))
+                # A symlinked receipts parent must never redirect capture resolution.
+                (directory / "nested").rename(directory / "original")
+                (directory / "nested").symlink_to(directory / "original", target_is_directory=True)
+                with self.assertRaises((ValueError, OSError)):
+                    resolver().replay_cell(**role_args)
+                (directory / "nested").unlink()
+                (directory / "original").rename(directory / "nested")
                 manifest = encoded({"format": "release-calibration-manifest-v3", "cells": [cell]})
                 index = encoded({"format": "release-evidence-index-v3", "manifest_sha256": digest(manifest),
                                  "entries": [{"path": "descriptor", "sha256": digest(evidence_bytes)}]})

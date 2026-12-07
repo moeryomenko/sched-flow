@@ -6,7 +6,11 @@ The map is transport, never an authority. No lifecycle decision is made here.
 Signed roots are staged only by the fixed-role authenticated loader below.
 """
 
+import hashlib
 import json
+import os
+import stat
+from contextlib import ExitStack
 import re
 import threading
 
@@ -167,6 +171,62 @@ class RoleResolver:
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError("invalid receipts binding") from exc
         return plan_bytes, receipts_bytes
+
+    def replay_cell(self, *, scorer, descriptor_bytes, descriptor_sha256,
+                    cell, phase, expected_cell, manifest_sha256,
+                    build_receipt_sha256, build, artifact_scope, capture_scope,
+                    arm_binary_roles, capture_pins, max_capture_bytes,
+                    max_total_bytes, synthetic_test=False):
+        """Replay a pinned descriptor using captures relative to its receipts.
+
+        The caller independently authenticates the descriptor pin, cell, build,
+        scopes, per-arm capture pins and bounds. Metadata reads share this
+        resolver's budget; capture reads have the separate supplied bounds.
+        This does not establish evidence acceptance or release qualification.
+        """
+        if (type(descriptor_bytes) is not bytes or
+                not isinstance(descriptor_sha256, str) or
+                not _DIGEST.fullmatch(descriptor_sha256) or
+                hashlib.sha256(descriptor_bytes).hexdigest() != descriptor_sha256):
+            raise ValueError("descriptor pin mismatch")
+        evidence = self.read(cell_role("evidence", *expected_cell), descriptor_sha256)
+        if evidence != descriptor_bytes:
+            raise ValueError("descriptor snapshots differ")
+        plan_bytes, receipts_bytes = self.resolve_replay_inputs(
+            scorer=scorer, descriptor_bytes=evidence, cell=cell, phase=phase,
+            expected_cell=expected_cell, manifest_sha256=manifest_sha256,
+            build=build, synthetic_test=synthetic_test)
+        descriptor = authority._parse(evidence)
+        role = cell_role("receipts", *expected_cell)
+        path = self._entries[role][1].split("/")
+        if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+            raise ValueError("safe descriptor-relative reading unsupported")
+        with ExitStack() as stack:
+            parent = self._directory_fd
+            if not stat.S_ISDIR(os.fstat(parent).st_mode):
+                raise ValueError("trusted descriptor is not a directory")
+            for part in path[:-1]:
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY |
+                                 os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                stack.callback(os.close, parent)
+            # Re-read through the same retained directory used for captures.
+            with self._lock:
+                current = scoring.read_capture_snapshot(
+                    parent, path[-1], descriptor["receipts_sha256"],
+                    min(self._max_file, self._remaining))
+                self._remaining -= len(current)
+            if current != receipts_bytes:
+                raise ValueError("receipt snapshots differ")
+            return scoring.replay_cell(
+                scorer=scorer, evidence_bytes=evidence, evidence_sha256=descriptor_sha256,
+                plan_bytes=plan_bytes, plan_sha256=cell["score_plan_sha256"],
+                receipts_bytes=current, receipts_sha256=descriptor["receipts_sha256"],
+                cell=cell, phase=phase, expected_cell=expected_cell,
+                manifest_sha256=manifest_sha256, build_receipt_sha256=build_receipt_sha256,
+                build=build, artifact_scope=artifact_scope, capture_scope=capture_scope,
+                arm_binary_roles=arm_binary_roles, directory_fd=parent,
+                capture_pins=capture_pins, max_capture_bytes=max_capture_bytes,
+                max_total_bytes=max_total_bytes, synthetic_test=synthetic_test)
 
     def load_signed_root(self, trust_bytes, expected_trust_sha256, *,
                          expected_mode, expected_phase, now_ns, cell=None):
