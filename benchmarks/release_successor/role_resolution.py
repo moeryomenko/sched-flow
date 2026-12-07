@@ -159,6 +159,20 @@ class RoleResolver:
         """Check exact role coverage without opening mapped objects."""
         self.require_roles(required_phase_roles(phase, scope, cells))
 
+    def _read_snapshot_locked(self, directory_fd, path, pin):
+        """Charge a bounded read, retaining its reservation if it fails.
+
+        The caller holds self._lock. A failed read cannot reveal how many bytes
+        were consumed, so it spends the full reservation before retrying.
+        """
+        reserved = min(self._max_file, self._remaining)
+        if reserved <= 0:
+            raise ValueError("snapshot byte budget exhausted")
+        self._remaining -= reserved
+        data = scoring.read_capture_snapshot(directory_fd, path, pin, reserved)
+        self._remaining += reserved - len(data)
+        return data
+
     def read(self, role, expected_sha256):
         """Return exact immutable bytes after checking an independent role pin."""
         _role(role)
@@ -168,8 +182,7 @@ class RoleResolver:
         if entry is None or entry[0] != expected_sha256:
             raise ValueError("role missing or pin mismatch")
         with self._lock:
-            data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
-            self._remaining -= len(data)
+            data = self._read_snapshot_locked(self._directory_fd, entry[1], expected_sha256)
             return data
 
     def validate_pre_capture_metadata(self, *, trust_bytes, expected_trust_sha256,
@@ -354,10 +367,8 @@ class RoleResolver:
                 stack.callback(os.close, parent)
             # Re-read through the same retained directory used for captures.
             with self._lock:
-                current = scoring.read_capture_snapshot(
-                    parent, path[-1], descriptor["receipts_sha256"],
-                    min(self._max_file, self._remaining))
-                self._remaining -= len(current)
+                current = self._read_snapshot_locked(
+                    parent, path[-1], descriptor["receipts_sha256"])
             if current != receipts_bytes:
                 raise ValueError("receipt snapshots differ")
             return scoring.replay_cell(
@@ -396,10 +407,8 @@ class RoleResolver:
                 entry = self._entries.get(role)
                 if entry is None:
                     raise ValueError("signed root role missing")
-                data = scoring.read_capture_snapshot(
-                    self._directory_fd, entry[1], entry[0],
-                    min(self._max_file, self._remaining))
-                self._remaining -= len(data)
+                data = self._read_snapshot_locked(
+                    self._directory_fd, entry[1], entry[0])
                 staged.append(data)
             authority.validate_authority(
                 trust_bytes, expected_trust_sha256, *staged,
@@ -457,10 +466,8 @@ class RoleResolver:
                 descriptor = self.read(cell_role("evidence", *cell), pin)
                 path = native_block_input._path(entry["path"])
                 with self._lock:
-                    indexed = scoring.read_capture_snapshot(
-                        self._directory_fd, "/".join((*parent, path)), pin,
-                        min(self._max_file, self._remaining))
-                    self._remaining -= len(indexed)
+                    indexed = self._read_snapshot_locked(
+                        self._directory_fd, "/".join((*parent, path)), pin)
                 if indexed != descriptor:
                     raise ValueError("descriptor snapshots differ")
                 descriptors.append(descriptor)
@@ -605,10 +612,7 @@ class RoleResolver:
                     raise ValueError("invalid index descriptor path")
                 locator = "/".join((*index_parent, path))
                 with self._lock:
-                    indexed = scoring.read_capture_snapshot(
-                        self._directory_fd, locator, pin,
-                        min(self._max_file, self._remaining))
-                    self._remaining -= len(indexed)
+                    indexed = self._read_snapshot_locked(self._directory_fd, locator, pin)
                 if indexed != descriptor:
                     raise ValueError("descriptor snapshots differ")
         except (KeyError, TypeError) as exc:
@@ -688,10 +692,8 @@ class RoleResolver:
                     any(part in ("", ".", "..") for part in path.split("/"))):
                 raise ValueError("invalid network observation path")
             with self._lock:
-                snapshot = scoring.read_capture_snapshot(
-                    self._directory_fd, "/".join((*index_parent, path)), entry["sha256"],
-                    min(self._max_file, self._remaining))
-                self._remaining -= len(snapshot)
+                snapshot = self._read_snapshot_locked(
+                    self._directory_fd, "/".join((*index_parent, path)), entry["sha256"])
             results[identity[:-1]] = snapshot
         return results
 

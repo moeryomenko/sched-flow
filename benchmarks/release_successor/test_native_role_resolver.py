@@ -164,3 +164,31 @@ class NativeRoleResolverTest(SigningFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resolve(resolver)
         self.assertFalse(any(path.endswith("-block") for path in seen))
+
+    def test_role_snapshot_failure_spends_reservation_and_success_spends_bytes(self):
+        resolver = self.resolver()
+        entry = resolver._entries["request"]
+        original = (self.root / entry[1]).read_bytes()
+        before = resolver._remaining
+        self.assertEqual(resolver.read("request", entry[0]), original)
+        self.assertEqual(resolver._remaining, before - len(original))
+        (self.root / entry[1]).write_bytes(b"corrupt")
+        for _ in range(2):
+            before = resolver._remaining
+            with self.assertRaises(ValueError):
+                resolver.read("request", entry[0])
+            self.assertEqual(resolver._remaining, before - resolver._max_file)
+        resolver._remaining = 0
+        with patch.object(scoring, "read_capture_snapshot") as read:
+            with self.assertRaisesRegex(ValueError, "budget exhausted"):
+                resolver.read("request", entry[0])
+            read.assert_not_called()
+
+    def test_indexed_descriptor_failure_spends_reservation_on_retry(self):
+        resolver = self.resolver()
+        (self.root / "descriptor").write_bytes(b"corrupt")
+        for _ in range(2):
+            before = resolver._remaining
+            with self.assertRaises(ValueError):
+                self.resolve(resolver)
+            self.assertGreaterEqual(before - resolver._remaining, resolver._max_file)

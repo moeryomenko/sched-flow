@@ -148,8 +148,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(result, b'abc')
         with self.assertRaises(ValueError): obj.read('spec', self.pin)
         (self.root / 'file').write_bytes(b'abc')
-        obj.read('spec', self.pin)
         with self.assertRaises(ValueError): obj.read('spec', self.pin)
+        fresh = self.resolver()
+        self.assertEqual(fresh.read('spec', self.pin), b'abc')
+        self.assertEqual(fresh.read('spec', self.pin), b'abc')
+        with self.assertRaises(ValueError): fresh.read('spec', self.pin)
         with self.assertRaises(ValueError): self.resolver(file=2).read('spec', self.pin)
         with self.assertRaises(ValueError): self.resolver(map_limit=1)
 
