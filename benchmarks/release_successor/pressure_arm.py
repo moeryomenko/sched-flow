@@ -54,6 +54,12 @@ def assemble(plan, limits, pins, captures, budget, policy_controls, *, pressure,
     parsing. Callers must independently authenticate every input and module.
     """
     plan, pins, captures, policy_controls = copy.deepcopy((plan, pins, captures, policy_controls))
+    _preflight(plan, limits, pins, captures, budget, policy_controls)
+    return _replay(plan, pins, captures, policy_controls, pressure=pressure,
+                   native_blocks=native_blocks, native_policy=native_policy)
+
+
+def _preflight(plan, limits, pins, captures, budget, policy_controls):
     native_geometry.validate_plan(plan, limits, _project)
     if (type(policy_controls) is not dict or type(policy_controls.get("cpu")) is not int or
             plan["geometry"]["placement"] != [policy_controls["cpu"]]):
@@ -86,6 +92,10 @@ def assemble(plan, limits, pins, captures, budget, policy_controls, *, pressure,
                 size += len(raw)
                 if size > budget:
                     raise ValueError("combined capture budget exceeded")
+    return size, frozenset(seen)
+
+
+def _replay(plan, pins, captures, policy_controls, *, pressure, native_blocks, native_policy):
     output = []
     for slot, pinned, captured in zip(plan["slots"], pins, captures):
         arms = {}

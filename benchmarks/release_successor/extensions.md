@@ -143,3 +143,10 @@ The adapter rejects schedules with any offer at or after the cutoff, including
 otherwise valid cropped memory inputs; planned offer counts therefore describe
 in-window offers only. Warmup, drain and quiescence geometry are conservative
 caller-supplied bounds, not durations verified by this adapter.
+
+`pressure_matrix.assemble` accepts independently authenticated ordered
+phase/cell identities and corresponding pressure arm inputs. It checks every
+plan, pin and per-cell and matrix byte budget before decoding any capture;
+it rejects effective work and raw capture reuse across cells and phases.
+Same-slot, same-arm repeated blocks remain ordered and distinct. As with the
+single-cell diagnostic, these checks do not establish custody or qualification.
