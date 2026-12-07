@@ -895,7 +895,7 @@ void write_events(ledger const &input, capture const &result) {
 }
 
 void write_run(ledger const &input, configuration const &config,
-               capture const &result) {
+               capture const &result, bool input_witness) {
   if (!result.metrics.cpu)
     throw std::runtime_error("missing final CPU usage snapshot");
 
@@ -1000,14 +1000,46 @@ void write_run(ledger const &input, configuration const &config,
 
   write_events(input, result);
 
-  std::cout << "]}\n";
+  std::cout << ']';
+  if (input_witness) {
+    std::cout << ",\"input_witness\":{\"format\":\"cpu-input-v1\""
+              << ",\"window_ns\":" << input.window << ",\"seed\":" << input.seed
+              << ",\"table_elements\":" << input.size
+              << ",\"chains\":" << input.chains << ",\"hops\":" << input.hops
+              << ",\"count\":" << input.offers.size()
+              << ",\"hold_after\":" << input.hold
+              << ",\"pause_ns\":" << input.pause << ",\"offers\":[";
+
+    for (std::size_t id = 0; id < input.offers.size(); ++id) {
+      auto const &item = input.offers[id];
+      if (id)
+        std::cout << ',';
+
+      std::cout << "{\"id\":" << id << ",\"offer_ns\":" << item.planned
+                << ",\"kind\":\"" << item.kind << "\",\"positions\":[";
+
+      for (std::size_t chain = 0; chain < input.chains; ++chain) {
+        if (chain)
+          std::cout << ',';
+
+        std::cout << item.positions[chain];
+      }
+
+      std::cout << "]}";
+    }
+
+    std::cout << "]}";
+  }
+
+  std::cout << "}\n";
 }
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 9, "use the cpu_workloads.py replay driver");
-
+    require(argc == 9 ||
+                (argc == 10 && std::string_view{argv[9]} == "--input-witness"),
+            "use the cpu_workloads.py replay driver");
     const configuration config(argv);
 
     auto input = read_ledger();
@@ -1016,7 +1048,7 @@ int main(int argc, char **argv) {
       throw unsupported("one-hop probes have no next hop to prefetch");
 
     const auto result = replay(input, config);
-    write_run(input, config, result);
+    write_run(input, config, result, argc == 10);
   } catch (unsupported const &error) {
     std::cerr << "sched-flow-cpu-workloads: " << error.what() << '\n';
     return 2;

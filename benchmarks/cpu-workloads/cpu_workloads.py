@@ -315,6 +315,7 @@ def replay(args, trace):
             args.cache,
             args.load,
             str(llc["line_bytes"]),
+            *(["--input-witness"] if getattr(args, "input_witness", False) else []),
         ],
         input="\n".join(rows) + "\n",
         text=True,
@@ -989,6 +990,7 @@ def main():
     for role in ("cpu", "producer-cpu", "sibling-cpu", "hold-after"):
         replay_parser.add_argument("--" + role, type=int)
     replay_parser.add_argument("--pause-cpu-until-ns", type=int, default=0)
+    replay_parser.add_argument("--input-witness", action="store_true")
     replay_parser.add_argument(
         "--load",
         choices=("none", "parked", "sibling-ts", "throughput", "integrated-smt"),
