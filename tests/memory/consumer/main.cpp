@@ -3,6 +3,7 @@
 #include <sched-flow/memory/region.hpp>
 #include <sched-flow/memory/resource.hpp>
 #include <sched-flow/memory/vector.hpp>
+#include <sched-flow/memory/worker.hpp>
 
 #include <array>
 
@@ -16,6 +17,15 @@
 
 int main() {
   namespace mem = sched_flow::memory;
+
+  mem::worker_resource worker;
+  if (worker.bind()) {
+    auto *p = worker.try_allocate(32, 16);
+    if (!p)
+      return 21;
+    worker.deallocate(p, 32, 16);
+    worker.retire();
+  }
 
   auto fixed = mem::make_scheduler_resource();
   auto shared =

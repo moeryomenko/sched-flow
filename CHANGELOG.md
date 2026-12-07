@@ -218,3 +218,5 @@
   The caller continues to adopt control and deliver receivers; native
   cancellation can wait until the data issuer's next turn. `polling_options`
   and `polling_capabilities` add trailing fields.
+
+- Add an owner-bound worker memory resource with remote deallocation.
