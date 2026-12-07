@@ -14,6 +14,7 @@ cmake -S benchmarks/memory -B /tmp/sched-flow-memory -G Ninja -DCMAKE_BUILD_TYPE
 cmake --build /tmp/sched-flow-memory --parallel 4
 python3 benchmarks/memory/capture.py /tmp/sched-flow-memory/sched-flow-memory \
   --revision "$(git rev-parse HEAD)" \
+  --expected-sha256 "$(sha256sum /tmp/sched-flow-memory/sched-flow-memory | cut -d' ' -f1)" \
   --build-description 'record compiler version, flags, allocator version and linking'
 ```
 
@@ -28,16 +29,45 @@ per-operation latency, scheduler workload, or confidence interval. It does not
 meet the specification's production measurement protocol or support a release
 claim. Run performance measurements exclusively under the approved protocol.
 
-External adapters can be exercised with `--adapter-config dimensions.json
---adapter-id NAME`. The JSON object must provide exactly `size_bytes`,
-`producer_consumer`, `remote_free_percent`, `workers`, `lifetime`,
-`distribution`, `smt`, `ts_ves`, `vector_isa`, `working_set`, `pressure`,
-`load`, and `worker_lifecycle`. Values are nonempty strings or integers.
-The adapter reads that object on stdin and returns JSON with exactly
+External adapters use `--adapter-config dimensions.json --adapter-id NAME`.
+The executable receives the JSON object on stdin and returns exactly
 `adapter_id`, `workload`, and `result`; the first two must match the request,
-and `result` must be an object. The runner records that result without
-interpreting its metrics. This development protocol checks structural identity,
-not that an adapter actually performed the declared work or that dimension
-values belong to the production matrix. External adapters must validate their
-own supported combinations. The executable hash does not identify libraries,
-interpreter scripts, or other dependencies loaded by an adapter.
+and `result` must be an object. Both adapter types require an independently
+selected `--expected-sha256` matching the executable before and after the run.
+The hash and expected identity are recorded. The operator must independently
+establish that this hash identifies the intended adapter: the raw mode labels
+the executable as system malloc based on that assertion, not binary inspection.
+
+External configurations require exactly these fields and values:
+
+| Field | Values |
+| --- | --- |
+| `workload_kind` | `raw`, `scheduler` |
+| `size_bytes` | integer at least 16, including large extents above 131072 |
+| `producer_consumer` | `1:1`, `N:1`, `1:N`, `N:N` |
+| `remote_free_percent` | integer 0, 25, 50, 75, 100 |
+| `workers` | integer 1, 2, 4, 8, 16, 32 |
+| `lifetime` | `fixed`, `mixed`, `heavy-tailed` |
+| `distribution` | `uniform`, `bimodal`, `skewed` |
+| `smt` | `one-sibling`, `both-siblings` |
+| `ts_ves` | `100:0`, `75:25`, `50:50`, `25:75`, `0:100`, `not-applicable` |
+| `vector_isa` | `AVX2`, `AVX-512`, `not-applicable` |
+| `working_set` | `L1`, `L2`, `LLC`, `DRAM` |
+| `pressure` | `normal`, `constrained`, `reclaim-active` |
+| `load` | `continuous`, `periodic`, `burst-idle` |
+| `worker_lifecycle` | `stable`, `repeated-retirement` |
+
+Raw workloads use `not-applicable` for TS/VES and vector ISA. Scheduler
+workloads specify both, including an ISA for an all-TS mix. This is a capture
+schema convention; it does not assert that every TS workload uses vectors.
+The one-worker case requires `1:1`, zero remote frees and one sibling. This
+assumes the worker count includes every allocating and freeing worker; adapters
+with auxiliary producer or consumer threads must account for them separately
+and cannot represent that topology as one worker in this schema.
+
+The executable hash does not identify loaded libraries, interpreter scripts,
+allocator interposition, compiler flags, source revision, or the execution
+environment. Build provenance, adapter behavior, declared dimensions, and
+metric validity require independent evidence. The runner does not interpret
+external metrics or verify the adapter's claims. The fixed raw fixture has its
+own explicitly documented dimensions and does not accept matrix configurations.
