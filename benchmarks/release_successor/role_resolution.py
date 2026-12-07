@@ -175,7 +175,8 @@ class RoleResolver:
     map_bytes is an already bounded transport snapshot, relative to directory_fd.
     max_file_bytes and max_total_bytes bound returned object bytes; repeated reads
     count again. The caller retains ownership of directory_fd and must keep it open.
-    Reads on an instance are serialized to enforce the total byte bound.
+    Reads are serialized except for stream callbacks; their loader reserves
+    its allowance before releasing the lock, preserving the total byte bound.
     Call require_roles once the authoritative complete role set is known.
     """
 
@@ -692,6 +693,7 @@ class RoleResolver:
         cancel_pressure=None,
         io_ledger_pins=None,
         io_bindings=None,
+        stream_sink=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -704,6 +706,11 @@ class RoleResolver:
         block paths inside each index are also relative to that same root.
         Resolver and loader budgets partition the total: all metadata reads
         consume this resolver's budget, then loader reads consume the remainder.
+        An optional trusted stream_sink receives verified payloads only after
+        complete index validation. It must return None, release payload references
+        and keep any effects rollback-safe and results unpublished until success.
+        It runs outside the resolver lock against a reserved byte allowance;
+        failures retain that allowance and never return a completed result.
         """
         if (
             expected_phase not in ("calibration", "held-out")
@@ -832,16 +839,11 @@ class RoleResolver:
             or any(type(value) is not int or value <= 0 for value in bounds.values())
         ):
             raise ValueError("invalid native loader bounds")
-        # Serialize the loader against resolver reads and charge every byte read.
-        with self._lock:
-            loader_bounds = dict(bounds)
-            loader_bounds["total_bytes"] = min(bounds["total_bytes"], self._remaining)
-            for name in ("index_bytes", "block_bytes"):
-                if type(loader_bounds.get(name)) is int:
-                    loader_bounds[name] = min(loader_bounds[name], self._max_file)
-            reserved = loader_bounds["total_bytes"]
-            self._remaining -= reserved
-            result = native_block_input.load(
+        if stream_sink is not None and not callable(stream_sink):
+            raise ValueError("invalid trusted stream sink")
+
+        def load_reserved(loader_bounds):
+            return native_block_input.load(
                 self._directory_fd,
                 expected,
                 cells,
@@ -854,7 +856,24 @@ class RoleResolver:
                 tcp_adapter=tcp_adapter,
                 file_adapter=file_adapter,
                 cancel_pressure=cancel_pressure,
+                stream_sink=stream_sink,
             )
+
+        # Failed loads retain their reservation. Legacy loading stays serialized;
+        # trusted stream callbacks run outside the non-reentrant resolver lock.
+        with self._lock:
+            loader_bounds = dict(bounds)
+            loader_bounds["total_bytes"] = min(bounds["total_bytes"], self._remaining)
+            for name in ("index_bytes", "block_bytes"):
+                loader_bounds[name] = min(loader_bounds[name], self._max_file)
+            reserved = loader_bounds["total_bytes"]
+            self._remaining -= reserved
+            if stream_sink is None:
+                result = load_reserved(loader_bounds)
+                self._remaining += reserved - result["total_bytes"]
+                return result
+        result = load_reserved(loader_bounds)
+        with self._lock:
             self._remaining += reserved - result["total_bytes"]
         return result
 

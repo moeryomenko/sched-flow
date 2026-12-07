@@ -293,3 +293,17 @@ validated before block payload reads under the shared resolver byte budget.
 before passing immutable snapshots to the paired family audit. These diagnostics
 do not establish execution identity, independent custody, phase timing or
 release qualification.
+
+## Synthetic native payload streaming
+
+The synthetic resolver's optional trusted `stream_sink` receives one immutable,
+pin-verified payload at a time, in plan, slot, arm and ordinal order, after all
+index metadata has passed. The sink must release payload references before it
+returns, keep side effects rollback-safe and withhold results until the resolver
+returns its distinct successful stream result. A late read or sink failure raises
+instead; previously delivered callbacks are the sink's rollback responsibility.
+Index metadata remains resident, so this bounds payload residency only.
+
+The resolver reserves the loader's byte allowance before running callbacks
+outside its lock. Failed streams retain the reservation. This diagnostic route
+does not establish custody, release eligibility or operational authority.

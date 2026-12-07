@@ -59,7 +59,8 @@ def load(
     cpu_adapter=None,
     tcp_adapter=None,
     file_adapter=None,
-    cancel_pressure=None
+    cancel_pressure=None,
+    stream_sink=None
 ):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
@@ -73,12 +74,21 @@ def load(
     locator and digest must be unique; the default permits repetition within
     an arm. Returned ordered pin and capture lists match the existing
     native_matrix cell input shape.
+    An optional trusted stream_sink(metadata, bytes) receives one verified
+    payload at a time after every index has passed. It must return None,
+    release payload references before returning to maintain one-block payload
+    residency, and keep effects rollback-safe and results unpublished until
+    this call returns successfully. A failure propagates without a completion
+    result; already delivered callbacks cannot be undone by this loader.
+    Index metadata remains in memory. This is diagnostic transport only.
     Scan plans require an independently trusted scan_ledger validator. The
     caller authenticates ledger pins before calling this transport loader.
     CPU and TCP plans require their trusted adapters and prior ledger pin checks.
     Caller must authenticate these arguments, check arm authorization and use
     the exact intended directory; an index digest or path grants no authority.
     """
+    if stream_sink is not None and not callable(stream_sink):
+        raise ValueError("invalid trusted stream sink")
     if type(distinct_blocks) is not bool:
         raise ValueError("invalid distinct block policy")
     expected, cells, arm_pins, limits, bounds = copy.deepcopy(
@@ -227,6 +237,7 @@ def load(
             digests[block["sha256"]] = identity
         indexes[identity] = value["blocks"]
     output = []
+    block_count = 0
     for cell in cells:
         plan = cell["plan"]
         pins, captures = [], []
@@ -248,12 +259,35 @@ def load(
                         ),
                     )
                     remaining -= len(data)
-                    pin_arms[arm].append(block["sha256"])
-                    capture_arms[arm].append(data)
+                    if stream_sink is None:
+                        pin_arms[arm].append(block["sha256"])
+                        capture_arms[arm].append(data)
+                    else:
+                        metadata = dict(
+                            phase=plan["phase"],
+                            cell=tuple(plan["cell"]),
+                            slot_id=slot["id"],
+                            coordinate=slot["coordinate"],
+                            order=slot["order"],
+                            arm=arm,
+                            ordinal=block["ordinal"],
+                            sha256=block["sha256"],
+                        )
+                        if stream_sink(metadata, data) is not None:
+                            raise ValueError("stream sink must return None")
+                        block_count += 1
+                        del data
             identity = {key: slot[key] for key in ("id", "coordinate", "order")}
             pins.append(dict(identity, arms=pin_arms))
             captures.append(dict(identity, arms=capture_arms))
-        output.append({"pins": pins, "captures": captures})
+        if stream_sink is None:
+            output.append({"pins": pins, "captures": captures})
+    if stream_sink is not None:
+        return {
+            "format": "successor-native-stream-v1",
+            "blocks": block_count,
+            "total_bytes": bounds["total_bytes"] - remaining,
+        }
     return {
         "format": "successor-native-block-snapshots-v1",
         "cells": output,
