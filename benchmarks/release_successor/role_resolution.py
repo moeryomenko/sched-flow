@@ -213,8 +213,8 @@ class RoleResolver:
         """Resolve authenticated snapshots and validate their acceptance bindings.
 
         expected_cells is the independently established ordered list of cell
-        identity tuples. The caller must separately resolve every index-relative
-        path and audit descriptors, custody and the original request. Role-map
+        identity tuples. The caller must separately audit descriptors, custody
+        and the original request. Role-map
         paths and index paths may differ; neither supplies authority.
         """
         if (not isinstance(expected_cells, list) or not expected_cells or
@@ -244,6 +244,21 @@ class RoleResolver:
                 raise ValueError("duplicate descriptor pin")
             descriptors = tuple(self.read(cell_role("evidence", *cell), pin)
                                 for cell, pin in zip(expected_cells, pins))
+            index_parent = self._entries["evidence-index"][1].split("/")[:-1]
+            for entry, pin, descriptor in zip(entries, pins, descriptors):
+                path = entry["path"]
+                if (not isinstance(path, str) or not path or path.startswith("/") or
+                        "\\" in path or "\x00" in path or
+                        any(part in ("", ".", "..") for part in path.split("/"))):
+                    raise ValueError("invalid index descriptor path")
+                locator = "/".join((*index_parent, path))
+                with self._lock:
+                    indexed = scoring.read_capture_snapshot(
+                        self._directory_fd, locator, pin,
+                        min(self._max_file, self._remaining))
+                    self._remaining -= len(indexed)
+                if indexed != descriptor:
+                    raise ValueError("descriptor snapshots differ")
         except (KeyError, TypeError) as exc:
             raise ValueError("invalid cell or index binding") from exc
         fields = {"format", "family", "case", "load", "phase", "score_plan_sha256",

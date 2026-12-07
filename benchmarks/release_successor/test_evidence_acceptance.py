@@ -115,9 +115,14 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
             objects += [(role_resolution.cell_role('evidence', *cell), data) for cell, data in zip(cells, descriptors)]
             entries = []
             for i, (role, data) in enumerate(objects):
-                path = 'object-' + str(i)
+                path = 'nested/object-2' if i == 2 else 'object-' + str(i)
+                (self.root / path).parent.mkdir(parents=True, exist_ok=True)
                 (self.root / path).write_bytes(data)
                 entries.append(dict(role=role, path=path, sha256=digest(data)))
+            for i, data in enumerate(descriptors):
+                target = self.root / 'nested' / 'index' / str(i)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
             fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
             self.addCleanup(os.close, fd)
             def resolver(items=entries):
@@ -126,6 +131,33 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
             kwargs['expected_cells'] = cells
             result = resolver().validate_evidence_acceptance(**kwargs)
             self.assertEqual(result[-1], tuple(descriptors))
+            target = self.root / 'nested' / 'index' / '0'
+            target.write_bytes(b'wrong')
+            with self.assertRaises((ValueError, OSError)): resolver().validate_evidence_acceptance(**kwargs)
+            target.unlink()
+            with self.assertRaises((ValueError, OSError)): resolver().validate_evidence_acceptance(**kwargs)
+            target.symlink_to(self.root / entries[-2]['path'])
+            with self.assertRaises((ValueError, OSError)): resolver().validate_evidence_acceptance(**kwargs)
+            target.unlink()
+            target.write_bytes(descriptors[0])
+            total_without_index_targets = sum(len(data) for _, data in objects)
+            limited = role_resolution.RoleResolver(fd, encoded(dict(format='release-inputs-v3', objects=entries)), max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=total_without_index_targets)
+            with self.assertRaises(ValueError): limited.validate_evidence_acceptance(**kwargs)
+            index['entries'][0]['path'] = '../object-6'
+            traversal = encoded(index)
+            (self.root / entries[2]['path']).write_bytes(traversal)
+            entries[2]['sha256'] = digest(traversal)
+            traversal_acceptance = encoded(dict(format='release-evidence-acceptance-request-v3', request_sha256=args['expected_original_request_sha256'], evidence_index_sha256=digest(traversal), store_id='store'))
+            for i, data in ((3, traversal_acceptance), (4, self.signed('owner', traversal_acceptance)), (5, self.signed('custodian', traversal_acceptance))):
+                (self.root / entries[i]['path']).write_bytes(data)
+                entries[i]['sha256'] = digest(data)
+            with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**kwargs)
+            index['entries'][0]['path'] = 'index/0'
+            (self.root / entries[2]['path']).write_bytes(args['evidence_index_bytes'])
+            entries[2]['sha256'] = digest(args['evidence_index_bytes'])
+            for i, data in ((3, acceptance), (4, args['owner_bytes']), (5, args['custodian_bytes'])):
+                (self.root / entries[i]['path']).write_bytes(data)
+                entries[i]['sha256'] = digest(data)
             for changed in (list(reversed(cells)), cells[:1], [cells[0]] * 2):
                 with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, expected_cells=changed))
             swapped = [dict(x) for x in entries]
