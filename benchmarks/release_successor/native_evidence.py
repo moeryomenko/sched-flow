@@ -9,6 +9,7 @@ import authority
 import evidence_acceptance
 import native_geometry
 import native_scan_binding
+import native_cpu_binding
 import request
 
 
@@ -22,7 +23,9 @@ def validate(
     descriptor_bytes,
     limits,
     scan_ledger=None,
-    scan_ledger_pins=None
+    scan_ledger_pins=None,
+    cpu_adapter=None,
+    cpu_ledger_pins=None
 ):
     """Verify synthetic signatures and bind native metadata to exact plans.
 
@@ -31,7 +34,8 @@ def validate(
     ordered list of (family, case, load) tuples. plan_bytes and descriptor_bytes
     follow that order; plan_pins is an independently authenticated role pin map.
     Scan requires an independently trusted scan_ledger validator and ordered
-    independently authenticated scan_ledger_pins for every scan cell.
+    independently authenticated scan_ledger_pins for every scan cell. CPU
+    cells require a trusted CPU adapter and independently pinned ledgers.
     Caller independently validates original-request authorization, scope and
     custody; this synthetic-only method grants no authority for real reads.
     """
@@ -134,10 +138,10 @@ def validate(
         ):
             raise ValueError("native plan identity mismatch")
         if (
-            native_scan_binding.family(plan, scan_ledger) == "scan"
+            native_cpu_binding.family(plan, scan_ledger, cpu_adapter) in ("scan", "cpu")
             and version != "successor-native-score-plan-v2"
         ):
-            raise ValueError("scan requires strict native plan v2")
+            raise ValueError("scan and CPU require strict native plan v2")
         if version == "successor-native-score-plan-v2":
             geometry = plan.get("geometry")
             if (
@@ -182,19 +186,28 @@ def validate(
         descriptors.append(descriptor)
     if len(versions) != 1:
         raise ValueError("mixed native metadata versions")
-    native_geometry.validate_matrix(
+    native_cpu_binding.validate_work(plans, scan_ledger, cpu_adapter)
+    projected = native_geometry.validate_matrix(
         plans,
         limits,
-        lambda plan, block: native_scan_binding.project(plan, block, scan_ledger),
+        lambda plan, block: native_cpu_binding.project(
+            plan, block, scan_ledger, cpu_adapter
+        ),
     )
     if scan_ledger is not None or scan_ledger_pins is not None:
         native_scan_binding.validate_pins(plans, scan_ledger_pins)
+    if cpu_adapter is not None or cpu_ledger_pins is not None:
+        native_cpu_binding.validate_pins(plans, cpu_ledger_pins)
     signed_attempts, expected_attempts, arm_pins = original.get("attempts"), [], {}
-    for key, plan, descriptor in zip(expected_cells, plans, descriptors):
+    for key, plan, descriptor, slot_projections in zip(
+        expected_cells, plans, descriptors, projected, strict=True
+    ):
         attempts = descriptor["attempts"]
         if type(attempts) is not list or len(attempts) != len(plan["slots"]):
             raise ValueError("native attempt coverage mismatch")
-        for slot, attempt in zip(plan["slots"], attempts):
+        for slot, attempt, blocks in zip(
+            plan["slots"], attempts, slot_projections, strict=True
+        ):
             fields = {
                 "slot_id",
                 "order",
@@ -211,12 +224,6 @@ def validate(
                 or attempt["descriptor_sha256"] != slot_hash
             ):
                 raise ValueError("native attempt descriptor mismatch")
-            blocks = [
-                native_geometry._digest(
-                    native_scan_binding.project(plan, block, scan_ledger)
-                )
-                for block in slot["blocks"]
-            ]
             arms = (
                 ["fixed", "candidate"]
                 if slot["order"] == "fixed-first"
@@ -230,7 +237,7 @@ def validate(
                     slot_id=slot["id"],
                     order=slot["order"],
                     descriptor_sha256=slot_hash,
-                    effective_block_sha256=blocks,
+                    effective_block_sha256=list(blocks),
                     arms=arms,
                 )
             )

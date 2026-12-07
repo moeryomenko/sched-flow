@@ -69,9 +69,7 @@ def _project(plan, block, adapter, controls):
     return result
 
 
-def _preflight(
-    plan, limits, ledger_pins, pins, captures, budget, controls, contrast, adapter
-):
+def _validate_contract(plan, controls, contrast, adapter):
     if (
         type(controls) is not dict
         or set(controls)
@@ -106,8 +104,6 @@ def _preflight(
             "fixed": {"mode": "fixed", "prefetch": "demand"},
             "candidate": {"mode": "fixed", "prefetch": "next"},
         }
-        or type(budget) is not int
-        or budget <= 0
     ):
         raise ValueError("invalid CPU controls, contrast or budget")
     if (
@@ -119,6 +115,16 @@ def _preflight(
         > MAX_CYCLE_WORK
     ):
         raise ValueError("CPU cycle projection work exceeds budget")
+    if plan["geometry"].get("placement") != [controls["cpu"], controls["producer_cpu"]]:
+        raise ValueError("CPU placement differs from plan")
+
+
+def _preflight(
+    plan, limits, ledger_pins, pins, captures, budget, controls, contrast, adapter
+):
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("invalid CPU byte budget")
+    _validate_contract(plan, controls, contrast, adapter)
     native_geometry.validate_plan(
         plan, limits, lambda p, b: _project(p, b, adapter, controls)
     )
