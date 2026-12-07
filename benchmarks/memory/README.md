@@ -128,3 +128,20 @@ or incomplete scope causes a nonzero exit. Connected future operations are
 retained until shutdown, increasing live memory and possibly causing allocator
 fallback. A pending outcome after join has no meaningful completion timestamp. These data do not establish
 saturation or qualify a release measurement.
+
+Timed open-loop traces append `warmup_ms measurement_ms` to the existing
+command. Warmup is 0–10000 ms and measurement is 1–30000 ms. The offer
+count must equal the ceiling of `(warmup_ms + measurement_ms) * 1000 /
+period_us`, remain within 2–10000, and include at least one measured offer.
+For example, `open-loop system 2 10000 4000 1000 10000 30000` schedules
+the specified 10-second warmup and 30-second measurement. This example is
+not a qualified run. The generator waits until the measurement cutoff before
+starting its drain timeout. Scheduling remains anchored to the initial epoch,
+even if the producer falls behind.
+
+The importer assigns offers to phases by scheduled time. It validates every
+outcome, excludes warmup offers from measured latency and counts, includes
+measured completions after cutoff in latency, and counts only measured offers
+completed before cutoff for throughput. The throughput denominator is the
+exact measurement interval. Warmup work can remain active during measurement.
+Legacy traces retain their original offer-window interpretation.

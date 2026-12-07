@@ -23,3 +23,15 @@ for args in (("system", "2", "10001", "1", "100"),
              ("system", "2", "2", "0", "100"),
              ("system", "2", "10000", "100000", "100")):
     assert subprocess.run([binary, "open-loop", *args], capture_output=True).returncode == 2
+
+for mode in ("system", "fixed"):
+    run = subprocess.run([binary, "open-loop", mode, "2", "4", "1000", "1000", "1", "3"],
+                         text=True, capture_output=True, check=True)
+    records = [json.loads(line) for line in run.stdout.splitlines()]
+    assert records[0]["warmup_ms"] == 1 and records[0]["measurement_ms"] == 3
+    assert len(records) == 5
+for args in (("system", "2", "4", "1000", "1000", "1", "4"),
+             ("system", "2", "4", "1000", "1000", "1", "0"),
+             ("system", "2", "4", "1000", "1000", "4294967295", "3"),
+             ("system", "2", "4", "1000", "1000", "1", "4294967296")):
+    assert subprocess.run([binary, "open-loop", *args], capture_output=True).returncode == 2

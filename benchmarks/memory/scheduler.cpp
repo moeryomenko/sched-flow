@@ -59,7 +59,8 @@ template <class Future> struct offer_operation {
 };
 
 int open_loop(std::string_view mode, unsigned workers, unsigned count,
-              unsigned period_us, unsigned timeout_ms) {
+              unsigned period_us, unsigned timeout_ms, unsigned warmup_ms = 0,
+              unsigned measurement_ms = 0) {
   std::shared_ptr<mem::memory_resource> resource;
   if (mode == "system")
     resource = std::make_shared<mem::system_resource>();
@@ -109,6 +110,9 @@ int open_loop(std::string_view mode, unsigned workers, unsigned count,
       submit(mem::schedule_with_resource(pool.get_vector_scheduler(), resource),
              ves_ops);
   }
+  if (measurement_ms != 0)
+    std::this_thread::sleep_until(
+        begin + std::chrono::milliseconds{warmup_ms + measurement_ms});
   const auto deadline =
       clock_type::now() + std::chrono::milliseconds{timeout_ms};
   bool timed_out = false;
@@ -136,7 +140,11 @@ int open_loop(std::string_view mode, unsigned workers, unsigned count,
             << "\",\"workers\":" << workers << ",\"offers\":" << count
             << ",\"period_us\":" << period_us
             << ",\"drain_timeout_ms\":" << timeout_ms
-            << ",\"timed_out\":" << (timed_out ? "true" : "false") << "}\n";
+            << ",\"timed_out\":" << (timed_out ? "true" : "false");
+  if (measurement_ms != 0)
+    std::cout << ",\"warmup_ms\":" << warmup_ms
+              << ",\"measurement_ms\":" << measurement_ms;
+  std::cout << "}\n";
   bool valid = joined && !timed_out;
   for (unsigned i = 0; i < count; ++i) {
     auto code = results[i].outcome.load(std::memory_order_acquire);
@@ -162,8 +170,9 @@ int open_loop(std::string_view mode, unsigned workers, unsigned count,
 }
 
 int main(int argc, char **argv) {
-  if (argc == 7 && std::string_view{argv[1]} == "open-loop") {
+  if ((argc == 7 || argc == 9) && std::string_view{argv[1]} == "open-loop") {
     unsigned workers = 0, count = 0, period = 0, timeout = 0;
+    unsigned warmup = 0, measurement = 0;
     auto parse = [](const char *s, unsigned &n) {
       std::string_view text{s};
       auto [end, error] =
@@ -176,11 +185,22 @@ int main(int argc, char **argv) {
         !parse(argv[6], timeout) || workers < 1 || workers > 32 || count < 2 ||
         count > 10000 || period < 1 || period > 100000 || timeout < 1 ||
         timeout > 10000 ||
-        static_cast<unsigned long long>(count - 1) * period > 10000000) {
+        (argc == 7 &&
+         static_cast<unsigned long long>(count - 1) * period > 10000000) ||
+        (argc == 9 &&
+         (!parse(argv[7], warmup) || !parse(argv[8], measurement) ||
+          warmup > 10000 || measurement < 1 || measurement > 30000 ||
+          (static_cast<unsigned long long>(warmup) + measurement) * 1000 >
+              static_cast<unsigned long long>(count) * period ||
+          (static_cast<unsigned long long>(count - 1) * period) >=
+              (static_cast<unsigned long long>(warmup) + measurement) * 1000 ||
+          static_cast<unsigned long long>(warmup) * 1000 >
+              static_cast<unsigned long long>(count - 1) * period))) {
       std::cerr << "invalid open-loop configuration\n";
       return 2;
     }
-    return open_loop(mode, workers, count, period, timeout);
+    return open_loop(mode, workers, count, period, timeout, warmup,
+                     measurement);
   }
   if (argc != 4) {
     std::cerr << "usage: scheduler-bench system|fixed workers operations\n";
