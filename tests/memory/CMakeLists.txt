@@ -63,3 +63,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME sched-flow.linux-vm COMMAND sched-flow-linux-vm-test)
   set_tests_properties(sched-flow.linux-vm PROPERTIES LABELS unit TIMEOUT 20)
 endif()
+
+add_executable(sched-flow-slab-test slab.cpp)
+target_compile_features(sched-flow-slab-test PRIVATE cxx_std_23)
+target_link_libraries(sched-flow-slab-test PRIVATE Threads::Threads)
+set_target_properties(sched-flow-slab-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-slab-test PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>")
+add_test(NAME sched-flow.slab COMMAND sched-flow-slab-test)
+set_tests_properties(sched-flow.slab PROPERTIES LABELS unit TIMEOUT 20)
