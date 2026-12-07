@@ -1,0 +1,63 @@
+# Successor native evidence extensions
+
+These software inputs support the offline successor. The frozen v2 planner,
+preflight, numerical rules, and decision paths remain available.
+
+## Native inputs
+
+The version 1 successor geometry validator binds an ordered cell, its
+per-arm bounds, and the six calibration or eighteen held-out coordinates.
+It takes an independently supplied adapter that projects the effective
+controls and ordered offers for each block. The validator rejects reuse
+across unrelated slots, cells, or phases. Signed requests, capture receipts,
+and actual replay must establish those bindings before qualification.
+
+The pressure runner accepts versioned memory and shutdown input markers.
+Memory can permute physical unit indices and vary scheduled times within
+bounded slots while preserving its demand and return ramp. Shutdown timing
+offsets preserve the first two spacing anchors and the scheduled seal
+boundary. The legacy markers continue to require their original schedules.
+These input checks establish planned geometry. Native observation and
+independent custody must establish executed work and actual shutdown phases.
+
+The saturated SMT development runner accepts an opt-in successor version
+with a 4 ms open-loop offer deadline. Its auditor checks the version and
+deadline together. Legacy open-loop captures keep the 10 ms deadline.
+A development block still needs an independently validated release
+whole-arm adapter, observed saturation over the approved interval, and
+the required exact populations.
+
+## Metric qualification
+
+`release-qualification-v4` uses the `release-metric-registry-v1` requirements
+derived by the verifier from the authenticated score-plan role for an exact
+held-out cell. Its registry distinguishes class, run and shutdown lifecycle
+scopes, and binds each metric to exact observed sources and population floors.
+Older v3 qualification binding remains available for diagnostics.
+
+The verifier can normalize supported values from the frozen native replay
+audit. Missing, sampled, incomplete and below-floor populations are
+inconclusive. A signed plan or an observation with a plausible name cannot
+supply absent exact telemetry. The archive replay uses development evidence
+only. Candidate-wide qualification still requires trusted replay across the
+required matrix and all independent release checks.
+
+## Network custody
+
+`release-network-conditions-v1` binds the exact ordered cell network modes
+and a separately authenticated lab-conditions digest. It uses the phase
+reservation's network value as maximum entitlement. Ordinary TCP requires
+private IPv4 loopback; the other current families require `none`.
+
+A dual-signed `release-evidence-acceptance-request-v4` pins the ordered
+`release-network-observation-index-v1` in addition to the evidence index.
+The resolver checks exact observation bytes for every captured cell, slot and
+arm. Real accepted replay also requires an independently provisioned custody
+verifier. Observed scope and boot identity must match the captured cell and
+reservation, and the namespace and isolation observations must match each
+signed arm record. Signature validation establishes endorsement of bytes.
+Operational custody and isolation require independent evidence from the lab.
+
+The code supplies no operational verifier or lab credentials. Synthetic
+signature and custody controls exercise verification logic only. Calibration,
+held-out operation, and G4 adoption require their existing separate approvals.
