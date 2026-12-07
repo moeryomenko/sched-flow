@@ -76,33 +76,69 @@ class ClaimsTest(unittest.TestCase):
 
     def test_started_is_spent_after_interruption(self):
         claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)])
-        started = claims.start(self.db, digest(1), 0, "fixed", digest(11))
+        started = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11)])
         self.db.close()
         self.db = claims.connect(self.path)
         with self.assertRaises(claims.Refused):
             claims.captured(self.db, started, digest(30))
         for arm in ("fixed", "candidate"):
             with self.assertRaises(claims.Refused):
-                claims.start(self.db, digest(1), 0, arm, digest(11))
+                claims.start(self.db, digest(1), "calibration", 0, arm, [digest(11)])
         self.assertEqual(self.db.execute("SELECT arm, capture_sha256 FROM arms").fetchall(), [("fixed", None)])
+
+    def test_start_requires_ordered_frozen_blocks_and_phase(self):
+        slot = attempt("one", 11)
+        slot["effective_block_sha256"].append(digest(12))
+        claims.claim(self.db, digest(1), "calibration", [slot])
+        for phase, blocks in (("held-out", [digest(11), digest(12)]),
+                              ("calibration", [digest(12), digest(11)]),
+                              ("calibration", [digest(11)])):
+            with self.assertRaises(claims.Refused):
+                claims.start(self.db, digest(1), phase, 0, "fixed", blocks)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM arms").fetchone(), (0,))
+        self.db.close()
+        self.db = claims.connect(self.path)
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(12), digest(11)])
+        handle = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11), digest(12)])
+        claims.captured(self.db, handle, digest(30))
+        handle = claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11), digest(12)])
+        claims.captured(self.db, handle, digest(31))
+        self.assertEqual(self.db.execute("SELECT input_commitment FROM arms ORDER BY sequence").fetchall(),
+                         [('["' + digest(11) + '","' + digest(12) + '"]',)] * 2)
+
+    def test_second_start_is_spent_after_interruption(self):
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)])
+        first = claims.start(self.db, digest(1), "calibration", 0, "fixed", [digest(11)])
+        claims.captured(self.db, first, digest(30))
+        claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)])
+        self.db.close()
+        self.db = claims.connect(self.path)
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), "calibration", 0, "candidate", [digest(11)])
+
+    def test_stale_schema_rejected(self):
+        self.db.execute("PRAGMA user_version = 1")
+        with self.assertRaises(claims.Refused):
+            claims.connect(self.path)
 
     def test_order_and_capture(self):
         claims.claim(self.db, digest(1), "held-out", [attempt("one", 11)])
         with self.assertRaises(claims.Refused):
-            claims.start(self.db, digest(1), 0, "candidate", digest(11))
-        first = claims.start(self.db, digest(1), 0, "fixed", digest(11))
+            claims.start(self.db, digest(1), "held-out", 0, "candidate", [digest(11)])
+        first = claims.start(self.db, digest(1), "held-out", 0, "fixed", [digest(11)])
         with self.assertRaises(claims.Refused):
-            claims.start(self.db, digest(1), 0, "candidate", digest(11))
+            claims.start(self.db, digest(1), "held-out", 0, "candidate", [digest(11)])
         claims.captured(self.db, first, digest(30))
         with self.assertRaises(claims.Refused):
             claims.captured(self.db, first, digest(31))
         with self.assertRaises(claims.Refused):
-            claims.start(self.db, digest(1), 0, "candidate", digest(12))
-        second = claims.start(self.db, digest(1), 0, "candidate", digest(11))
+            claims.start(self.db, digest(1), "held-out", 0, "candidate", [digest(12)])
+        second = claims.start(self.db, digest(1), "held-out", 0, "candidate", [digest(11)])
         claims.captured(self.db, second, digest(31))
         self.assertEqual(self.db.execute("SELECT sequence, arm, capture_sha256 FROM arms ORDER BY sequence").fetchall(), [(1, "fixed", digest(30)), (2, "candidate", digest(31))])
         with self.assertRaises(claims.Refused):
-            claims.start(self.db, digest(1), 0, "fixed", digest(11))
+            claims.start(self.db, digest(1), "held-out", 0, "fixed", [digest(11)])
 
 
 if __name__ == "__main__":

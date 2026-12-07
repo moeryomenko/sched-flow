@@ -21,10 +21,14 @@ Request digests must identify exact request bytes;
 the model does not check this binding. An integrity conflict raises `Refused`
 and rolls back the entire claim.
 
-`start(connection, request_sha256, ordinal, arm, input_commitment)` commits
-and syncs a started row before returning a process-local handle. The ordinal
-is the zero-based request attempt position. It enforces arm order and the
-same input commitment for both arms. After synthetic capture and teardown,
+`start(connection, request_sha256, phase, ordinal, arm, effective_blocks)`
+commits and syncs a started row before returning a process-local handle. The
+ordinal is the zero-based request attempt position. The nonempty ordered
+`effective_blocks` list must exactly match the reserved digests in the same
+order, on each arm; phase must match the claim. The row stores that list as
+compact ASCII JSON as an internal representation, not a wire commitment.
+The operation also enforces arm order. Schema version 2 rejects earlier
+synthetic databases; no migration or reset is provided. After synthetic capture and teardown,
 `captured(connection, handle, capture_sha256)` records the supplied hash.
 A handle is usable only with its original live connection, once. A started
 row without a capture blocks either arm of that attempt after interruption;

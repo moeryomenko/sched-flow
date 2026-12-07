@@ -1,5 +1,6 @@
 """Synthetic-only SQLite claim model; never authorizes or runs workloads."""
 
+import json
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -56,7 +57,7 @@ def initialize(db):
         UNIQUE (request, ordinal, position),
         FOREIGN KEY (request, ordinal) REFERENCES attempts(request, ordinal)
     );
-    PRAGMA user_version = 1;
+    PRAGMA user_version = 2;
     """)
 
 
@@ -65,7 +66,7 @@ def connect(path):
     db = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA synchronous = EXTRA")
-    if db.execute("PRAGMA user_version").fetchone() != (1,):
+    if db.execute("PRAGMA user_version").fetchone() != (2,):
         db.close()
         raise Refused("not a synthetic claim store")
     return db
@@ -107,16 +108,23 @@ class _Started:
         self.used = False
 
 
-def start(db, request_sha256, ordinal, arm, input_commitment):
+def start(db, request_sha256, phase, ordinal, arm, effective_blocks):
     """Commit a started arm before synthetic work and return its sequence."""
     _digest(request_sha256)
-    _digest(input_commitment)
+    if not isinstance(effective_blocks, list) or not effective_blocks:
+        raise Refused("invalid effective blocks")
+    for block in effective_blocks:
+        _digest(block)
+    input_commitment = json.dumps(effective_blocks, separators=(",", ":"))
     if type(ordinal) is not int or ordinal < 0:
         raise Refused("invalid ordinal")
     with _transaction(db):
-        row = db.execute("SELECT first_arm FROM attempts WHERE request = ? AND ordinal = ?", (request_sha256, ordinal)).fetchone()
+        row = db.execute("SELECT first_arm FROM attempts JOIN claims USING (request) WHERE request = ? AND ordinal = ? AND phase = ?", (request_sha256, ordinal, phase)).fetchone()
         if row is None:
             raise Refused("unknown attempt")
+        frozen = [row[0] for row in db.execute("SELECT digest FROM blocks WHERE request = ? AND ordinal = ? ORDER BY position", (request_sha256, ordinal))]
+        if frozen != effective_blocks:
+            raise Refused("effective blocks differ from claim")
         prior = db.execute("SELECT position, capture_sha256, input_commitment FROM arms WHERE request = ? AND ordinal = ? ORDER BY position", (request_sha256, ordinal)).fetchall()
         if not prior:
             position, expected = 0, row[0]
