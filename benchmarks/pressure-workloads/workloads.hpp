@@ -39,6 +39,7 @@ struct row {
 
 struct input {
   std::string mode;
+  std::string successor_format;
   tick cutoff{};
   tick seal{};
   tick spacing{};

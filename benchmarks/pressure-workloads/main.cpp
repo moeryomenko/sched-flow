@@ -70,6 +70,8 @@ auto read_input() -> input {
   const bool successor_memory = fixture.mode == "memory-successor-v1";
 
   const bool successor_shutdown = fixture.mode == "shutdown-successor-v1";
+  if (successor_memory || successor_shutdown)
+    fixture.successor_format = fixture.mode;
   if (successor_memory)
     fixture.mode = "memory";
   else if (successor_shutdown)
@@ -396,6 +398,28 @@ void write_counts(sf::runtime_metrics const &metrics) {
 }
 
 void write_rows(input const &fixture) {
+  if (!fixture.successor_format.empty()) {
+    std::cout << ",\"input_witness\":{\"format\":\"" << fixture.successor_format
+              << "\",\"cutoff_ns\":" << fixture.cutoff
+              << ",\"seal_ns\":" << fixture.seal
+              << ",\"timeout_control\":" << fixture.timeout_control
+              << ",\"no_observers\":" << fixture.no_observers
+              << ",\"count\":" << fixture.rows.size() << ",\"rows\":[";
+
+    for (const auto &item : fixture.rows) {
+      if (item.id != 0)
+        std::cout << ',';
+
+      std::cout << "{\"id\":" << item.id << ",\"offer_ns\":" << item.planned
+                << ",\"kind\":\"" << item.kind
+                << "\",\"argument\":" << item.argument
+                << ",\"stop_ns\":" << item.planned_stop
+                << ",\"pattern\":" << item.pattern << '}';
+    }
+
+    std::cout << "]}";
+  }
+
   rusage usage{};
   require(::getrusage(RUSAGE_SELF, &usage) == 0,
           "could not sample pressure process usage");
