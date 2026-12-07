@@ -451,6 +451,7 @@ struct run_core {
   core pair;
   int auxiliary_cpu;
   workload kind;
+  bool mixed_witness;
   memory_work memory;
   sf::memory::system_resource system_resource;
   std::unique_ptr<sf::memory::scheduler_resource> fixed_resource;
@@ -483,9 +484,11 @@ struct run_core {
 
   run_core(core selected, int helper_cpu, unsigned permits,
            workload selected_kind, std::size_t bytes, unsigned steps,
-           unsigned seed, bool use_adaptive, unsigned ves_percent)
+           unsigned seed, bool use_adaptive, unsigned ves_percent,
+           bool witness_mixed)
       : pair(selected), auxiliary_cpu(helper_cpu), kind(selected_kind),
-        memory(kind, bytes, steps, seed), vector_percent(ves_percent) {
+        mixed_witness(witness_mixed), memory(kind, bytes, steps, seed),
+        vector_percent(ves_percent) {
     if (kind == workload::allocate_fixed) {
       fixed_resource = std::make_unique<sf::memory::scheduler_resource>();
       if (!fixed_resource->fixed_available())
@@ -605,8 +608,8 @@ struct run_core {
         item.entry_cpu == item.exit_cpu;
     item.valid = item.valid && placement && correct(task);
 
-    if (kind == workload::scalar) {
-      item.payload_input = task.input;
+    if (kind == workload::scalar || mixed_witness) {
+      item.payload_input = task.kind == workload::chase ? 0 : task.input;
       item.payload_output = task.output;
     }
 
@@ -850,7 +853,7 @@ struct run_core {
 };
 
 void print(run_core const &runtime, tick origin, tick start, tick end,
-           unsigned rate, bool scalar_witness) {
+           unsigned rate, bool scalar_witness, bool mixed_witness) {
   std::cout << "{\"type\":\"core\",\"primary\":" << runtime.pair.first
             << ",\"peer\":" << runtime.pair.second
             << ",\"auxiliary_cpu\":" << runtime.auxiliary_cpu
@@ -874,6 +877,20 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
               << ",\"system\":" << runtime.system << ",\"successes\":"
               << runtime.slab + runtime.extent + runtime.system
               << ",\"failures\":" << runtime.allocation_failures << "}";
+
+  if (mixed_witness) {
+    std::cout << ",\"mixed_cycle\":[";
+
+    std::uint32_t current{};
+    for (std::size_t i = 0; i != runtime.memory.elements; ++i) {
+      std::cout << (i ? "," : "") << current;
+      current = runtime.memory.data.get()[current];
+    }
+
+    require(current == 0, "mixed cycle did not close");
+
+    std::cout << ']';
+  }
 
   std::cout << "}\n";
 
@@ -956,7 +973,7 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
                       ? item.units
                       : 0)
               << ",\"valid\":" << std::boolalpha << item.valid;
-    if (scalar_witness)
+    if (scalar_witness || mixed_witness)
       std::cout << ",\"payload_input\":" << item.payload_input
                 << ",\"payload_output\":" << item.payload_output;
 
@@ -1042,9 +1059,13 @@ struct contention {
 auto run(unsigned count, unsigned permits, unsigned vector_percent,
          unsigned warmup, unsigned seconds, unsigned steps, workload kind,
          unsigned footprint_kib, unsigned seed, unsigned offered_rate,
-         unsigned contention_rate, bool use_adaptive, bool successor) -> int {
+         unsigned contention_rate, bool use_adaptive, bool successor,
+         bool mixed_witness) -> int {
   require(!successor || offered_rate != 0,
           "successor-v1 requires open-loop offers");
+  require(!mixed_witness || (successor && !use_adaptive &&
+                             kind == workload::mixed && footprint_kib == 16),
+          "mixed witness requires fixed mixed 16 KiB workload");
   const tick offer_deadline =
       successor ? successor_offer_deadline : legacy_offer_deadline;
 
@@ -1121,9 +1142,9 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
               "cannot restore affinity");
     }
 
-    cores.push_back(std::make_unique<run_core>(pair, helper_cpu, permits, kind,
-                                               bytes, steps, seed + index,
-                                               use_adaptive, vector_percent));
+    cores.push_back(std::make_unique<run_core>(
+        pair, helper_cpu, permits, kind, bytes, steps, seed + index,
+        use_adaptive, vector_percent, mixed_witness));
   }
 
   std::optional<contention> background;
@@ -1219,6 +1240,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
             << (use_adaptive ? ",\"controller_observation_version\":2" : "")
             << (successor ? ",\"open_loop_version\":1" : "")
             << (scalar_witness ? ",\"scalar_payload_version\":1" : "")
+            << (mixed_witness ? ",\"mixed_payload_version\":1" : "")
             << ",\"mode\":\""
             << (offered_rate                    ? "open-loop"
                 : warmup == 10 && seconds >= 30 ? "saturation"
@@ -1247,7 +1269,8 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   bool valid = placement.verified && (!background || !background->migrated);
 
   for (auto const &runtime : cores) {
-    print(*runtime, origin, start, end, offered_rate, scalar_witness);
+    print(*runtime, origin, start, end, offered_rate, scalar_witness,
+          mixed_witness);
     valid &= runtime->failed == 0 && runtime->trace_loss == 0 &&
              runtime->occupancy_violations == 0 &&
              runtime->occupancy_checks != 0 &&
@@ -1272,16 +1295,19 @@ int main(int argc, char **argv) {
             "unknown policy");
 
     const bool successor = argc == 13;
-    require(!successor || std::string_view{argv[12]} == "successor-v1",
+    const bool mixed_witness =
+        successor && std::string_view{argv[12]} == "successor-mixed-v1";
+    require(!successor || std::string_view{argv[12]} == "successor-v1" ||
+                mixed_witness,
             "unknown open-loop version");
 
-    return run(integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
-               integer(argv[4]), integer(argv[5]), integer(argv[6]),
-               argc >= 10 ? parse_workload(argv[7]) : workload::scalar,
-               argc >= 10 ? integer(argv[8]) : 0,
-               argc >= 10 ? integer(argv[9]) : 42,
-               argc >= 11 ? integer(argv[10]) : 0,
-               argc >= 12 ? integer(argv[11]) : 0, adaptive, successor);
+    return run(
+        integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
+        integer(argv[4]), integer(argv[5]), integer(argv[6]),
+        argc >= 10 ? parse_workload(argv[7]) : workload::scalar,
+        argc >= 10 ? integer(argv[8]) : 0, argc >= 10 ? integer(argv[9]) : 42,
+        argc >= 11 ? integer(argv[10]) : 0, argc >= 12 ? integer(argv[11]) : 0,
+        adaptive, successor, mixed_witness);
   } catch (cpu_fixture::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;

@@ -16,10 +16,22 @@ ARMS = ("fixed", "candidate")
 
 
 def _project(plan, block):
-    if type(block) is not dict or set(block) != {"controls"}:
+    if type(block) is not dict or set(block) not in (
+        {"controls"},
+        {"controls", "mixed"},
+    ):
         raise ValueError("invalid block descriptor")
     controls = block["controls"]
-    projection = smt_payload.project(controls)
+    if type(controls) is not dict:
+        raise ValueError("invalid SMT controls")
+    if controls.get("workload") == "mixed":
+        if set(block) != {"controls", "mixed"}:
+            raise ValueError("mixed graph commitment required")
+        projection = smt_payload.project_mixed(controls, block["mixed"])
+    else:
+        if set(block) != {"controls"}:
+            raise ValueError("unexpected mixed graph commitment")
+        projection = smt_payload.project(controls)
     geometry = plan["geometry"]
     if (
         controls["warmup_ns"] != geometry["warmup_ns"]
@@ -28,6 +40,10 @@ def _project(plan, block):
     ):
         raise ValueError("block geometry mismatch")
     schedule = projection["schedule"]
+    if controls["workload"] == "mixed" and geometry["memory_bytes"] < 16 * 1024 * len(
+        schedule["cores"]
+    ):
+        raise ValueError("mixed workload exceeds committed memory bound")
     first = (schedule["warmup_ns"] * schedule["rate"] + 999_999_999) // 1_000_000_000
     count = schedule["offers_per_core"]
     ves = (
@@ -124,8 +140,11 @@ def _preflight(plan, limits, contrast, pins, captures, budget):
                     or hashlib.sha256(raw).hexdigest() != digest
                 ):
                     raise ValueError("capture pin or byte bound mismatch")
-                if digest in seen and seen[digest] != slot["id"]:
-                    raise ValueError("capture reused across slots")
+                if digest in seen and (
+                    block["controls"]["workload"] == "mixed"
+                    or seen[digest] != slot["id"]
+                ):
+                    raise ValueError("capture reused across slots or mixed blocks")
                 seen[digest] = slot["id"]
                 block_records = raw.count(b"\n")
                 if (
@@ -156,7 +175,11 @@ def _replay(plan, contrast, pins, captures):
                     controls,
                     (contrast[arm],),
                 )
-                payload = smt_payload.verify(replay)
+                payload = (
+                    smt_payload.verify_mixed(replay, descriptor["mixed"])
+                    if controls["workload"] == "mixed"
+                    else smt_payload.verify(replay)
+                )
                 actual = {"ts": 0, "ves": 0}
                 for core in payload["schedule"]["cores"]:
                     for cls in actual:

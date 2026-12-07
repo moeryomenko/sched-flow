@@ -154,3 +154,91 @@ def verify(block):
         "plan_sha256": digest(controls),
         "schedule": bound,
     }
+
+
+def project_mixed(controls, witness):
+    """Validate the independently committed per-core canonical cycle graph."""
+    schedule = smt_schedule.project(controls, mixed=True)
+    if (
+        controls["footprint_kib"] != 16
+        or controls["ves_percent"] not in (25, 50, 75)
+        or type(witness) is not dict
+        or set(witness) != {"format", "cycles"}
+        or witness["format"] != "successor-smt-mixed-work-v1"
+        or type(witness["cycles"]) is not list
+        or len(witness["cycles"]) != len(schedule["cores"])
+    ):
+        raise ValueError("invalid bounded mixed SMT graph commitment")
+    cycles = []
+    for placement, entry in zip(schedule["cores"], witness["cycles"], strict=True):
+        if (
+            type(entry) is not dict
+            or set(entry) != {"primary", "cycle"}
+            or type(entry["primary"]) is not int
+            or entry["primary"] != placement["primary"]
+            or type(entry["cycle"]) is not list
+            or len(entry["cycle"]) != 4096
+            or any(type(v) is not int or not 0 <= v < 4096 for v in entry["cycle"])
+            or entry["cycle"][0] != 0
+            or len(set(entry["cycle"])) != 4096
+        ):
+            raise ValueError("invalid canonical mixed SMT cycle")
+        cycles.append(copy.deepcopy(entry))
+    scalar_controls = dict(controls, workload="scalar-integer")
+    scalar = project(scalar_controls)
+    scalar["format"] = "successor-smt-mixed-payload-plan-v1"
+    scalar["schedule"] = schedule
+    scalar["controls"]["workload"] = "mixed"
+    scalar["cycles"] = cycles
+    return scalar
+
+
+def verify_mixed(block, witness):
+    """Bind actual per-core graphs and every accepted mixed task to the plan."""
+    bound = smt_schedule.bind(block)
+    if (
+        type(block.get("mixed_payload_version")) is not int
+        or block["mixed_payload_version"] != 1
+    ):
+        raise ValueError("mixed payload witness version required")
+    plan = project_mixed(block["controls"], witness)
+    actual_cycles = block.get("mixed_cycles")
+    if (
+        type(actual_cycles) is not list
+        or len(actual_cycles) != len(plan["cycles"])
+        or any(
+            type(cycle) is not list
+            or len(cycle) != 4096
+            or any(type(vertex) is not int for vertex in cycle)
+            for cycle in actual_cycles
+        )
+        or actual_cycles != [entry["cycle"] for entry in plan["cycles"]]
+    ):
+        raise ValueError("actual mixed graph differs from signed plan")
+    indices = {core["primary"]: i for i, core in enumerate(bound["schedule"]["cores"])}
+    checked = 0
+    for row in block["offers"]:
+        if row["type"] != "task":
+            continue
+        index = indices[row["core"]]
+        if row["class"] == "ves":
+            expected_payload = {
+                "input": 0,
+                "output": plan["cycles"][index]["cycle"][
+                    block["controls"]["steps"] % 4096
+                ],
+            }
+        elif row["class"] == "ts":
+            expected_payload = _payload(plan, index, row["offer"])
+        else:
+            raise ValueError("invalid mixed task class")
+        for field in ("input", "output"):
+            value = row.get("payload_" + field)
+            if type(value) is not int or value != expected_payload[field]:
+                raise ValueError("mixed task payload mismatch")
+        checked += 1
+    return {
+        "format": "successor-smt-mixed-payload-audit-v1",
+        "checked": checked,
+        "schedule": bound,
+    }

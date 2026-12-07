@@ -352,3 +352,16 @@ ordered memory input wires via `ledger_pins`. It reports a separate peak for
 each slot and arm only when every promised block has a distinct capture and
 an exact single-block result. The ordinary output remains unchanged unless
 this diagnostic is requested. Neither form confers qualification authority.
+
+## Mixed SMT development witness
+
+The optional `successor-mixed-v1` producer mode records the actual 16 KiB
+per-core pointer-chase cycle and accepted scalar/chain task inputs and outputs.
+A trusted planning process must independently commit each canonical cycle,
+starting at vertex zero, in the signed mixed block before replay; seed equality
+is not a cycle commitment. The synthetic signed adapter checks both fixed
+policy captures against that same committed graph and rejects missing, reused
+or contradictory evidence. The graph can be obtained from an independently
+observed planning run of the exact executable, subject to caller provenance.
+This mixed workload is scalar plus pointer chase, not proof of vector
+instructions, scheduler eligibility, continuous residency or qualification.

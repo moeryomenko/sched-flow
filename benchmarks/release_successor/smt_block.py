@@ -186,7 +186,21 @@ def verified_block(raw, expected_sha256, committed, approved_policies):
     order = {placement["primary"]: index for index, placement in enumerate(placements)}
     offers = [row for row in rows if row.get("type") in ("task", "offer_drop")]
     offers.sort(key=lambda row: (order[row["core"]], row["offer"]))
+    mixed = trial.get("mixed_payload_version")
+    if mixed is not None:
+        require(
+            type(mixed) is int and mixed == 1 and committed["workload"] == "mixed",
+            "invalid mixed payload witness version",
+        )
     return {
+        **(
+            {
+                "mixed_payload_version": mixed,
+                "mixed_cycles": [row.get("mixed_cycle") for row in core_rows],
+            }
+            if mixed is not None
+            else {}
+        ),
         "format": "successor-smt-block-v1",
         "scope": SCOPE,
         "raw_sha256": expected_sha256,

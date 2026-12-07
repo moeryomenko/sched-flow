@@ -10,7 +10,7 @@ MAX_OFFERS = 1_000_000
 NS = 1_000_000_000
 
 
-def project(controls):
+def project(controls, *, mixed=False):
     """Project the deterministic open-loop offer schedule, excluding input values.
 
     This is limited to scalar-integer fixed-policy runs. Seed changes scalar
@@ -21,7 +21,8 @@ def project(controls):
         raise ValueError("invalid controls")
     if (
         controls["scope"] != smt_block.SCOPE
-        or controls["workload"] != "scalar-integer"
+        or type(mixed) is not bool
+        or controls["workload"] != ("mixed" if mixed else "scalar-integer")
         or controls["policy"] not in ("fixed1", "fixed2")
     ):
         raise ValueError("unsupported scalar schedule")
@@ -60,7 +61,11 @@ def project(controls):
     ):
         raise ValueError("invalid placements")
     return {
-        "format": "successor-smt-scalar-schedule-v1",
+        "format": (
+            "successor-smt-mixed-schedule-v1"
+            if mixed
+            else "successor-smt-scalar-schedule-v1"
+        ),
         "rate": rate,
         "warmup_ns": warmup,
         "measurement_ns": measurement,
@@ -75,7 +80,9 @@ def bind(block):
     try:
         if type(block) is not dict or block.get("format") != "successor-smt-block-v1":
             raise ValueError("verified SMT block required")
-        schedule = project(block["controls"])
+        schedule = project(
+            block["controls"], mixed=block["controls"]["workload"] == "mixed"
+        )
         rows = block["offers"]
         count = schedule["offers_per_core"]
         cores = schedule["cores"]
