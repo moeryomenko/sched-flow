@@ -377,3 +377,18 @@ coverage. PID/TID and clock values are relative to the producer's namespaces.
 External switch evidence needs an independently authenticated common PID and
 time namespace or an exact mapping. This linkage does not prove continuous
 CPU residency or confer qualification authority.
+
+## SMT scheduler-current residency join
+
+The offline residency join binds a pinned mixed payload/thread capture to a
+pinned, independently supplied switch-closure artifact. A separately pinned
+common-namespace assertion ties both sources to the exact run, boot, slot,
+arm, measurement window, task lifetimes and permitted CPUs. The caller must
+independently authenticate that assertion, the namespace identities and the
+recorder's complete, unfiltered, loss-free coverage; hashes alone do not do so.
+
+For each in-window payload the join intersects half-open scheduler-current
+intervals on its reported CPU. A gap or preemption prevents complete coverage,
+and unexpected CPU placement fails the audit. An empty population is unavailable.
+Scheduler-current time does not establish execution through interrupts,
+eligibility, custody or release qualification.
