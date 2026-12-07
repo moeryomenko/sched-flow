@@ -8,13 +8,14 @@ import authority
 import claims
 import composition
 import request
-from test_authority import AuthorityTests, encoded, digest
+import test_authority
+from test_authority import encoded, digest
 from test_request import fixture
 
 
 class CompositionTests(unittest.TestCase):
     def setUp(self):
-        helper = AuthorityTests("test_signed_request_and_boundaries")
+        helper = test_authority.AuthorityTests("test_signed_request_and_boundaries")
         helper.setUp()
         self.addCleanup(helper.doCleanups)
         self.helper = helper
