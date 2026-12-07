@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 4.4)
+project(SchedFlowMemoryBaseline LANGUAGES CXX)
+add_executable(sched-flow-memory baseline.cpp)
+target_compile_features(sched-flow-memory PRIVATE cxx_std_23)
+set_target_properties(sched-flow-memory PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+include(../adapter-identity.cmake)
+sched_flow_bench_identity(sched-flow-memory)
