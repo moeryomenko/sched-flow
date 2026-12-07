@@ -266,3 +266,16 @@ The caller can pass those snapshots, independently authenticated plans, ledger
 pins and policy controls into `scan_matrix.assemble` for a diagnostic audit.
 The scan producer witness reports parsed input; independent process identity,
 phase timing and custody checks remain necessary for any real acceptance.
+
+## TCP parsed-input witness diagnostic
+
+The native I/O producer accepts `--input-witness` for TCP only. It records the
+parsed window, full seed and ordered offer IDs, times and deadlines, together
+with the versioned 257-byte frame recipe. The recipe and parsed seed and ID
+determine the generated frame bytes. Default producer output is unchanged.
+
+`tcp_input_witness.inspect` checks independently pinned ledger and capture
+bytes, strict witness equality, geometry bounds and the frozen TCP accounting
+and backend audit. A multishot fallback is reported as such. The result records
+producer-reported parser input only; it does not establish process identity,
+namespace isolation, independent custody or release qualification.

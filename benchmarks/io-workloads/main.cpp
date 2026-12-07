@@ -18,13 +18,20 @@ namespace replay {
 int main(int argc, char **argv) {
   using namespace replay;
 
-  require(argc == 4, "usage: sched-flow-io-workloads FILE_OR_TCP ARM CPU");
+  require(
+      argc == 4 || argc == 5,
+      "usage: sched-flow-io-workloads FILE_OR_TCP ARM CPU [--input-witness]");
 
   const std::string_view kind{argv[1]}, arm{argv[2]}, cpu{argv[3]};
   require((kind == "file" &&
            (arm == "fixed" || arm == "repeat" || arm == "wait-for-offer")) ||
               (kind == "tcp" && (arm == "one-shot" || arm == "multishot")),
           "invalid workload arm");
+
+  const bool input_witness = argc == 5;
+  require(!input_witness ||
+              (kind == "tcp" && std::string_view{argv[4]} == "--input-witness"),
+          "invalid input witness option");
 
   fixture input;
 
@@ -104,5 +111,21 @@ int main(int argc, char **argv) {
               << ",\"error\":" << item.error << '}';
   }
 
-  std::cout << "]}\n";
+  std::cout << "]";
+  if (input_witness) {
+    std::cout << ",\"input_witness\":{\"format\":\"tcp-input-v1\""
+              << ",\"frame_recipe\":\"tcp-frame-257-v1\""
+              << ",\"window_ns\":" << input.window << ",\"seed\":" << input.seed
+              << ",\"count\":" << input.offers.size() << ",\"offers\":[";
+    for (std::size_t id = 0; id != input.offers.size(); ++id) {
+      auto const &item = input.offers[id];
+      std::cout << (id ? ",{\"id\":" : "{\"id\":") << id
+                << ",\"offer_ns\":" << item.scheduled
+                << ",\"deadline_ns\":" << item.deadline << '}';
+    }
+
+    std::cout << "]}";
+  }
+
+  std::cout << "}\n";
 }
