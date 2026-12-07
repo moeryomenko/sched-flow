@@ -1,0 +1,44 @@
+# Synthetic release claim model
+
+`claims.py` models reservation and arm transitions for tests only. It is not
+an authority token, a real custody store, a dispatcher, or an implementation
+of the recovery protocol. It does not open inputs, start processes, or verify
+requests, signatures, reservations, capture bytes, teardown, or eligibility
+for reserves. Callers must validate the complete frozen request independently.
+
+Create a fresh SQLite database with `initialize(connection)`, close it, then
+use `connect(path)` for each operation and close each connection when done.
+The caller owns store creation and its private directory. `claim(connection,
+request_sha256, phase, attempts)` atomically reserves the ordered complete
+attempt list, including reserves, and each ordered effective-block digest.
+Each attempt has exactly `family`, `case`, `load`, `slot_id`,
+`descriptor_sha256`, `effective_block_sha256` (nonempty list), and `arms`
+(two labels in execution order). Slot tuples and block digests are unique
+across requests and phases. Request digests must identify exact request bytes;
+the model does not check this binding. An integrity conflict raises `Refused`
+and rolls back the entire claim.
+
+`start(connection, request_sha256, ordinal, arm, input_commitment)` commits
+and syncs a started row before returning a process-local handle. The ordinal
+is the zero-based request attempt position. It enforces arm order and the
+same input commitment for both arms. After synthetic capture and teardown,
+`captured(connection, handle, capture_sha256)` records the supplied hash.
+A handle is usable only with its original live connection, once. A started
+row without a capture blocks either arm of that attempt after interruption;
+it is never replayed. A completed first arm permits the second arm, while a
+completed second arm ends the attempt. This state does not establish a quality
+failure or authorize a reserve. Exceptions propagate for unavailable or
+corrupt SQLite state; callers must fail closed.
+
+Transactions use `BEGIN IMMEDIATE`, uniqueness constraints, foreign keys and
+SQLite `synchronous=EXTRA`; concurrent claimers using the same database cannot
+both reserve an overlapping slot or block. These guarantees depend on SQLite,
+the filesystem and storage honoring locking and sync. This model cannot detect
+a copied, restored, deleted, modified or rolled-back database, verify process
+fencing, authenticate a store identity, or guarantee hardware durability.
+A real deployment needs independent rollback-resistant custody, authenticated
+recovery decisions, secure provisioning and separately approved dispatch.
+Never treat this model or its database as proof of those properties.
+
+Run the isolated tests with `python3 -m unittest discover -s
+benchmarks/release_successor -p test_claims.py`.

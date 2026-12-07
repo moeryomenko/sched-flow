@@ -1,0 +1,94 @@
+import concurrent.futures
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import claims
+
+
+def digest(n):
+    return f"{n:064x}"
+
+
+def attempt(slot, block):
+    return {"family": "scan", "case": "case", "load": "load", "slot_id": slot,
+            "descriptor_sha256": digest(10), "effective_block_sha256": [digest(block)],
+            "arms": ["fixed", "candidate"]}
+
+
+class ClaimsTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "test.db"
+        db = sqlite3.connect(self.path)
+        try:
+            claims.initialize(db)
+        finally:
+            db.close()
+        self.db = claims.connect(self.path)
+        self.addCleanup(lambda: self.db.close())
+
+    def test_atomic_all_slots_and_blocks(self):
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11), attempt("reserve", 12)])
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(2), "held-out", [attempt("other", 13), attempt("third", 12)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (1,))
+        claims.claim(self.db, digest(2), "held-out", [attempt("other", 13)])
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(3), "held-out", [attempt("reserve", 14)])
+        with self.assertRaises(claims.Refused):
+            claims.claim(self.db, digest(1), "calibration", [attempt("new", 15)])
+
+    def test_concurrent_claim(self):
+        barrier = threading.Barrier(2)
+        def worker(n):
+            db = claims.connect(self.path)
+            try:
+                barrier.wait()
+                try:
+                    claims.claim(db, digest(n), "calibration", [attempt("slot", n + 20)])
+                    return True
+                except claims.Refused:
+                    return False
+            finally:
+                db.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            result = list(pool.map(worker, (1, 2)))
+        self.assertEqual(sorted(result), [False, True])
+
+    def test_started_is_spent_after_interruption(self):
+        claims.claim(self.db, digest(1), "calibration", [attempt("one", 11)])
+        started = claims.start(self.db, digest(1), 0, "fixed", digest(11))
+        self.db.close()
+        self.db = claims.connect(self.path)
+        with self.assertRaises(claims.Refused):
+            claims.captured(self.db, started, digest(30))
+        for arm in ("fixed", "candidate"):
+            with self.assertRaises(claims.Refused):
+                claims.start(self.db, digest(1), 0, arm, digest(11))
+        self.assertEqual(self.db.execute("SELECT arm, capture_sha256 FROM arms").fetchall(), [("fixed", None)])
+
+    def test_order_and_capture(self):
+        claims.claim(self.db, digest(1), "held-out", [attempt("one", 11)])
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), 0, "candidate", digest(11))
+        first = claims.start(self.db, digest(1), 0, "fixed", digest(11))
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), 0, "candidate", digest(11))
+        claims.captured(self.db, first, digest(30))
+        with self.assertRaises(claims.Refused):
+            claims.captured(self.db, first, digest(31))
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), 0, "candidate", digest(12))
+        second = claims.start(self.db, digest(1), 0, "candidate", digest(11))
+        claims.captured(self.db, second, digest(31))
+        self.assertEqual(self.db.execute("SELECT sequence, arm, capture_sha256 FROM arms ORDER BY sequence").fetchall(), [(1, "fixed", digest(30)), (2, "candidate", digest(31))])
+        with self.assertRaises(claims.Refused):
+            claims.start(self.db, digest(1), 0, "fixed", digest(11))
+
+
+if __name__ == "__main__":
+    unittest.main()
