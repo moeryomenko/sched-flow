@@ -164,10 +164,16 @@ class PhaseManifestTests(unittest.TestCase):
                     os.close(directory_fd)
                 actual = scoring.score_verified_snapshots(frozen_score, plan, receipts, snapshots)
                 expected = frozen_score.score(plan, receipts, directory)
-                self.assertEqual(spooled["status"], expected["status"])
-                self.assertEqual(actual["status"], expected["status"])
+                def without_paths(value):
+                    if isinstance(value, dict):
+                        return {key: without_paths(item) for key, item in value.items()
+                                if key != "path"}
+                    if isinstance(value, list):
+                        return [without_paths(item) for item in value]
+                    return value
+                self.assertEqual(without_paths(spooled), without_paths(expected))
+                self.assertEqual(without_paths(actual), without_paths(expected))
                 self.assertEqual(actual["release_status"], "inconclusive")
-                self.assertEqual(actual["selected"], expected["selected"])
         finally:
             del sys.path[:2]
 
