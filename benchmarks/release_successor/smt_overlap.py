@@ -29,6 +29,11 @@ def measured_overlap(block, start_ns, end_ns, eligible):
         raise ValueError('invalid measurement window or eligibility')
     if type(block) is not dict or block.get('format') != 'successor-smt-block-v1':
         raise ValueError('validated successor SMT block required')
+    window = block.get('measurement_window_ns')
+    if (type(window) is not tuple or len(window) != 2 or
+            any(type(bound) is not int for bound in window) or
+            not 0 <= window[0] <= start_ns < end_ns <= window[1]):
+        raise ValueError('window outside the audited SMT measurement phase')
     placements = block['controls']['cores']
     cores = {p['primary']: p['peer'] for p in placements}
     events = {core: defaultdict(list) for core in cores}

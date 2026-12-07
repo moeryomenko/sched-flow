@@ -11,10 +11,15 @@ def task(cpu, cls, start, end, accepted, dispatched):
 
 def block(*tasks):
     return dict(format='successor-smt-block-v1', raw_sha256='0' * 64,
+                measurement_window_ns=(0, 10),
                 controls={'cores': [dict(primary=0, peer=8)]}, offers=list(tasks))
 
 
 class OverlapTest(unittest.TestCase):
+    def test_rejects_window_outside_raw_measurement(self):
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            measured_overlap(block(), 0, 11, {})
+
     def test_simultaneous_mixed_class_and_eligibility(self):
         b = block(task(0, 'ts', 2, 9, 0, 1), task(8, 'ves', 3, 8, 0, 1),
                   task(0, 'ves', 11, 12, 4, 7))
