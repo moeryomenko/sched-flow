@@ -1,0 +1,110 @@
+"""Bounded offline resolution of untrusted release-inputs-v3 locators.
+
+The caller authenticates each pin independently before reading its role, and
+validates the final role set against the authenticated phase and manifest.
+The map is transport, never an authority. No lifecycle decision is made here.
+Signed roots without independent byte pins must be staged and authenticated by
+the caller outside this pinned-reader interface.
+"""
+
+import json
+import re
+
+import scoring
+
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_SINGLETONS = frozenset(("v2-manifest", "v2-preflight", "phase-manifest", "methodology", "spec", "build-receipt", "reservation", "reservation-conditions", "cohort", "score-plan-index", "request", "owner-decision", "custodian-decision", "matrix-score", "evidence-index", "evidence-acceptance-request", "evidence-owner-decision", "evidence-custodian-decision"))
+_CELL = frozenset(("score-plan", "qualification", "evidence", "receipts", "score-report", "qualification-request", "qualification-owner-decision", "qualification-custodian-decision", "calibration-report", "calibration-manifest"))
+
+
+def cell_role(kind, family, case, load):
+    """Encode exact UTF-8 cell identities without normalization."""
+    if kind not in _CELL or any(not isinstance(x, str) or not x for x in (family, case, load)):
+        raise ValueError("invalid cell role")
+    try:
+        return "/".join((kind, *(x.encode("utf-8", "strict").hex() for x in (family, case, load))))
+    except UnicodeError as exc:
+        raise ValueError("invalid UTF-8 identity") from exc
+
+
+def _role(value):
+    if not isinstance(value, str):
+        raise ValueError("invalid role")
+    if value in _SINGLETONS:
+        return
+    parts = value.split("/")
+    if len(parts) != 4 or parts[0] not in _CELL:
+        raise ValueError("invalid role")
+    try:
+        decoded = [bytes.fromhex(x).decode("utf-8", "strict") for x in parts[1:]]
+        if cell_role(parts[0], *decoded) != value:
+            raise ValueError("noncanonical role")
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("invalid cell role") from exc
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+class RoleResolver:
+    """Read immutable snapshots under a caller-trusted directory descriptor.
+
+    map_bytes is an already bounded transport snapshot, relative to directory_fd.
+    max_file_bytes and max_total_bytes bound returned object bytes; repeated reads
+    count again. The caller retains ownership of directory_fd and must keep it open.
+    Call require_roles once the authoritative complete role set is known.
+    """
+
+    def __init__(self, directory_fd, map_bytes, *, max_map_bytes, max_file_bytes, max_total_bytes):
+        if (not isinstance(map_bytes, bytes) or any(type(n) is not int or n < 0 for n in (max_map_bytes, max_file_bytes, max_total_bytes)) or len(map_bytes) > max_map_bytes):
+            raise ValueError("invalid bounds or map")
+        try:
+            obj = json.loads(map_bytes.decode("utf-8", "strict"), object_pairs_hook=_pairs, parse_constant=_constant)
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise ValueError("invalid role map") from exc
+        if not isinstance(obj, dict) or set(obj) != {"format", "objects"} or obj["format"] != "release-inputs-v3" or not isinstance(obj["objects"], list):
+            raise ValueError("invalid role map")
+        entries = {}
+        for entry in obj["objects"]:
+            if not isinstance(entry, dict) or set(entry) != {"role", "sha256", "path"}:
+                raise ValueError("invalid role entry")
+            role, pin, path = entry["role"], entry["sha256"], entry["path"]
+            _role(role)
+            if (role in entries or not isinstance(pin, str) or not _DIGEST.fullmatch(pin) or not isinstance(path, str) or not path or path.startswith("/")
+                    or "\\" in path or "\x00" in path or any(part in ("", ".", "..") for part in path.split("/"))):
+                raise ValueError("duplicate role or invalid entry")
+            entries[role] = (pin, path)
+        self._entries = entries
+        self._directory_fd = directory_fd
+        self._max_file = max_file_bytes
+        self._remaining = max_total_bytes
+
+    def require_roles(self, roles):
+        """Reject absent, duplicate or extra roles against a trusted role list."""
+        roles = list(roles)
+        for role in roles:
+            _role(role)
+        if len(set(roles)) != len(roles) or set(roles) != set(self._entries):
+            raise ValueError("role set mismatch")
+
+    def read(self, role, expected_sha256):
+        """Return exact immutable bytes after checking an independent role pin."""
+        _role(role)
+        if not isinstance(expected_sha256, str) or not _DIGEST.fullmatch(expected_sha256):
+            raise ValueError("invalid independent pin")
+        entry = self._entries.get(role)
+        if entry is None or entry[0] != expected_sha256:
+            raise ValueError("role missing or pin mismatch")
+        data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
+        self._remaining -= len(data)
+        return data
