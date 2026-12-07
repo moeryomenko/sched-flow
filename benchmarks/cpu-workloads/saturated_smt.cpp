@@ -257,6 +257,11 @@ auto stream_reference(std::size_t offset, std::size_t length) noexcept
   return prefix(offset + length) - prefix(offset);
 }
 
+struct allocation_payload {
+  std::uint64_t first, second;
+};
+static_assert(sizeof(allocation_payload) == 16);
+
 struct slot {
   event item{};
   unsigned steps{};
@@ -331,16 +336,20 @@ struct slot {
             auto value = self.input;
             for (unsigned index = 0; index != self.steps; ++index) {
               auto *p =
-                  static_cast<std::uint64_t *>(self.resource->try_allocate(
-                      sizeof(std::uint64_t), alignof(std::uint64_t)));
+                  static_cast<allocation_payload *>(self.resource->try_allocate(
+                      sizeof(allocation_payload), alignof(allocation_payload)));
               if (!p) {
                 self.allocation_ok = false;
                 break;
               }
-              *p = step(value);
-              value = *p;
-              self.resource->deallocate(p, sizeof(std::uint64_t),
-                                        alignof(std::uint64_t));
+              const auto first = step(value);
+              const auto second = step(first);
+              p->first = first;
+              p->second = second;
+              self.allocation_ok &= p->first == first && p->second == second;
+              value = p->second;
+              self.resource->deallocate(p, sizeof(allocation_payload),
+                                        alignof(allocation_payload));
               self.output = value;
             }
             break;
@@ -529,7 +538,7 @@ struct run_core {
     case workload::allocate_system:
     case workload::allocate_fixed:
       return task.allocation_ok &&
-             task.output == expected(task.input, task.steps);
+             task.output == expected(task.input, task.steps * 2);
     case workload::scalar:
       return task.output == expected(task.input, task.steps);
     case workload::branch:

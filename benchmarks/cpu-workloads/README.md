@@ -185,8 +185,8 @@ have separate input and support contracts.
 
 The optional `sched-flow-saturated-smt` target accepts the workloads
 `allocation-system` and `allocation-fixed-fallback`, with footprint 0. Both
-execute the same sequence of 8-byte allocations, writes, reads, and frees in
-each native TS or VES task. `STEPS` is the number of allocation cycles per
+execute the same sequence of 16-byte allocations, two-word writes and reads,
+and frees in each native TS or VES task. `STEPS` is the number of allocation cycles per
 task. Allocation failures and incorrect results invalidate the task. The fixed
 profile requires `fixed_available()` and can still fall back to the system
 allocator; the API does not expose per-allocation provenance. These workloads
