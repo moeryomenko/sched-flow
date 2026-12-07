@@ -3,12 +3,15 @@
 #include <sched-flow/memory/execution.hpp>
 #include <sched-flow/sync_wait.hpp>
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace ex = sched_flow::execution;
 namespace ext = sched_flow::ext;
@@ -27,7 +30,158 @@ struct join_receiver {
   void set_error(ext::scope_join_error) && noexcept { std::terminate(); }
 };
 
+using clock_type = std::chrono::steady_clock;
+struct offer_result {
+  std::atomic<int> outcome{0};
+  clock_type::time_point attempt{};
+  clock_type::time_point completion{};
+};
+struct offer_receiver {
+  using receiver_concept = ex::receiver_t;
+  offer_result *result;
+  join_receiver::env get_env() const noexcept { return {}; }
+  void complete(int code) noexcept {
+    result->completion = clock_type::now();
+    result->outcome.store(code, std::memory_order_release);
+  }
+  void set_value() && noexcept { complete(1); }
+  void set_stopped() && noexcept { complete(2); }
+  void set_error(ex::fixed_pool_error error) && noexcept {
+    complete(error == ex::fixed_pool_error::busy ? 3 : 4);
+  }
+  void set_error(const std::exception_ptr &) && noexcept { complete(5); }
+};
+template <class Future> struct offer_operation {
+  using operation = ex::connect_result_t<Future, offer_receiver>;
+  operation op;
+  offer_operation(Future &&future, offer_result *result)
+      : op(ex::connect(std::move(future), offer_receiver{result})) {}
+};
+
+int open_loop(std::string_view mode, unsigned workers, unsigned count,
+              unsigned period_us, unsigned timeout_ms) {
+  std::shared_ptr<mem::memory_resource> resource;
+  if (mode == "system")
+    resource = std::make_shared<mem::system_resource>();
+  else {
+    auto fixed = mem::make_scheduler_resource();
+    if (!fixed->fixed_available()) {
+      std::cerr << "fixed resource unavailable\n";
+      return 1;
+    }
+    resource = std::move(fixed);
+  }
+  ex::fixed_thread_pool pool{workers, 1024};
+  ext::simple_counting_scope scope;
+  auto token = scope.get_token();
+  auto env = mem::resource_environment{resource};
+  using ts_sender =
+      decltype(mem::schedule_with_resource(pool.get_scheduler(), resource));
+  using ves_sender = decltype(mem::schedule_with_resource(
+      pool.get_vector_scheduler(), resource));
+  using ts_future = typename decltype(ext::spawn_future(
+      token, std::declval<ts_sender>(), env))::value_type;
+  using ves_future = typename decltype(ext::spawn_future(
+      token, std::declval<ves_sender>(), env))::value_type;
+  std::vector<offer_result> results(count);
+  std::deque<offer_operation<ts_future>> ts_ops;
+  std::deque<offer_operation<ves_future>> ves_ops;
+  const auto begin = clock_type::now();
+  for (unsigned i = 0; i < count; ++i) {
+    const auto scheduled = begin + std::chrono::microseconds{
+                                       static_cast<long long>(i) * period_us};
+    std::this_thread::sleep_until(scheduled);
+    auto submit = [&](auto sender, auto &ops) {
+      results[i].attempt = clock_type::now();
+      auto future = ext::spawn_future(token, std::move(sender), env);
+      if (!future) {
+        results[i].completion = clock_type::now();
+        results[i].outcome.store(5, std::memory_order_release);
+        return;
+      }
+      ops.emplace_back(std::move(*future), &results[i]);
+      ex::start(ops.back().op);
+    };
+    if (i % 2 == 0)
+      submit(mem::schedule_with_resource(pool.get_scheduler(), resource),
+             ts_ops);
+    else
+      submit(mem::schedule_with_resource(pool.get_vector_scheduler(), resource),
+             ves_ops);
+  }
+  const auto deadline =
+      clock_type::now() + std::chrono::milliseconds{timeout_ms};
+  bool timed_out = false;
+  for (;;) {
+    bool complete = true;
+    for (auto &result : results)
+      if (!result.outcome.load(std::memory_order_acquire)) {
+        complete = false;
+        break;
+      }
+    if (complete)
+      break;
+    if (clock_type::now() >= deadline) {
+      timed_out = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  pool.finish();
+  pool.join();
+  bool joined = false;
+  auto join = ex::connect(scope.join(), join_receiver{&joined});
+  ex::start(join);
+  std::cout << "{\"type\":\"summary\",\"mode\":\"" << mode
+            << "\",\"workers\":" << workers << ",\"offers\":" << count
+            << ",\"period_us\":" << period_us
+            << ",\"drain_timeout_ms\":" << timeout_ms
+            << ",\"timed_out\":" << (timed_out ? "true" : "false") << "}\n";
+  bool valid = joined && !timed_out;
+  for (unsigned i = 0; i < count; ++i) {
+    auto code = results[i].outcome.load(std::memory_order_acquire);
+    const char *names[] = {"pending", "value", "stopped",
+                           "busy",    "full",  "error"};
+    if (code == 0 || code == 5)
+      valid = false;
+    const auto attempt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             results[i].attempt - begin)
+                             .count();
+    const auto completion =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            results[i].completion - begin)
+            .count();
+    std::cout << "{\"type\":\"offer\",\"index\":" << i << ",\"scheduler\":\""
+              << (i % 2 ? "ves" : "ts") << "\",\"scheduled_ns\":"
+              << static_cast<long long>(i) * period_us * 1000
+              << ",\"attempt_ns\":" << attempt
+              << ",\"completion_ns\":" << completion << ",\"outcome\":\""
+              << names[code] << "\"}\n";
+  }
+  return valid ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 7 && std::string_view{argv[1]} == "open-loop") {
+    unsigned workers = 0, count = 0, period = 0, timeout = 0;
+    auto parse = [](const char *s, unsigned &n) {
+      std::string_view text{s};
+      auto [end, error] =
+          std::from_chars(text.data(), text.data() + text.size(), n);
+      return error == std::errc{} && end == text.data() + text.size();
+    };
+    std::string_view mode{argv[2]};
+    if ((mode != "system" && mode != "fixed") || !parse(argv[3], workers) ||
+        !parse(argv[4], count) || !parse(argv[5], period) ||
+        !parse(argv[6], timeout) || workers < 1 || workers > 32 || count < 2 ||
+        count > 10000 || period < 1 || period > 100000 || timeout < 1 ||
+        timeout > 10000 ||
+        static_cast<unsigned long long>(count - 1) * period > 10000000) {
+      std::cerr << "invalid open-loop configuration\n";
+      return 2;
+    }
+    return open_loop(mode, workers, count, period, timeout);
+  }
   if (argc != 4) {
     std::cerr << "usage: scheduler-bench system|fixed workers operations\n";
     return 2;

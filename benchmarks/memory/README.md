@@ -98,3 +98,33 @@ Record the binary hash, source revision, compiler, flags, package build and
 host details alongside output. This CLI is not the JSON capture adapter above.
 It does not establish ISA, SMT placement, pressure, working set, latency
 percentiles, randomized repetitions, confidence intervals, or release gates.
+
+## Open-loop development fixture
+
+The optional mode offers alternating TS and VES schedules on independent
+steady-clock deadlines, without waiting for earlier results or retrying
+rejections. For example:
+
+```sh
+/tmp/memory-bench/sched-flow-memory-scheduler open-loop system 2 100 100 1000
+```
+
+Arguments are resource, workers (1–32), offers (2–10000), period in
+microseconds (1–100000), and drain timeout in milliseconds (1–10000). The
+span from first to last scheduled offer is capped at 10 seconds. Each offer
+uses the same `spawn_future` resource path as the smoke fixture. A late
+generator offers immediately; it does not skip or shift later deadlines.
+
+Output is NDJSON: one summary followed by one record per offer. Scheduled and
+completion timestamps are nanosecond offsets from the same monotonic epoch.
+The attempt timestamp is taken immediately before `spawn_future`. Completion
+is delivery to the future receiver, so subtracting scheduled time
+includes generator lateness and may include delivery delay for a future that
+completed before its receiver was attached. Outcomes are value, stopped,
+busy, full, or error; no rejected offer is retried. A scope preparation error
+is reported as error. The drain timeout marks the run invalid and initiates
+pool shutdown; joining the pool is not itself time bounded. An error, timeout,
+or incomplete scope causes a nonzero exit. Connected future operations are
+retained until shutdown, increasing live memory and possibly causing allocator
+fallback. A pending outcome after join has no meaningful completion timestamp. These data do not establish
+saturation or qualify a release measurement.
