@@ -190,3 +190,23 @@ the second follows producer and runtime joins and final trace collection,
 before final metrics, reconciliation, cleanup and serialization. Replay checks
 endpoint order and recomputes their combined delta. It is process-wide and
 does not attribute CPU to individual classes. Memory has no such witness.
+
+## Synthetic signed native metadata
+
+`native_evidence.validate` is a synthetic-only binding prerequisite. It checks
+existing dual-signed evidence-acceptance records, exact independently supplied
+score-plan role pins and signed ordered plan index, and a distinct
+`successor-native-score-plan-v1` envelope containing the native geometry plan.
+Its `successor-native-evidence-v1` descriptor carries `phase`, `cell`,
+`score_plan_sha256`, `manifest_sha256`, and ordered `attempts`. Each attempt
+has `slot_id`, `order`, `descriptor_sha256`, `fixed_index_sha256` and
+`candidate_index_sha256`. The descriptor digest is the SHA-256 of canonical
+JSON for the exact native slot. Ordered projected block digests and arm order
+must match the signed original request. Successful validation returns the
+plan and per-arm index pins for the diagnostic file loader.
+
+This path never reinterprets `release-evidence-v3` raw-stream hashes. It does
+not integrate with `RoleResolver`, validate original-request operational
+authority, establish custody, read files, or permit real-mode use. A future
+resolver integration must preserve those independent checks and cannot turn
+synthetic results into qualification or release authorization.
