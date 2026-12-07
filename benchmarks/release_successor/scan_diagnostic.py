@@ -1,8 +1,7 @@
 """Bounded scan projection and frozen audit without capture-input authority.
 
-The native producer does not witness the input ledger in its capture. This
-module cannot prove which offsets or source seed an execution consumed, and
-must not be used to bind signed evidence, qualify a run, or establish custody.
+The optional producer witness records parsed input, but cannot prove execution
+identity or custody. This module does not qualify or authorize a run.
 """
 
 import hashlib
@@ -43,8 +42,8 @@ def inspect(trace, capture_bytes, expected_sha256, *, ledger, native_blocks,
     """Audit a pinned synthetic/development capture via frozen scan checks.
 
     native_blocks is independently authenticated frozen code. This audit does
-    not prove that the capture executed trace; the producer emits no input
-    witness. Caller separately establishes execution binding and authority.
+    does not check the optional input witness. Caller separately establishes
+    execution binding and authority.
     """
     effective_work = project(trace, ledger=ledger, max_offers=max_offers,
                              max_window_ns=max_window_ns,
@@ -69,3 +68,37 @@ def inspect(trace, capture_bytes, expected_sha256, *, ledger, native_blocks,
                     policy=effective)
     except (KeyError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("malformed scan capture") from error
+
+
+def inspect_witnessed(ledger_bytes, ledger_sha256, capture_bytes, expected_sha256, *,
+                      max_ledger_bytes, ledger, native_blocks, controls, arm,
+                      max_offers, max_window_ns, max_payload_bytes, max_capture_bytes):
+    """Audit pinned scan bytes and the producer's exact parsed input witness.
+
+    This checks what the producer reports parsing, not custody, execution
+    identity, timing phases or qualification. Both pins are independent inputs.
+    """
+    if (type(max_ledger_bytes) is not int or max_ledger_bytes <= 0 or
+            type(ledger_bytes) is not bytes or not 0 < len(ledger_bytes) <= max_ledger_bytes or
+            type(ledger_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", ledger_sha256) is None or
+            hashlib.sha256(ledger_bytes).hexdigest() != ledger_sha256):
+        raise ValueError("scan ledger pin or size mismatch")
+    try:
+        trace = native_blocks.read_json(ledger_bytes, strict_numbers=True)
+        result = inspect(trace, capture_bytes, expected_sha256, ledger=ledger,
+                         native_blocks=native_blocks, controls=controls, arm=arm,
+                         max_offers=max_offers, max_window_ns=max_window_ns,
+                         max_payload_bytes=max_payload_bytes, max_capture_bytes=max_capture_bytes)
+        capture = native_blocks.read_json(capture_bytes, strict_numbers=True)
+        expected = dict(format="scan-input-v1", window_ns=trace["window_ns"],
+                        seed=trace["seed"], elements=trace["elements"],
+                        buffer_elements=trace["buffer_elements"], count=len(trace["offers"]),
+                        offers=[dict(id=row["id"], offer_ns=row["offer_ns"],
+                                     start_index=row["start_index"]) for row in trace["offers"]])
+        # JSON encoding preserves boolean/integer distinctions in nested fields.
+        if json.dumps(capture.get("input_witness"), sort_keys=True, separators=(",", ":")) != json.dumps(expected, sort_keys=True, separators=(",", ":")):
+            raise ValueError("scan parsed input witness mismatch")
+        result["input_binding"] = "producer-parsed-input-v1"
+        return result
+    except (KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError("malformed scan witness") from error

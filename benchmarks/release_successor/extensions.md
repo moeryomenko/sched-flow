@@ -225,9 +225,9 @@ unused high bits change do not establish distinct work. `scan_diagnostic.inspect
 audits bounded, pinned capture bytes through the frozen native scan reconciler,
 including its fixed/observe policy, cache, placement and resource checks.
 
-The native scan capture does not witness the consumed input offsets or source
-seed. The result therefore reports `input_binding` as `unavailable`; it is not
-wired into native matrix or signed evidence resolution and establishes no
-execution identity, custody, qualification or release authorization. Future
-integration requires independently verified input binding and the remaining
-whole-arm geometry and lifecycle checks.
+The default producer output omits the input witness. The optional
+`--input-witness` records parsed window, seed, sizes and ordered offer rows.
+`inspect_witnessed` checks those fields against an independently pinned
+ledger. This verifies reported parser input only; it does not establish
+execution identity, custody, runtime phases, qualification or release
+authorization. The diagnostic remains outside matrix and signed resolution.

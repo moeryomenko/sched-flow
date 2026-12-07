@@ -401,7 +401,8 @@ auto replay(fixture &input, int cpu, bool defer_trace, std::string_view cache,
 }
 
 void write_run(fixture const &input, int cpu, capture const &result,
-               std::string_view cache, bool defer_trace, bool fixed) {
+               std::string_view cache, bool defer_trace, bool fixed,
+               bool input_witness) {
   const auto &losses = result.metrics.trace_losses;
   const auto &totals = result.metrics.offers;
 
@@ -489,7 +490,25 @@ void write_run(fixture const &input, int cpu, capture const &result,
     std::cout << '}';
   }
 
-  std::cout << "]}\n";
+  std::cout << "]";
+  if (input_witness) {
+    std::cout << ",\"input_witness\":{\"format\":\"scan-input-v1\""
+              << ",\"window_ns\":" << input.window << ",\"seed\":" << input.seed
+              << ",\"elements\":" << input.elements
+              << ",\"buffer_elements\":" << input.buffer
+              << ",\"count\":" << input.offers.size() << ",\"offers\":[";
+
+    for (std::size_t index = 0; index != input.offers.size(); ++index) {
+      const auto &item = input.offers[index];
+      std::cout << (index == 0 ? "" : ",") << "{\"id\":" << index
+                << ",\"offer_ns\":" << item.scheduled
+                << ",\"start_index\":" << item.offset << '}';
+    }
+
+    std::cout << "]}";
+  }
+
+  std::cout << "}\n";
 }
 } // namespace
 
@@ -504,14 +523,15 @@ int main(int argc, char **argv) {
       return std::cout ? 0 : 1;
     }
 
-    require(argc >= 2, "usage: sched-flow-scan CPU [cold/warm LINE_BYTES] "
-                       "[--defer-trace-drain] [--fixed-admission]");
+    require(argc >= 2,
+            "usage: sched-flow-scan CPU [cold/warm LINE_BYTES] "
+            "[--defer-trace-drain] [--fixed-admission] [--input-witness]");
     const bool has_cache = argc >= 3 && (std::string_view{argv[2]} == "cold" ||
                                          std::string_view{argv[2]} == "warm");
     require(!has_cache || argc >= 4, "missing scan cache line size");
     const std::string_view cache = has_cache ? argv[2] : "legacy";
 
-    bool defer_trace{}, fixed{};
+    bool defer_trace{}, fixed{}, input_witness{};
 
     for (int i = has_cache ? 4 : 2; i < argc; ++i) {
       const std::string_view flag{argv[i]};
@@ -519,6 +539,8 @@ int main(int argc, char **argv) {
         defer_trace = true;
       else if (flag == "--fixed-admission" && !fixed)
         fixed = true;
+      else if (flag == "--input-witness" && !input_witness)
+        input_witness = true;
       else
         throw std::runtime_error("invalid scan option");
     }
@@ -550,7 +572,7 @@ int main(int argc, char **argv) {
     auto input = read_fixture();
     const auto result =
         replay(input, cpu, defer_trace, cache, line_bytes, fixed);
-    write_run(input, cpu, result, cache, defer_trace, fixed);
+    write_run(input, cpu, result, cache, defer_trace, fixed, input_witness);
   } catch (std::exception const &error) {
     std::cerr << "sched-flow-scan: " << error.what() << '\n';
     return 1;
