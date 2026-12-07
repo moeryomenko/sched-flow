@@ -67,10 +67,13 @@ auto read_input() -> input {
   require(static_cast<bool>(std::cin >> fixture.mode >> fixture.cutoff >>
                             fixture.seal >> timeout >> no_observers >> count),
           "invalid pressure input header");
-
   const bool successor_memory = fixture.mode == "memory-successor-v1";
+
+  const bool successor_shutdown = fixture.mode == "shutdown-successor-v1";
   if (successor_memory)
     fixture.mode = "memory";
+  else if (successor_shutdown)
+    fixture.mode = "shutdown";
 
   const bool cancel = fixture.mode == "cancel";
   const bool memory = fixture.mode == "memory";
@@ -108,11 +111,14 @@ auto read_input() -> input {
               (cancel ? spacing == 12ms || spacing == 9ms
                       : spacing == 1500us || spacing == 750us),
           "unsupported pressure arrival geometry");
-  require(ns{fixture.cutoff} <= spacing * (cancel ? 9 : count) &&
-              (!shutdown || ns{fixture.seal} == spacing * 4 ||
-               ns{fixture.seal} == spacing * 7 ||
-               ns{fixture.seal} == spacing * 10),
-          "cutoff or seal exceeds the pressure geometry");
+  require(
+      ns{fixture.cutoff} <= spacing * (cancel ? 9 : count) &&
+          (!shutdown || ns{fixture.seal} == spacing * 4 ||
+           ns{fixture.seal} == spacing * 7 ||
+           ns{fixture.seal} == spacing * 10) &&
+          (!successor_shutdown ||
+           ns{fixture.cutoff} > spacing * 23 + ns{fixture.spacing / 32} * 7),
+      "cutoff or seal exceeds the pressure geometry");
 
   constexpr std::array<int, 18> ramp{1,  2, 3, 4,  5,  6,  7,  8,  -1,
                                      -2, 7, 8, -3, -4, -5, -6, -7, -8};
@@ -149,9 +155,17 @@ auto read_input() -> input {
       const auto expected = cancel
                                 ? spacing * static_cast<tick>(index / 2) + 4ms
                                 : spacing * static_cast<tick>(index);
+      const auto offset = ns{item.planned} - expected;
+
+      const auto quantum = ns{fixture.spacing / 32};
+      const bool varied_slot =
+          successor_shutdown && index > 1 && expected != ns{fixture.seal};
+      const bool valid_offset = varied_slot
+                                    ? offset >= 0ns && offset <= quantum * 7 &&
+                                          offset.count() % quantum.count() == 0
+                                    : offset == 0ns;
       require(
-          ns{item.planned} == expected && item.planned_stop == 0 &&
-              item.pattern == 0 &&
+          valid_offset && item.planned_stop == 0 && item.pattern == 0 &&
               (memory ? (item.kind == (ramp[index] > 0 ? "demand" : "return") &&
                          item.argument == units[static_cast<std::size_t>(
                                               std::abs(ramp[index]) - 1)])

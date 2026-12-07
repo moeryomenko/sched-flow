@@ -3,7 +3,8 @@
 The first two offers still encode the nominal spacing. The scheduled seal
 and the offer on its boundary stay fixed. Other offers vary within their
 spacing slots. Actual shutdown phases require native replay and audit.
-Legacy binaries do not consume this wire format.
+The version-aware native reader checks this wire; independent replay
+and actual shutdown phase observations remain required.
 """
 
 import json
