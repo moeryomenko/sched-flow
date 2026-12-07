@@ -279,3 +279,17 @@ bytes, strict witness equality, geometry bounds and the frozen TCP accounting
 and backend audit. A multishot fallback is reported as such. The result records
 producer-reported parser input only; it does not establish process identity,
 namespace isolation, independent custody or release qualification.
+
+## Synthetic signed FILE and cancellation snapshots
+
+The synthetic resolver accepts FILE and cancellation cells only with their
+independently trusted frozen adapters, ordered canonical ledger pins and an
+independent per-cell controls and contrast binding. Every signed v2 block must
+use the same CPU and family contrast, and the independent binding must match.
+Mixed plans retain matrix-wide effective-work checks, and index metadata is
+validated before block payload reads under the shared resolver byte budget.
+
+`native_file_cancel_binding.assemble` checks those independent bindings again
+before passing immutable snapshots to the paired family audit. These diagnostics
+do not establish execution identity, independent custody, phase timing or
+release qualification.

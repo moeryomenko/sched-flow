@@ -688,6 +688,10 @@ class RoleResolver:
         cpu_ledger_pins=None,
         tcp_adapter=None,
         tcp_ledger_pins=None,
+        file_adapter=None,
+        cancel_pressure=None,
+        io_ledger_pins=None,
+        io_bindings=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -810,6 +814,10 @@ class RoleResolver:
             cpu_ledger_pins=cpu_ledger_pins,
             tcp_adapter=tcp_adapter,
             tcp_ledger_pins=tcp_ledger_pins,
+            file_adapter=file_adapter,
+            cancel_pressure=cancel_pressure,
+            io_ledger_pins=io_ledger_pins,
+            io_bindings=io_bindings,
         )
         cells = [
             dict(plan=plan, indexes=index_locators[key])
@@ -844,6 +852,8 @@ class RoleResolver:
                 scan_ledger=scan_ledger,
                 cpu_adapter=cpu_adapter,
                 tcp_adapter=tcp_adapter,
+                file_adapter=file_adapter,
+                cancel_pressure=cancel_pressure,
             )
             self._remaining += reserved - result["total_bytes"]
         return result

@@ -10,6 +10,7 @@ import re
 
 import native_geometry
 import native_tcp_binding
+import native_file_cancel_binding
 import scoring
 
 ARMS = ("fixed", "candidate")
@@ -56,7 +57,9 @@ def load(
     distinct_blocks=False,
     scan_ledger=None,
     cpu_adapter=None,
-    tcp_adapter=None
+    tcp_adapter=None,
+    file_adapter=None,
+    cancel_pressure=None
 ):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
@@ -109,14 +112,29 @@ def load(
             or identity["cell"] != cell["plan"].get("cell")
         ):
             raise ValueError("matrix identity mismatch")
-        native_tcp_binding.family(cell["plan"], scan_ledger, cpu_adapter, tcp_adapter)
+        native_file_cancel_binding.family(
+            cell["plan"],
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
+        )
         plans.append(cell["plan"])
-    native_tcp_binding.validate_work(plans, scan_ledger, cpu_adapter, tcp_adapter)
+    native_file_cancel_binding.validate_work(
+        plans, scan_ledger, cpu_adapter, tcp_adapter, file_adapter, cancel_pressure
+    )
     native_geometry.validate_matrix(
         plans,
         limits,
-        lambda plan, block: native_tcp_binding.project(
-            plan, block, scan_ledger, cpu_adapter, tcp_adapter
+        lambda plan, block: native_file_cancel_binding.project(
+            plan,
+            block,
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
         ),
     )
     requests, used, index_paths = [], set(), set()

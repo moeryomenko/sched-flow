@@ -11,6 +11,7 @@ import native_geometry
 import native_scan_binding
 import native_cpu_binding
 import native_tcp_binding
+import native_file_cancel_binding
 import request
 
 
@@ -28,7 +29,11 @@ def validate(
     cpu_adapter=None,
     cpu_ledger_pins=None,
     tcp_adapter=None,
-    tcp_ledger_pins=None
+    tcp_ledger_pins=None,
+    file_adapter=None,
+    cancel_pressure=None,
+    io_ledger_pins=None,
+    io_bindings=None
 ):
     """Verify synthetic signatures and bind native metadata to exact plans.
 
@@ -142,11 +147,18 @@ def validate(
         ):
             raise ValueError("native plan identity mismatch")
         if (
-            native_tcp_binding.family(plan, scan_ledger, cpu_adapter, tcp_adapter)
-            in ("scan", "cpu", "tcp")
+            native_file_cancel_binding.family(
+                plan,
+                scan_ledger,
+                cpu_adapter,
+                tcp_adapter,
+                file_adapter,
+                cancel_pressure,
+            )
+            in ("scan", "cpu", "tcp", "file", "cancel")
             and version != "successor-native-score-plan-v2"
         ):
-            raise ValueError("scan, CPU and TCP require strict native plan v2")
+            raise ValueError("native family requires strict native plan v2")
         if version == "successor-native-score-plan-v2":
             geometry = plan.get("geometry")
             if (
@@ -191,12 +203,20 @@ def validate(
         descriptors.append(descriptor)
     if len(versions) != 1:
         raise ValueError("mixed native metadata versions")
-    native_tcp_binding.validate_work(plans, scan_ledger, cpu_adapter, tcp_adapter)
+    native_file_cancel_binding.validate_work(
+        plans, scan_ledger, cpu_adapter, tcp_adapter, file_adapter, cancel_pressure
+    )
     projected = native_geometry.validate_matrix(
         plans,
         limits,
-        lambda plan, block: native_tcp_binding.project(
-            plan, block, scan_ledger, cpu_adapter, tcp_adapter
+        lambda plan, block: native_file_cancel_binding.project(
+            plan,
+            block,
+            scan_ledger,
+            cpu_adapter,
+            tcp_adapter,
+            file_adapter,
+            cancel_pressure,
         ),
     )
     if scan_ledger is not None or scan_ledger_pins is not None:
@@ -205,6 +225,15 @@ def validate(
         native_cpu_binding.validate_pins(plans, cpu_ledger_pins)
     if tcp_adapter is not None or tcp_ledger_pins is not None:
         native_tcp_binding.validate_pins(plans, tcp_ledger_pins)
+    if (
+        file_adapter is not None
+        or cancel_pressure is not None
+        or io_ledger_pins is not None
+        or io_bindings is not None
+    ):
+        native_file_cancel_binding.validate_pins_and_controls(
+            plans, io_ledger_pins, io_bindings
+        )
     signed_attempts, expected_attempts, arm_pins = original.get("attempts"), [], {}
     for key, plan, descriptor, slot_projections in zip(
         expected_cells, plans, descriptors, projected, strict=True
