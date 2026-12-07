@@ -67,5 +67,11 @@ claim, first start, first capture, second start, and second capture returns.
 On reopening the test database, it checks the committed rows, duplicate claim
 refusal, replay refusal, and the incomplete-attempt fence. This observes
 process interruption after committed API transitions on the tested host; it
-does not simulate power loss or interrupt SQLite inside a transaction. Real
+does not simulate power loss. A separate child uses test-only SQLite triggers
+to exit after a claim block insert, arm insert, or capture update but before
+commit. Reopening observes rollback of the interrupted transaction; a rolled-
+back capture leaves the previously committed start uncertain and fenced. A
+rolled-back start has not returned to its caller, and no synthetic work is
+run by that test. These checks do not prove behavior at every SQLite or storage
+instruction. Real
 recovery remains blocked pending external fencing and fresh authorization.

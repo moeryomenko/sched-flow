@@ -197,6 +197,56 @@ os._exit(73)
                 finally:
                     db.close()
 
+    def test_abrupt_exit_inside_write_transactions(self):
+        script = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import claims
+from test_claims import attempt, digest
+path, boundary = sys.argv[2:]
+db = claims.connect(path, "store")
+db.create_function("crash_now", 0, lambda: os._exit(74))
+if boundary == "claim":
+    db.execute("CREATE TEMP TRIGGER crash AFTER INSERT ON blocks BEGIN SELECT crash_now(); END")
+claims.claim(db, digest(1), "calibration", [attempt("one", 11), attempt("later", 12)], {0, 1}, expected_store_id="store")
+if boundary == "start":
+    db.execute("CREATE TEMP TRIGGER crash AFTER INSERT ON arms BEGIN SELECT crash_now(); END")
+first = claims.start(db, digest(1), "calibration", 0, "fixed", [digest(11)])
+if boundary == "capture":
+    db.execute("CREATE TEMP TRIGGER crash AFTER UPDATE ON arms BEGIN SELECT crash_now(); END")
+    claims.captured(db, first, digest(30))
+os._exit(75)
+"""
+        for boundary in ("claim", "start", "capture"):
+            with self.subTest(boundary=boundary):
+                path = Path(self.directory.name) / ("inside-" + boundary + ".db")
+                db = sqlite3.connect(path)
+                claims.initialize(db, "store")
+                db.close()
+                process = subprocess.run([sys.executable, "-B", "-c", script,
+                                          str(Path(__file__).parent), str(path), boundary],
+                                         timeout=10, check=False)
+                self.assertEqual(process.returncode, 74)
+                db = claims.connect(path, "store")
+                try:
+                    counts = tuple(db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+                                   for table in ("claims", "attempts", "blocks", "arms"))
+                    if boundary == "claim":
+                        self.assertEqual(counts, (0, 0, 0, 0))
+                        with self.assertRaises(claims.Refused):
+                            claims.start(db, digest(1), "calibration", 0, "fixed", [digest(11)])
+                    elif boundary == "start":
+                        self.assertEqual(counts, (1, 2, 2, 0))
+                        self.assertEqual(db.execute("SELECT count(*) FROM arms").fetchone(), (0,))
+                    else:
+                        self.assertEqual(counts, (1, 2, 2, 1))
+                        self.assertEqual(db.execute("SELECT arm, capture_sha256 FROM arms").fetchall(), [("fixed", None)])
+                        for ordinal, arm, block in ((0, "fixed", 11), (0, "candidate", 11), (1, "fixed", 12)):
+                            with self.assertRaises(claims.Refused):
+                                claims.start(db, digest(1), "calibration", ordinal, arm, [digest(block)])
+                finally:
+                    db.close()
+
     def test_stale_schema_rejected(self):
         self.db.execute("PRAGMA user_version = 1")
         with self.assertRaises(claims.Refused):
