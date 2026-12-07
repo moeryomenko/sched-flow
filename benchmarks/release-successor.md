@@ -28,7 +28,8 @@ The independently provisioned trust configuration contains `format` =
 `release-trust-v3`, `mode` (`synthetic` or `real`), `store_id`,
 `owner_key_id`, `owner_public_key`, `custodian_key_id`,
 `custodian_public_key`, `candidate_revision`, `candidate_tree`,
-`v2_manifest_sha256`, `v2_preflight_sha256`, `v3_manifest_sha256`, `build_receipt_sha256`, and
+`v2_manifest_sha256`, `v2_preflight_sha256`, `phase`,
+`phase_manifest_sha256`, `build_receipt_sha256`, and
 `reservation_sha256`. Git IDs are full lowercase 40- or 64-hex IDs. Key
 IDs are SHA-256 of raw 32-byte Ed25519 public keys; public keys are lowercase
 hex. Trust configuration and its expected hash are delivered through an
@@ -53,7 +54,7 @@ resume. Hashes prove binding, not permission or truth of observations.
 
 ## R01: evidence and scoring handoff
 
-The v3 manifest has `format` = `release-manifest-v3`, `v2_manifest_sha256`,
+The final held-out manifest has `format` = `release-manifest-v3`, `v2_manifest_sha256`,
 `candidate_revision`, `candidate_tree`, `methodology_sha256`, `spec_sha256`,
 `quality`, and `cells`. `quality` is exactly the v2 quality object. Each cell
 has `family`, `case`, `load`, `geometry`, `controls`, `classes`, `objective`,
@@ -72,6 +73,9 @@ A `release-evidence-v3` descriptor has `format`, `family`, `case`, `load`,
 `phase` (`calibration` or `held-out`), `score_plan_sha256`,
 `receipts_sha256`, `qualification_sha256`, `build_receipt_sha256`,
 `manifest_sha256`, `artifact_scope`, `capture_scope`, and `attempts`.
+For calibration, `manifest_sha256` pins the provisional calibration manifest
+and `qualification_sha256` is null; for held-out it pins the final manifest
+and qualification is mandatory.
 `artifact_scope` contains `revision`, `tree`, `binaries` (object mapping each
 role to its exact file SHA-256), and `dependencies` (object mapping each
 resolved library role to its exact file SHA-256). `capture_scope` contains
@@ -109,15 +113,44 @@ Actual per-arm and class populations meet the v2 p99, p99.99 and p99.999
 floors; no pooling to reach a floor. Every v2 numeric, correctness, effect,
 retirement, drain, progress and guardrail rule remains in force.
 
+
+### Calibration manifest and phase binding
+
+Before calibration freeze a separate `release-calibration-manifest-v3` object
+with exactly `format`, `v2_manifest_sha256`, `candidate_revision`,
+`candidate_tree`, `methodology_sha256`, `spec_sha256`, `quality`, and `cells`.
+Each provisional cell has exactly `family`, `case`, `load`, `geometry`,
+`controls`, `classes`, `objective`, `score_plan_sha256`, and `evidence_schema`,
+with the same meanings and v2 gates as a final cell. It contains no final
+manifest or qualification hash. It binds the same candidate and artifact build
+receipt as the later final manifest, but calibration settings and plans may be
+provisional. A calibration request, phase trust configuration, reservation,
+evidence descriptor, evidence index and score report bind this provisional
+manifest in their respective `manifest_sha256` or `phase_manifest_sha256`
+field. The calibration evidence descriptor's `qualification_sha256` is null.
+The role map's `phase-manifest` resolves this file for calibration and the
+final `release-manifest-v3` file for held-out. Calibration has no final
+qualification roles or held-out inputs. A final qualification pins both the
+completed calibration report and provisional manifest; the final manifest
+then pins that qualification and held-out plan. Thus the dependency order is
+provisional manifest, calibration request and evidence, calibration report,
+final qualification, final manifest, held-out request and evidence. No object
+in that chain references a later object. Phase trust pins are separately
+authenticated and phase-bound; a calibration pin cannot authorize held-out.
+The reservation schema's manifest field likewise refers to the selected phase
+manifest. These software contracts do not approve lab adoption or dispatch.
+
 ## R02: custody and the real boundary
 
 The offline authority request has `format` = `release-request-v3`, `phase`,
 `store_id`, `manifest_sha256`, `build_receipt_sha256`, `reservation_sha256`,
 `cohort_commitment_sha256`, `score_plan_sha256`, `evidence_index_sha256`
-(null before capture), and `attempts`. Each attempt has `slot_id`, `order`,
+(null before capture), and `attempts`. Each attempt has `family`, `case`, `load`, `slot_id`, `order`,
 `descriptor_sha256`, `effective_block_sha256` (ordered array), and `arms`
-(the two labels in execution order). All attempts, including reserves, are
-frozen before claim; commitments bind exact descriptors and effective blocks
+(the two labels in execution order). For each cell, attempts exactly match its score plan primary slots followed
+by reserves, in declared order, and cells follow phase-manifest order. The
+full `(family, case, load, slot_id)` tuple is unique; slot IDs may repeat
+across cells. All attempts, including reserves, are frozen before claim; commitments bind exact descriptors and effective blocks
 without exposing held-out input. Reservation bytes bind candidate, artifact
 and cgroup scope, host, exclusive time interval and lab conditions. Independently
 pinned receipts and reservation are verified against actual bytes; trusted
@@ -165,15 +198,16 @@ both succeed. Recovery cannot bypass the scorer's reserve eligibility rules.
 
 ## R03: standalone offline successor
 
-R03 consumes only the v3 manifest, independent trust configuration and pins,
-decisions, qualification, evidence index, raw evidence and private store
-snapshot. It performs static checks and invokes R01/R02 offline interfaces;
+R03 consumes the selected phase manifest, independent trust configuration
+and pins, decisions, phase-appropriate qualification, and private store snapshot.
+Post-capture mode additionally consumes the evidence index and raw evidence. It performs static checks and invokes R01/R02 offline interfaces;
 it never runs workloads, opens sealed inputs, executes artifact bytes, changes
 host resources, issues decisions or starts a dispatcher. It verifies the v2
 manifest and preflight byte identities against independent pins, all v3 links,
 and the nine-family matrix. It emits `release-readiness-v3` with `format`,
 `manifest_sha256`, `phase`, `authority_status`, `score_status`, `status`
-(`ready`, `blocked`, `invalid`), and `reasons` (array). `ready` means only
+(`ready`, `blocked`, `invalid`), `scope` (`pre-capture` or `post-capture`),
+and `reasons` (array). `ready` means only
 that supplied offline prerequisites passed; it is not release approval or
 permission to dispatch. Missing held-out evidence cannot produce a score pass.
 The handoff between R01, R02 and R03 is the exact versioned records above;
@@ -188,12 +222,14 @@ no consumer may treat an unresolved digest as evidence. The role map is a
 is an array of `{role, sha256, path}`; each role is unique, each path obeys
 the common path rules relative to the role map's directory, and each digest
 is verified against the exact opened bytes. Required singleton roles are
-`v2-manifest`, `v2-preflight`, `v3-manifest`, `build-receipt`, `reservation`,
-`request`, `owner-decision`, and `custodian-decision`. Cell roles are
-`qualification/<family>/<case>/<load>` and `score-plan/<family>/<case>/<load>`;
+`v2-manifest`, `v2-preflight`, `phase-manifest`, `build-receipt`, `reservation`,
+`request`, `owner-decision`, and `custodian-decision`. Cell roles are `score-plan/<family>/<case>/<load>` and, for held-out,
+`qualification/<family>/<case>/<load>`;
 post-capture roles add `evidence-index`, `evidence/<family>/<case>/<load>`,
 `receipts/<family>/<case>/<load>`, and `score-report/<family>/<case>/<load>`.
-A slash in a role separates components and is not a filesystem path. The
+For each cell role, encode each UTF-8 component as lowercase hex of its exact
+bytes; `/` separates encoded components. This is reversible and preserves v1
+case and load values, including embedded slashes. The
 corresponding manifest, request, descriptor or index digest must equal the
 role-map digest. Every referenced score-plan descriptor, ledger and raw
 capture is resolved according to its existing v1 interface and independently
@@ -206,7 +242,8 @@ itself is transport, not a root of trust.
 A qualification is a separate `release-qualification-v3` JSON object with
 exactly `format`, `family`, `case`, `load`, `geometry`, `controls`, `classes`,
 `objective`, `required_metrics`, `observation_rules`, `independence_rules`,
-`calibration_evidence_sha256`, and `approval_request_sha256`. The family through objective
+`calibration_evidence_sha256`, `calibration_manifest_sha256`, and
+`approval_request_sha256`. The family through objective
 values exactly equal the manifest cell. `required_metrics` is a nonempty sorted
 unique array of metric IDs required by the frozen v2 rules and this cell;
 `observation_rules` maps each ID to `{scope, source, minimum_count}`, where
@@ -214,8 +251,8 @@ scope is `class` or `run`, source is an explicitly named native raw field or
 validator output, and minimum count is a nonnegative integer. It cannot turn
 an unobserved, sampled or lower-bound measurement into an exact observation.
 `independence_rules` is `{fresh_process: true, nonoverlap: true,
-distinct_effective_work: true, same_host_boot: true}`. The calibration digest
-pins the exact calibration report bytes, and the approval-request digest pins
+distinct_effective_work: true, same_host_boot: true}`. The calibration evidence digest pins the exact calibration report bytes;
+`calibration_manifest_sha256` pins its provisional manifest, and the approval-request digest pins
 a separately authenticated owner and custodian qualification decision request.
 Those decisions use the decision envelope above with `phase` = `qualification`
 and `action` = `allow`; the request is a `release-qualification-request-v3`
@@ -227,12 +264,17 @@ decisions bind that digest. This breaks the otherwise circular reference. The
 role map adds `qualification-request/<family>/<case>/<load>`,
 `qualification-owner-decision/<family>/<case>/<load>`, and
 `qualification-custodian-decision/<family>/<case>/<load>` and resolves each
-request and decision. A qualification does not itself prove the stated
+request and decision. The role `calibration-report/<family>/<case>/<load>` resolves the exact
+`release-score-v3` report for the provisional manifest, and
+`calibration-manifest/<family>/<case>/<load>` resolves its provisional
+manifest. Their hashes equal the qualification calibration fields, and the
+report must contain the matching cell and calibration evidence index digest.
+A qualification does not itself prove the stated
 properties: the independent decision and actual audited evidence are both
 required. Calibration qualification may be provisional and is not sufficient
 for held-out readiness.
 
-The manifest is frozen after calibration and contains qualification and score
+The final held-out manifest is frozen after calibration and contains qualification and score
 plan digests, but no receipt or outcome digests. Score plans and qualification
 records do not contain the v3 manifest digest; build identity inside existing
 whole-arm descriptors remains the independently pinned build manifest, not
@@ -272,8 +314,10 @@ a cycle. The release request's `score_plan_sha256` pins a canonical JSON
 array of `{family, case, load, sha256}` in manifest order, stored as role
 `score-plan-index`; each digest equals its manifest cell and role-map entry.
 
-R03 has two explicit modes. `pre-capture` checks frozen manifest, all plans,
-qualifications, independent pins, reservation, cohort commitments, both
+R03 requires exactly one `--phase calibration|held-out` and exactly one
+`--scope pre-capture|post-capture`; other combinations or repeated options are
+invalid. `pre-capture` checks the selected phase manifest, all plans,
+held-out qualifications when applicable, independent pins, reservation, cohort commitments, both
 decisions and store readiness; it requires no receipts, evidence index,
 score report or held-out outcome. Its `score_status` is `not-run` and `ready`
 means only offline prerequisites are met. `post-capture` additionally checks
