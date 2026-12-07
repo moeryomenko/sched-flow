@@ -44,6 +44,8 @@ class SmtBlockTest(unittest.TestCase):
         rows, controls = fixture()
         report = replay(rows, controls)
         self.assertEqual(report["offers"], rows[2:])
+        self.assertEqual(report["measurement_window_ns"],
+                         (rows[0]["start_ns"], rows[0]["end_ns"]))
         self.assertEqual(report["audit"]["cores"][0]["scheduled_offers"], 1)
         self.assertFalse(report["audit"]["queue_saturation_observed"])
         self.assertEqual(report["audit"]["status"], "unqualified")
