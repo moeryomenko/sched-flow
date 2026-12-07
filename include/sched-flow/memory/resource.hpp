@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <memory_resource>
+#include <utility>
 #include <type_traits>
 
 namespace sched_flow::memory {
@@ -75,6 +77,43 @@ public:
 
 private:
   memory_resource *resource_;
+};
+
+// Copies retain the resource through the final allocator deallocation.
+// A null handle selects the process-lifetime default resource. Resource
+// synchronization and backing-state lifetime are the resource's responsibility.
+template <class T> class retained_allocator {
+public:
+  using value_type = T;
+  using propagate_on_container_copy_assignment = std::false_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+  using is_always_equal = std::false_type;
+
+  retained_allocator() noexcept = default;
+  explicit retained_allocator(
+      std::shared_ptr<memory_resource> resource) noexcept
+      : resource_(std::move(resource)) {}
+  template <class U>
+  retained_allocator(const retained_allocator<U> &other) noexcept
+      : resource_(other.handle()) {}
+  [[nodiscard]] T *allocate(std::size_t count) {
+    return allocator<T>{resource()}.allocate(count);
+  }
+  void deallocate(T *pointer, std::size_t count) noexcept {
+    allocator<T>{resource()}.deallocate(pointer, count);
+  }
+  memory_resource &resource() const noexcept {
+    return resource_ ? *resource_ : default_resource();
+  }
+  std::shared_ptr<memory_resource> handle() const noexcept { return resource_; }
+  template <class U>
+  bool operator==(const retained_allocator<U> &other) const noexcept {
+    return resource().is_equal(other.resource());
+  }
+
+private:
+  std::shared_ptr<memory_resource> resource_;
 };
 
 class pmr_resource final : public std::pmr::memory_resource {

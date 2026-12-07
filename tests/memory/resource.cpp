@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <sched-flow/memory/resource.hpp>
 #include <vector>
@@ -16,7 +17,41 @@ public:
     return this == &other;
   }
 };
+class observed_resource final : public mem::memory_resource {
+public:
+  explicit observed_resource(bool &destroyed) : destroyed_(destroyed) {}
+  ~observed_resource() override { destroyed_ = true; }
+  void *try_allocate(std::size_t n, std::size_t a,
+                     mem::allocation_properties p) noexcept override {
+    return system_.try_allocate(n, a, p);
+  }
+  void deallocate(void *p, std::size_t n, std::size_t a) noexcept override {
+    system_.deallocate(p, n, a);
+  }
+  bool is_equal(const mem::memory_resource &other) const noexcept override {
+    return this == &other;
+  }
+
+private:
+  bool &destroyed_;
+  mem::system_resource system_;
+};
 int main() {
+  bool destroyed = false;
+  auto resource = std::make_shared<observed_resource>(destroyed);
+  std::weak_ptr<observed_resource> weak = resource;
+  auto value =
+      std::allocate_shared<int>(mem::retained_allocator<int>(resource), 42);
+  resource.reset();
+
+  if (weak.expired() || *value != 42)
+    return 12;
+
+  value.reset();
+
+  if (!destroyed || !weak.expired())
+    return 13;
+
   mem::system_resource system, other;
   for (auto alignment : {std::size_t{1}, std::size_t{64}, std::size_t{4096}}) {
     auto *p = system.try_allocate(0, alignment);

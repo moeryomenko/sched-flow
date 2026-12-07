@@ -27,6 +27,16 @@ uses resource equivalence; copy assignment does not propagate, while move
 assignment and swap do. Allocation checks multiplication overflow and throws
 `std::bad_alloc` on overflow or failure; deallocation does not throw.
 
+`retained_allocator<T>` is a standard allocator that owns a shared handle to
+its resource. Its default constructor and a null handle use `default_resource`;
+`handle()` returns the supplied handle and `resource()` returns the effective
+resource. Copies and rebinds retain the handle, including in an
+`allocate_shared` control block until its final deallocation. The resource must
+itself own or otherwise outlive its backing state. Equality, propagation,
+overflow, exceptions, blocking and thread safety follow `allocator<T>` and the
+underlying resource. Separate allocator instances can be copied concurrently;
+concurrent mutation of the same allocator object requires synchronization.
+
 `pmr_resource` is a non-owning `std::pmr::memory_resource` adapter constructed
 from a resource; `resource()` returns it. Adapters compare equal exactly when
 their underlying resources do. Allocation and deallocation forward to the

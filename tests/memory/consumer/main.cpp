@@ -28,6 +28,20 @@ int main() {
   if (&adapter.resource() != &resource)
     return 14;
 
+  mem::retained_allocator<int> retained_allocator;
+
+  mem::retained_allocator<std::byte> rebound(retained_allocator);
+  if (&rebound.resource() != &mem::default_resource())
+    return 21;
+
+  auto *retained_memory = retained_allocator.allocate(1);
+
+  *retained_memory = 42;
+  if (*retained_memory != 42)
+    return 22;
+
+  retained_allocator.deallocate(retained_memory, 1);
+
   alignas(64) std::array<std::byte, 128> region_backing{};
 
   mem::scratch_resource scratch(region_backing);

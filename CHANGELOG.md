@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a retained standard allocator adapter for shared resource lifetimes.
+
 - Add reusable aligned vector buffers backed by prepared arenas.
 
 - Add bounded scratch and flow memory resources with explicit lifetime guards.
