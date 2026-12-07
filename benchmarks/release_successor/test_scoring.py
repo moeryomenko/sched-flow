@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -142,6 +143,15 @@ class PhaseManifestTests(unittest.TestCase):
                 snapshots = {(slot, arm): (directory / source["path"]).read_bytes()
                              for slot, receipt in receipts["pairs"].items()
                              for arm, source in receipt.items() if arm in ("fixed", "candidate")}
+                directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    snapshots = {(slot, arm): scoring.read_capture_snapshot(
+                        directory_fd, source["path"], source["sha256"],
+                        len(snapshots[(slot, arm)]))
+                        for slot, receipt in receipts["pairs"].items()
+                        for arm, source in receipt.items() if arm in ("fixed", "candidate")}
+                finally:
+                    os.close(directory_fd)
                 actual = scoring.score_verified_snapshots(frozen_score, plan, receipts, snapshots)
                 expected = frozen_score.score(plan, receipts, directory)
                 self.assertEqual(actual["status"], expected["status"])

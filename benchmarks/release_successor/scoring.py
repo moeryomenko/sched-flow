@@ -4,7 +4,11 @@ Structural checks and comparisons do not qualify evidence or constitute
 a release decision.
 """
 
+import hashlib
 import json
+import os
+import stat
+from contextlib import ExitStack
 import re
 
 FAMILIES = ("scan", "chase", "mixed-ts-ves", "saturated-smt", "file",
@@ -223,6 +227,73 @@ def validate_evidence(evidence, cell, phase, manifest_sha256, plan_sha256,
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         reasons.append(str(error) or "invalid plan or receipts")
     return reasons
+
+
+def read_capture_snapshot(directory_fd, path, expected_sha256, max_bytes):
+    """Read a pinned regular file beneath a trusted open directory into bytes.
+
+    The caller independently authenticates the directory, digest and size bound.
+    Every path component is opened without following symlinks. The descriptor,
+    file metadata, reopened path, length and digest are checked before returning
+    immutable bytes. The caller owns directory_fd. On unsupported platforms the
+    operation fails closed. Memory use is proportional to max_bytes.
+    """
+    if (not isinstance(path, str) or not path or path.startswith("/") or
+        chr(92) in path or "\x00" in path or
+        any(part in ("", ".", "..") for part in path.split("/"))):
+        raise ValueError("invalid capture path")
+    if not _digest(expected_sha256) or type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("invalid capture digest or bound")
+    if not all(hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+        raise ValueError("safe descriptor-relative reading unsupported")
+    if not stat.S_ISDIR(os.fstat(directory_fd).st_mode):
+        raise ValueError("trusted descriptor is not a directory")
+    parts = path.split("/")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def open_path(stack):
+        parent = directory_fd
+        directories = []
+        for part in parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, child)
+            info = os.fstat(child)
+            directories.append((info.st_dev, info.st_ino))
+            parent = child
+        child = os.open(parts[-1], flags, dir_fd=parent)
+        stack.callback(os.close, child)
+        return child, directories
+
+    with ExitStack() as stack:
+        fd, directories = open_path(stack)
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("capture is not a regular file")
+        if before.st_size > max_bytes:
+            raise ValueError("capture exceeds size bound")
+        data = bytearray()
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - len(data) + 1))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                raise ValueError("capture exceeds size bound")
+            digest.update(chunk)
+        after = os.fstat(fd)
+        reopened, new_directories = open_path(stack)
+        current = os.fstat(reopened)
+        if (identity(before) != identity(after) or identity(before) != identity(current)
+            or directories != new_directories or len(data) != before.st_size):
+            raise ValueError("capture changed during read")
+        if digest.hexdigest() != expected_sha256:
+            raise ValueError("capture digest mismatch")
+        return bytes(data)
 
 
 def score_verified_snapshots(scorer, plan, receipts, captures):
