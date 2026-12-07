@@ -39,6 +39,14 @@ class CellReplayTest(unittest.TestCase):
         with mock.patch.object(scoring, "replay_cell", side_effect=["first", "second"]) as replay:
             self.assertEqual(list(scoring.replay_indexed_cells(**args).values()), ["first", "second"])
             self.assertEqual([call.kwargs["expected_cell"] for call in replay.call_args_list], keys)
+        for altered_pins in (pins[:1], pins + ["f" * 64], [pins[0], pins[0]]):
+            altered_index = encoded(dict(format="release-evidence-index-v3", manifest_sha256=manifest_hash,
+                entries=[dict(path=str(i), sha256=pin) for i, pin in enumerate(altered_pins)]))
+            with self.subTest(altered_pins=altered_pins), mock.patch.object(scoring, "replay_cell") as replay:
+                with self.assertRaises(ValueError):
+                    scoring.replay_indexed_cells(**(args | {"index_bytes": altered_index,
+                        "index_sha256": digest(altered_index), "descriptor_sha256s": altered_pins}))
+                replay.assert_not_called()
         for change in ({"index_sha256": "0" * 64}, {"manifest_sha256": "0" * 64},
                        {"descriptor_sha256s": pins[::-1]}, {"descriptor_sha256s": pins[:1]},
                        {"expected_cells": keys[::-1]}, {"cell_inputs": inputs[::-1]},

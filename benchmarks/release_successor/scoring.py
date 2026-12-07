@@ -835,7 +835,8 @@ def replay_indexed_cells(*, scorer, manifest_bytes, manifest_sha256,
     """Replay ordered cells after checking independently authenticated bindings.
 
     The caller is the trusted resolver and authenticates both root pins, the
-    phase, ordered cells, descriptor pins and every per-cell input. Index paths
+    phase, ordered cells, descriptor pins and every per-cell input, and keeps
+    them immutable for the duration of this call. Index paths
     are checked as locators only and are never opened here. This diagnostic
     mapping is neither a matrix score nor evidence of release eligibility.
     """
@@ -860,6 +861,11 @@ def replay_indexed_cells(*, scorer, manifest_bytes, manifest_sha256,
         not isinstance(manifest.get("cells"), list) or
         len(manifest["cells"]) != len(expected_cells)):
         raise ValueError("invalid phase manifest binding")
+    if (not isinstance(descriptor_sha256s, list) or
+        len(descriptor_sha256s) != len(expected_cells) or
+        any(not _digest(pin) for pin in descriptor_sha256s) or
+        len(set(descriptor_sha256s)) != len(descriptor_sha256s)):
+        raise ValueError("invalid descriptor coverage")
     reasons = validate_evidence_index(index, manifest_sha256, descriptor_sha256s)
     if reasons:
         raise ValueError("invalid evidence index: " + "; ".join(reasons))
