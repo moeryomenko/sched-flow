@@ -695,6 +695,7 @@ class RoleResolver:
         io_bindings=None,
         stream_sink=None,
         capacity_gate=None,
+        chunked_limits=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -705,6 +706,8 @@ class RoleResolver:
         CPU and TCP cells require trusted adapters and independently pinned ledgers.
         Index locators are root-relative transport paths keyed by cell identity;
         block paths inside each index are also relative to that same root.
+        Optional chunked_limits enables v2 indexes with bounded chunk files,
+        records and serialized metadata; default loading accepts v1 only.
         Resolver and loader budgets partition the total: all metadata reads
         consume this resolver's budget, then loader reads consume the remainder.
         An optional trusted stream_sink receives verified payloads only after
@@ -874,6 +877,7 @@ class RoleResolver:
                 file_adapter=file_adapter,
                 cancel_pressure=cancel_pressure,
                 stream_sink=stream_sink,
+                chunked_limits=chunked_limits,
             )
 
         # Failed loads retain their reservation. Legacy loading stays serialized;

@@ -60,7 +60,8 @@ def load(
     tcp_adapter=None,
     file_adapter=None,
     cancel_pressure=None,
-    stream_sink=None
+    stream_sink=None,
+    chunked_limits=None,
 ):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
@@ -80,19 +81,37 @@ def load(
     residency, and keep effects rollback-safe and results unpublished until
     this call returns successfully. A failure propagates without a completion
     result; already delivered callbacks cannot be undone by this loader.
-    Index metadata remains in memory. This is diagnostic transport only.
+    V2 opt-in chunked_limits requires positive chunk_bytes, max_chunks,
+    max_records and max_metadata_bytes across the entire call. Each signed
+    root carries ordered {start,count,path,sha256} chunk commitments. Each
+    chunk contains format, start and blocks with absolute ordinals. Chunk
+    reads also obey index_bytes and total_bytes. All roots and chunks are
+    validated before any block read. Metadata remains resident in memory,
+    bounded by the supplied record and chunk counts and serialized metadata
+    byte limit. Decoded Python overhead is not equal to serialized bytes;
+    uniqueness remains in memory and plans remain unchunked. This is not a
+    disk-spooled or full-process memory bound. This is diagnostic
+    transport only.
     Scan plans require an independently trusted scan_ledger validator. The
     caller authenticates ledger pins before calling this transport loader.
     CPU and TCP plans require their trusted adapters and prior ledger pin checks.
     Caller must authenticate these arguments, check arm authorization and use
     the exact intended directory; an index digest or path grants no authority.
     """
+    # V2 is opt-in. All limits apply across all roots and chunks in this call.
+    if chunked_limits is not None and (
+        type(chunked_limits) is not dict
+        or set(chunked_limits)
+        != {"chunk_bytes", "max_chunks", "max_records", "max_metadata_bytes"}
+        or any(type(v) is not int or v <= 0 for v in chunked_limits.values())
+    ):
+        raise ValueError("invalid chunked index limits")
     if stream_sink is not None and not callable(stream_sink):
         raise ValueError("invalid trusted stream sink")
     if type(distinct_blocks) is not bool:
         raise ValueError("invalid distinct block policy")
-    expected, cells, arm_pins, limits, bounds = copy.deepcopy(
-        (expected, cells, arm_pins, limits, bounds)
+    expected, cells, arm_pins, limits, bounds, chunked_limits = copy.deepcopy(
+        (expected, cells, arm_pins, limits, bounds, chunked_limits)
     )
     if (
         type(expected) is not list
@@ -178,43 +197,132 @@ def load(
         raise ValueError("arm index pin coverage mismatch")
     remaining = bounds["total_bytes"]
     indexes, owners, digests = {}, {}, {}
+    chunk_paths, chunk_digests = set(), set()
+    metadata_bytes = chunk_count = record_count = 0
     for plan, slot, arm, path, pin, identity in requests:
         raw = scoring.read_capture_snapshot(
-            directory_fd, path, pin, min(bounds["index_bytes"], remaining)
+            directory_fd,
+            path,
+            pin,
+            min(
+                bounds["index_bytes"],
+                remaining,
+                (
+                    chunked_limits["max_metadata_bytes"] - metadata_bytes
+                    if chunked_limits is not None
+                    else remaining
+                ),
+            ),
         )
         remaining -= len(raw)
+        metadata_bytes += len(raw)
+        if (
+            chunked_limits is not None
+            and metadata_bytes > chunked_limits["max_metadata_bytes"]
+        ):
+            raise ValueError("index metadata budget exceeded")
         try:
             value = json.loads(
                 raw, object_pairs_hook=_object, parse_constant=_nonfinite
             )
         except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
             raise ValueError("invalid arm index JSON") from error
+        scope = {"format", "phase", "cell", "slot", "coordinate", "order", "arm"}
         if (
             type(value) is not dict
-            or set(value)
-            != {
-                "format",
-                "phase",
-                "cell",
-                "slot",
-                "coordinate",
-                "order",
-                "arm",
-                "blocks",
-            }
-            or value["format"] != "successor-native-arm-block-index-v1"
-            or value["phase"] != plan["phase"]
-            or value["cell"] != plan["cell"]
-            or value["slot"] != slot["id"]
-            or type(value["coordinate"]) is not int
+            or value.get("phase") != plan["phase"]
+            or value.get("cell") != plan["cell"]
+            or value.get("slot") != slot["id"]
+            or type(value.get("coordinate")) is not int
             or value["coordinate"] != slot["coordinate"]
-            or value["order"] != slot["order"]
-            or value["arm"] != arm
-            or type(value["blocks"]) is not list
-            or len(value["blocks"]) != len(slot["blocks"])
+            or value.get("order") != slot["order"]
+            or value.get("arm") != arm
         ):
             raise ValueError("arm index scope or coverage mismatch")
-        for ordinal, block in enumerate(value["blocks"]):
+        if value.get("format") == "successor-native-arm-block-index-v1":
+            if set(value) != scope | {"blocks"} or type(value["blocks"]) is not list:
+                raise ValueError("arm index scope or coverage mismatch")
+            blocks = value["blocks"]
+        elif (
+            value.get("format") == "successor-native-arm-block-index-v2"
+            and chunked_limits is not None
+        ):
+            if (
+                set(value) != scope | {"chunks"}
+                or type(value["chunks"]) is not list
+                or not value["chunks"]
+            ):
+                raise ValueError("invalid chunked index root")
+            blocks = []
+            for chunk in value["chunks"]:
+                if (
+                    type(chunk) is not dict
+                    or set(chunk) != {"start", "count", "path", "sha256"}
+                    or type(chunk["start"]) is not int
+                    or chunk["start"] != len(blocks)
+                    or type(chunk["count"]) is not int
+                    or chunk["count"] <= 0
+                    or chunk["count"] > len(slot["blocks"]) - len(blocks)
+                    or not _digest(chunk["sha256"])
+                ):
+                    raise ValueError("invalid chunk range or pin")
+                chunk_count += 1
+                record_count += chunk["count"]
+                name = _path(chunk["path"])
+                if (
+                    chunk_count > chunked_limits["max_chunks"]
+                    or record_count > chunked_limits["max_records"]
+                    or name in chunk_paths
+                    or name in index_paths
+                    or chunk["sha256"] in chunk_digests
+                ):
+                    raise ValueError("chunk count, records or identity exceeds bound")
+                chunk_paths.add(name)
+                chunk_digests.add(chunk["sha256"])
+                raw_chunk = scoring.read_capture_snapshot(
+                    directory_fd,
+                    name,
+                    chunk["sha256"],
+                    min(
+                        chunked_limits["chunk_bytes"],
+                        bounds["index_bytes"],
+                        remaining,
+                        chunked_limits["max_metadata_bytes"] - metadata_bytes,
+                    ),
+                )
+                remaining -= len(raw_chunk)
+                metadata_bytes += len(raw_chunk)
+                if metadata_bytes > chunked_limits["max_metadata_bytes"]:
+                    raise ValueError("index metadata budget exceeded")
+                try:
+                    decoded = json.loads(
+                        raw_chunk, object_pairs_hook=_object, parse_constant=_nonfinite
+                    )
+                except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+                    raise ValueError("invalid index chunk JSON") from error
+                if (
+                    type(decoded) is not dict
+                    or set(decoded) != {"format", "start", "blocks"}
+                    or decoded["format"] != "successor-native-arm-block-chunk-v1"
+                    or type(decoded["start"]) is not int
+                    or decoded["start"] != chunk["start"]
+                    or type(decoded["blocks"]) is not list
+                    or len(decoded["blocks"]) != chunk["count"]
+                ):
+                    raise ValueError("index chunk scope or coverage mismatch")
+                blocks.extend(decoded["blocks"])
+        else:
+            raise ValueError("unsupported arm index format")
+        if len(blocks) != len(slot["blocks"]):
+            raise ValueError("arm index scope or coverage mismatch")
+        if (
+            chunked_limits is not None
+            and value["format"] == "successor-native-arm-block-index-v1"
+        ):
+            record_count += len(blocks)
+            if record_count > chunked_limits["max_records"]:
+                raise ValueError("index record budget exceeded")
+        for ordinal, block in enumerate(blocks):
             if (
                 type(block) is not dict
                 or set(block) != {"ordinal", "path", "sha256"}
@@ -235,7 +343,9 @@ def load(
                 raise ValueError("block digest reused")
             owners[name] = (identity, block["sha256"])
             digests[block["sha256"]] = identity
-        indexes[identity] = value["blocks"]
+        indexes[identity] = blocks
+    if chunk_paths.intersection(owners):
+        raise ValueError("chunk path reused as block path")
     output = []
     block_count = 0
     for cell in cells:

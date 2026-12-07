@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import native_block_input
 import scoring
@@ -77,6 +77,249 @@ class BlockInputTest(unittest.TestCase):
         path.write_bytes(raw)
         identity = (index["phase"], *index["cell"], index["slot"], index["arm"])
         self.pins[identity] = hashlib.sha256(raw).hexdigest()
+
+    def chunk_all(self):
+        for cell in self.cells:
+            plan = cell["plan"]
+            for slot, entry in zip(plan["slots"], cell["indexes"], strict=True):
+                for arm, name in entry["arms"].items():
+                    path = self.root / name
+                    root = json.loads(path.read_bytes())
+                    blocks = root.pop("blocks")
+                    chunk_name = "chunk-" + name
+                    body = encoded(
+                        dict(
+                            format="successor-native-arm-block-chunk-v1",
+                            start=0,
+                            blocks=blocks,
+                        )
+                    )
+                    (self.root / chunk_name).write_bytes(body)
+                    root.update(
+                        format="successor-native-arm-block-index-v2",
+                        chunks=[
+                            dict(
+                                start=0,
+                                count=len(blocks),
+                                path=chunk_name,
+                                sha256=hashlib.sha256(body).hexdigest(),
+                            )
+                        ],
+                    )
+                    raw = encoded(root)
+                    path.write_bytes(raw)
+                    self.pins[(plan["phase"], *plan["cell"], slot["id"], arm)] = (
+                        hashlib.sha256(raw).hexdigest()
+                    )
+
+    def load_chunked(self, **overrides):
+        options = dict(
+            chunked_limits=dict(
+                chunk_bytes=20000,
+                max_chunks=100,
+                max_records=100,
+                max_metadata_bytes=100000,
+            )
+        )
+        options.update(overrides)
+        return native_block_input.load(
+            self.fd,
+            self.expected,
+            self.cells,
+            self.pins,
+            self.limits,
+            self.bounds,
+            **options,
+        )
+
+    def test_chunked_opt_in_and_stream_order(self):
+        baseline = self.load()
+        self.chunk_all()
+        with self.assertRaises(ValueError):
+            self.load()
+        result = self.load_chunked()
+        self.assertEqual(result["cells"], baseline["cells"])
+        seen = []
+        completed = self.load_chunked(
+            stream_sink=lambda meta, raw: seen.append((meta["ordinal"], raw))
+        )
+        self.assertEqual(completed["blocks"], len(seen))
+        self.assertTrue(all(ordinal == 0 for ordinal, _ in seen))
+
+    def test_large_chunked_ordinal_coverage(self):
+        self.expected = self.expected[:1]
+        self.cells = self.cells[:1]
+        plan = self.cells[0]["plan"]
+        self.pins = {
+            key: pin for key, pin in self.pins.items() if list(key[1:4]) == plan["cell"]
+        }
+        plan["geometry"]["blocks"] = 100
+        for key in ("blocks", "offers", "duration_ns", "file_bytes", "record_bytes"):
+            self.limits[key] *= 100
+        for slot, entry in zip(plan["slots"], self.cells[0]["indexes"], strict=True):
+            slot["blocks"] = [copy.deepcopy(slot["blocks"][0]) for _ in range(100)]
+            for arm, index_name in entry["arms"].items():
+                index = json.loads((self.root / index_name).read_bytes())
+                base = (self.root / index["blocks"][0]["path"]).read_bytes()
+                chunks = []
+                for start in range(0, 100, 10):
+                    blocks = []
+                    for ordinal in range(start, start + 10):
+                        name = f"large-{slot['id']}-{arm}-{ordinal}"
+                        data = base + str(ordinal).encode()
+                        (self.root / name).write_bytes(data)
+                        blocks.append(
+                            dict(
+                                ordinal=ordinal,
+                                path=name,
+                                sha256=hashlib.sha256(data).hexdigest(),
+                            )
+                        )
+                    name = f"chunk-large-{slot['id']}-{arm}-{start}"
+                    raw = encoded(
+                        dict(
+                            format="successor-native-arm-block-chunk-v1",
+                            start=start,
+                            blocks=blocks,
+                        )
+                    )
+                    (self.root / name).write_bytes(raw)
+                    chunks.append(
+                        dict(
+                            start=start,
+                            count=10,
+                            path=name,
+                            sha256=hashlib.sha256(raw).hexdigest(),
+                        )
+                    )
+                index.pop("blocks")
+                index.update(
+                    format="successor-native-arm-block-index-v2", chunks=chunks
+                )
+                raw = encoded(index)
+                (self.root / index_name).write_bytes(raw)
+                self.pins[(plan["phase"], *plan["cell"], slot["id"], arm)] = (
+                    hashlib.sha256(raw).hexdigest()
+                )
+        opts = dict(
+            chunk_bytes=20000,
+            max_chunks=120,
+            max_records=1200,
+            max_metadata_bytes=1000000,
+        )
+        seen = []
+        result = self.load_chunked(
+            chunked_limits=opts,
+            distinct_blocks=True,
+            stream_sink=lambda meta, data: seen.append(meta["ordinal"]),
+        )
+        self.assertEqual(result["blocks"], 1200)
+        self.assertEqual(seen, list(range(100)) * 12)
+
+    def test_chunk_reads_obey_index_file_cap(self):
+        self.chunk_all()
+        read = scoring.read_capture_snapshot
+        limits = []
+
+        def observe(fd, name, pin, maximum):
+            if name.startswith("chunk-"):
+                limits.append(maximum)
+            return read(fd, name, pin, maximum)
+
+        opts = dict(
+            chunk_bytes=1000000,
+            max_chunks=100,
+            max_records=100,
+            max_metadata_bytes=100000,
+        )
+        with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
+            self.load_chunked(chunked_limits=opts)
+        self.assertTrue(limits)
+        self.assertTrue(all(limit <= self.bounds["index_bytes"] for limit in limits))
+
+    def test_late_chunk_failure_precedes_payload_and_sink(self):
+        self.chunk_all()
+        path = self.root / "chunk-index-1-5-candidate"
+        path.write_bytes(path.read_bytes() + b" ")
+        seen = []
+        read = scoring.read_capture_snapshot
+
+        def observe(fd, name, pin, limit):
+            seen.append(name)
+            return read(fd, name, pin, limit)
+
+        sink = Mock()
+        with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
+            with self.assertRaises(ValueError):
+                self.load_chunked(stream_sink=sink)
+        sink.assert_not_called()
+        self.assertFalse(any(name.startswith("block-") for name in seen))
+
+    def test_chunk_ranges_budgets_and_paths_fail_closed(self):
+        self.chunk_all()
+        for limit in (
+            dict(
+                chunk_bytes=1,
+                max_chunks=100,
+                max_records=100,
+                max_metadata_bytes=100000,
+            ),
+            dict(
+                chunk_bytes=20000,
+                max_chunks=1,
+                max_records=100,
+                max_metadata_bytes=100000,
+            ),
+            dict(
+                chunk_bytes=20000,
+                max_chunks=100,
+                max_records=1,
+                max_metadata_bytes=100000,
+            ),
+            dict(
+                chunk_bytes=20000, max_chunks=100, max_records=100, max_metadata_bytes=1
+            ),
+        ):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                self.load_chunked(chunked_limits=limit)
+        self.rewrite("index-1-5-candidate", lambda x: x["chunks"][0].update(start=1))
+        with self.assertRaisesRegex(ValueError, "range"):
+            self.load_chunked()
+
+    def test_chunk_symlink_and_coherently_pinned_wrong_ordinal(self):
+        self.chunk_all()
+        chunk_path = self.root / "chunk-index-0-0-fixed"
+        chunk = json.loads(chunk_path.read_bytes())
+        chunk["blocks"][0]["ordinal"] = 1
+        raw = encoded(chunk)
+        chunk_path.write_bytes(raw)
+        self.rewrite(
+            "index-0-0-fixed",
+            lambda x: x["chunks"][0].update(sha256=hashlib.sha256(raw).hexdigest()),
+        )
+        sink = Mock()
+        with self.assertRaisesRegex(ValueError, "block pin"):
+            self.load_chunked(stream_sink=sink)
+        sink.assert_not_called()
+        chunk_path.unlink()
+        chunk_path.symlink_to("index-0-0-fixed")
+        with self.assertRaises((ValueError, OSError)):
+            self.load_chunked(stream_sink=sink)
+        sink.assert_not_called()
+
+    def test_later_chunk_cannot_alias_earlier_payload(self):
+        self.chunk_all()
+        # The late chunk is pinned coherently to bytes at an earlier payload path.
+        late = self.root / "chunk-index-1-5-candidate"
+        body = late.read_bytes()
+        earlier = self.root / "block-0-0-fixed"
+        earlier.write_bytes(body)
+        self.rewrite(
+            "index-1-5-candidate",
+            lambda x: x["chunks"][0].update(path="block-0-0-fixed"),
+        )
+        with self.assertRaisesRegex(ValueError, "chunk path reused"):
+            self.load_chunked()
 
     def test_pinned_load_feeds_existing_coordinator(self):
         result = self.load()

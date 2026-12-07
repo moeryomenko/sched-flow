@@ -330,6 +330,74 @@ class NativeRoleResolverTest(SigningFixture, unittest.TestCase):
         f["descriptor_bytes"][0] = encoded(descriptor)
         self.resign_descriptor(f)
 
+    def test_signed_chunked_indexes_and_late_failure(self):
+        self.prepare_two_blocks()
+        fixture = self.fixture
+        descriptor = json.loads(fixture["descriptor_bytes"][0])
+        for attempt, slot in zip(descriptor["attempts"], self.locators, strict=True):
+            for arm in ("fixed", "candidate"):
+                path = self.root / slot["arms"][arm]
+                index = json.loads(path.read_bytes())
+                blocks = index.pop("blocks")
+                chunks = []
+                for ordinal, block in enumerate(blocks):
+                    name = path.name + "-chunk-" + str(ordinal)
+                    raw_chunk = encoded(
+                        dict(
+                            format="successor-native-arm-block-chunk-v1",
+                            start=ordinal,
+                            blocks=[block],
+                        )
+                    )
+                    (self.root / name).write_bytes(raw_chunk)
+                    chunks.append(
+                        dict(
+                            start=ordinal, count=1, path=name, sha256=digest(raw_chunk)
+                        )
+                    )
+                index.update(
+                    format="successor-native-arm-block-index-v2", chunks=chunks
+                )
+                raw_index = encoded(index)
+                path.write_bytes(raw_index)
+                attempt[arm + "_index_sha256"] = digest(raw_index)
+        fixture["descriptor_bytes"][0] = encoded(descriptor)
+        self.resign_descriptor(fixture)
+        opts = dict(
+            chunk_bytes=20000,
+            max_chunks=100,
+            max_records=100,
+            max_metadata_bytes=100000,
+        )
+        with self.assertRaises(ValueError):
+            self.resolve(self.resolver())
+        seen = []
+        result = self.resolve(
+            self.resolver(),
+            chunked_limits=opts,
+            stream_sink=lambda meta, body: seen.append((meta["ordinal"], body)),
+        )
+        self.assertEqual(result["blocks"], 24)
+        self.assertEqual([x[0] for x in seen], [0, 1] * 12)
+        (self.root / "s5-candidate-index-chunk-1").write_bytes(b"corrupt")
+        seen.clear()
+        reads = []
+        read = scoring.read_capture_snapshot
+
+        def observe(fd, path, pin, limit):
+            reads.append(path)
+            return read(fd, path, pin, limit)
+
+        with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
+            with self.assertRaises(ValueError):
+                self.resolve(
+                    self.resolver(),
+                    chunked_limits=opts,
+                    stream_sink=lambda meta, body: seen.append(body),
+                )
+        self.assertFalse(seen)
+        self.assertFalse(any(path.endswith("-block") for path in reads))
+
     def test_signed_distinct_blocks_and_duplicate_rejection_before_payload(self):
         for duplicate in ("path", "digest", None):
             with self.subTest(duplicate=duplicate):
