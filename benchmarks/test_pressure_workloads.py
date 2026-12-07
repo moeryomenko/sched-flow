@@ -110,19 +110,21 @@ class InstalledPressureTests(unittest.TestCase):
         self.assertIsNone(off["samples"][0]["cache_misses"])
 
     def test_successor_memory_wire_and_invalid_permutations(self):
-        helper = runpy.run_path(str(Path(__file__).parent / "release_successor" / "memory_input.py"))
+        helper = runpy.run_path(
+            str(Path(__file__).parent / "release_successor" / "memory_input.py")
+        )
         trace = helper["make_input"]("nominal", 54_000_000, False, 17)
         wire = helper["wire"](trace)
         binary = os.environ["SCHED_FLOW_PRESSURE_BINARY"]
         cpu = str(min(os.sched_getaffinity(0)))
 
         def run(data):
-            return subprocess.run([binary, cpu], input=data, capture_output=True,
-                                  text=True, timeout=12)
+            return subprocess.run(
+                [binary, cpu], input=data, capture_output=True, text=True, timeout=12
+            )
 
         rows = wire.splitlines()
-        for index, replacement in ((2, rows[1].split()[3]),
-                                   (9, rows[8].split()[3])):
+        for index, replacement in ((2, rows[1].split()[3]), (9, rows[8].split()[3])):
             broken = rows.copy()
             row = broken[index].split()
             row[3] = replacement
@@ -130,21 +132,31 @@ class InstalledPressureTests(unittest.TestCase):
             result = run("\n".join(broken) + "\n")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("invalid pressure offer row bounds", result.stderr)
-        for bad_wire in (wire.replace("memory-successor-v1", "memory", 1),
-                         wire.replace("memory-successor-v1", "memory-successor-v2", 1),
-                         wire + "extra\n"):
+        for bad_wire in (
+            wire.replace("memory-successor-v1", "memory", 1),
+            wire.replace("memory-successor-v1", "memory-successor-v2", 1),
+            wire + "extra\n",
+        ):
             self.assertNotEqual(run(bad_wire).returncode, 0)
         result = run(wire)
         self.assertEqual(result.returncode, 0, result.stderr)
         jitter = helper["make_input"]("nominal", 54_000_000, False, 40320)
         jitter_wire = helper["wire"](jitter)
-        for load, spacing in (("nominal", 3_000_000), ("near-knee", 1_500_000),
-                              ("overload", 750_000)):
-            candidate = helper["make_input"](load, 18 * spacing, False,
-                                               helper["CAPACITY"] - 1)
-            parsed = subprocess.run([binary, cpu, "invalid-policy"],
-                                    input=helper["wire"](candidate), capture_output=True,
-                                    text=True, timeout=12)
+        for load, spacing in (
+            ("nominal", 3_000_000),
+            ("near-knee", 1_500_000),
+            ("overload", 750_000),
+        ):
+            candidate = helper["make_input"](
+                load, 18 * spacing, False, helper["CAPACITY"] - 1
+            )
+            parsed = subprocess.run(
+                [binary, cpu, "invalid-policy"],
+                input=helper["wire"](candidate),
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
             self.assertIn("invalid pressure workload policy", parsed.stderr)
         jitter_result = run(jitter_wire)
         self.assertEqual(jitter_result.returncode, 0, jitter_result.stderr)
@@ -152,7 +164,9 @@ class InstalledPressureTests(unittest.TestCase):
         row = broken[3].split()
         row[1] = "6000001"
         broken[3] = " ".join(row)
-        self.assertIn("invalid pressure offer row bounds", run("\n".join(broken) + "\n").stderr)
+        self.assertIn(
+            "invalid pressure offer row bounds", run("\n".join(broken) + "\n").stderr
+        )
         broken = jitter_wire.splitlines()
         header = broken[0].split()
         header[1] = str(17 * 3_000_000 + 7 * (3_000_000 // 32))
@@ -164,39 +178,68 @@ class InstalledPressureTests(unittest.TestCase):
         self.assertEqual(capture["samples"][-1]["mapped_bytes"], 0)
 
     def test_successor_shutdown_wire_parser(self):
-        helper = runpy.run_path(str(Path(__file__).parent / "release_successor" / "shutdown_input.py"))
+        helper = runpy.run_path(
+            str(Path(__file__).parent / "release_successor" / "shutdown_input.py")
+        )
         trace = helper["make_input"]("nominal", 72_000_000, 7, False, 1)
         wire = helper["wire"](trace)
         binary = os.environ["SCHED_FLOW_PRESSURE_BINARY"]
         cpu = str(min(os.sched_getaffinity(0)))
 
         def parse(data):
-            return subprocess.run([binary, cpu, "invalid-policy"], input=data,
-                                  capture_output=True, text=True, timeout=12).stderr
+            return subprocess.run(
+                [binary, cpu, "invalid-policy"],
+                input=data,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            ).stderr
 
         self.assertIn("invalid pressure workload policy", parse(wire))
-        for load, spacing in (("nominal", 3_000_000), ("near-knee", 1_500_000),
-                              ("overload", 750_000)):
+        for load, spacing in (
+            ("nominal", 3_000_000),
+            ("near-knee", 1_500_000),
+            ("overload", 750_000),
+        ):
             for seal in (4, 7, 10):
-                candidate = helper["make_input"](load, 24 * spacing, seal, False,
-                                                   helper["RANK_CAPACITY"] - 1)
-                self.assertIn("invalid pressure workload policy", parse(helper["wire"](candidate)))
+                candidate = helper["make_input"](
+                    load, 24 * spacing, seal, False, helper["RANK_CAPACITY"] - 1
+                )
+                self.assertIn(
+                    "invalid pressure workload policy", parse(helper["wire"](candidate))
+                )
         rows = wire.splitlines()
         for index, value in ((3, 6_000_001), (8, 21_093_750)):
             broken = rows.copy()
             row = broken[index].split()
             row[1] = str(value)
             broken[index] = " ".join(row)
-            self.assertIn("invalid pressure offer row bounds", parse("\n".join(broken) + "\n"))
+            self.assertIn(
+                "invalid pressure offer row bounds", parse("\n".join(broken) + "\n")
+            )
         header = rows[0].split()
         header[1] = str(23 * 3_000_000 + 7 * (3_000_000 // 32))
-        self.assertIn("cutoff or seal", parse(" ".join(header) + "\n" + "\n".join(rows[1:]) + "\n"))
-        self.assertIn("invalid pressure offer row bounds", parse(wire.replace("shutdown-successor-v1", "shutdown", 1)))
-        self.assertIn("pressure header", parse(wire.replace("shutdown-successor-v1", "shutdown-successor-v2", 1)))
+        self.assertIn(
+            "cutoff or seal",
+            parse(" ".join(header) + "\n" + "\n".join(rows[1:]) + "\n"),
+        )
+        self.assertIn(
+            "invalid pressure offer row bounds",
+            parse(wire.replace("shutdown-successor-v1", "shutdown", 1)),
+        )
+        self.assertIn(
+            "pressure header",
+            parse(wire.replace("shutdown-successor-v1", "shutdown-successor-v2", 1)),
+        )
         self.assertIn("extra pressure input", parse(wire + "extra\n"))
         legacy = runpy.run_path(str(RUNNER))
-        legacy_trace = legacy["generate"]("shutdown", 2021, 72_000_000, 21_000_000, False, False)
-        self.assertIn("invalid pressure workload policy", parse(legacy["native_input"](legacy_trace)))
+        legacy_trace = legacy["generate"](
+            "shutdown", 2021, 72_000_000, 21_000_000, False, False
+        )
+        self.assertIn(
+            "invalid pressure workload policy",
+            parse(legacy["native_input"](legacy_trace)),
+        )
 
     def test_shutdown_continues_offers_and_recovers_timeout(self):
         for offset in (12_000_000, 21_000_000, 30_000_000):

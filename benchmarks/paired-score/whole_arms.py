@@ -301,9 +301,11 @@ class Distribution:
             "p90": ordered[(9 * count + 9) // 10 - 1] if count else None,
             "p95": ordered[(95 * count + 99) // 100 - 1] if count else None,
             **{
-                name: ordered[count - count // (floor // 100) - 1]
-                if count >= floor
-                else None
+                name: (
+                    ordered[count - count // (floor // 100) - 1]
+                    if count >= floor
+                    else None
+                )
                 for name, floor in TAIL_FLOORS.items()
             },
         }
@@ -832,9 +834,11 @@ class ArmEvidence:
         full_coverage = not (uncaptured or unclassified)
         resources = {
             scope: {
-                name: self.resources[scope][name]
-                if self.resource_counts[scope][name] == count
-                else None
+                name: (
+                    self.resources[scope][name]
+                    if self.resource_counts[scope][name] == count
+                    else None
+                )
                 for name in RESOURCE_KEYS
             }
             for scope in ("@run", *self.plan["classes"])
@@ -893,19 +897,23 @@ class ArmEvidence:
             tail_report = by_metric.setdefault(tail, empty)
             metrics[kind] = {
                 "rejection": fraction(population.get("rejected", 0), offered),
-                "deadline_failure": fraction(
-                    population["deadline_failures"], population["due"]
-                )
-                if deadlines_known
-                else None,
+                "deadline_failure": (
+                    fraction(population["deadline_failures"], population["due"])
+                    if deadlines_known
+                    else None
+                ),
                 "unfinished": fraction(unfinished, offered) if accepted_known else None,
                 "oldest_age_ns": oldest if offered and accepted_known else None,
-                "throughput": fraction(completed * SECOND, audited["duration_ns"])
-                if offered
-                else None,
-                "goodput": fraction(on_time * SECOND, audited["duration_ns"])
-                if deadlines_known
-                else None,
+                "throughput": (
+                    fraction(completed * SECOND, audited["duration_ns"])
+                    if offered
+                    else None
+                ),
+                "goodput": (
+                    fraction(on_time * SECOND, audited["duration_ns"])
+                    if deadlines_known
+                    else None
+                ),
                 "p99": tail_report["p99"],
                 **resource_metrics(resources[kind], on_time),
             }
@@ -959,9 +967,11 @@ class ArmEvidence:
             "resource_observation_blocks": dict(self.resource_counts),
             "observed_resource_totals_or_peaks": dict(self.resources),
             "drain": dict(self.drains),
-            "lost_records": self.losses["total"]
-            if self.losses["observed_blocks"] == count
-            else None,
+            "lost_records": (
+                self.losses["total"]
+                if self.losses["observed_blocks"] == count
+                else None
+            ),
             "lag_by_class": {kind: dict(values) for kind, values in self.lags.items()},
             "lifecycle": distributions.get("@lifecycle", {}),
             "metrics": metrics,

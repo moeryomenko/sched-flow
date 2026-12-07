@@ -11,22 +11,43 @@ from statistics import fmean
 POLICIES = ("fixed1", "fixed2", "adaptive")
 CONTRASTS = (("adaptive", "fixed1"), ("adaptive", "fixed2"), ("fixed2", "fixed1"))
 REQUIRED = {
-    "scenario", "block", "policy", "config_digest", "status",
-    "queue_nonempty_fraction", "trace_loss", "errors", "seconds", "completed_units",
+    "scenario",
+    "block",
+    "policy",
+    "config_digest",
+    "status",
+    "queue_nonempty_fraction",
+    "trace_loss",
+    "errors",
+    "seconds",
+    "completed_units",
 }
 CLASSES = {"ts", "ves"}
 RESAMPLES = 10_000
 DISPOSITIONS = {
-    "on_time", "publication_rejected", "backlog_rejected", "admission_timeout",
-    "cutoff", "retirement_timeout",
+    "on_time",
+    "publication_rejected",
+    "backlog_rejected",
+    "admission_timeout",
+    "cutoff",
+    "retirement_timeout",
 }
-FINITENESS = ("both_finite", "candidate_only_finite", "reference_only_finite", "neither_finite")
+FINITENESS = (
+    "both_finite",
+    "candidate_only_finite",
+    "reference_only_finite",
+    "neither_finite",
+)
 DEADLINE_NS = 10_000_000
 
 
 def number(value, lower, upper=math.inf):
     try:
-        valid = type(value) in (int, float) and math.isfinite(value) and lower <= value <= upper
+        valid = (
+            type(value) in (int, float)
+            and math.isfinite(value)
+            and lower <= value <= upper
+        )
     except OverflowError:
         valid = False
     if not valid:
@@ -35,7 +56,11 @@ def number(value, lower, upper=math.inf):
 
 
 def validate(row):
-    if type(row) is not dict or not REQUIRED <= row.keys() or row.keys() - REQUIRED - {"class_p99_ns"}:
+    if (
+        type(row) is not dict
+        or not REQUIRED <= row.keys()
+        or row.keys() - REQUIRED - {"class_p99_ns"}
+    ):
         raise ValueError("unexpected trial schema")
     validate_identity(row)
     if row["policy"] not in POLICIES or row["status"] != "valid":
@@ -43,7 +68,7 @@ def validate(row):
     for key in ("trace_loss", "errors"):
         if type(row[key]) is not int or row[key] != 0:
             raise ValueError(f"nonzero or invalid {key}")
-    number(row["queue_nonempty_fraction"], .99, 1)
+    number(row["queue_nonempty_fraction"], 0.99, 1)
     number(row["seconds"], 30, 120)
     if number(row["completed_units"], 0) <= 0:
         raise ValueError("completed_units must be positive")
@@ -63,6 +88,7 @@ def validate_identity(row):
     if not (type(block) is int and block >= 0 or type(block) is str and block.strip()):
         raise ValueError("invalid block")
 
+
 def checked_count(value, low=0, high=1_000_000):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"expected integer count in [{low}, {high}]")
@@ -71,12 +97,17 @@ def checked_count(value, low=0, high=1_000_000):
 
 def validate_deadline_config(config):
     if type(config) is not dict or set(config) != {
-        "adaptive_absolute_budget_percent", "adaptive_vs_fixed1_margin_pp",
+        "adaptive_absolute_budget_percent",
+        "adaptive_vs_fixed1_margin_pp",
     }:
         raise ValueError("invalid deadline configuration schema")
     return {
-        "deadline_miss_percent/adaptive": number(config["adaptive_absolute_budget_percent"], 0, 100),
-        "deadline_miss_pp/adaptive-fixed1": number(config["adaptive_vs_fixed1_margin_pp"], 0, 100),
+        "deadline_miss_percent/adaptive": number(
+            config["adaptive_absolute_budget_percent"], 0, 100
+        ),
+        "deadline_miss_pp/adaptive-fixed1": number(
+            config["adaptive_vs_fixed1_margin_pp"], 0, 100
+        ),
     }
 
 
@@ -93,15 +124,22 @@ def validate_open_loop(row):
         raise ValueError("unexpected audited open-loop row schema")
     validate_identity(row)
     audit = row["audit"]
-    if (type(audit) is not dict or audit.get("scope") != "development-only"
-            or "release_score" not in audit or audit["release_score"] is not None
-            or audit.get("status") != "unqualified" or audit.get("mode") != "open-loop"
-            or audit.get("provenance_pins_matched") is not True
-            or audit.get("policy") not in POLICIES):
+    if (
+        type(audit) is not dict
+        or audit.get("scope") != "development-only"
+        or "release_score" not in audit
+        or audit["release_score"] is not None
+        or audit.get("status") != "unqualified"
+        or audit.get("mode") != "open-loop"
+        or audit.get("provenance_pins_matched") is not True
+        or audit.get("policy") not in POLICIES
+    ):
         raise ValueError("expected open-loop audit with matched provenance pins")
     schedule = row["schedule"]
     if type(schedule) is not dict or set(schedule) != {
-        "offered_per_core_per_second", "warmup_seconds", "ves_percent",
+        "offered_per_core_per_second",
+        "warmup_seconds",
+        "ves_percent",
     }:
         raise ValueError("invalid open-loop schedule schema")
     rate = checked_count(schedule["offered_per_core_per_second"], 1, 100_000)
@@ -129,7 +167,10 @@ def validate_open_loop(row):
     summaries = {}
     seen_cpus = set()
     for core in cores:
-        if type(core) is not dict or checked_count(core.get("scheduled_offers")) != total:
+        if (
+            type(core) is not dict
+            or checked_count(core.get("scheduled_offers")) != total
+        ):
             raise ValueError("invalid scheduled offer count")
         primary = checked_count(core.get("primary"))
         peer = checked_count(core.get("peer"))
@@ -149,12 +190,18 @@ def validate_open_loop(row):
             for outcomes in (warm, measured):
                 drops["rejected"] += outcomes.get("publication_rejected", 0)
                 drops["overload"] += outcomes.get("backlog_rejected", 0)
-                drops["missed"] += outcomes.get("cutoff", 0) + outcomes.get("admission_timeout", 0)
+                drops["missed"] += outcomes.get("cutoff", 0) + outcomes.get(
+                    "admission_timeout", 0
+                )
             rank = (99 * expected[cls] + 99) // 100
             finite = rank <= measured.get("on_time", 0)
-            if ("all_offer_p99_ns" not in record
-                    or record.get("all_offer_p99_finite") is not finite):
-                raise ValueError("all-offer p99 finiteness disagrees with audited counts")
+            if (
+                "all_offer_p99_ns" not in record
+                or record.get("all_offer_p99_finite") is not finite
+            ):
+                raise ValueError(
+                    "all-offer p99 finiteness disagrees with audited counts"
+                )
             latency = record["all_offer_p99_ns"]
             if finite:
                 checked_count(latency, 1, DEADLINE_NS)
@@ -164,31 +211,39 @@ def validate_open_loop(row):
         if any(checked_count(core.get(key)) != value for key, value in drops.items()):
             raise ValueError("offer dispositions disagree with audited counters")
     return {
-        "policy": audit["policy"], "config_digest": row["config_digest"],
-        "schedule": schedule, "seconds": seconds, "cores": summaries,
+        "policy": audit["policy"],
+        "config_digest": row["config_digest"],
+        "schedule": schedule,
+        "seconds": seconds,
+        "cores": summaries,
     }
 
 
 def open_loop_effects(arms):
     first = arms["fixed1"]
-    if any((arm["schedule"], arm["seconds"], arm["cores"].keys()) !=
-           (first["schedule"], first["seconds"], first["cores"].keys())
-           for arm in arms.values()):
+    if any(
+        (arm["schedule"], arm["seconds"], arm["cores"].keys())
+        != (first["schedule"], first["seconds"], first["cores"].keys())
+        for arm in arms.values()
+    ):
         raise ValueError("open-loop arms have unmatched schedules or topology")
     effects, finiteness = {}, {}
     classes = sorted(next(iter(first["cores"].values())))
     for cls in classes:
         n = sum(population[cls][0] for population in first["cores"].values())
         misses = {
-            policy: n - sum(population[cls][1].get("on_time", 0)
-                            for population in arm["cores"].values())
+            policy: n
+            - sum(
+                population[cls][1].get("on_time", 0)
+                for population in arm["cores"].values()
+            )
             for policy, arm in arms.items()
         }
         effects[f"deadline_miss_percent/adaptive/{cls}"] = 100 * misses["adaptive"] / n
         effects[f"deadline_miss_pp/adaptive-fixed1/{cls}"] = (
             100 * (misses["adaptive"] - misses["fixed1"]) / n
         )
-        for (primary, peer) in sorted(first["cores"]):
+        for primary, peer in sorted(first["cores"]):
             for candidate, reference in CONTRASTS:
                 metric = f"all_offer_p99/{cls}/{primary}-{peer}/{candidate}/{reference}"
                 numerator = arms[candidate]["cores"][primary, peer][cls][2]
@@ -222,10 +277,9 @@ def block_effects(arms):
         contrast = f"{numerator}/{denominator}"
         effects[f"throughput/{contrast}"] = rates[numerator] - rates[denominator]
         for cls in sorted(classes):
-            effects[f"p99/{cls}/{contrast}"] = (
-                math.log(arms[numerator]["class_p99_ns"][cls])
-                - math.log(arms[denominator]["class_p99_ns"][cls])
-            )
+            effects[f"p99/{cls}/{contrast}"] = math.log(
+                arms[numerator]["class_p99_ns"][cls]
+            ) - math.log(arms[denominator]["class_p99_ns"][cls])
     return effects
 
 
@@ -251,7 +305,11 @@ def upper_verdict(interval, threshold):
 
 
 def analyze(rows, seed=42, deadline_config=None):
-    budgets = validate_deadline_config(deadline_config) if deadline_config is not None else None
+    budgets = (
+        validate_deadline_config(deadline_config)
+        if deadline_config is not None
+        else None
+    )
     groups = defaultdict(dict)
     open_scenarios, saturation_scenarios = set(), set()
     evidence = defaultdict(list)
@@ -277,8 +335,12 @@ def analyze(rows, seed=42, deadline_config=None):
 
     scenarios = defaultdict(list)
     open_schedules = {}
-    per_scenario_finiteness = defaultdict(lambda: defaultdict(lambda: dict.fromkeys(FINITENESS, 0)))
-    for scenario, block in sorted(groups, key=lambda key: (key[0], type(key[1]).__name__, key[1])):
+    per_scenario_finiteness = defaultdict(
+        lambda: defaultdict(lambda: dict.fromkeys(FINITENESS, 0))
+    )
+    for scenario, block in sorted(
+        groups, key=lambda key: (key[0], type(key[1]).__name__, key[1])
+    ):
         arms = groups[scenario, block]
         if scenario in open_scenarios:
             if set(arms) != set(POLICIES):
@@ -292,20 +354,28 @@ def analyze(rows, seed=42, deadline_config=None):
             effects, finiteness = open_loop_effects(arms)
             for metric, category in finiteness.items():
                 per_scenario_finiteness[scenario][metric][category] += 1
-            evidence[scenario].append({
-                "block": block, "config_digest": arms["fixed1"]["config_digest"],
-                "schedule": arms["fixed1"]["schedule"], "seconds": arms["fixed1"]["seconds"],
-                "arms": {
-                    policy: {
-                        f"{primary}-{peer}": {
-                            cls: {"scheduled": count, "dispositions": dispositions}
-                            for cls, (count, dispositions, _) in sorted(population.items())
+            evidence[scenario].append(
+                {
+                    "block": block,
+                    "config_digest": arms["fixed1"]["config_digest"],
+                    "schedule": arms["fixed1"]["schedule"],
+                    "seconds": arms["fixed1"]["seconds"],
+                    "arms": {
+                        policy: {
+                            f"{primary}-{peer}": {
+                                cls: {"scheduled": count, "dispositions": dispositions}
+                                for cls, (count, dispositions, _) in sorted(
+                                    population.items()
+                                )
+                            }
+                            for (primary, peer), population in sorted(
+                                arms[policy]["cores"].items()
+                            )
                         }
-                        for (primary, peer), population in sorted(arms[policy]["cores"].items())
-                    }
-                    for policy in POLICIES
-                },
-            })
+                        for policy in POLICIES
+                    },
+                }
+            )
         else:
             effects = block_effects(arms)
         scenarios[scenario].append(effects)
@@ -319,7 +389,7 @@ def analyze(rows, seed=42, deadline_config=None):
 
     # Bonferroni percentile intervals over the declared family. Use the
     # same block draw for every metric within a scenario.
-    adjusted_tail = math.floor(RESAMPLES * .025 / family_size)
+    adjusted_tail = math.floor(RESAMPLES * 0.025 / family_size)
     if adjusted_tail < 1:
         raise ValueError("too many contrasts for the bootstrap tail resolution")
     rng = random.Random(seed)
@@ -327,7 +397,11 @@ def analyze(rows, seed=42, deadline_config=None):
     for scenario, blocks in scenarios.items():
         n = len(blocks)
         metrics = blocks[0].keys()
-        estimable = [metric for metric in metrics if all(block[metric] is not None for block in blocks)]
+        estimable = [
+            metric
+            for metric in metrics
+            if all(block[metric] is not None for block in blocks)
+        ]
         draws = {metric: [] for metric in estimable}
         for _ in range(RESAMPLES):
             sample = rng.choices(blocks, k=n)
@@ -340,37 +414,56 @@ def analyze(rows, seed=42, deadline_config=None):
             all_offer = metric.startswith("all_offer_p99/")
             deadline = metric.startswith("deadline_miss_")
             if all_offer:
-                interval["paired_finiteness"] = per_scenario_finiteness[scenario][metric]
+                interval["paired_finiteness"] = per_scenario_finiteness[scenario][
+                    metric
+                ]
             if metric not in draws:
-                interval.update(ratio=None, pointwise_ci95=None, bonferroni_ci95=None,
-                                blocks=n, verdict="INCONCLUSIVE",
-                                reason="nonfinite reference p99")
+                interval.update(
+                    ratio=None,
+                    pointwise_ci95=None,
+                    bonferroni_ci95=None,
+                    blocks=n,
+                    verdict="INCONCLUSIVE",
+                    reason="nonfinite reference p99",
+                )
                 continue
             estimates = sorted(draws[metric])
             values = [
                 fmean(block[metric] for block in blocks),
-                estimates[250], estimates[9749],
-                estimates[adjusted_tail - 1], estimates[-adjusted_tail],
+                estimates[250],
+                estimates[9749],
+                estimates[adjusted_tail - 1],
+                estimates[-adjusted_tail],
             ]
             if not deadline:
                 values = extended_ratios(values) if all_offer else ratios(values)
             point, low, high, adjusted_low, adjusted_high = values
-            interval.update({
-                "estimate" if deadline else "ratio": point,
-                "pointwise_ci95": [low, high],
-                "bonferroni_ci95": [adjusted_low, adjusted_high],
-                "blocks": n,
-            })
+            interval.update(
+                {
+                    "estimate" if deadline else "ratio": point,
+                    "pointwise_ci95": [low, high],
+                    "bonferroni_ci95": [adjusted_low, adjusted_high],
+                    "blocks": n,
+                }
+            )
             if deadline or all_offer and metric.endswith("/adaptive/fixed1"):
                 threshold = budgets[metric.rsplit("/", 1)[0]] if deadline else 1.10
-                interval.update(upper_threshold=threshold,
-                                verdict=upper_verdict(interval["bonferroni_ci95"], threshold))
+                interval.update(
+                    upper_threshold=threshold,
+                    verdict=upper_verdict(interval["bonferroni_ci95"], threshold),
+                )
     result = {
-        "scope": "development-only", "release_score": None, "mode": "exploratory",
-        "bootstrap_resamples": RESAMPLES, "family_size": family_size, "contrasts": contrasts,
+        "scope": "development-only",
+        "release_score": None,
+        "mode": "exploratory",
+        "bootstrap_resamples": RESAMPLES,
+        "family_size": family_size,
+        "contrasts": contrasts,
     }
     if budgets is not None:
-        result.update(deadline_config=deadline_config, open_loop_evidence=dict(evidence))
+        result.update(
+            deadline_config=deadline_config, open_loop_evidence=dict(evidence)
+        )
     return result
 
 
@@ -390,7 +483,9 @@ def reject_constant(value):
 def read_rows(stream):
     for line_number, line in enumerate(stream, 1):
         try:
-            yield json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            yield json.loads(
+                line, object_pairs_hook=unique_object, parse_constant=reject_constant
+            )
         except ValueError as error:
             raise ValueError(f"line {line_number}: {error}") from error
 
@@ -398,22 +493,33 @@ def read_rows(stream):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jsonl")
-    parser.add_argument("--deadline-config", help="enable prospective open-loop endpoints")
+    parser.add_argument(
+        "--deadline-config", help="enable prospective open-loop endpoints"
+    )
     args = parser.parse_args()
     try:
         deadline_config = None
         if args.deadline_config:
             with open(args.deadline_config, encoding="utf-8") as stream:
-                deadline_config = json.load(stream, object_pairs_hook=unique_object,
-                                            parse_constant=reject_constant)
+                deadline_config = json.load(
+                    stream,
+                    object_pairs_hook=unique_object,
+                    parse_constant=reject_constant,
+                )
             validate_deadline_config(deadline_config)
         with open(args.jsonl, encoding="utf-8") as stream:
             result = analyze(read_rows(stream), deadline_config=deadline_config)
     except (OSError, ValueError) as error:
-        print(json.dumps({
-            "scope": "development-only", "release_score": None,
-            "mode": "exploratory", "error": str(error),
-        }))
+        print(
+            json.dumps(
+                {
+                    "scope": "development-only",
+                    "release_score": None,
+                    "mode": "exploratory",
+                    "error": str(error),
+                }
+            )
+        )
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0

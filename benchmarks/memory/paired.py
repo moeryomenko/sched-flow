@@ -18,7 +18,9 @@ def _object(value, keys, label):
 
 def _finite_tree(value):
     if isinstance(value, dict):
-        return all(isinstance(k, str) and k and _finite_tree(v) for k, v in value.items())
+        return all(
+            isinstance(k, str) and k and _finite_tree(v) for k, v in value.items()
+        )
     if isinstance(value, list):
         return all(_finite_tree(v) for v in value)
     if isinstance(value, float):
@@ -27,8 +29,14 @@ def _finite_tree(value):
 
 
 def analyze(data, seed=0, resamples=10000):
-    if type(seed) is not int or type(resamples) is not int or not 2 <= resamples <= 100000:
-        raise ValueError("seed must be an integer and resamples must be between 2 and 100000")
+    if (
+        type(seed) is not int
+        or type(resamples) is not int
+        or not 2 <= resamples <= 100000
+    ):
+        raise ValueError(
+            "seed must be an integer and resamples must be between 2 and 100000"
+        )
     _object(data, ("schema_version", "pairs"), "document")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("unsupported schema_version")
@@ -56,10 +64,17 @@ def analyze(data, seed=0, resamples=10000):
                 raise ValueError("configuration must be a nonempty finite JSON object")
             _object(provenance, ("revision", "binary_sha256"), "provenance")
             for key, length in (("revision", 40), ("binary_sha256", 64)):
-                if not isinstance(provenance[key], str) or not re.fullmatch(r"[0-9a-f]{%d}" % length, provenance[key]):
+                if not isinstance(provenance[key], str) or not re.fullmatch(
+                    r"[0-9a-f]{%d}" % length, provenance[key]
+                ):
                     raise ValueError(f"invalid {key}")
             # Canonical serialization distinguishes booleans from integers.
-            identity = json.dumps([config, provenance], sort_keys=True, allow_nan=False, separators=(",", ":"))
+            identity = json.dumps(
+                [config, provenance],
+                sort_keys=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
             if reference is None:
                 reference = identity
             elif identity != reference:
@@ -68,13 +83,22 @@ def analyze(data, seed=0, resamples=10000):
                 if type(arm[key]) is not int or arm[key] < 0:
                     raise ValueError(f"{name}.{key} must be a nonnegative integer")
                 outcomes[name][key] += arm[key]
-            if arm["offered"] != arm["completed"] + arm["rejected"] or arm["completed"] == 0:
-                raise ValueError("outcomes must account for all offers and include completions")
+            if (
+                arm["offered"] != arm["completed"] + arm["rejected"]
+                or arm["completed"] == 0
+            ):
+                raise ValueError(
+                    "outcomes must account for all offers and include completions"
+                )
             samples[name].append(arm["completed"])
             for key in METRICS:
                 value = arm[key]
                 try:
-                    valid = type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1e100
+                    valid = (
+                        type(value) in (int, float)
+                        and math.isfinite(value)
+                        and 0 <= value <= 1e100
+                    )
                 except OverflowError:
                     valid = False
                 if not valid:
@@ -87,16 +111,30 @@ def analyze(data, seed=0, resamples=10000):
     effects = {}
     for key, values in differences.items():
         n = len(values)
-        draws = sorted(math.fsum(rng.choice(values) for _ in range(n)) / n for _ in range(resamples))
-        effects[key] = {"mean_difference": math.fsum(values) / n,
-                        "ci95": [draws[int(0.025 * (resamples - 1))],
-                                 draws[int(0.975 * (resamples - 1))]]}
-    return {"schema_version": 1, "pair_count": len(pairs),
-            "minimum_pair_count_met": len(pairs) >= 15, "seed": seed,
-            "resamples": resamples, "configuration": json.loads(reference)[0],
-            "provenance": json.loads(reference)[1], "outcomes": outcomes,
-            "pair_ids": [pair["pair_id"] for pair in pairs],
-            "completed_samples_per_pair": samples, "effects": effects}
+        draws = sorted(
+            math.fsum(rng.choice(values) for _ in range(n)) / n
+            for _ in range(resamples)
+        )
+        effects[key] = {
+            "mean_difference": math.fsum(values) / n,
+            "ci95": [
+                draws[int(0.025 * (resamples - 1))],
+                draws[int(0.975 * (resamples - 1))],
+            ],
+        }
+    return {
+        "schema_version": 1,
+        "pair_count": len(pairs),
+        "minimum_pair_count_met": len(pairs) >= 15,
+        "seed": seed,
+        "resamples": resamples,
+        "configuration": json.loads(reference)[0],
+        "provenance": json.loads(reference)[1],
+        "outcomes": outcomes,
+        "pair_ids": [pair["pair_id"] for pair in pairs],
+        "completed_samples_per_pair": samples,
+        "effects": effects,
+    }
 
 
 def _unique_object(pairs):
@@ -117,7 +155,11 @@ def main():
     try:
         with open(args.input, encoding="utf-8") as source:
             data = json.load(source, object_pairs_hook=_unique_object)
-        print(json.dumps(analyze(data, args.seed, args.resamples), indent=2, allow_nan=False))
+        print(
+            json.dumps(
+                analyze(data, args.seed, args.resamples), indent=2, allow_nan=False
+            )
+        )
     except (OSError, ValueError, OverflowError) as error:
         print(f"paired: {error}", file=sys.stderr)
         return 2

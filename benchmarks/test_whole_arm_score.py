@@ -52,14 +52,14 @@ def fixture(
         load="nominal",
         adapter="synthetic-blocks",
         classes=["work", "background"] if mixed else ["work"],
-        offers_per_class={"work": count, "background": count}
-        if mixed
-        else {"work": count * 2},
+        offers_per_class=(
+            {"work": count, "background": count} if mixed else {"work": count * 2}
+        ),
         drain_budget_ns=50,
         capacity_bytes=120,
-        progress_budget_ns={"work": 51_000, "background": 51_000}
-        if mixed
-        else {"work": 51_000},
+        progress_budget_ns=(
+            {"work": 51_000, "background": 51_000} if mixed else {"work": 51_000}
+        ),
         settings=settings,
         contrast={"field": "policy", "fixed": "base", "candidate": "test"},
         objective={"kind": "guardrails", "targets": []},

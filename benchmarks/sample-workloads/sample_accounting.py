@@ -205,9 +205,11 @@ class Population:
             self.latency["unfinished_age"].add(age)
         else:
             counts[
-                "cutoff_admission_unknown"
-                if acceptance_lost
-                else "decision_pending_at_cutoff"
+                (
+                    "cutoff_admission_unknown"
+                    if acceptance_lost
+                    else "decision_pending_at_cutoff"
+                )
             ] += 1
 
     def report(self, duration_ns):
@@ -514,8 +516,12 @@ def match_pair(fixed, candidate, geometry, master, pair, blocks):
         ),
         "contrast": contrast,
         "comparison_reason": comparison_reason,
-        "status": "inconclusive"
-        if comparison_reason or any(problems) or blocks != geometry["blocks_per_arm"]
-        else "observed-unqualified",
+        "status": (
+            "inconclusive"
+            if comparison_reason
+            or any(problems)
+            or blocks != geometry["blocks_per_arm"]
+            else "observed-unqualified"
+        ),
         "arms": result,
     }

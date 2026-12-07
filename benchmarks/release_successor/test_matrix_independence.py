@@ -11,11 +11,32 @@ def attempt(cell, block, start):
     observations = {}
     for i, arm in enumerate(("fixed", "candidate")):
         begin = start + i * 10
-        arms[arm] = {"matched": True, "observed_effective_work_sha256": digest,
-                     "started_monotonic_ns": begin, "finished_monotonic_ns": begin + 5}
-        observations[arm] = [{"host_id": "host", "boot_id": "boot",
-                             "process_id": f"{cell}-{arm}", "start_ns": begin, "end_ns": begin + 5}]
-    return ((cell, "case", "load"), "slot", {"order": "fixed-first", "arm_descriptor": {"adapter": "native-blocks", "geometry": {"blocks": 1}}, "arms": arms}, [block], observations)
+        arms[arm] = {
+            "matched": True,
+            "observed_effective_work_sha256": digest,
+            "started_monotonic_ns": begin,
+            "finished_monotonic_ns": begin + 5,
+        }
+        observations[arm] = [
+            {
+                "host_id": "host",
+                "boot_id": "boot",
+                "process_id": f"{cell}-{arm}",
+                "start_ns": begin,
+                "end_ns": begin + 5,
+            }
+        ]
+    return (
+        (cell, "case", "load"),
+        "slot",
+        {
+            "order": "fixed-first",
+            "arm_descriptor": {"adapter": "native-blocks", "geometry": {"blocks": 1}},
+            "arms": arms,
+        },
+        [block],
+        observations,
+    )
 
 
 class MatrixIndependenceTests(unittest.TestCase):
@@ -24,7 +45,14 @@ class MatrixIndependenceTests(unittest.TestCase):
         self.second = attempt("chase", "b" * 64, 30)
 
     def check(self):
-        return scoring.check_matrix_independence([self.first, self.second], [(self.first[0], self.first[1], "primary"), (self.second[0], self.second[1], "primary")], set())
+        return scoring.check_matrix_independence(
+            [self.first, self.second],
+            [
+                (self.first[0], self.first[1], "primary"),
+                (self.second[0], self.second[1], "primary"),
+            ],
+            set(),
+        )
 
     def test_independent_observations(self):
         self.assertEqual(self.check(), [])
@@ -41,7 +69,9 @@ class MatrixIndependenceTests(unittest.TestCase):
         self.assertTrue(any("missing independent" in x for x in reasons))
 
     def test_process_overlap_and_boot(self):
-        self.second[4]["fixed"][0]["process_id"] = self.first[4]["fixed"][0]["process_id"]
+        self.second[4]["fixed"][0]["process_id"] = self.first[4]["fixed"][0][
+            "process_id"
+        ]
         self.assertTrue(any("process reused" in x for x in self.check()))
         self.second = attempt("chase", "b" * 64, 12)
         self.assertTrue(any("overlaps" in x for x in self.check()))
@@ -69,7 +99,9 @@ class MatrixIndependenceTests(unittest.TestCase):
         block = "c" * 64
         self.first[3].append(block)
         self.first[2]["arm_descriptor"]["geometry"]["blocks"] = 2
-        effective = hashlib.sha256(b"".join(bytes.fromhex(x) for x in sorted(self.first[3]))).hexdigest()
+        effective = hashlib.sha256(
+            b"".join(bytes.fromhex(x) for x in sorted(self.first[3]))
+        ).hexdigest()
         for arm in ("fixed", "candidate"):
             self.first[2]["arms"][arm]["observed_effective_work_sha256"] = effective
         self.assertTrue(any("block observations" in x for x in self.check()))
@@ -87,7 +119,11 @@ class MatrixIndependenceTests(unittest.TestCase):
         self.first[4]["candidate"][0]["end_ns"] = 45
         reasons = self.check()
         self.assertTrue(any("pair execution overlaps" in x for x in reasons))
-        self.assertFalse(any("execution overlaps" in x and "pair execution" not in x for x in reasons))
+        self.assertFalse(
+            any(
+                "execution overlaps" in x and "pair execution" not in x for x in reasons
+            )
+        )
 
     def test_frozen_arm_order(self):
         self.first[2]["order"] = "candidate-first"
@@ -102,17 +138,44 @@ class MatrixIndependenceTests(unittest.TestCase):
         self.assertTrue(any("boundaries" in x for x in self.check()))
 
     def test_explicit_unused_reserve(self):
-        expected = [(self.first[0], self.first[1], "primary"),
-                    (self.second[0], self.second[1], "reserve")]
+        expected = [
+            (self.first[0], self.first[1], "primary"),
+            (self.second[0], self.second[1], "reserve"),
+        ]
         unused = {(self.second[0], self.second[1])}
-        self.assertEqual(scoring.check_matrix_independence([self.first], expected, unused), [])
-        self.assertTrue(scoring.check_matrix_independence([self.first], expected, set()))
-        self.assertTrue(scoring.check_matrix_independence([self.first, self.second], expected, unused))
-        self.assertTrue(scoring.check_matrix_independence([self.first], expected, {(self.first[0], self.first[1])}))
+        self.assertEqual(
+            scoring.check_matrix_independence([self.first], expected, unused), []
+        )
+        self.assertTrue(
+            scoring.check_matrix_independence([self.first], expected, set())
+        )
+        self.assertTrue(
+            scoring.check_matrix_independence(
+                [self.first, self.second], expected, unused
+            )
+        )
+        self.assertTrue(
+            scoring.check_matrix_independence(
+                [self.first], expected, {(self.first[0], self.first[1])}
+            )
+        )
 
     def test_missing_attempts_and_duplicate(self):
-        self.assertTrue(scoring.check_matrix_independence([], [(self.first[0], self.first[1], "primary")], set()))
-        self.assertTrue(any("duplicate" in x for x in scoring.check_matrix_independence([self.first, copy.deepcopy(self.first)], [(self.first[0], self.first[1], "primary")], set())))
+        self.assertTrue(
+            scoring.check_matrix_independence(
+                [], [(self.first[0], self.first[1], "primary")], set()
+            )
+        )
+        self.assertTrue(
+            any(
+                "duplicate" in x
+                for x in scoring.check_matrix_independence(
+                    [self.first, copy.deepcopy(self.first)],
+                    [(self.first[0], self.first[1], "primary")],
+                    set(),
+                )
+            )
+        )
 
 
 if __name__ == "__main__":

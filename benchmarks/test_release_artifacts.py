@@ -193,11 +193,15 @@ class InstalledArtifactChecks(unittest.TestCase):
             self.assertEqual(
                 json.loads(good.stdout)["status"], "development-inputs-checked"
             )
-            smt = command("preflight", "--development", "--family", "saturated-smt", *args)
+            smt = command(
+                "preflight", "--development", "--family", "saturated-smt", *args
+            )
             self.assertEqual(smt.returncode, 0, smt.stdout + smt.stderr)
             smt_receipt = json.loads(smt.stdout)
-            self.assertIn(str(self.paths(self.build)["sched-flow-smt-replay"]),
-                          smt_receipt["development_argv"])
+            self.assertIn(
+                str(self.paths(self.build)["sched-flow-smt-replay"]),
+                smt_receipt["development_argv"],
+            )
             self.assertFalse(smt_receipt["authorizes_run"])
             qualified_fixture = command("preflight", *args)
             self.assertEqual(qualified_fixture.returncode, 2, qualified_fixture.stderr)

@@ -15,7 +15,10 @@ class IntegratedSmtTests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(TRIAL), *map(str, args)],
-            capture_output=True, text=True, timeout=30, check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
 
     def audit(self, document, path):
@@ -29,8 +32,16 @@ class IntegratedSmtTests(unittest.TestCase):
         coordinator = os.environ.get("SCHED_FLOW_SMT_COORDINATOR_CPU")
         if not (binary and cpu and peer and coordinator):
             self.skipTest("set integrated SMT binary and three CPU IDs")
-        capture = self.cli("run", binary, "--cpu", cpu, "--sibling-cpu", peer,
-                           "--coordinator-cpu", coordinator)
+        capture = self.cli(
+            "run",
+            binary,
+            "--cpu",
+            cpu,
+            "--sibling-cpu",
+            peer,
+            "--coordinator-cpu",
+            coordinator,
+        )
         self.assertEqual(capture.returncode, 0, capture.stderr)
         receipt = json.loads(capture.stdout)
         with tempfile.TemporaryDirectory() as work:
@@ -45,9 +56,17 @@ class IntegratedSmtTests(unittest.TestCase):
             changes = (
                 ("repeat", ("candidate",), receipt["fixed"]),
                 ("topology", ("candidate", "topology", "llc", "bytes"), 8),
-                ("placement", ("candidate", "native", "events", 0, "cpu"), int(coordinator)),
+                (
+                    "placement",
+                    ("candidate", "native", "events", 0, "cpu"),
+                    int(coordinator),
+                ),
                 ("backing", ("candidate", "native", "runtime_backing_bytes"), 1),
-                ("boot", ("candidate", "boot_id"), "11111111-1111-1111-1111-111111111111"),
+                (
+                    "boot",
+                    ("candidate", "boot_id"),
+                    "11111111-1111-1111-1111-111111111111",
+                ),
                 ("binary", ("candidate", "binary_sha256"), "1" * 64),
                 ("workload", ("candidate", "native", "elements"), 1),
                 ("unexercised", ("candidate", "native", "active_permits"), 1),
@@ -63,16 +82,22 @@ class IntegratedSmtTests(unittest.TestCase):
                         node = node[key]
                     node[selectors[-1]] = value
                     tested = self.audit(bad, path)
-                    self.assertEqual(tested.returncode, 2, tested.stdout + tested.stderr)
+                    self.assertEqual(
+                        tested.returncode, 2, tested.stdout + tested.stderr
+                    )
 
             path.write_text('{"fixed":{},"fixed":{},"candidate":{}}')
             duplicate = self.cli("audit", path)
-            self.assertEqual(duplicate.returncode, 2, duplicate.stdout + duplicate.stderr)
+            self.assertEqual(
+                duplicate.returncode, 2, duplicate.stdout + duplicate.stderr
+            )
             self.assertIn("duplicate JSON member", duplicate.stderr)
 
     def test_missing_receipt_fails_closed(self):
         with tempfile.TemporaryDirectory() as work:
-            result = self.audit({"fixed": {}, "candidate": {}}, Path(work) / "pair.json")
+            result = self.audit(
+                {"fixed": {}, "candidate": {}}, Path(work) / "pair.json"
+            )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("unexpected receipt fields", result.stderr)
 

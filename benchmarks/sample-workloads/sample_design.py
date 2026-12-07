@@ -180,9 +180,7 @@ def designs(llc_bytes=None):
                     for size in ("fits-llc", "exceeds-llc")
                 )
                 if fixture in ("scan", "chase", "affine-chase")
-                else (("warm", "fits-llc"),)
-                if fixture == "mixed"
-                else ((None, None),)
+                else (("warm", "fits-llc"),) if fixture == "mixed" else ((None, None),)
             )
             for cache, size in variants:
                 for load in LOADS:
@@ -193,9 +191,11 @@ def designs(llc_bytes=None):
                             entry.update(cache_geometry(fixture, size, llc_bytes))
                         except ValueError as error:
                             entry.update(
-                                status="target-required"
-                                if llc_bytes is None
-                                else "unsupported",
+                                status=(
+                                    "target-required"
+                                    if llc_bytes is None
+                                    else "unsupported"
+                                ),
                                 target_llc_bytes=llc_bytes,
                                 reason=str(error),
                             )
@@ -204,18 +204,18 @@ def designs(llc_bytes=None):
             "status": "planned-unqualified",
             "geometries": geometries,
         }
-    result["file-pipeline"]["contrast_disposition"] = (
-        "Buffered memfd is implemented; the existing fixed/repeat mode is A/A."
-    )
-    result["cancellation-storm"]["contrast_disposition"] = (
-        "Development effects and stop phases are observable; no alternate policy is selected here."
-    )
-    result["memory-pressure"]["contrast_disposition"] = (
-        "Private mapping and root account ramp only; no controller or isolated reclaim evidence."
-    )
-    result["shutdown-under-load"]["contrast_disposition"] = (
-        "Development drain fixture only; no alternate policy is selected here."
-    )
+    result["file-pipeline"][
+        "contrast_disposition"
+    ] = "Buffered memfd is implemented; the existing fixed/repeat mode is A/A."
+    result["cancellation-storm"][
+        "contrast_disposition"
+    ] = "Development effects and stop phases are observable; no alternate policy is selected here."
+    result["memory-pressure"][
+        "contrast_disposition"
+    ] = "Private mapping and root account ramp only; no controller or isolated reclaim evidence."
+    result["shutdown-under-load"][
+        "contrast_disposition"
+    ] = "Development drain fixture only; no alternate policy is selected here."
     return result
 
 

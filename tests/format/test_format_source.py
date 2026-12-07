@@ -40,7 +40,8 @@ class Fixture(unittest.TestCase):
         self.source = self.root / "example.cpp"
         self.source.write_bytes(b"int  example(){return 1;}\n")
         self.entry = {
-            "directory": str(self.build), "file": str(self.source),
+            "directory": str(self.build),
+            "file": str(self.source),
             "arguments": ["clang++", "-std=c++23", "-c", str(self.source)],
         }
         self.write_database([self.entry])
@@ -65,9 +66,16 @@ class ContextTests(Fixture):
         other.mkdir()
         second = self.root / "second.cpp"
         second.write_bytes(self.source.read_bytes())
-        entry = dict(self.entry, file=str(second), arguments=[
-            "clang++", "-std=c++23", "-c", str(second),
-        ])
+        entry = dict(
+            self.entry,
+            file=str(second),
+            arguments=[
+                "clang++",
+                "-std=c++23",
+                "-c",
+                str(second),
+            ],
+        )
         self.write_database([entry, self.entry], other)
         expected = self.load([other, self.build])
         self.write_database([self.entry, entry], other)
@@ -89,10 +97,19 @@ class ContextTests(Fixture):
         link.symlink_to(foreign)
         cases = [
             (dict(self.entry, file=str(foreign)), "foreign source"),
-            (dict(self.entry, arguments=[*self.entry["arguments"], "-include", str(link)]),
-             "foreign -include"),
-            (dict(self.entry, arguments=[*self.entry["arguments"], "@build/args.rsp"]),
-             "response files are unsupported"),
+            (
+                dict(
+                    self.entry,
+                    arguments=[*self.entry["arguments"], "-include", str(link)],
+                ),
+                "foreign -include",
+            ),
+            (
+                dict(
+                    self.entry, arguments=[*self.entry["arguments"], "@build/args.rsp"]
+                ),
+                "response files are unsupported",
+            ),
         ]
         for entry, regex in cases:
             with self.subTest(regex=regex):
@@ -103,13 +120,24 @@ class ContextTests(Fixture):
     def test_snapshot_detects_mutation(self):
         generated = self.build / "generated.hpp"
         generated.write_text("#define VALUE 1\n")
-        self.write_database([dict(self.entry, arguments=[
-            *self.entry["arguments"], "-I", str(self.build),
-        ])])
+        self.write_database(
+            [
+                dict(
+                    self.entry,
+                    arguments=[
+                        *self.entry["arguments"],
+                        "-I",
+                        str(self.build),
+                    ],
+                )
+            ]
+        )
         snapshot = self.snapshot()
         load_database([self.build], snapshot, [], [])
         generated.write_text("#define VALUE 2\n")
-        self.assertIn(b"VALUE 1", (snapshot.destination / "build/generated.hpp").read_bytes())
+        self.assertIn(
+            b"VALUE 1", (snapshot.destination / "build/generated.hpp").read_bytes()
+        )
         with self.assertRaisesRegex(ValueError, "input changed"):
             snapshot.verify()
 
@@ -141,7 +169,9 @@ class PublicationTests(Fixture):
         with patch("os.replace", side_effect=replace):
             with self.assertRaisesRegex(OSError, "injected"):
                 DRIVER["publish"](snapshot, originals, results, journal)
-        self.assertEqual([path.read_bytes() for path in paths], list(originals.values()))
+        self.assertEqual(
+            [path.read_bytes() for path in paths], list(originals.values())
+        )
         self.assertFalse(journal.exists())
         self.assertFalse(list(self.root.glob(".sched-flow-format-*")))
 
@@ -152,7 +182,9 @@ class PublicationTests(Fixture):
         self.source.write_bytes(b"int concurrent;\n")
         journal = self.directory / "journal.json"
         with self.assertRaisesRegex(ValueError, "input changed"):
-            DRIVER["publish"](snapshot, originals, {self.source.name: b"int new;\n"}, journal)
+            DRIVER["publish"](
+                snapshot, originals, {self.source.name: b"int new;\n"}, journal
+            )
         self.assertEqual(self.source.read_bytes(), b"int concurrent;\n")
 
 
@@ -163,33 +195,65 @@ class RealFormatterTests(Fixture):
             shutil.copyfile(ROOT / name, root / name)
         tools = root / "tools"
         tools.mkdir()
-        for name in ("format-source.py", "format_context.py", "format_toolchain.py",
-                     "format-toolchain.json"):
+        for name in (
+            "format-source.py",
+            "format_context.py",
+            "format_toolchain.py",
+            "format-toolchain.json",
+        ):
             shutil.copyfile(ROOT / "tools" / name, tools / name)
         subprocess.run(["git", "init", "-q", root], check=True)
-        subprocess.run(["git", "-C", root, "add", "example.cpp", ".clang-format",
-                        ".clang-wsl"], check=True)
+        subprocess.run(
+            ["git", "-C", root, "add", "example.cpp", ".clang-format", ".clang-wsl"],
+            check=True,
+        )
 
     def invoke(self, root, mode, jobs=2, *extra):
         return subprocess.run(
-            [sys.executable, "-B", "tools/format-source.py", mode, "example.cpp",
-             "--build-dir", "build", "--formatter", str(Path(FORMATTER).resolve()),
-             "--jobs", str(jobs), *extra],
-            cwd=root, capture_output=True, timeout=120,
+            [
+                sys.executable,
+                "-B",
+                "tools/format-source.py",
+                mode,
+                "example.cpp",
+                "--build-dir",
+                "build",
+                "--formatter",
+                str(Path(FORMATTER).resolve()),
+                "--jobs",
+                str(jobs),
+                *extra,
+            ],
+            cwd=root,
+            capture_output=True,
+            timeout=120,
         )
 
     def assert_status(self, result, status):
-        self.assertEqual(result.returncode, status, result.stderr.decode(errors="replace"))
+        self.assertEqual(
+            result.returncode, status, result.stderr.decode(errors="replace")
+        )
 
     def test_writes_are_identical_across_checkouts_and_jobs(self):
         self.provision(self.root)
         other = self.directory / "second-checkout"
         (other / "build").mkdir(parents=True)
         shutil.copyfile(self.source, other / self.source.name)
-        self.write_database([{
-            "directory": str(other / "build"), "file": str(other / self.source.name),
-            "arguments": ["clang++", "-std=c++23", "-c", str(other / self.source.name)],
-        }], other / "build")
+        self.write_database(
+            [
+                {
+                    "directory": str(other / "build"),
+                    "file": str(other / self.source.name),
+                    "arguments": [
+                        "clang++",
+                        "-std=c++23",
+                        "-c",
+                        str(other / self.source.name),
+                    ],
+                }
+            ],
+            other / "build",
+        )
         self.provision(other)
         self.source.chmod(0o640)
         before = digest(self.source)
@@ -232,17 +296,33 @@ class RealFormatterTests(Fixture):
         self.provision(self.root)
         (self.build / "generated.hpp").write_text("#define GENERATED 42\n")
         header = self.root / "example.hpp"
-        header.write_bytes(b'#include "build/generated.hpp"\nint  example(){return GENERATED;}\n')
+        header.write_bytes(
+            b'#include "build/generated.hpp"\nint  example(){return GENERATED;}\n'
+        )
         subprocess.run(["git", "-C", self.root, "add", "example.hpp"], check=True)
-        self.source.write_bytes(b'#include "example.hpp"\nstatic_assert(FEATURE == 1);\n')
-        self.write_database([dict(self.entry, arguments=[
-            *self.entry["arguments"], "-DFEATURE=1", "-I", str(self.build),
-        ])])
+        self.source.write_bytes(
+            b'#include "example.hpp"\nstatic_assert(FEATURE == 1);\n'
+        )
+        self.write_database(
+            [
+                dict(
+                    self.entry,
+                    arguments=[
+                        *self.entry["arguments"],
+                        "-DFEATURE=1",
+                        "-I",
+                        str(self.build),
+                    ],
+                )
+            ]
+        )
         result = self.invoke(self.root, "write")
         self.assert_status(result, 0)
         self.assert_status(self.invoke(self.root, "check"), 0)
-        self.assertEqual(header.read_bytes(),
-                         b'#include "build/generated.hpp"\nint  example(){return GENERATED;}\n')
+        self.assertEqual(
+            header.read_bytes(),
+            b'#include "build/generated.hpp"\nint  example(){return GENERATED;}\n',
+        )
 
 
 class CoordinationTests(Fixture):
@@ -275,8 +355,16 @@ with driver['worktree_lock'](Path(sys.argv[2])):
 
         with DRIVER["worktree_lock"](self.root):
             with subprocess.Popen(
-                [sys.executable, "-B", "-c", worker, str(ROOT / "tools"), str(self.root)],
-                stdout=subprocess.PIPE, text=True,
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    worker,
+                    str(ROOT / "tools"),
+                    str(self.root),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
             ) as waiting:
                 try:
                     with selectors.DefaultSelector() as selector:
@@ -284,8 +372,18 @@ with driver['worktree_lock'](Path(sys.argv[2])):
                         self.assertTrue(selector.select(timeout=10))
                     self.assertEqual(waiting.stdout.readline(), "blocked\n")
                     other = subprocess.run(
-                        [sys.executable, "-B", "-c", worker, str(ROOT / "tools"), str(self.build)],
-                        capture_output=True, text=True, timeout=10, check=True,
+                        [
+                            sys.executable,
+                            "-B",
+                            "-c",
+                            worker,
+                            str(ROOT / "tools"),
+                            str(self.build),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=True,
                     )
                     self.assertEqual(other.stdout, "acquired\n")
                 finally:
@@ -296,12 +394,18 @@ with driver['worktree_lock'](Path(sys.argv[2])):
         import signal
 
         for script, expected in (
-            ("import os; os.kill(os.getpid(), 15)", f"formatter exit {-signal.SIGTERM}".encode()),
+            (
+                "import os; os.kill(os.getpid(), 15)",
+                f"formatter exit {-signal.SIGTERM}".encode(),
+            ),
             ("import signal; signal.pause()", b"formatter timed out"),
         ):
             with self.subTest(script=script):
                 result, diagnostic = DRIVER["run_formatter"](
-                    [sys.executable, "-c", script], Path("example.cpp"), ([], []), b"",
+                    [sys.executable, "-c", script],
+                    Path("example.cpp"),
+                    ([], []),
+                    b"",
                     Namespace(timeout=1, allow_wsl_only=False),
                 )
                 self.assertIsNone(result)

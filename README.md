@@ -118,7 +118,33 @@ git config --local schedflow.formatter "$formatter"
 The hook checks without writing and blocks commits when staged C or C++
 needs formatting. Stage or set aside unstaged changes to tracked C/C++ and
 formatter configuration files so the check sees the staged source context.
-Commits without staged C or C++ files can run without the formatter.
+Commits without staged C or C++ files can run without clang-wsl.
+
+## Format Python sources
+
+Use Black 25.1.0 with its default style. Install it from PyPI into a
+virtual environment and activate that environment before formatting or
+committing Python changes. The hook uses the environment's `python3`.
+
+```sh
+python3 -m venv /path/to/venv
+. /path/to/venv/bin/activate
+python3 -m pip install 'black==25.1.0'
+```
+
+From the repository root, format all tracked Python files or check them
+without writing.
+
+```sh
+git ls-files -z -- '*.py' | xargs -0 -n 1 python3 -m black --required-version 25.1.0 --
+git ls-files -z -- '*.py' | xargs -0 -n 1 python3 -m black --required-version 25.1.0 --check --
+```
+
+The [tracked pre-commit hook](#pre-commit-formatting) checks the staged
+contents of changed `.py` files. It leaves the working tree and index
+untouched, including on partially staged files. If the check fails, format
+the affected files, review the changes, and stage the intended edits again.
+Commits without staged Python changes can run without Black.
 
 ## Consume the installed package
 

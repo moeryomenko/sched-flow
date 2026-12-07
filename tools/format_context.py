@@ -11,27 +11,77 @@ import stat
 VIRTUAL_ROOT = Path("/src")
 DATABASE_NAME = "compile_commands.json"
 SELECTED_OUTPUTS = {
-    "/src/tests/consumer/erased-allocation.cpp":
-        "/tests/CMakeFiles/sched-flow-erased-test.dir/consumer/erased-allocation.cpp.o",
+    "/src/tests/consumer/erased-allocation.cpp": "/tests/CMakeFiles/sched-flow-erased-test.dir/consumer/erased-allocation.cpp.o",
 }
-PATH_FLAGS = frozenset({
-    "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
-    "-isysroot", "--sysroot", "-resource-dir", "-o", "-MF", "-MJ",
-})
-DIRECTORY_FLAGS = frozenset({
-    "-I", "-isystem", "-iquote", "-idirafter", "-isysroot", "--sysroot",
-    "-resource-dir",
-})
+PATH_FLAGS = frozenset(
+    {
+        "-I",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-include",
+        "-imacros",
+        "-isysroot",
+        "--sysroot",
+        "-resource-dir",
+        "-o",
+        "-MF",
+        "-MJ",
+    }
+)
+DIRECTORY_FLAGS = frozenset(
+    {
+        "-I",
+        "-isystem",
+        "-iquote",
+        "-idirafter",
+        "-isysroot",
+        "--sysroot",
+        "-resource-dir",
+    }
+)
 VALUE_FLAGS = frozenset({"-D", "-U", "-x", "-target", "--target", "-std", "-MT", "-MQ"})
-SIMPLE_FLAGS = frozenset({
-    "-c", "-g", "-g0", "-g1", "-g2", "-g3", "-pipe", "-pthread",
-    "-MMD", "-MD", "-MP", "-nostdinc", "-nostdinc++", "-pedantic",
-    "-pedantic-errors", "-ansi", "-O0", "-O1", "-O2", "-O3", "-Os",
-    "-Oz", "-Og", "-fexceptions", "-fno-exceptions", "-frtti",
-    "-fno-rtti", "-fPIC", "-fpic", "-fPIE", "-fpie",
-    "-fvisibility=hidden", "-fvisibility-inlines-hidden", "-ffp-contract=off",
-    "-fno-fast-math", "-fno-lto", "-frounding-math",
-})
+SIMPLE_FLAGS = frozenset(
+    {
+        "-c",
+        "-g",
+        "-g0",
+        "-g1",
+        "-g2",
+        "-g3",
+        "-pipe",
+        "-pthread",
+        "-MMD",
+        "-MD",
+        "-MP",
+        "-nostdinc",
+        "-nostdinc++",
+        "-pedantic",
+        "-pedantic-errors",
+        "-ansi",
+        "-O0",
+        "-O1",
+        "-O2",
+        "-O3",
+        "-Os",
+        "-Oz",
+        "-Og",
+        "-fexceptions",
+        "-fno-exceptions",
+        "-frtti",
+        "-fno-rtti",
+        "-fPIC",
+        "-fpic",
+        "-fPIE",
+        "-fpie",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-ffp-contract=off",
+        "-fno-fast-math",
+        "-fno-lto",
+        "-frounding-math",
+    }
+)
 COMPILERS = frozenset({"clang", "clang++", "cc", "c++", "gcc", "g++"})
 
 
@@ -70,7 +120,9 @@ class Snapshot:
     def mkdir(self, path):
         if not contained(path, self.root, "directory").is_dir():
             raise ValueError(f"expected directory: {path}")
-        (self.destination / path.relative_to(self.root)).mkdir(parents=True, exist_ok=True)
+        (self.destination / path.relative_to(self.root)).mkdir(
+            parents=True, exist_ok=True
+        )
 
     def tree(self, path, ancestors=()):
         resolved = contained(path, self.root, "include directory")
@@ -90,13 +142,17 @@ class Snapshot:
 
     def verify(self):
         for path, (resolved, entries) in sorted(self.directories.items()):
-            if path.resolve(strict=True) != resolved or tuple(
-                sorted(item.name for item in path.iterdir())
-            ) != entries:
+            if (
+                path.resolve(strict=True) != resolved
+                or tuple(sorted(item.name for item in path.iterdir())) != entries
+            ):
                 raise ValueError(f"include directory changed: {path}")
         for path, (resolved, mode, digest) in sorted(self.inputs.items()):
-            if (path.resolve(strict=True) != resolved or path.stat().st_mode != mode
-                    or hashlib.sha256(path.read_bytes()).digest() != digest):
+            if (
+                path.resolve(strict=True) != resolved
+                or path.stat().st_mode != mode
+                or hashlib.sha256(path.read_bytes()).digest() != digest
+            ):
                 raise ValueError(f"formatting input changed: {path}")
 
     def virtual(self, path):
@@ -109,7 +165,7 @@ def split_option(arg):
         return option, value
     for prefix in ("-isystem", "-iquote", "-idirafter", "-I", "-D", "-U"):
         if arg.startswith(prefix) and arg != prefix:
-            return prefix, arg[len(prefix):]
+            return prefix, arg[len(prefix) :]
     return arg, None
 
 
@@ -125,11 +181,17 @@ def normalize_entry(entry, snapshot, external_roots, compilers):
     raw = entry.get("arguments")
     if raw is None:
         raw = shlex.split(entry["command"])
-    if not isinstance(raw, list) or not raw or any(
-        not isinstance(arg, str) or not arg or "\0" in arg for arg in raw
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in raw)
     ):
         raise ValueError("invalid compilation arguments")
-    if "command" in entry and "arguments" in entry and shlex.split(entry["command"]) != raw:
+    if (
+        "command" in entry
+        and "arguments" in entry
+        and shlex.split(entry["command"]) != raw
+    ):
         raise ValueError("conflicting command and arguments fields")
 
     compiler = Path(raw[0])
@@ -161,7 +223,9 @@ def normalize_entry(entry, snapshot, external_roots, compilers):
                     value = snapshot.virtual(resolved)
                     if option == "-o":
                         output_path = value
-                elif not output and any(resolved.is_relative_to(base) for base in external_roots):
+                elif not output and any(
+                    resolved.is_relative_to(base) for base in external_roots
+                ):
                     value = str(resolved)
                 else:
                     raise ValueError(f"foreign {option} path: {path}")
@@ -172,17 +236,26 @@ def normalize_entry(entry, snapshot, external_roots, compilers):
         elif arg.startswith("@"):
             raise ValueError(f"response files are unsupported: {arg}")
         elif arg in SIMPLE_FLAGS or (
-            arg.startswith(("-W", "-m")) and all(c.isalnum() or c in "=+,-_." for c in arg)
+            arg.startswith(("-W", "-m"))
+            and all(c.isalnum() or c in "=+,-_." for c in arg)
             and not arg.startswith(("-Wl,", "-Wa,", "-Wp,"))
         ):
             args.append(arg)
-        elif not arg.startswith("-") and not found_source and (directory / arg).resolve() == source:
+        elif (
+            not arg.startswith("-")
+            and not found_source
+            and (directory / arg).resolve() == source
+        ):
             args.append(snapshot.virtual(source))
             found_source = True
         else:
-            raise ValueError(f"unsupported compilation argument for {source.relative_to(root)}: {arg}")
+            raise ValueError(
+                f"unsupported compilation argument for {source.relative_to(root)}: {arg}"
+            )
     if not found_source:
-        raise ValueError(f"compile command has no source operand: {source.relative_to(root)}")
+        raise ValueError(
+            f"compile command has no source operand: {source.relative_to(root)}"
+        )
     name = snapshot.virtual(source)
     return name, (snapshot.virtual(directory), tuple(args)), output_path
 
@@ -202,7 +275,9 @@ def load_database(build_dirs, snapshot, external_roots, compilers):
             continue
         for entry in data:
             try:
-                name, command, output = normalize_entry(entry, snapshot, external_roots, compilers)
+                name, command, output = normalize_entry(
+                    entry, snapshot, external_roots, compilers
+                )
                 candidates.setdefault(name, set()).add(command)
                 selected = SELECTED_OUTPUTS.get(name)
                 if selected is None or (output and output.endswith(selected)):
@@ -214,8 +289,11 @@ def load_database(build_dirs, snapshot, external_roots, compilers):
             commands[name] = candidates[name]
         else:
             errors.add(f"canonical compile command missing: {name}")
-    errors.update(f"ambiguous compile command: {name}" for name, entries in commands.items()
-                  if len(entries) != 1)
+    errors.update(
+        f"ambiguous compile command: {name}"
+        for name, entries in commands.items()
+        if len(entries) != 1
+    )
     if errors:
         raise ValueError("\n".join(sorted(errors)))
     return [

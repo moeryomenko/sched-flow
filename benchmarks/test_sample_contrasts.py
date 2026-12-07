@@ -63,8 +63,9 @@ class ContrastTests(unittest.TestCase):
             "held_callback_entered_ns": 100,
             "held_callback_returned_ns": 16_000_010,
             "at_seal": seal,
-            "timeout": dict(seal, sample_ns=15_000_005, validating=0,
-                            unfinished_age_ns=15_000_010),
+            "timeout": dict(
+                seal, sample_ns=15_000_005, validating=0, unfinished_age_ns=15_000_010
+            ),
             "observation_deadline_ns": 15_000_005,
             "timed_out": True,
             "pre_seal_accepted": 1,
@@ -133,21 +134,35 @@ class ContrastTests(unittest.TestCase):
             quiescent_ns=11_000_000,
         )
         changed["events"][0:2] = [
-            dict(changed["events"][0], status="rejected", rejection_code=1,
-                 reject_ns=140),
-            dict(changed["events"][1], status="accepted", accept_ns=10_000_001,
-                 flow_retired_ns=10_000_002, receiver_delivery_ns=10_000_003,
-                 finish_ns=10_000_004),
+            dict(
+                changed["events"][0], status="rejected", rejection_code=1, reject_ns=140
+            ),
+            dict(
+                changed["events"][1],
+                status="accepted",
+                accept_ns=10_000_001,
+                flow_retired_ns=10_000_002,
+                receiver_delivery_ns=10_000_003,
+                finish_ns=10_000_004,
+            ),
         ]
-        for key in ("accept_ns", "flow_retired_ns", "receiver_delivery_ns", "finish_ns"):
+        for key in (
+            "accept_ns",
+            "flow_retired_ns",
+            "receiver_delivery_ns",
+            "finish_ns",
+        ):
             del changed["events"][0][key]
         for key in ("reject_ns", "rejection_code"):
             del changed["events"][1][key]
         changed.update(pre_seal_accepted=0, pre_seal_rejected=1)
-        changed["at_seal"].update(active_flows=0, validating=0,
-                                  io_obligation_code=0,
-                                  unfinished_runtime_offer=2,
-                                  unfinished_age_ns=110)
+        changed["at_seal"].update(
+            active_flows=0,
+            validating=0,
+            io_obligation_code=0,
+            unfinished_runtime_offer=2,
+            unfinished_age_ns=110,
+        )
         trace["timeout_control"] = False
         shutdown_chronology(trace, changed)
         changed["at_seal"]["unfinished_age_ns"] = 1_000_101
@@ -217,9 +232,7 @@ class ContrastTests(unittest.TestCase):
                 scale = (
                     ("--elements", 8192, "--count", 8)
                     if fixture == "scan"
-                    else ("--count", 8)
-                    if fixture == "file"
-                    else ()
+                    else ("--count", 8) if fixture == "file" else ()
                 )
 
                 def develop(path, arm, mode):
@@ -293,9 +306,9 @@ class ContrastTests(unittest.TestCase):
                                 extent = raw["reclamation"]["bytes_after_join"]
                                 raw["at_seal"]["retained_bytes"] = extent
                                 resources["retained_peak_exact_bytes"] = extent
-                                resources["resource_limits"]["held_arena_bytes"] = (
-                                    extent
-                                )
+                                resources["resource_limits"][
+                                    "held_arena_bytes"
+                                ] = extent
                             elif problem == "finish":
                                 event = next(
                                     e
@@ -380,9 +393,9 @@ class ContrastTests(unittest.TestCase):
                 if fixture == "file":
                     changed = left
                     changed["raw"]["backend"] = "simulated-file"
-                    changed["resources"]["resource_limits"]["backend"] = (
-                        "simulated-file"
-                    )
+                    changed["resources"]["resource_limits"][
+                        "backend"
+                    ] = "simulated-file"
                     changed["effective"]["backend"] = "simulated-file"
                     paths[0].write_text(json.dumps(changed) + "\n")
                     result = audit()

@@ -122,9 +122,7 @@ def class_metrics(population):
         "oldest_age_ns": (
             population["unfinished_age_ns"]["max"]
             if count
-            else 0
-            if population["offered"]
-            else None
+            else 0 if population["offered"] else None
         ),
         "throughput": population["completed_per_second"],
         "goodput": population["on_time_per_second"],
@@ -657,11 +655,14 @@ def score(plan, receipts, directory):
                 "reason": "metric does not apply to this fixture population",
             }
         values = [
-            tuple(
-                pair["arms"][arm]["metrics"].get(scope, {}).get(metric) for arm in ARMS
+            (
+                tuple(
+                    pair["arms"][arm]["metrics"].get(scope, {}).get(metric)
+                    for arm in ARMS
+                )
+                if pair["status"] == "observed"
+                else (None, None)
             )
-            if pair["status"] == "observed"
-            else (None, None)
             for pair in selected
         ]
         # A missing fixed *capture* cannot trigger the absolute fallback.
@@ -734,9 +735,11 @@ def score(plan, receipts, directory):
             "build": plan["primary"][0]["arm_descriptor"]["build"],
             "comparison_status": status,
             "release_status": "inconclusive",
-            "evidence_kind": "native-development"
-            if plan["adapter"] == "native-blocks"
-            else "synthetic",
+            "evidence_kind": (
+                "native-development"
+                if plan["adapter"] == "native-blocks"
+                else "synthetic"
+            ),
             "required_release_evidence": [
                 "owner-authorized reservation and calibrated operating point",
                 "independently authenticated clean candidate build and fresh full-arm cohorts",

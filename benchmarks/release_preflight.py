@@ -96,9 +96,12 @@ def sample_case(row, case, load, llc_bytes):
         planned["status"] == "planned-unqualified",
         planned.get("reason", "sample unavailable"),
     )
-    return SAMPLES.geometry(
-        planned["fixture"], load, planned["cache"], planned["working_set"]
-    ), planned
+    return (
+        SAMPLES.geometry(
+            planned["fixture"], load, planned["cache"], planned["working_set"]
+        ),
+        planned,
+    )
 
 
 def order(count):
@@ -489,31 +492,53 @@ def validate_matrix(manifest):
 
 def development_smt(args, row, cpus, llc, freeze):
     require(
-        args.case == "default" and args.load == "nominal"
-        and all(value is None for value in (args.ledger, args.ledger_pin,
-            args.fixed_arm, args.fixed_arm_pin, args.candidate_arm, args.candidate_arm_pin)),
+        args.case == "default"
+        and args.load == "nominal"
+        and all(
+            value is None
+            for value in (
+                args.ledger,
+                args.ledger_pin,
+                args.fixed_arm,
+                args.fixed_arm_pin,
+                args.candidate_arm,
+                args.candidate_arm_pin,
+            )
+        ),
         "bounded SMT trial has no load, ledger or native block options",
     )
     binary = freeze["files"][row["binary"]]
     result = {
         "contrast_status": "development-control-options",
         "development_argv": [
-            "python3", "-B", str(ROOT / "cpu-workloads/smt_trials.py"), "run",
+            "python3",
+            "-B",
+            str(ROOT / "cpu-workloads/smt_trials.py"),
+            "run",
             binary["path"],
-            "--cpu", str(cpus["foreground"]),
-            "--sibling-cpu", str(cpus["sibling"]),
-            "--coordinator-cpu", str(cpus["producer"]),
+            "--cpu",
+            str(cpus["foreground"]),
+            "--sibling-cpu",
+            str(cpus["sibling"]),
+            "--coordinator-cpu",
+            str(cpus["producer"]),
         ],
     }
     if args.smt_pair is not None or args.smt_pair_pin is not None:
-        raw = pinned_bytes(args.smt_pair, args.smt_pair_pin, "SMT pair", SMT.MAX_RECEIPT_BYTES)
+        raw = pinned_bytes(
+            args.smt_pair, args.smt_pair_pin, "SMT pair", SMT.MAX_RECEIPT_BYTES
+        )
         pair = read_json(raw, strict_numbers=True)
         proof = SMT.audit(pair)
         for arm in pair.values():
             place = arm["topology"]
             require(
                 arm["binary_sha256"] == binary["sha256"]
-                and (place["foreground_cpu"], place["sibling_cpu"], place["producer_cpu"])
+                and (
+                    place["foreground_cpu"],
+                    place["sibling_cpu"],
+                    place["producer_cpu"],
+                )
                 == (cpus["foreground"], cpus["sibling"], cpus["producer"])
                 and place["llc"]["bytes"] == llc,
                 "SMT receipt differs from the checked binary or placement",
@@ -530,9 +555,14 @@ def checked_native_pair(args, row, area, planned, ledger, cpus, llc, freeze):
     arms = {}
     controls = {
         "cpu": cpus["foreground"],
-        "producer_cpu": cpus["producer"] if area["fixture"] in SAMPLES.CPU_CASES else None,
-        "cache": area["cache"], "working_set": area["working_set"],
-        "pause_ns": 0, "no_observers": False, "timeout_control": False,
+        "producer_cpu": (
+            cpus["producer"] if area["fixture"] in SAMPLES.CPU_CASES else None
+        ),
+        "cache": area["cache"],
+        "working_set": area["working_set"],
+        "pause_ns": 0,
+        "no_observers": False,
+        "timeout_control": False,
         "deadline_ns": row["deadline_ns"],
         "target_llc_bytes": llc if area["cache"] is not None else None,
         "defer_trace_drain": False,
@@ -548,12 +578,18 @@ def checked_native_pair(args, row, area, planned, ledger, cpus, llc, freeze):
     ):
         raw = pinned_bytes(path, pin, f"{role} arm", area["max_record_bytes"])
         replay = SAMPLES.verified_rows(
-            area["fixture"], io.BytesIO(raw), area, ledger["seed"], 0,
+            area["fixture"],
+            io.BytesIO(raw),
+            area,
+            ledger["seed"],
+            0,
             controls["target_llc_bytes"],
         )
         receipt = next(replay, None)
-        require(receipt is not None and next(replay, None) is None,
-                f"expected one checked block in the {role} arm")
+        require(
+            receipt is not None and next(replay, None) is None,
+            f"expected one checked block in the {role} arm",
+        )
         mode = row[role]
         requested = {"mode": mode[1], "prefetch": mode[3] if len(mode) == 4 else None}
         require(
@@ -568,26 +604,38 @@ def checked_native_pair(args, row, area, planned, ledger, cpus, llc, freeze):
     audit = SAMPLES.match_pair(
         iter([arms["fixed"]]), iter([arms["candidate"]]), area, ledger["seed"], 0, 1
     )
-    require(audit["contrast"] == row["development_dimension"],
-            "native arm evidence does not establish the registered contrast")
+    require(
+        audit["contrast"] == row["development_dimension"],
+        "native arm evidence does not establish the registered contrast",
+    )
     description = WHOLE_ARM.describe(
         adapter="native-blocks",
-        case="/".join(filter(None, (area["fixture"], area["cache"], area["working_set"]))),
-        load=args.load, pair=0, order="fixed-first", master=ledger["seed"],
+        case="/".join(
+            filter(None, (area["fixture"], area["cache"], area["working_set"]))
+        ),
+        load=args.load,
+        pair=0,
+        order="fixed-first",
+        master=ledger["seed"],
         geometry={
             key: area[key] for key in ("fixture", "cache", "working_set", "cutoff_ns")
-        } | {
-            "elements": planned.get("elements"), "blocks": 1,
+        }
+        | {
+            "elements": planned.get("elements"),
+            "blocks": 1,
             "offers_per_block": len(ledger["offers"]),
             "target_llc_bytes": controls["target_llc_bytes"],
         },
         controls=controls,
         build={
-            "revision": freeze["revision"], "tree": freeze["tree"],
+            "revision": freeze["revision"],
+            "tree": freeze["tree"],
             "manifest_sha256": args.freeze_pin,
         },
         arms={
-            role: {key: receipt[key] for key in ("requested", "effective", "binary_sha256")}
+            role: {
+                key: receipt[key] for key in ("requested", "effective", "binary_sha256")
+            }
             for role, receipt in arms.items()
         },
         ledgers=(ledger,),
@@ -628,8 +676,10 @@ def preflight(args, manifest, manifest_sha):
                 require(freeze is not None, "fixture not checked")
                 result.update(development_smt(args, row, cpus, llc, freeze))
                 return
-            require(args.smt_pair is None and args.smt_pair_pin is None,
-                    "SMT pair applies only to saturated-smt")
+            require(
+                args.smt_pair is None and args.smt_pair_pin is None,
+                "SMT pair applies only to saturated-smt",
+            )
             area, planned = sample_case(row, args.case, args.load, llc)
             result["arms"] = development_controls(row, area["fixture"], cpus)
             require(
@@ -706,19 +756,41 @@ def preflight(args, manifest, manifest_sha):
                     for role, arm in result["arms"].items()
                     if arm is not None
                 }
-            if any(value is not None for value in (
-                    args.fixed_arm, args.fixed_arm_pin,
-                    args.candidate_arm, args.candidate_arm_pin)):
-                require(result["development_argv"] is not None,
-                        "native receipt requires a bounded checked fixture")
-                result.update(checked_native_pair(args, row, area, planned, ledger, cpus, llc, freeze))
+            if any(
+                value is not None
+                for value in (
+                    args.fixed_arm,
+                    args.fixed_arm_pin,
+                    args.candidate_arm,
+                    args.candidate_arm_pin,
+                )
+            ):
+                require(
+                    result["development_argv"] is not None,
+                    "native receipt requires a bounded checked fixture",
+                )
+                result.update(
+                    checked_native_pair(
+                        args, row, area, planned, ledger, cpus, llc, freeze
+                    )
+                )
 
         checks.append(("contrast", dev_pair))
     else:
-        require(all(value is None for value in (
-            args.fixed_arm, args.fixed_arm_pin, args.candidate_arm,
-            args.candidate_arm_pin, args.smt_pair, args.smt_pair_pin,
-        )), "development receipts require --development")
+        require(
+            all(
+                value is None
+                for value in (
+                    args.fixed_arm,
+                    args.fixed_arm_pin,
+                    args.candidate_arm,
+                    args.candidate_arm_pin,
+                    args.smt_pair,
+                    args.smt_pair_pin,
+                )
+            ),
+            "development receipts require --development",
+        )
         checks.extend(
             (
                 (
@@ -853,7 +925,9 @@ def main():
                 "manifest_sha256": sha,
                 "authorizes_run": False,
                 "measured": False,
-                "missing": {"custody": "real cohort custody is unavailable in this offline tool"},
+                "missing": {
+                    "custody": "real cohort custody is unavailable in this offline tool"
+                },
             }
         else:
             result = preflight(args, manifest, sha)

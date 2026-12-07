@@ -218,9 +218,9 @@ def pressure_resources(fixture, raw):
         return {
             "retained_peak_exact_bytes": raw["peak_retained_bytes"],
             "mapping_exact_bytes": mapped,
-            "resident_peak_sampled_bytes": max(resident)
-            if all(value is not None for value in resident)
-            else None,
+            "resident_peak_sampled_bytes": (
+                max(resident) if all(value is not None for value in resident) else None
+            ),
             "rss_incremental_sampled_bytes": incremental,
             "reclaim_compaction_scope": "host-read-only-context",
             "pmu_scope": "sampler-thread; missing counters stay null",
@@ -783,9 +783,9 @@ def verified_rows(fixture, stream, area, master, pair, llc_bytes=None):
             load=area["load"],
             deadline_ns=controls["deadline_ns"],
             count=None if fixture in PRESSURE else len(trace["offers"]),
-            cutoff_ns=trace["cutoff_ns"]
-            if "cutoff_ns" in trace
-            else trace["window_ns"],
+            cutoff_ns=(
+                trace["cutoff_ns"] if "cutoff_ns" in trace else trace["window_ns"]
+            ),
             elements=trace.get("buffer_elements", trace.get("table_elements")),
             timeout_control=controls["timeout_control"],
             no_observers=controls["no_observers"],

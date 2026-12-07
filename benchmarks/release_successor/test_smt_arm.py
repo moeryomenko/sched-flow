@@ -13,17 +13,29 @@ def data():
     for i in range(6):
         rows, controls = fixture()
         controls.update(warmup_ns=1, measurement_ns=1_999_999_999, steps=25 + i)
-        rows[0].update(start_ns=20, end_ns=2_000_000_019, steps=25 + i,
-                       scalar_payload_version=1)
+        rows[0].update(
+            start_ns=20, end_ns=2_000_000_019, steps=25 + i, scalar_payload_version=1
+        )
         rows[1]["missed"] = 1
         rows[2]["measured_units"] = controls["steps"]
         value = smt_payload.payload(controls, 0, 1)
         rows[2].update(payload_input=value["input"], payload_output=value["output"])
-        rows.append(dict(type="offer_drop", core=0, offer=2, **{"class": "ts"},
-                         scheduled_ns=1_000_000_019, decided_ns=2_000_000_019,
-                         disposition="cutoff"))
-        identity = dict(id=f"s{i}", coordinate=i,
-                        order="fixed-first" if i % 2 == 0 else "candidate-first")
+        rows.append(
+            dict(
+                type="offer_drop",
+                core=0,
+                offer=2,
+                **{"class": "ts"},
+                scheduled_ns=1_000_000_019,
+                decided_ns=2_000_000_019,
+                disposition="cutoff",
+            )
+        )
+        identity = dict(
+            id=f"s{i}",
+            coordinate=i,
+            order="fixed-first" if i % 2 == 0 else "candidate-first",
+        )
         slots.append(dict(identity, blocks=[{"controls": controls}]))
         arms, hashes = {}, {}
         for arm, policy in (("fixed", "fixed1"), ("candidate", "fixed2")):
@@ -34,16 +46,43 @@ def data():
             hashes[arm] = [hashlib.sha256(blob).hexdigest()]
         pins.append(dict(identity, arms=hashes))
         captures.append(dict(identity, arms=arms))
-    geometry = dict(blocks=1, offers_per_block={"ts": 1}, warmup_ns=1,
-                    measurement_ns=1_999_999_999, drain_ns=1, quiescence_ns=1,
-                    placement=[0], file_bytes=10000, record_bytes=10000,
-                    memory_bytes=10000, scratch_bytes=10000)
-    plan = dict(version=1, phase="calibration", cell=["saturated-smt", "scalar", "nominal"],
-                geometry=geometry, slots=slots)
-    limits = dict(blocks=6, offers=6, duration_ns=12_000_000_012,
-                  file_bytes=60000, record_bytes=60000, memory_bytes=10000,
-                  scratch_bytes=10000)
-    return plan, limits, {"fixed": "fixed1", "candidate": "fixed2"}, pins, captures, {"bytes": 120000, "records": 100}
+    geometry = dict(
+        blocks=1,
+        offers_per_block={"ts": 1},
+        warmup_ns=1,
+        measurement_ns=1_999_999_999,
+        drain_ns=1,
+        quiescence_ns=1,
+        placement=[0],
+        file_bytes=10000,
+        record_bytes=10000,
+        memory_bytes=10000,
+        scratch_bytes=10000,
+    )
+    plan = dict(
+        version=1,
+        phase="calibration",
+        cell=["saturated-smt", "scalar", "nominal"],
+        geometry=geometry,
+        slots=slots,
+    )
+    limits = dict(
+        blocks=6,
+        offers=6,
+        duration_ns=12_000_000_012,
+        file_bytes=60000,
+        record_bytes=60000,
+        memory_bytes=10000,
+        scratch_bytes=10000,
+    )
+    return (
+        plan,
+        limits,
+        {"fixed": "fixed1", "candidate": "fixed2"},
+        pins,
+        captures,
+        {"bytes": 120000, "records": 100},
+    )
 
 
 class ArmTest(unittest.TestCase):
@@ -84,12 +123,16 @@ class ArmTest(unittest.TestCase):
             lambda a: a[5].update(records=1),
             lambda a: a[0]["geometry"]["offers_per_block"].update(ts=2),
             lambda a: a[2].update(candidate="fixed1"),
-            lambda a: a[0]["slots"][1]["blocks"][0]["controls"].update(steps=25, seed=100),
+            lambda a: a[0]["slots"][1]["blocks"][0]["controls"].update(
+                steps=25, seed=100
+            ),
             lambda a: a[3][0]["arms"]["fixed"].__setitem__(0, "0" * 64),
         ):
             args = list(data())
             mutate(args)
-            with self.subTest(mutate=mutate), patch("smt_block.verified_block") as replay:
+            with self.subTest(mutate=mutate), patch(
+                "smt_block.verified_block"
+            ) as replay:
                 with self.assertRaises(ValueError):
                     smt_arm.assemble(*args)
                 replay.assert_not_called()
@@ -106,7 +149,9 @@ class ArmTest(unittest.TestCase):
 
     def test_witness_tamper_rejected_even_when_rehashed(self):
         args = list(data())
-        blob = args[4][0]["arms"]["fixed"][0].replace(b'"payload_output":', b'"payload_output":9')
+        blob = args[4][0]["arms"]["fixed"][0].replace(
+            b'"payload_output":', b'"payload_output":9'
+        )
         args[4][0]["arms"]["fixed"][0] = blob
         args[3][0]["arms"]["fixed"][0] = hashlib.sha256(blob).hexdigest()
         with self.assertRaises(ValueError):

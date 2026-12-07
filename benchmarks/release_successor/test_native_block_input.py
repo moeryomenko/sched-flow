@@ -35,20 +35,39 @@ class BlockInputTest(unittest.TestCase):
                     block_name = f"block-{n}-{i}-{arm}"
                     block = capture["arms"][arm][0]
                     (self.root / block_name).write_bytes(block)
-                    index = dict(format="successor-native-arm-block-index-v1", phase=plan["phase"],
-                        cell=plan["cell"], slot=slot["id"], coordinate=i, order=slot["order"], arm=arm,
-                        blocks=[dict(ordinal=0, path=block_name, sha256=hashlib.sha256(block).hexdigest())])
+                    index = dict(
+                        format="successor-native-arm-block-index-v1",
+                        phase=plan["phase"],
+                        cell=plan["cell"],
+                        slot=slot["id"],
+                        coordinate=i,
+                        order=slot["order"],
+                        arm=arm,
+                        blocks=[
+                            dict(
+                                ordinal=0,
+                                path=block_name,
+                                sha256=hashlib.sha256(block).hexdigest(),
+                            )
+                        ],
+                    )
                     name = f"index-{n}-{i}-{arm}"
                     raw = encoded(index)
                     (self.root / name).write_bytes(raw)
                     paths[arm] = name
-                    self.pins[(plan["phase"], *plan["cell"], slot["id"], arm)] = hashlib.sha256(raw).hexdigest()
-                indexes.append(dict(id=slot["id"], coordinate=i, order=slot["order"], arms=paths))
+                    self.pins[(plan["phase"], *plan["cell"], slot["id"], arm)] = (
+                        hashlib.sha256(raw).hexdigest()
+                    )
+                indexes.append(
+                    dict(id=slot["id"], coordinate=i, order=slot["order"], arms=paths)
+                )
             self.cells.append(dict(plan=plan, indexes=indexes))
         self.bounds = dict(index_bytes=20000, block_bytes=1000000, total_bytes=3000000)
 
     def load(self):
-        return native_block_input.load(self.fd, self.expected, self.cells, self.pins, self.limits, self.bounds)
+        return native_block_input.load(
+            self.fd, self.expected, self.cells, self.pins, self.limits, self.bounds
+        )
 
     def rewrite(self, name, mutate):
         path = self.root / name
@@ -73,9 +92,11 @@ class BlockInputTest(unittest.TestCase):
         self.rewrite("index-1-5-candidate", lambda x: x.update(coordinate=0))
         real = scoring.read_capture_snapshot
         paths = []
+
         def observe(fd, path, digest, limit):
             paths.append(path)
             return real(fd, path, digest, limit)
+
         with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
             with self.assertRaises(ValueError):
                 self.load()
@@ -98,8 +119,19 @@ class BlockInputTest(unittest.TestCase):
             self.load()
 
     def test_duplicate_and_tampered_block_rejected(self):
-        self.rewrite("index-0-1-fixed", lambda x: x["blocks"].__setitem__(0, dict(
-            ordinal=0, path="block-0-0-fixed", sha256=hashlib.sha256((self.root / "block-0-0-fixed").read_bytes()).hexdigest())))
+        self.rewrite(
+            "index-0-1-fixed",
+            lambda x: x["blocks"].__setitem__(
+                0,
+                dict(
+                    ordinal=0,
+                    path="block-0-0-fixed",
+                    sha256=hashlib.sha256(
+                        (self.root / "block-0-0-fixed").read_bytes()
+                    ).hexdigest(),
+                ),
+            ),
+        )
         with self.assertRaisesRegex(ValueError, "reused"):
             self.load()
 
@@ -107,7 +139,10 @@ class BlockInputTest(unittest.TestCase):
         self.rewrite("index-0-0-fixed", lambda x: x["blocks"][0].update(ordinal=1))
         with self.assertRaises(ValueError):
             self.load()
-        self.rewrite("index-0-0-fixed", lambda x: x["blocks"][0].update(ordinal=0, sha256="0" * 64))
+        self.rewrite(
+            "index-0-0-fixed",
+            lambda x: x["blocks"][0].update(ordinal=0, sha256="0" * 64),
+        )
         with self.assertRaises(ValueError):
             self.load()
 

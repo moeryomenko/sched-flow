@@ -368,9 +368,7 @@ def file_delays(result):
         terminal_key = (
             "delivery_ns"
             if success
-            else "expire_ns"
-            if "expire_ns" in offer
-            else "failed_ns"
+            else "expire_ns" if "expire_ns" in offer else "failed_ns"
         )
         descriptor_check = integer(
             stage, "descriptor_closed_observed_ns", callback, shutdown
@@ -591,9 +589,9 @@ def replay(trace_bytes, binary, arm, cpu):
         "ledger_sha256": hashlib.sha256(trace_bytes).hexdigest(),
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "summary": summary,
-        "stage_delays": file_delays(result)
-        if trace["kind"] == "file"
-        else tcp_delays(result),
+        "stage_delays": (
+            file_delays(result) if trace["kind"] == "file" else tcp_delays(result)
+        ),
     }
 
 

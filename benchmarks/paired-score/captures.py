@@ -143,9 +143,11 @@ def extreme_tails(ordered: Sequence[int]) -> dict[str, int | None]:
     """Return descriptive extreme percentiles on one sorted arm/class population."""
     length = len(ordered)
     return {
-        name: ordered[length - length // (TAIL_FLOORS[name] // 100) - 1]
-        if length >= TAIL_FLOORS[name]
-        else None
+        name: (
+            ordered[length - length // (TAIL_FLOORS[name] // 100) - 1]
+            if length >= TAIL_FLOORS[name]
+            else None
+        )
         for name in ("p99.99", "p99.999")
     }
 
@@ -320,9 +322,9 @@ def _synthetic_resources(raw):
         baseline is None or peak is None or peak >= baseline, "RSS peak below baseline"
     )
     return {name: raw.get(name) for name in names} | {
-        "incremental_peak_rss_bytes": peak - baseline
-        if baseline is not None and peak is not None
-        else None
+        "incremental_peak_rss_bytes": (
+            peak - baseline if baseline is not None and peak is not None else None
+        )
     }
 
 

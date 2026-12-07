@@ -18,7 +18,11 @@ SCOPE = {"scope": "development-only", "release_score": None}
 def command(*argv):
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-        return {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+        return {
+            "exit_code": result.returncode,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"exit_code": None, "error": str(error)}
 
@@ -63,7 +67,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--candidate-patch", type=Path, required=True)
     parser.add_argument("--cmake-cache", type=Path, required=True)
-    parser.add_argument("--perf", action="store_true", help="capture raw perf stat counters")
+    parser.add_argument(
+        "--perf", action="store_true", help="capture raw perf stat counters"
+    )
     parser.add_argument("binary", type=Path)
     parser.add_argument("trial", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -73,13 +79,19 @@ def main():
     args.out.mkdir(exist_ok=False)
     argv = [str(binary), *args.trial]
     compiler = next(
-        (line.partition("=")[2] for line in cache.read_text().splitlines()
-         if line.startswith("CMAKE_CXX_COMPILER:")),
+        (
+            line.partition("=")[2]
+            for line in cache.read_text().splitlines()
+            if line.startswith("CMAKE_CXX_COMPILER:")
+        ),
         None,
     )
     receipt = {
-        **SCOPE, "argv": argv, "binary_sha256": digest(binary),
-        "candidate_diff_sha256": digest(patch), "cmake_cache_sha256": digest(cache),
+        **SCOPE,
+        "argv": argv,
+        "binary_sha256": digest(binary),
+        "candidate_diff_sha256": digest(patch),
+        "cmake_cache_sha256": digest(cache),
         "revision": command("git", "rev-parse", "HEAD"),
         "working_tree": command("git", "status", "--short"),
         "compiler": command(compiler, "--version") if compiler else None,
@@ -101,17 +113,24 @@ def main():
     }
     if args.perf:
         argv = [
-            shutil.which("perf") or "perf", "stat", "-x", ";", "-o",
-            str((args.out / "perf.csv").resolve()), "-e",
+            shutil.which("perf") or "perf",
+            "stat",
+            "-x",
+            ";",
+            "-o",
+            str((args.out / "perf.csv").resolve()),
+            "-e",
             "cycles,instructions,cache-misses,branch-misses,context-switches,cpu-migrations",
-            "--", *argv,
+            "--",
+            *argv,
         ]
 
     trace = args.out / "trace.jsonl"
     with trace.open("wb") as stdout, (args.out / "stderr.log").open("wb") as stderr:
         try:
-            with subprocess.Popen(argv, stdout=stdout, stderr=stderr,
-                                  start_new_session=True) as process:
+            with subprocess.Popen(
+                argv, stdout=stdout, stderr=stderr, start_new_session=True
+            ) as process:
                 try:
                     receipt["exit_code"] = process.wait(timeout=360)
                 except subprocess.TimeoutExpired as error:

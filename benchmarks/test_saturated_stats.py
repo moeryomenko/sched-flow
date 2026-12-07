@@ -13,15 +13,23 @@ import saturated_stats
 def trials(count=20):
     return [
         dict(
-            scenario="compute", block=block, policy=policy,
-            config_digest=f"seed-{block}", status="valid",
-            queue_nonempty_fraction=1, trace_loss=0, errors=0,
-            seconds=30, completed_units=rate * 30,
+            scenario="compute",
+            block=block,
+            policy=policy,
+            config_digest=f"seed-{block}",
+            status="valid",
+            queue_nonempty_fraction=1,
+            trace_loss=0,
+            errors=0,
+            seconds=30,
+            completed_units=rate * 30,
             class_p99_ns={"ts": latency},
         )
         for block in range(count)
         for policy, rate, latency in (
-            ("fixed1", 100, 1000), ("fixed2", 125, 1000), ("adaptive", 120, 1100)
+            ("fixed1", 100, 1000),
+            ("fixed2", 125, 1000),
+            ("adaptive", 120, 1100),
         )
     ]
 
@@ -36,7 +44,7 @@ class SaturatedStatsTest(unittest.TestCase):
         effects = result["contrasts"]["compute"]
         for key, expected in {
             "throughput/adaptive/fixed1": 1.20,
-            "throughput/adaptive/fixed2": .96,
+            "throughput/adaptive/fixed2": 0.96,
             "throughput/fixed2/fixed1": 1.25,
             "p99/ts/adaptive/fixed1": 1.10,
         }.items():
@@ -54,13 +62,23 @@ class SaturatedStatsTest(unittest.TestCase):
 
     def test_rejects_invalid_trial_values(self):
         for key, value in (
-            ("config_digest", "unmatched"), ("completed_units", 0),
-            ("completed_units", -1), ("completed_units", float("nan")),
-            ("completed_units", float("inf")), ("completed_units", True),
-            ("seconds", 29), ("seconds", 121), ("queue_nonempty_fraction", .98),
-            ("queue_nonempty_fraction", True), ("trace_loss", 1), ("trace_loss", False),
-            ("errors", 1), ("status", "invalid"), ("block", True),
-            ("policy", "other"), ("class_p99_ns", {"ves": 100}),
+            ("config_digest", "unmatched"),
+            ("completed_units", 0),
+            ("completed_units", -1),
+            ("completed_units", float("nan")),
+            ("completed_units", float("inf")),
+            ("completed_units", True),
+            ("seconds", 29),
+            ("seconds", 121),
+            ("queue_nonempty_fraction", 0.98),
+            ("queue_nonempty_fraction", True),
+            ("trace_loss", 1),
+            ("trace_loss", False),
+            ("errors", 1),
+            ("status", "invalid"),
+            ("block", True),
+            ("policy", "other"),
+            ("class_p99_ns", {"ves": 100}),
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 rows = trials()

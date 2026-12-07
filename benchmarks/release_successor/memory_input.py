@@ -21,8 +21,13 @@ _FIELDS = {"format", "load", "cutoff_ns", "no_observers", "rank", "offers"}
 
 def rank_range(start, count):
     """Reserve a bounded half-open rank interval; callers must make it disjoint."""
-    if (type(start) is not int or type(count) is not int or start < 0 or
-            count <= 0 or start + count > CAPACITY):
+    if (
+        type(start) is not int
+        or type(count) is not int
+        or start < 0
+        or count <= 0
+        or start + count > CAPACITY
+    ):
         raise ValueError("memory input capacity exceeded")
     return range(start, start + count)
 
@@ -40,9 +45,12 @@ def permutation(rank):
 
 def make_input(load, cutoff_ns, no_observers, rank):
     """Create the exact committed successor input for one memory block."""
-    if (load not in _RATES or type(cutoff_ns) is not int or
-            not 0 < cutoff_ns <= 18 * _RATES[load] or
-            type(no_observers) is not bool):
+    if (
+        load not in _RATES
+        or type(cutoff_ns) is not int
+        or not 0 < cutoff_ns <= 18 * _RATES[load]
+        or type(no_observers) is not bool
+    ):
         raise ValueError("invalid memory geometry or control")
     if type(rank) is not int or not 0 <= rank < CAPACITY:
         raise ValueError("memory input capacity exceeded")
@@ -58,12 +66,22 @@ def make_input(load, cutoff_ns, no_observers, rank):
         if i >= 2:
             timing, digit = divmod(timing, 8)
             offset = digit * quantum
-        offers.append(dict(id=i, offer_ns=i * spacing + offset,
-                           kind="demand" if action > 0 else "return",
-                           unit=units[abs(action) - 1]))
-    return dict(format="successor-memory-input-v1", load=load,
-                cutoff_ns=cutoff_ns, no_observers=no_observers,
-                rank=rank, offers=offers)
+        offers.append(
+            dict(
+                id=i,
+                offer_ns=i * spacing + offset,
+                kind="demand" if action > 0 else "return",
+                unit=units[abs(action) - 1],
+            )
+        )
+    return dict(
+        format="successor-memory-input-v1",
+        load=load,
+        cutoff_ns=cutoff_ns,
+        no_observers=no_observers,
+        rank=rank,
+        offers=offers,
+    )
 
 
 def validate(trace, *, load, cutoff_ns, no_observers):
@@ -73,7 +91,9 @@ def validate(trace, *, load, cutoff_ns, no_observers):
             raise ValueError("invalid memory input fields")
         expected = make_input(load, cutoff_ns, no_observers, trace["rank"])
         # JSON encoding distinguishes booleans from integers in nested rows.
-        if json.dumps(trace, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True):
+        if json.dumps(trace, sort_keys=True, allow_nan=False) != json.dumps(
+            expected, sort_keys=True
+        ):
             raise ValueError("memory input contradicts committed geometry")
     except (KeyError, TypeError) as error:
         raise ValueError("malformed memory input") from error
@@ -81,8 +101,12 @@ def validate(trace, *, load, cutoff_ns, no_observers):
 
 def _self_validate(trace):
     try:
-        validate(trace, load=trace["load"], cutoff_ns=trace["cutoff_ns"],
-                 no_observers=trace["no_observers"])
+        validate(
+            trace,
+            load=trace["load"],
+            cutoff_ns=trace["cutoff_ns"],
+            no_observers=trace["no_observers"],
+        )
     except (KeyError, TypeError) as error:
         raise ValueError("malformed memory input") from error
 
@@ -96,8 +120,12 @@ def effective(trace):
 def wire(trace):
     """Serialize the v1 wire for the version-aware native reader."""
     _self_validate(trace)
-    rows = [f"memory-successor-v1 {trace['cutoff_ns']} 0 0 "
-            f"{int(trace['no_observers'])} {len(trace['offers'])}"]
-    rows.extend(f"{o['id']} {o['offer_ns']} {o['kind']} {o['unit']} 0 0"
-                for o in trace["offers"])
+    rows = [
+        f"memory-successor-v1 {trace['cutoff_ns']} 0 0 "
+        f"{int(trace['no_observers'])} {len(trace['offers'])}"
+    ]
+    rows.extend(
+        f"{o['id']} {o['offer_ns']} {o['kind']} {o['unit']} 0 0"
+        for o in trace["offers"]
+    )
     return "\n".join(rows) + "\n"

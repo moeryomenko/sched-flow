@@ -24,18 +24,26 @@ def measured_overlap(block, start_ns, end_ns, eligible):
     as non-overlapping segments. Queue intervals are conservative because
     acceptance can be observed after dispatch. No population floor is applied.
     """
-    if (type(start_ns) is not int or type(end_ns) is not int or
-            start_ns < 0 or start_ns >= end_ns or type(eligible) is not dict):
-        raise ValueError('invalid measurement window or eligibility')
-    if type(block) is not dict or block.get('format') != 'successor-smt-block-v1':
-        raise ValueError('validated successor SMT block required')
-    window = block.get('measurement_window_ns')
-    if (type(window) is not tuple or len(window) != 2 or
-            any(type(bound) is not int for bound in window) or
-            not 0 <= window[0] <= start_ns < end_ns <= window[1]):
-        raise ValueError('window outside the audited SMT measurement phase')
-    placements = block['controls']['cores']
-    cores = {p['primary']: p['peer'] for p in placements}
+    if (
+        type(start_ns) is not int
+        or type(end_ns) is not int
+        or start_ns < 0
+        or start_ns >= end_ns
+        or type(eligible) is not dict
+    ):
+        raise ValueError("invalid measurement window or eligibility")
+    if type(block) is not dict or block.get("format") != "successor-smt-block-v1":
+        raise ValueError("validated successor SMT block required")
+    window = block.get("measurement_window_ns")
+    if (
+        type(window) is not tuple
+        or len(window) != 2
+        or any(type(bound) is not int for bound in window)
+        or not 0 <= window[0] <= start_ns < end_ns <= window[1]
+    ):
+        raise ValueError("window outside the audited SMT measurement phase")
+    placements = block["controls"]["cores"]
+    cores = {p["primary"]: p["peer"] for p in placements}
     events = {core: defaultdict(list) for core in cores}
 
     def add(core, key, low, high):
@@ -45,23 +53,32 @@ def measured_overlap(block, start_ns, end_ns, eligible):
             events[core][high].append((key, -1))
 
     for key, spans in eligible.items():
-        if (type(key) is not tuple or len(key) != 2 or
-                type(key[0]) is not int or key[0] not in cores or
-                key[1] not in ('ts', 'ves') or type(spans) not in (list, tuple)):
-            raise ValueError('invalid eligibility key or intervals')
+        if (
+            type(key) is not tuple
+            or len(key) != 2
+            or type(key[0]) is not int
+            or key[0] not in cores
+            or key[1] not in ("ts", "ves")
+            or type(spans) not in (list, tuple)
+        ):
+            raise ValueError("invalid eligibility key or intervals")
         for span in spans:
-            if (type(span) not in (list, tuple) or len(span) != 2 or
-                    any(type(t) is not int for t in span) or
-                    span[0] < 0 or span[0] >= span[1]):
-                raise ValueError('invalid eligibility interval')
-            add(key[0], ('eligible', key[1]), *span)
-    for offer in block['offers']:
-        if offer['type'] != 'task':
+            if (
+                type(span) not in (list, tuple)
+                or len(span) != 2
+                or any(type(t) is not int for t in span)
+                or span[0] < 0
+                or span[0] >= span[1]
+            ):
+                raise ValueError("invalid eligibility interval")
+            add(key[0], ("eligible", key[1]), *span)
+    for offer in block["offers"]:
+        if offer["type"] != "task":
             continue
-        core, cls = offer['core'], offer['class']
-        cpu = offer['entry_cpu']
-        add(core, ('body', cpu, cls), offer['started_ns'], offer['ended_ns'])
-        add(core, ('queue', cls), offer['accepted_ns'], offer['dispatched_ns'])
+        core, cls = offer["core"], offer["class"]
+        cpu = offer["entry_cpu"]
+        add(core, ("body", cpu, cls), offer["started_ns"], offer["ended_ns"])
+        add(core, ("queue", cls), offer["accepted_ns"], offer["dispatched_ns"])
 
     reports = []
     for core, peer in cores.items():
@@ -73,25 +90,43 @@ def measured_overlap(block, start_ns, end_ns, eligible):
             for key, delta in events[core][timestamp]:
                 counts[key] += delta
             next_time = times[index + 1]
-            primary = [cls for cls in ('ts', 'ves') if counts[('body', core, cls)] > 0]
-            other = [cls for cls in ('ts', 'ves') if counts[('body', peer, cls)] > 0]
-            queued = [cls for cls in ('ts', 'ves') if counts[('queue', cls)] > 0
-                      and counts[('eligible', cls)] > 0]
+            primary = [cls for cls in ("ts", "ves") if counts[("body", core, cls)] > 0]
+            other = [cls for cls in ("ts", "ves") if counts[("body", peer, cls)] > 0]
+            queued = [
+                cls
+                for cls in ("ts", "ves")
+                if counts[("queue", cls)] > 0 and counts[("eligible", cls)] > 0
+            ]
             if primary and other and queued:
                 # The native audit establishes at most one body per logical CPU.
                 if len(primary) != 1 or len(other) != 1:
-                    raise ValueError('conflicting body classes')
+                    raise ValueError("conflicting body classes")
                 total += next_time - timestamp
-                segment = dict(start_ns=timestamp, end_ns=next_time,
-                               primary_class=primary[0], peer_class=other[0],
-                               queued_classes=queued)
-                if (intervals and intervals[-1]['end_ns'] == timestamp and
-                        all(intervals[-1][k] == segment[k] for k in
-                            ('primary_class', 'peer_class', 'queued_classes'))):
-                    intervals[-1]['end_ns'] = next_time
+                segment = dict(
+                    start_ns=timestamp,
+                    end_ns=next_time,
+                    primary_class=primary[0],
+                    peer_class=other[0],
+                    queued_classes=queued,
+                )
+                if (
+                    intervals
+                    and intervals[-1]["end_ns"] == timestamp
+                    and all(
+                        intervals[-1][k] == segment[k]
+                        for k in ("primary_class", "peer_class", "queued_classes")
+                    )
+                ):
+                    intervals[-1]["end_ns"] = next_time
                 else:
                     intervals.append(segment)
-        reports.append(dict(primary=core, peer=peer, overlap_ns=total,
-                            intervals=intervals))
-    return dict(format='successor-smt-overlap-v1', raw_sha256=block['raw_sha256'],
-                start_ns=start_ns, end_ns=end_ns, cores=reports)
+        reports.append(
+            dict(primary=core, peer=peer, overlap_ns=total, intervals=intervals)
+        )
+    return dict(
+        format="successor-smt-overlap-v1",
+        raw_sha256=block["raw_sha256"],
+        start_ns=start_ns,
+        end_ns=end_ns,
+        cores=reports,
+    )

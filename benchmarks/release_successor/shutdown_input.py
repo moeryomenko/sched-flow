@@ -16,21 +16,39 @@ _SEAL_COORDINATES = (4, 7, 10)
 _OFFER_COUNT = 24
 _OFFSET_VARIANTS = 8
 RANK_CAPACITY = _OFFSET_VARIANTS ** (_OFFER_COUNT - 3)
-_FIELDS = {"format", "load", "cutoff_ns", "seal_ns", "timeout_control",
-           "seal_coordinate", "rank", "offers"}
+_FIELDS = {
+    "format",
+    "load",
+    "cutoff_ns",
+    "seal_ns",
+    "timeout_control",
+    "seal_coordinate",
+    "rank",
+    "offers",
+}
 
 
 def make_input(load, cutoff_ns, seal_coordinate, timeout_control, rank):
     """Create the exact scheduled inputs for one committed shutdown block."""
-    if (not isinstance(load, str) or load not in _RATES or
-            type(seal_coordinate) is not int or seal_coordinate not in _SEAL_COORDINATES or
-            type(timeout_control) is not bool or type(rank) is not int or
-            not 0 <= rank < RANK_CAPACITY or type(cutoff_ns) is not int):
+    if (
+        not isinstance(load, str)
+        or load not in _RATES
+        or type(seal_coordinate) is not int
+        or seal_coordinate not in _SEAL_COORDINATES
+        or type(timeout_control) is not bool
+        or type(rank) is not int
+        or not 0 <= rank < RANK_CAPACITY
+        or type(cutoff_ns) is not int
+    ):
         raise ValueError("invalid shutdown geometry or control")
     spacing = _RATES[load]
     quantum = spacing // 32
     # Every rank must supply the same number of in-window scheduled offers.
-    if not (_OFFER_COUNT - 1) * spacing + (_OFFSET_VARIANTS - 1) * quantum < cutoff_ns <= _OFFER_COUNT * spacing:
+    if (
+        not (_OFFER_COUNT - 1) * spacing + (_OFFSET_VARIANTS - 1) * quantum
+        < cutoff_ns
+        <= _OFFER_COUNT * spacing
+    ):
         raise ValueError("cutoff does not cover the shutdown schedule")
     remainder = rank
     offers = []
@@ -39,19 +57,32 @@ def make_input(load, cutoff_ns, seal_coordinate, timeout_control, rank):
         if index not in (0, 1, seal_coordinate):
             remainder, digit = divmod(remainder, _OFFSET_VARIANTS)
             offset = digit * quantum
-        offers.append({"id": index, "kind": "work", "offer_ns": index * spacing + offset})
-    return {"format": FORMAT, "load": load, "cutoff_ns": cutoff_ns,
-            "seal_ns": seal_coordinate * spacing, "timeout_control": timeout_control,
-            "seal_coordinate": seal_coordinate, "rank": rank, "offers": offers}
+        offers.append(
+            {"id": index, "kind": "work", "offer_ns": index * spacing + offset}
+        )
+    return {
+        "format": FORMAT,
+        "load": load,
+        "cutoff_ns": cutoff_ns,
+        "seal_ns": seal_coordinate * spacing,
+        "timeout_control": timeout_control,
+        "seal_coordinate": seal_coordinate,
+        "rank": rank,
+        "offers": offers,
+    }
 
 
 def validate(trace, *, load, cutoff_ns, seal_coordinate, timeout_control):
     """Verify all bytes represented by the record against committed controls."""
     if not isinstance(trace, dict) or set(trace) != _FIELDS:
         raise ValueError("invalid shutdown input fields")
-    expected = make_input(load, cutoff_ns, seal_coordinate, timeout_control, trace["rank"])
+    expected = make_input(
+        load, cutoff_ns, seal_coordinate, timeout_control, trace["rank"]
+    )
     try:
-        same = json.dumps(trace, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True)
+        same = json.dumps(trace, sort_keys=True, allow_nan=False) == json.dumps(
+            expected, sort_keys=True
+        )
     except (ValueError, TypeError) as error:
         raise ValueError("malformed shutdown input") from error
     if not same:
@@ -60,9 +91,13 @@ def validate(trace, *, load, cutoff_ns, seal_coordinate, timeout_control):
 
 def _validate_embedded(trace):
     try:
-        validate(trace, load=trace["load"], cutoff_ns=trace["cutoff_ns"],
-                 seal_coordinate=trace["seal_coordinate"],
-                 timeout_control=trace["timeout_control"])
+        validate(
+            trace,
+            load=trace["load"],
+            cutoff_ns=trace["cutoff_ns"],
+            seal_coordinate=trace["seal_coordinate"],
+            timeout_control=trace["timeout_control"],
+        )
     except (KeyError, TypeError) as error:
         raise ValueError("malformed shutdown input") from error
 
@@ -70,14 +105,19 @@ def _validate_embedded(trace):
 def effective(trace):
     """Return replay-effective controls and ordered offers for a validated block."""
     _validate_embedded(trace)
-    return {key: trace[key] for key in ("cutoff_ns", "seal_ns", "timeout_control", "offers")}
+    return {
+        key: trace[key] for key in ("cutoff_ns", "seal_ns", "timeout_control", "offers")
+    }
 
 
 def wire(trace):
     """Serialize a validated input for a successor-native reader."""
     _validate_embedded(trace)
-    rows = [f"shutdown-successor-v1 {trace['cutoff_ns']} {trace['seal_ns']} "
-            f"{int(trace['timeout_control'])} 0 {len(trace['offers'])}"]
-    rows.extend(f"{offer['id']} {offer['offer_ns']} work 0 0 0"
-                for offer in trace["offers"])
+    rows = [
+        f"shutdown-successor-v1 {trace['cutoff_ns']} {trace['seal_ns']} "
+        f"{int(trace['timeout_control'])} 0 {len(trace['offers'])}"
+    ]
+    rows.extend(
+        f"{offer['id']} {offer['offer_ns']} work 0 0 0" for offer in trace["offers"]
+    )
     return "\n".join(rows) + "\n"

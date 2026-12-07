@@ -159,6 +159,15 @@ force pushes, or `git commit --no-verify`.
 - Document allocation, blocking, and exception behavior for any API used on
   a scheduling hot path.
 
+## Python conventions
+
+- Use Black 25.1.0 with its default style for tracked `.py` files. Follow
+  the [Python formatting workflow](README.md#format-python-sources) to
+  install the pinned formatter, format changes, and verify them before
+  committing.
+- Keep the formatting check in the pre-commit hook chain. The hook checks
+  staged Python contents so partially staged edits receive the same check.
+
 ## Graph-based execution protocol
 
 Before planning or executing a substantial task, or launching any worker or

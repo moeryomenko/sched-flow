@@ -14,7 +14,13 @@ import subprocess
 import sys
 import tempfile
 
-from format_context import DATABASE_NAME, Snapshot, VIRTUAL_ROOT, contained, load_database
+from format_context import (
+    DATABASE_NAME,
+    Snapshot,
+    VIRTUAL_ROOT,
+    contained,
+    load_database,
+)
 from format_toolchain import command, project_runtime, verify_version
 
 
@@ -23,12 +29,24 @@ SUFFIXES = {".c", ".cpp", ".h", ".hpp"}
 BUILD = Path("build/format")
 RECIPE = BUILD / "format-recipes"
 EXECUTION_HEADERS = {
-    "dependent-operations", "execution-transitions", "fan-in", "inline-senders",
-    "normalization", "split", "static-operation-storage",
+    "dependent-operations",
+    "execution-transitions",
+    "fan-in",
+    "inline-senders",
+    "normalization",
+    "split",
+    "static-operation-storage",
 }
 PRIVATE_INCLUDES = (
-    "src/control", "src/cpu/admission", "src/cpu/kernels", "src/cpu/workers",
-    "src/io", "src/io/files", "src/io/uring", "src/net", "src/runtime",
+    "src/control",
+    "src/cpu/admission",
+    "src/cpu/kernels",
+    "src/cpu/workers",
+    "src/io",
+    "src/io/files",
+    "src/io/uring",
+    "src/net",
+    "src/runtime",
 )
 
 
@@ -53,7 +71,8 @@ def context_for(path, known, recipe):
     if file in known:
         return [], None
     if path == Path("include/sched-flow/execution.hpp") or (
-        path.parent == Path("include/sched-flow/detail") and path.stem in EXECUTION_HEADERS
+        path.parent == Path("include/sched-flow/detail")
+        and path.stem in EXECUTION_HEADERS
     ):
         tu = "/src/tests/execution/execution.cpp"
         if tu not in known:
@@ -71,8 +90,10 @@ def context_for(path, known, recipe):
     if "consumer" not in path.parts:
         flags.extend(f"-I/src/{include}" for include in PRIVATE_INCLUDES)
     flags.append(f"-I/src/{BUILD}/tests/uring-fixture")
-    if path in {Path("include/sched-flow/ext/scope.hpp"),
-                Path("include/sched-flow/detail/scope-spawn.hpp")}:
+    if path in {
+        Path("include/sched-flow/ext/scope.hpp"),
+        Path("include/sched-flow/detail/scope-spawn.hpp"),
+    }:
         return ["--tu", "/src/tests/consumer/scope.cpp"], flags[2:]
     if path.as_posix().startswith("tests/static/") or path in {
         Path("tests/consumer/static-child-operations.cpp"),
@@ -90,14 +111,21 @@ def context_for(path, known, recipe):
 def run_formatter(base, path, context, data, args):
     options, flags = context
     invocation = [
-        *base, "--mode=full", "--verify-parse", "--style=file:/src/.clang-format",
-        "--wsl-config=/src/.clang-wsl", f"--assume-filename=/src/{path}", *options,
+        *base,
+        "--mode=full",
+        "--verify-parse",
+        "--style=file:/src/.clang-format",
+        "--wsl-config=/src/.clang-wsl",
+        f"--assume-filename=/src/{path}",
+        *options,
     ]
     if args.allow_wsl_only:
         invocation.append("--fallback-wsl-only")
     invocation.extend(["-p", "/database"] if flags is None else ["--", *flags])
     try:
-        process = subprocess.run(invocation, input=data, capture_output=True, timeout=args.timeout)
+        process = subprocess.run(
+            invocation, input=data, capture_output=True, timeout=args.timeout
+        )
     except subprocess.TimeoutExpired as error:
         return None, (error.stderr or b"") + b"formatter timed out\n"
     if process.returncode:
@@ -157,17 +185,29 @@ def publish(snapshot, originals, results, journal):
         # Stage files in their destination directories for same-filesystem rename.
         # Directory membership verification allows only this run's staged names.
         for folder, (resolved, entries) in snapshot.directories.items():
-            added = [temp.name for temp in (*staged.values(), *backups.values())
-                     if temp.parent == folder]
+            added = [
+                temp.name
+                for temp in (*staged.values(), *backups.values())
+                if temp.parent == folder
+            ]
             if added:
-                snapshot.directories[folder] = (resolved, tuple(sorted((*entries, *added))))
+                snapshot.directories[folder] = (
+                    resolved,
+                    tuple(sorted((*entries, *added))),
+                )
         snapshot.verify()
         if staged:
-            record = json.dumps([
-                {"source": str(target), "staged": str(staged[target]),
-                 "original": str(backups[target])}
-                for target in staged
-            ], indent=2).encode()
+            record = json.dumps(
+                [
+                    {
+                        "source": str(target),
+                        "staged": str(staged[target]),
+                        "original": str(backups[target]),
+                    }
+                    for target in staged
+                ],
+                indent=2,
+            ).encode()
             marker = stage_file(journal, record, 0o600)
             try:
                 os.replace(marker, journal)
@@ -177,10 +217,15 @@ def publish(snapshot, originals, results, journal):
         try:
             for target, temp in staged.items():
                 path = target.relative_to(snapshot.root)
-                if (target.is_symlink() or target.read_bytes() != originals[path]
-                        or target.stat().st_mode != snapshot.inputs[target][1]):
+                if (
+                    target.is_symlink()
+                    or target.read_bytes() != originals[path]
+                    or target.stat().st_mode != snapshot.inputs[target][1]
+                ):
                     raise ValueError(f"source changed before publication: {path}")
-                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+                mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+                )
                 try:
                     os.replace(temp, target)
                     published.append(target)
@@ -195,8 +240,10 @@ def publish(snapshot, originals, results, journal):
                     os.replace(backups[target], target)
                 except (OSError, ValueError) as error:
                     preserve.add(backups[target])
-                    print(f"{target}: rollback failed ({error}), original in {backups[target]}",
-                          file=sys.stderr)
+                    print(
+                        f"{target}: rollback failed ({error}), original in {backups[target]}",
+                        file=sys.stderr,
+                    )
             raise
     finally:
         for temp in (*staged.values(), *backups.values()):
@@ -213,7 +260,9 @@ def format_tree(args, root, journal=None):
         runtime = temp / "runtime"
         manifest = project_runtime(args.formatter, runtime)
         tracked = tracked_inputs(root)
-        paths = sorted(set(args.paths or [path for path in tracked if path.suffix in SUFFIXES]))
+        paths = sorted(
+            set(args.paths or [path for path in tracked if path.suffix in SUFFIXES])
+        )
         for path in paths:
             if path not in tracked or path.suffix not in SUFFIXES:
                 raise ValueError(f"not a tracked C/C++ file: {path}")
@@ -223,15 +272,20 @@ def format_tree(args, root, journal=None):
             if path.suffix in SUFFIXES or path.name in {".clang-format", ".clang-wsl"}:
                 snapshot.copy(root / path)
         recipe = None
-        recipe_dir = args.recipe_include or (RECIPE if (root / RECIPE).is_dir() else None)
+        recipe_dir = args.recipe_include or (
+            RECIPE if (root / RECIPE).is_dir() else None
+        )
         if recipe_dir:
             resolved = contained(root / recipe_dir, root, "recipe directory")
             recipe = snapshot.virtual(resolved)
             snapshot.tree(resolved)
 
-        entries = load_database(args.build_dir or [BUILD], snapshot,
-                                [Path(path) for path in manifest["external_roots"]],
-                                manifest["compilers"])
+        entries = load_database(
+            args.build_dir or [BUILD],
+            snapshot,
+            [Path(path) for path in manifest["external_roots"]],
+            manifest["compilers"],
+        )
         database = temp / "database"
         database.mkdir()
         (database / DATABASE_NAME).write_text(json.dumps(entries), encoding="utf-8")
@@ -249,7 +303,9 @@ def format_tree(args, root, journal=None):
                 os.utime(target, ns=(0, 0))
             second = format_pass(pool, base, paths, contexts, results, args)
         if second != results:
-            unstable = ", ".join(str(path) for path in paths if second[path] != results[path])
+            unstable = ", ".join(
+                str(path) for path in paths if second[path] != results[path]
+            )
             raise ValueError("non-idempotent formatter output: " + unstable)
         snapshot.verify()
         if args.mode == "check":
@@ -269,17 +325,34 @@ def prepare(root, jobs, clang_dir):
     clang_dir = clang_dir.resolve(strict=True)
     if not (clang_dir / "ClangConfig.cmake").is_file():
         raise ValueError(f"ClangConfig.cmake missing from {clang_dir}")
-    subprocess.run(["cmake", "--preset", "format", f"-DClang_DIR={clang_dir}"],
-                   cwd=root, check=True)
-    subprocess.run(["cmake", "--build", str(BUILD), "--target", "sched-flow-compiler",
-                    "--parallel", str(jobs)], cwd=root, check=True)
+    subprocess.run(
+        ["cmake", "--preset", "format", f"-DClang_DIR={clang_dir}"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(BUILD),
+            "--target",
+            "sched-flow-compiler",
+            "--parallel",
+            str(jobs),
+        ],
+        cwd=root,
+        check=True,
+    )
     tool = root / BUILD / "tools/compiler/sched-flow-compiler"
     manifest = BUILD / "package/features-selected.json"
     for plan in ("recipe", "ranges"):
         output = root / RECIPE / plan
         output.mkdir(parents=True, exist_ok=True)
-        subprocess.run([tool, "generate", f"tests/compiler/consumer/{plan}.cpp",
-                        manifest, output], cwd=root, check=True)
+        subprocess.run(
+            [tool, "generate", f"tests/compiler/consumer/{plan}.cpp", manifest, output],
+            cwd=root,
+            check=True,
+        )
 
 
 def interrupt(signum, _frame):
@@ -291,19 +364,30 @@ def main():
     parser.add_argument("mode", choices=("write", "check", "prepare"))
     parser.add_argument("paths", nargs="*", type=Path)
     parser.add_argument("--formatter", type=Path)
-    parser.add_argument("--clang-dir", type=Path, help="installed Clang CMake package for prepare")
+    parser.add_argument(
+        "--clang-dir", type=Path, help="installed Clang CMake package for prepare"
+    )
     parser.add_argument("--build-dir", action="append", type=Path)
     parser.add_argument("--recipe-include", type=Path)
     parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--timeout", type=int, default=120, help="seconds per formatter invocation")
-    parser.add_argument("--allow-wsl-only", action="store_true", help="local-only fallback policy")
+    parser.add_argument(
+        "--timeout", type=int, default=120, help="seconds per formatter invocation"
+    )
+    parser.add_argument(
+        "--allow-wsl-only", action="store_true", help="local-only fallback policy"
+    )
     args = parser.parse_intermixed_args()
     if args.jobs < 1 or args.timeout < 1:
         parser.error("--jobs and --timeout must be positive")
     if args.mode != "prepare" and args.formatter is None:
         parser.error("--formatter is required")
-    if args.mode == "prepare" and (args.paths or args.build_dir or args.recipe_include
-                                   or args.allow_wsl_only or args.formatter):
+    if args.mode == "prepare" and (
+        args.paths
+        or args.build_dir
+        or args.recipe_include
+        or args.allow_wsl_only
+        or args.formatter
+    ):
         parser.error("prepare uses only the canonical formatting preset")
     if args.mode == "prepare" and args.clang_dir is None:
         parser.error("prepare requires --clang-dir")
@@ -313,13 +397,21 @@ def main():
     try:
         with worktree_lock(ROOT) as journal:
             if journal.exists():
-                raise ValueError(f"interrupted publication requires recovery: {journal}")
+                raise ValueError(
+                    f"interrupted publication requires recovery: {journal}"
+                )
             if args.mode == "prepare":
                 prepare(ROOT, args.jobs, args.clang_dir)
                 return 0
             return format_tree(args, ROOT, journal)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
-            KeyboardInterrupt) as error:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+        KeyboardInterrupt,
+    ) as error:
         print(f"format: {error}", file=sys.stderr)
         return 2
 

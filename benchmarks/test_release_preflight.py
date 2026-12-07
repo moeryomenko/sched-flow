@@ -127,9 +127,14 @@ class ReleasePlanTests(unittest.TestCase):
                 with self.subTest(command=args[0]):
                     run = subprocess.run(
                         [
-                            sys.executable, "-B", str(Path(release.__file__)), *args,
-                            "--key-file", str(path / "nonexistent-key"),
-                            "--audit-key-file", str(path / "nonexistent-audit-key"),
+                            sys.executable,
+                            "-B",
+                            str(Path(release.__file__)),
+                            *args,
+                            "--key-file",
+                            str(path / "nonexistent-key"),
+                            "--audit-key-file",
+                            str(path / "nonexistent-audit-key"),
                         ],
                         capture_output=True,
                         text=True,

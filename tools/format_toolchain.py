@@ -27,22 +27,34 @@ def copy_verified(source, target, expected, *, executable=False):
 
 def project_runtime(formatter, runtime):
     manifest = json.loads(MANIFEST.read_bytes())
-    copy_verified(formatter, runtime / FORMATTER[1:], manifest["formatter_sha256"],
-                  executable=True)
+    copy_verified(
+        formatter,
+        runtime / FORMATTER[1:],
+        manifest["formatter_sha256"],
+        executable=True,
+    )
     for name, digest in manifest["system_files"].items():
-        copy_verified(Path(name), runtime / name[1:], digest,
-                      executable=name in {LOADER, "/usr/bin/clang-23"})
+        copy_verified(
+            Path(name),
+            runtime / name[1:],
+            digest,
+            executable=name in {LOADER, "/usr/bin/clang-23"},
+        )
     (runtime / "usr/bin/clang").symlink_to("clang-23")
     (runtime / "usr/bin/clang++").symlink_to("clang-23")
     for package, group_digest in sorted(manifest["system_header_packages"].items()):
         paths = {}
-        with gzip.open(Path("/var/lib/pacman/local") / package / "mtree", "rt") as listing:
+        with gzip.open(
+            Path("/var/lib/pacman/local") / package / "mtree", "rt"
+        ) as listing:
             for line in listing:
                 fields = line.rstrip().split()
                 if not fields or not fields[0].startswith("./"):
                     continue
                 path = Path("/" + fields[0][2:])
-                if not any(path.is_relative_to(base) for base in manifest["external_roots"]):
+                if not any(
+                    path.is_relative_to(base) for base in manifest["external_roots"]
+                ):
                     continue
                 for field in fields[1:]:
                     if field.startswith("sha256digest="):
@@ -58,17 +70,45 @@ def project_runtime(formatter, runtime):
 
 def command(runtime, sources, *, directory="/src"):
     return [
-        BWRAP, "--die-with-parent", "--clearenv", "--setenv", "LC_ALL", "C",
-        "--setenv", "SOURCE_DATE_EPOCH", "0", "--ro-bind", str(runtime / "usr"), "/usr",
-        "--ro-bind", str(runtime / "formatter"), FORMATTER, "--ro-bind", str(sources), "/src",
-        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
-        "--chdir", directory, "--", LOADER, "--inhibit-cache", "--library-path", "/usr/lib",
+        BWRAP,
+        "--die-with-parent",
+        "--clearenv",
+        "--setenv",
+        "LC_ALL",
+        "C",
+        "--setenv",
+        "SOURCE_DATE_EPOCH",
+        "0",
+        "--ro-bind",
+        str(runtime / "usr"),
+        "/usr",
+        "--ro-bind",
+        str(runtime / "formatter"),
+        FORMATTER,
+        "--ro-bind",
+        str(sources),
+        "/src",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib64",
+        "--chdir",
+        directory,
+        "--",
+        LOADER,
+        "--inhibit-cache",
+        "--library-path",
+        "/usr/lib",
         FORMATTER,
     ]
 
 
 def verify_version(base, manifest):
-    result = subprocess.run([*base, "--version"], capture_output=True, timeout=30, check=True)
+    result = subprocess.run(
+        [*base, "--version"], capture_output=True, timeout=30, check=True
+    )
     expected = f'clang-wsl-format {manifest["clang_wsl"]} (LLVM {manifest["llvm"]},'
     if not result.stdout.decode().startswith(expected):
         raise ValueError("unexpected formatter version from pinned runtime")

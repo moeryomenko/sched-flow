@@ -19,13 +19,22 @@ class NativeEvidenceTest(SigningFixture, unittest.TestCase):
         plan_raw = encoded(dict(format="successor-native-score-plan-v1", plan=plan))
         key = tuple(plan["cell"])
         manifest = json.loads(args["phase_manifest_bytes"])
-        manifest["cells"] = [dict(family=key[0], case=key[1], load=key[2], score_plan_sha256=digest(plan_raw))]
+        manifest["cells"] = [
+            dict(
+                family=key[0],
+                case=key[1],
+                load=key[2],
+                score_plan_sha256=digest(plan_raw),
+            )
+        ]
         manifest_raw = encoded(manifest)
         trust = json.loads(args["trust_bytes"])
         trust["phase_manifest_sha256"] = digest(manifest_raw)
         args.update(phase_manifest_bytes=manifest_raw, trust_bytes=encoded(trust))
         args["expected_trust_sha256"] = digest(args["trust_bytes"])
-        plan_index = request.canonical([dict(family=key[0], case=key[1], load=key[2], sha256=digest(plan_raw))])
+        plan_index = request.canonical(
+            [dict(family=key[0], case=key[1], load=key[2], sha256=digest(plan_raw))]
+        )
         original = json.loads(args["original_request_bytes"])
         original["score_plan_sha256"] = digest(plan_index)
         original["manifest_sha256"] = digest(manifest_raw)
@@ -33,29 +42,76 @@ class NativeEvidenceTest(SigningFixture, unittest.TestCase):
         attempts = []
         for slot in plan["slots"]:
             slot_hash = request.sha(request.canonical(slot))
-            original["attempts"].append(dict(family=key[0], case=key[1], load=key[2],
-                slot_id=slot["id"], order=slot["order"], descriptor_sha256=slot_hash,
-                effective_block_sha256=[native_geometry._digest(native_matrix._project(plan, b)) for b in slot["blocks"]],
-                arms=["fixed", "candidate"] if slot["order"] == "fixed-first" else ["candidate", "fixed"]))
-            attempts.append(dict(slot_id=slot["id"], order=slot["order"], descriptor_sha256=slot_hash,
-                                 fixed_index_sha256="1" * 64, candidate_index_sha256="2" * 64))
+            original["attempts"].append(
+                dict(
+                    family=key[0],
+                    case=key[1],
+                    load=key[2],
+                    slot_id=slot["id"],
+                    order=slot["order"],
+                    descriptor_sha256=slot_hash,
+                    effective_block_sha256=[
+                        native_geometry._digest(native_matrix._project(plan, b))
+                        for b in slot["blocks"]
+                    ],
+                    arms=(
+                        ["fixed", "candidate"]
+                        if slot["order"] == "fixed-first"
+                        else ["candidate", "fixed"]
+                    ),
+                )
+            )
+            attempts.append(
+                dict(
+                    slot_id=slot["id"],
+                    order=slot["order"],
+                    descriptor_sha256=slot_hash,
+                    fixed_index_sha256="1" * 64,
+                    candidate_index_sha256="2" * 64,
+                )
+            )
         original_raw = encoded(original)
-        args.update(original_request_bytes=original_raw, expected_original_request_sha256=digest(original_raw))
-        descriptor = dict(format="successor-native-evidence-v1", phase=plan["phase"], cell=list(key),
-                          score_plan_sha256=digest(plan_raw), manifest_sha256=digest(manifest_raw), attempts=attempts)
+        args.update(
+            original_request_bytes=original_raw,
+            expected_original_request_sha256=digest(original_raw),
+        )
+        descriptor = dict(
+            format="successor-native-evidence-v1",
+            phase=plan["phase"],
+            cell=list(key),
+            score_plan_sha256=digest(plan_raw),
+            manifest_sha256=digest(manifest_raw),
+            attempts=attempts,
+        )
         args.pop("descriptor_sha256s")
-        result = dict(acceptance_args=args, expected_cells=[key], plan_bytes=[plan_raw],
-                      plan_pins={key: digest(plan_raw)}, plan_index_bytes=plan_index,
-                      descriptor_bytes=[encoded(descriptor)], limits=limits)
+        result = dict(
+            acceptance_args=args,
+            expected_cells=[key],
+            plan_bytes=[plan_raw],
+            plan_pins={key: digest(plan_raw)},
+            plan_index_bytes=plan_index,
+            descriptor_bytes=[encoded(descriptor)],
+            limits=limits,
+        )
         self.resign_descriptor(result)
         return result
 
     def resign_descriptor(self, data):
         args = data["acceptance_args"]
-        index = encoded(dict(format="release-evidence-index-v3", manifest_sha256=digest(args["phase_manifest_bytes"]),
-                             entries=[dict(path="descriptor", sha256=digest(data["descriptor_bytes"][0]))]))
+        index = encoded(
+            dict(
+                format="release-evidence-index-v3",
+                manifest_sha256=digest(args["phase_manifest_bytes"]),
+                entries=[
+                    dict(path="descriptor", sha256=digest(data["descriptor_bytes"][0]))
+                ],
+            )
+        )
         acceptance = json.loads(args["acceptance_request_bytes"])
-        acceptance.update(request_sha256=args["expected_original_request_sha256"], evidence_index_sha256=digest(index))
+        acceptance.update(
+            request_sha256=args["expected_original_request_sha256"],
+            evidence_index_sha256=digest(index),
+        )
         args["evidence_index_bytes"] = index
         self.resign(args, encoded(acceptance))
 
@@ -66,10 +122,12 @@ class NativeEvidenceTest(SigningFixture, unittest.TestCase):
         self.assertEqual(result["plans"][0]["phase"], "calibration")
 
     def test_rejects_reendorsed_wrong_scope_missing_arm_and_order(self):
-        for change in (lambda d: d.update(phase="held-out"),
-                       lambda d: d["attempts"][0].update(fixed_index_sha256=None),
-                       lambda d: d["attempts"].reverse(),
-                       lambda d: d.update(format="release-evidence-v3")):
+        for change in (
+            lambda d: d.update(phase="held-out"),
+            lambda d: d["attempts"][0].update(fixed_index_sha256=None),
+            lambda d: d["attempts"].reverse(),
+            lambda d: d.update(format="release-evidence-v3"),
+        ):
             args = self.make()
             descriptor = json.loads(args["descriptor_bytes"][0])
             change(descriptor)
@@ -106,7 +164,9 @@ class NativeEvidenceTest(SigningFixture, unittest.TestCase):
         original = json.loads(bad["acceptance_args"]["original_request_bytes"])
         original["attempts"][0]["effective_block_sha256"] = ["f" * 64]
         raw = encoded(original)
-        bad["acceptance_args"].update(original_request_bytes=raw, expected_original_request_sha256=digest(raw))
+        bad["acceptance_args"].update(
+            original_request_bytes=raw, expected_original_request_sha256=digest(raw)
+        )
         self.resign_descriptor(bad)
         with self.assertRaisesRegex(ValueError, "attempt sequence"):
             native_evidence.validate(**bad)

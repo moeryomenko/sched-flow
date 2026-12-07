@@ -49,29 +49,47 @@ def uint(value):
 
 
 def members(value, fields):
-    require(isinstance(value, dict) and value.keys() == set(fields),
-            "unexpected receipt fields")
+    require(
+        isinstance(value, dict) and value.keys() == set(fields),
+        "unexpected receipt fields",
+    )
 
 
 def id_list(value):
-    require(isinstance(value, list) and value and
-            [uint(item) for item in value] == sorted(set(value)),
-            "invalid CPU set")
+    require(
+        isinstance(value, list)
+        and value
+        and [uint(item) for item in value] == sorted(set(value)),
+        "invalid CPU set",
+    )
     return set(value)
 
 
 def validate_topology(place):
-    members(place, ("online_cpus", "effective_cpus", "foreground_cpu",
-                    "producer_cpu", "sibling_cpu", "foreground_core",
-                    "producer_core", "sibling_core", "llc"))
+    members(
+        place,
+        (
+            "online_cpus",
+            "effective_cpus",
+            "foreground_cpu",
+            "producer_cpu",
+            "sibling_cpu",
+            "foreground_core",
+            "producer_core",
+            "sibling_core",
+            "llc",
+        ),
+    )
     allowed = id_list(place["effective_cpus"])
     online = id_list(place["online_cpus"])
     primary, peer, producer = (
         uint(place[key]) for key in ("foreground_cpu", "sibling_cpu", "producer_cpu")
     )
-    require(len({primary, peer, producer}) == 3 and
-            {primary, peer, producer} <= allowed <= online,
-            "CPU roles are not distinct, allowed and online")
+    require(
+        len({primary, peer, producer}) == 3
+        and {primary, peer, producer} <= allowed <= online,
+        "CPU roles are not distinct, allowed and online",
+    )
     cores = [place[key] for key in ("foreground_core", "sibling_core", "producer_core")]
     for core in cores:
         members(core, ("siblings", "package", "core"))
@@ -79,82 +97,151 @@ def validate_topology(place):
         uint(core["package"])
         uint(core["core"])
     foreground, sibling, coordinator = cores
-    require(foreground == sibling and
-            {primary, peer} <= set(foreground["siblings"]) and
-            producer not in foreground["siblings"] and
-            producer in coordinator["siblings"] and
-            not set(coordinator["siblings"]) & set(foreground["siblings"]) and
-            (coordinator["package"], coordinator["core"]) !=
-            (foreground["package"], foreground["core"]),
-            "topology does not establish siblings and a separate coordinator")
+    require(
+        foreground == sibling
+        and {primary, peer} <= set(foreground["siblings"])
+        and producer not in foreground["siblings"]
+        and producer in coordinator["siblings"]
+        and not set(coordinator["siblings"]) & set(foreground["siblings"])
+        and (coordinator["package"], coordinator["core"])
+        != (foreground["package"], foreground["core"]),
+        "topology does not establish siblings and a separate coordinator",
+    )
     llc = place["llc"]
     members(llc, ("level", "bytes", "line_bytes", "shared_cpus"))
-    require(all(uint(llc[key]) for key in ("level", "bytes", "line_bytes"))
-            and {primary, peer} <= id_list(llc["shared_cpus"]),
-            "invalid shared cache evidence")
+    require(
+        all(uint(llc[key]) for key in ("level", "bytes", "line_bytes"))
+        and {primary, peer} <= id_list(llc["shared_cpus"]),
+        "invalid shared cache evidence",
+    )
     return primary, peer, producer
 
 
 def validate_arm(arm, permits):
-    members(arm, ("version", "workload", "binary_sha256", "boot_id",
-                  "topology", "start_ns", "end_ns", "native"))
-    require(uint(arm["version"]) == VERSION and arm["workload"] == WORKLOAD,
-            "unexpected development workload")
-    require(isinstance(arm["binary_sha256"], str)
-            and re.fullmatch(r"[a-f0-9]{64}", arm["binary_sha256"]),
-            "missing native binary digest")
-    require(isinstance(arm["boot_id"], str)
-            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", arm["boot_id"]),
-            "missing host boot identity")
+    members(
+        arm,
+        (
+            "version",
+            "workload",
+            "binary_sha256",
+            "boot_id",
+            "topology",
+            "start_ns",
+            "end_ns",
+            "native",
+        ),
+    )
+    require(
+        uint(arm["version"]) == VERSION and arm["workload"] == WORKLOAD,
+        "unexpected development workload",
+    )
+    require(
+        isinstance(arm["binary_sha256"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", arm["binary_sha256"]),
+        "missing native binary digest",
+    )
+    require(
+        isinstance(arm["boot_id"], str)
+        and re.fullmatch(
+            r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", arm["boot_id"]
+        ),
+        "missing host boot identity",
+    )
     primary, peer, producer = validate_topology(arm["topology"])
     native = arm["native"]
-    members(native, (*RESOURCES, "primary_cpu", "sibling_cpu", "permit_limit",
-                     "active_permits", "drained_permits", "elements",
-                     "sample_ns", "release_ns", "join_ns",
-                     "coordinator", "events"))
-    require((uint(native["primary_cpu"]), uint(native["sibling_cpu"])) ==
-            (primary, peer), "runtime sibling binding differs from topology")
-    require(uint(native["permit_limit"]) == uint(native["active_permits"]) == permits
-            and uint(native["drained_permits"]) == 0,
-            "requested permit policy was not saturated and drained")
+    members(
+        native,
+        (
+            *RESOURCES,
+            "primary_cpu",
+            "sibling_cpu",
+            "permit_limit",
+            "active_permits",
+            "drained_permits",
+            "elements",
+            "sample_ns",
+            "release_ns",
+            "join_ns",
+            "coordinator",
+            "events",
+        ),
+    )
+    require(
+        (uint(native["primary_cpu"]), uint(native["sibling_cpu"])) == (primary, peer),
+        "runtime sibling binding differs from topology",
+    )
+    require(
+        uint(native["permit_limit"]) == uint(native["active_permits"]) == permits
+        and uint(native["drained_permits"]) == 0,
+        "requested permit policy was not saturated and drained",
+    )
     limits = {name: uint(native[name]) for name in RESOURCES}
-    require(limits["runtime_threads"] == 4 and limits["root_bytes"] == 4096
-            and all(limits.values()), "invalid runtime resources")
-    require(uint(native["elements"]) == AFFINE_ELEMENTS,
-            "native workload geometry differs")
+    require(
+        limits["runtime_threads"] == 4
+        and limits["root_bytes"] == 4096
+        and all(limits.values()),
+        "invalid runtime resources",
+    )
+    require(
+        uint(native["elements"]) == AFFINE_ELEMENTS, "native workload geometry differs"
+    )
     observation = native["coordinator"]
     members(observation, (*COORDINATOR, "initial_cpu", "final_cpu"))
-    require(uint(observation["samples"]) == 2
-            and uint(observation["observed_migrations"]) == 0
-            and observation["affinity_verified"] is True
-            and uint(observation["initial_cpu"]) == uint(observation["final_cpu"]) == producer,
-            "coordinator placement was not verified")
+    require(
+        uint(observation["samples"]) == 2
+        and uint(observation["observed_migrations"]) == 0
+        and observation["affinity_verified"] is True
+        and uint(observation["initial_cpu"])
+        == uint(observation["final_cpu"])
+        == producer,
+        "coordinator placement was not verified",
+    )
 
     start, end = uint(arm["start_ns"]), uint(arm["end_ns"])
-    sample, release, joined = (uint(native[key]) for key in ("sample_ns", "release_ns", "join_ns"))
+    sample, release, joined = (
+        uint(native[key]) for key in ("sample_ns", "release_ns", "join_ns")
+    )
     require(start <= sample <= release < joined <= end, "invalid trial chronology")
     events = native["events"]
-    require(isinstance(events, list) and len(events) == OFFER_COUNT,
-            "incomplete offer ledger")
+    require(
+        isinstance(events, list) and len(events) == OFFER_COUNT,
+        "incomplete offer ledger",
+    )
     held = set()
     next_submit = start
     cpu_free = {primary: start, peer: start}
     work_by_cpu = {primary: [], peer: []}
     for index, event in enumerate(events):
-        members(event, ("id", "cpu", "submit_ns", "decision_ns", "enter_ns",
-                        "end_ns", "finish_ns", "sum"))
-        expected = sum(2 * ((index + element) % 97) + 127
-                       for element in range(AFFINE_ELEMENTS))
+        members(
+            event,
+            (
+                "id",
+                "cpu",
+                "submit_ns",
+                "decision_ns",
+                "enter_ns",
+                "end_ns",
+                "finish_ns",
+                "sum",
+            ),
+        )
+        expected = sum(
+            2 * ((index + element) % 97) + 127 for element in range(AFFINE_ELEMENTS)
+        )
         require(uint(event["sum"]) == expected, "native affine output differs")
         require(uint(event["id"]) == index, "offer ledger is out of order")
         cpu = uint(event["cpu"])
         require(cpu in cpu_free, "vector work escaped expected siblings")
         submit, decision, enter, ended, finish = (
-            uint(event[key]) for key in ("submit_ns", "decision_ns", "enter_ns", "end_ns", "finish_ns")
+            uint(event[key])
+            for key in ("submit_ns", "decision_ns", "enter_ns", "end_ns", "finish_ns")
         )
-        require(next_submit <= submit <= decision <= sample and
-                submit <= enter <= ended <= finish <= joined and release <= ended,
-                "invalid offer, dispatch or drain chronology")
+        require(
+            next_submit <= submit <= decision <= sample
+            and submit <= enter <= ended <= finish <= joined
+            and release <= ended,
+            "invalid offer, dispatch or drain chronology",
+        )
         next_submit = decision
         if enter <= sample:
             require(cpu not in held, "same sibling claimed simultaneous held work")
@@ -173,8 +260,10 @@ def validate_arm(arm, permits):
         ):
             require(last_finish <= enter, "one-permit arm ran overlapping work")
             last_finish = finish
-    require(len(held) == permits < len(events),
-            "receipt does not observe simultaneous sibling saturation and queued work")
+    require(
+        len(held) == permits < len(events),
+        "receipt does not observe simultaneous sibling saturation and queued work",
+    )
     return limits
 
 
@@ -186,7 +275,10 @@ def audit(pair):
     require(fixed_limits == candidate_limits, "unmatched runtime resources")
     for field in ("version", "workload", "binary_sha256", "boot_id", "topology"):
         require(fixed[field] == candidate[field], f"unmatched {field}")
-    require(fixed["end_ns"] <= candidate["start_ns"], "trial arms overlap or run out of order")
+    require(
+        fixed["end_ns"] <= candidate["start_ns"],
+        "trial arms overlap or run out of order",
+    )
     return {
         "status": "development-observed",
         "contrast": {"core_permits": [1, 2]},
@@ -202,22 +294,31 @@ def digest(path):
 
 
 def capture(binary, place, permits):
-    arguments = [place[key] for key in ("foreground_cpu", "sibling_cpu", "producer_cpu")]
+    arguments = [
+        place[key] for key in ("foreground_cpu", "sibling_cpu", "producer_cpu")
+    ]
     before, boot = digest(binary), BOOT_ID.read_text().strip()
     start = time.monotonic_ns()
     result = subprocess.run(
         [str(binary), *map(str, (*arguments, permits))],
-        capture_output=True, timeout=20, check=False,
+        capture_output=True,
+        timeout=20,
+        check=False,
     )
     end = time.monotonic_ns()
     if result.returncode == 77:
         raise Unsupported(result.stderr.decode(errors="replace").strip())
-    require(result.returncode == 0,
-            f"native SMT trial failed: {result.stderr.decode(errors='replace').strip()}")
+    require(
+        result.returncode == 0,
+        f"native SMT trial failed: {result.stderr.decode(errors='replace').strip()}",
+    )
     require(len(result.stdout) <= MAX_RECEIPT_BYTES, "oversized native capture")
-    require(digest(binary) == before and BOOT_ID.read_text().strip() == boot and
-            topology(arguments[0], arguments[2], arguments[1], True) == place,
-            "binary, topology or boot changed during capture")
+    require(
+        digest(binary) == before
+        and BOOT_ID.read_text().strip() == boot
+        and topology(arguments[0], arguments[2], arguments[1], True) == place,
+        "binary, topology or boot changed during capture",
+    )
     return {
         "version": VERSION,
         "workload": WORKLOAD,
@@ -245,8 +346,10 @@ def main():
         if args.command == "run":
             place = topology(args.cpu, args.coordinator_cpu, args.sibling_cpu, True)
             binary = args.binary.resolve(strict=True)
-            pair = {arm: capture(binary, place, permits)
-                    for arm, permits in (("fixed", 1), ("candidate", 2))}
+            pair = {
+                arm: capture(binary, place, permits)
+                for arm, permits in (("fixed", 1), ("candidate", 2))
+            }
             audit(pair)
             print(encode(pair))
         else:
