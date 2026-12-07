@@ -8,13 +8,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <span>
 
 namespace sched_flow::memory::detail {
 
-// Caller-owned, stable until its directory entry is erased. Future remote
-// publication must take a directory guard before a slab lock; erase must not
-// hold that lock. Only the worker may mutate the fields below in this stage.
+// Caller-owned, stable until its directory entry is erased. Remote publication
+// takes a directory guard before the slab mutex; erase must not hold that
+// mutex. Only the worker may mutate fields other than the protected pending
+// list.
 struct worker_slab {
   struct free_node {
     free_node *next;
@@ -27,18 +29,21 @@ struct worker_slab {
   std::size_t outstanding{};
   free_node *free{};
   worker_slab *next{};
+  std::mutex remote_mutex;
+  free_node *remote_pending{};
 };
 
 // Exclusive worker identity is supplied by the caller and is independent of
-// the executing CPU. Calls require exclusive access by that worker; no remote
-// frees are supported. The reservation, directory and slab records outlive the
-// heap. This heap exclusively owns the reservation window, initially empty
-// slab records, and corresponding directory entries for its lifetime; no other
-// user may reserve subranges or alter permissions. Each allocation must be
-// locally freed before destruction. Allocation
-// returns null on invalid input or exhaustion; no operation throws. Refills
-// can block in the directory and kernel. A nonempty slab allocation only
-// follows owner-local pointers and changes owner-local counters.
+// the executing CPU. Owner operations require exclusive access by that worker.
+// Remote frees require explicit publication and collection. The reservation,
+// directory and slab records outlive the heap. This heap exclusively owns the
+// reservation window, initially empty slab records, and corresponding directory
+// entries for its lifetime; no other user may reserve subranges or alter
+// permissions. Each allocation must be freed and collected before destruction,
+// and all producers must be quiescent. Allocation returns null on invalid input
+// or exhaustion; no operation throws. Refills can block in the directory and
+// kernel. A nonempty slab allocation only follows owner-local pointers and
+// changes owner-local counters.
 class worker_heap {
 public:
   worker_heap(void *owner, linux_vm::reservation &reservation,
@@ -55,7 +60,7 @@ public:
         bool const erased = directory_.erase(slab.base, slab.size, &slab);
         if (!erased)
           std::abort();
-        slab = {};
+        slab.base = nullptr;
       }
     }
   }
@@ -75,6 +80,52 @@ public:
     if (!slab->free)
       available_[cls->index] = slab->next;
     return node;
+  }
+
+  // p is a live allocation, destroyed and freed exactly once. The directory
+  // and its entry must remain alive through this call.
+  static void deallocate_remote(slab_directory &directory, void *p) noexcept {
+    if (!p)
+      return;
+    auto guard = directory.lookup(p);
+    auto *slab = static_cast<worker_slab *>(guard.get());
+    assert(slab);
+    std::lock_guard lock(slab->remote_mutex);
+    slab->remote_pending =
+        std::construct_at(static_cast<worker_slab::free_node *>(p),
+                          worker_slab::free_node{slab->remote_pending});
+  }
+
+  // Owner-only; examines at most max_slabs and collects at most max_blocks.
+  // Repeated calls visit all records, including after an idle interval.
+  std::size_t collect_remote(std::size_t max_blocks,
+                             std::size_t max_slabs) noexcept {
+    std::size_t collected = 0;
+    for (std::size_t visited = 0;
+         visited < max_slabs && visited < slabs_.size() &&
+         collected < max_blocks;
+         ++visited) {
+      auto &slab = slabs_[collect_cursor_];
+      collect_cursor_ = (collect_cursor_ + 1) % slabs_.size();
+      if (!slab.base)
+        continue;
+      std::lock_guard lock(slab.remote_mutex);
+      while (slab.remote_pending && collected < max_blocks) {
+        auto *node = slab.remote_pending;
+        slab.remote_pending = node->next;
+        bool const was_full = slab.free == nullptr;
+        node->next = slab.free;
+        slab.free = node;
+        assert(slab.outstanding);
+        --slab.outstanding;
+        ++collected;
+        if (was_full) {
+          slab.next = available_[slab.class_index];
+          available_[slab.class_index] = &slab;
+        }
+      }
+    }
+    return collected;
   }
 
   // p must be a live allocation from this heap, freed exactly once by owner.
@@ -119,11 +170,17 @@ private:
     auto *data = window.data() + start;
     if (!reservation_.protect(start, cls.slab_size, true))
       return nullptr;
-    *slab = {
-        owner_, data,    cls.slab_size, cls.index, cls.slab_size / cls.size,
-        0,      nullptr, nullptr};
+    slab->owner = owner_;
+    slab->base = data;
+    slab->size = cls.slab_size;
+    slab->class_index = cls.index;
+    slab->capacity = cls.slab_size / cls.size;
+    slab->outstanding = 0;
+    slab->free = nullptr;
+    slab->next = nullptr;
+    slab->remote_pending = nullptr;
     if (!directory_.insert(data, cls.slab_size, slab)) {
-      *slab = {};
+      slab->base = nullptr;
       // If permission restoration fails, the unused range remains reserved
       // and potentially accessible. Do not reuse it or refill again.
       if (!reservation_.protect(start, cls.slab_size, false))
@@ -145,6 +202,7 @@ private:
   std::span<worker_slab> slabs_;
   std::array<worker_slab *, slab_class_count> available_{};
   std::size_t offset_{};
+  std::size_t collect_cursor_{};
   bool poisoned_{};
 };
 } // namespace sched_flow::memory::detail

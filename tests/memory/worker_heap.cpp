@@ -1,8 +1,10 @@
 #include "../../src/memory/worker_heap.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <sched.h>
+#include <thread>
 #include <vector>
 namespace m = sched_flow::memory::detail;
 namespace vm = sched_flow::memory::linux_vm;
@@ -79,6 +81,47 @@ int main() {
     check(p);
     heap.deallocate(p);
     for (auto block : full)
+      heap.deallocate(block);
+  }
+  {
+    std::array<m::worker_slab, 1> remote_slabs{};
+    m::worker_heap heap(&owner, *reservation, directory, remote_slabs);
+    std::array<void *, 512> blocks{};
+    for (auto &block : blocks) {
+      block = heap.allocate(32, 16);
+      check(block);
+    }
+    std::atomic<bool> start{false};
+    std::atomic<unsigned> done{0};
+    std::array<std::thread, 4> producers;
+    for (std::size_t t = 0; t < producers.size(); ++t) {
+      producers[t] = std::thread([&, t] {
+        while (!start.load(std::memory_order_acquire))
+          std::this_thread::yield();
+        for (std::size_t i = t; i < blocks.size(); i += producers.size())
+          m::worker_heap::deallocate_remote(directory, blocks[i]);
+        done.fetch_add(1, std::memory_order_release);
+      });
+    }
+    check(heap.collect_remote(64, 4) == 0); // publication deliberately delayed
+    check(!heap.allocate(32, 16));
+    start.store(true, std::memory_order_release);
+    std::size_t collected = 0;
+    while (done.load(std::memory_order_acquire) != producers.size())
+      collected += heap.collect_remote(7, 2);
+    for (auto &producer : producers)
+      producer.join();
+    while (collected < blocks.size()) {
+      auto const count = heap.collect_remote(7, 2);
+      check(count <= 7);
+      collected += count;
+    }
+    check(collected == blocks.size());
+    for (auto &block : blocks) {
+      block = heap.allocate(32, 16);
+      check(block);
+    }
+    for (auto block : blocks)
       heap.deallocate(block);
   }
 }
