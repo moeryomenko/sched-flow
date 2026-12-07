@@ -20,6 +20,9 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     cells, cell identity and ordered calibration descriptor hashes must be
     independently supplied. The caller must resolve and audit the descriptors,
     captures and reports; index path syntax alone does not resolve files.
+    Descriptor digests do not prove both phases share the same build receipt.
+    The caller must compare the exact receipt pin and independently audit its
+    contents against both phases.
     """
     records = (trust_bytes, request_bytes, owner_bytes, custodian_bytes,
                qualification_bytes, heldout_manifest_bytes,
