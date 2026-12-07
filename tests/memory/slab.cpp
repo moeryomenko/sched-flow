@@ -60,23 +60,20 @@ int main() {
   check(!directory.erase(data.data(), 2 * m::slab_directory::segment_size,
                          &second));
   check(!directory.erase(data.data(), m::slab_directory::segment_size, &first));
-  std::atomic<bool> started = false, done = false;
-  std::thread retire;
+  using result = m::slab_directory::erase_result;
+  std::atomic<result> outcome = result::invalid;
   {
     auto protected_ref = directory.lookup(data.data());
-    retire = std::thread([&] {
-      started = true;
-      check(directory.erase(data.data(), 2 * m::slab_directory::segment_size,
-                            &first));
-      done = true;
+    std::thread retire([&] {
+      outcome = directory.try_erase(
+          data.data(), 2 * m::slab_directory::segment_size, &first);
     });
-    while (!started.load())
-      std::this_thread::yield();
-    check(!done.load());
+    retire.join();
+    check(outcome.load() == result::busy);
     check(protected_ref.get() == &first);
   }
-  retire.join();
-  check(done.load());
+  check(directory.erase(data.data(), 2 * m::slab_directory::segment_size,
+                        &first));
   check(!directory.lookup(data.data()).get());
   check(directory.insert(data.data(), 2 * m::slab_directory::segment_size,
                          &second));

@@ -124,18 +124,29 @@ public:
     return true;
   }
 
+  enum class erase_result { erased, invalid, busy };
+
   bool erase(void *base, std::size_t size, void *metadata) noexcept {
     std::size_t first = 0, count = 0;
     if (!metadata || !range(base, size, first, count))
       return false;
     std::unique_lock lock(mutex_);
-    for (std::size_t i = first; i < first + count; ++i)
-      if (entries_[i].metadata != metadata || entries_[i].first != first ||
-          entries_[i].count != count)
-        return false;
-    for (std::size_t i = first; i < first + count; ++i)
-      entries_[i] = {};
-    return true;
+    return erase_locked(first, count, metadata);
+  }
+
+  // Maintenance may defer removal when a lookup guard is active. A busy
+  // result makes no change and does not permit reclamation or address reuse.
+  // The mutex may report busy spuriously even without a competing guard.
+  erase_result try_erase(void *base, std::size_t size,
+                         void *metadata) noexcept {
+    std::size_t first = 0, count = 0;
+    if (!metadata || !range(base, size, first, count))
+      return erase_result::invalid;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+      return erase_result::busy;
+    return erase_locked(first, count, metadata) ? erase_result::erased
+                                                : erase_result::invalid;
   }
 
   reference lookup(void const *address) noexcept {
@@ -150,6 +161,17 @@ public:
   }
 
 private:
+  bool erase_locked(std::size_t first, std::size_t count,
+                    void *metadata) noexcept {
+    for (std::size_t i = first; i < first + count; ++i)
+      if (entries_[i].metadata != metadata || entries_[i].first != first ||
+          entries_[i].count != count)
+        return false;
+    for (std::size_t i = first; i < first + count; ++i)
+      entries_[i] = {};
+    return true;
+  }
+
   bool range(void *base, std::size_t size, std::size_t &first,
              std::size_t &count) const noexcept {
     auto const value = reinterpret_cast<std::uintptr_t>(base);
