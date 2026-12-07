@@ -6,6 +6,7 @@ The map is transport, never an authority. No lifecycle decision is made here.
 Signed roots are staged only by the fixed-role authenticated loader below.
 """
 
+import copy
 import hashlib
 import json
 import os
@@ -549,6 +550,9 @@ class RoleResolver:
             expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
             expected_original_request_sha256=expected_original_request_sha256,
             expected_cells=expected_cells)
+        return self._resolve_signed_network_observations(accepted, expected_cells)
+
+    def _resolve_signed_network_observations(self, accepted, expected_cells):
         original, _, acceptance_bytes, _, _, _, descriptors = accepted
         acceptance = authority._parse(acceptance_bytes)
         if acceptance.get("format") != "release-evidence-acceptance-request-v4":
@@ -614,8 +618,19 @@ class RoleResolver:
                       expected_original_request_sha256=expected_original_request_sha256,
                       expected_cells=expected_cells)
         accepted = self.validate_evidence_acceptance(**kwargs)
+        return self._verify_network_custody(
+            accepted=accepted, trust_bytes=trust_bytes, expected_phase=expected_phase,
+            expected_original_request_sha256=expected_original_request_sha256,
+            expected_cells=expected_cells, expected_conditions_sha256=expected_conditions_sha256,
+            expected_lab_conditions_sha256=expected_lab_conditions_sha256,
+            trusted_custody_verifier=trusted_custody_verifier)
+
+    def _verify_network_custody(self, *, accepted, trust_bytes, expected_phase,
+                                expected_original_request_sha256, expected_cells,
+                                expected_conditions_sha256, expected_lab_conditions_sha256,
+                                trusted_custody_verifier):
         original, manifest, _, _, _, _, descriptors = accepted
-        observations = self.resolve_signed_network_observations(**kwargs)
+        observations = self._resolve_signed_network_observations(accepted, expected_cells)
         trust = authority._parse(trust_bytes)
         reservation = self.read("reservation", trust["reservation_sha256"])
         conditions = self.read("reservation-conditions", expected_conditions_sha256)
@@ -635,10 +650,10 @@ class RoleResolver:
                     raise ValueError("custody verifier refused or returned incomplete evidence")
                 if request.canonical(authority._parse(snapshot)) != request.canonical(result["observation"]):
                     raise ValueError("verified observation differs from signed snapshot")
-                records[key] = result["observation"]
-                scopes.append(result["capture_scope"])
-                boots.append(result["boot_id"])
-                namespaces[key] = result["namespace_id"]
+                records[key] = authority._parse(snapshot)
+                scopes.append(copy.deepcopy(result["capture_scope"]))
+                boots.append(copy.deepcopy(result["boot_id"]))
+                namespaces[key] = copy.deepcopy(result["namespace_id"])
             if any(request.canonical(scope) != request.canonical(scopes[0]) for scope in scopes) or any(boot != boots[0] for boot in boots):
                 raise ValueError("inconsistent observed custody scope")
             verified[cell] = capture_binding.bind(
@@ -670,20 +685,22 @@ class RoleResolver:
         cell's capture reads. Metadata is reread during replay and each read
         counts against this resolver's existing total byte budget.
         """
-        verified_scopes = None
-        if expected_mode == "real" or trusted_custody_verifier is not None:
-            verified_scopes = self.verify_network_custody(
-                trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
-                expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
-                expected_original_request_sha256=expected_original_request_sha256,
-                expected_cells=expected_cells, expected_conditions_sha256=expected_conditions_sha256,
-                expected_lab_conditions_sha256=expected_lab_conditions_sha256,
-                trusted_custody_verifier=trusted_custody_verifier)
+        needs_custody = expected_mode == "real" or trusted_custody_verifier is not None
+        if needs_custody and not callable(trusted_custody_verifier):
+            raise ValueError("independently trusted custody verifier required")
         accepted = self.validate_evidence_acceptance(
             trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
             expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
             expected_original_request_sha256=expected_original_request_sha256,
             expected_cells=expected_cells)
+        verified_scopes = None
+        if needs_custody:
+            verified_scopes = self._verify_network_custody(
+                accepted=accepted, trust_bytes=trust_bytes, expected_phase=expected_phase,
+                expected_original_request_sha256=expected_original_request_sha256,
+                expected_cells=expected_cells, expected_conditions_sha256=expected_conditions_sha256,
+                expected_lab_conditions_sha256=expected_lab_conditions_sha256,
+                trusted_custody_verifier=trusted_custody_verifier)
         _, manifest_bytes, _, _, _, index_bytes, descriptors = accepted
         trust = authority._parse(trust_bytes)
         manifest = authority._parse(manifest_bytes)

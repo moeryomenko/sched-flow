@@ -125,7 +125,7 @@ class CaptureBindingTest(unittest.TestCase):
         kwargs = dict(trust_bytes=trust_bytes, expected_trust_sha256="0" * 64, expected_mode="synthetic", expected_phase="calibration", now_ns=5, expected_original_request_sha256=args["request_sha256"], expected_cells=[cell], expected_conditions_sha256=request.sha(args["conditions_bytes"]), expected_lab_conditions_sha256=args["expected_lab_conditions_sha256"])
         def verifier(*, observation_bytes, **identity):
             return dict(observation=request.parse(observation_bytes), capture_scope=copy.deepcopy(self.scope), boot_id="boot", namespace_id=None)
-        with mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted), mock.patch.object(resolver, "resolve_signed_network_observations", return_value=snapshots), mock.patch.object(resolver, "read", side_effect=lambda role, pin: content[role]):
+        with mock.patch.object(resolver, "validate_evidence_acceptance", return_value=accepted) as acceptance_check, mock.patch.object(resolver, "_resolve_signed_network_observations", return_value=snapshots), mock.patch.object(resolver, "read", side_effect=lambda role, pin: content[role]):
             self.assertEqual(resolver.verify_network_custody(**kwargs, trusted_custody_verifier=verifier), {cell: self.scope})
             for refused in (None, lambda **_: None, lambda **_: {"observation": {}}):
                 with self.subTest(refused=refused), self.assertRaises(ValueError):
@@ -142,10 +142,21 @@ class CaptureBindingTest(unittest.TestCase):
                 return result
             with self.assertRaises(ValueError):
                 resolver.verify_network_custody(**kwargs, trusted_custody_verifier=substituted)
-            with mock.patch.object(resolver, "verify_network_custody", wraps=resolver.verify_network_custody) as checked:
+            shared_scope = copy.deepcopy(self.scope)
+            count = [0]
+            def mutating(*, observation_bytes, **identity):
+                count[0] += 1
+                if count[0] == 2:
+                    shared_scope["host_id"] = "other"
+                return dict(observation=request.parse(observation_bytes), capture_scope=shared_scope, boot_id="boot", namespace_id=None)
+            with self.assertRaises(ValueError):
+                resolver.verify_network_custody(**kwargs, trusted_custody_verifier=mutating)
+            acceptance_check.reset_mock()
+            with mock.patch.object(resolver, "_verify_network_custody", wraps=resolver._verify_network_custody) as checked:
                 with self.assertRaises((ValueError, KeyError)):
                     resolver.replay_accepted_cells(**kwargs, trusted_custody_verifier=verifier, scorer=None, build=None, artifact_scope={}, cell_bindings={})
                 checked.assert_called_once()
+                acceptance_check.assert_called_once()
 
     def test_untrusted_or_wrong_observations_rejected(self):
         for field, value in (("family", "other"), ("arm", "candidate"),
