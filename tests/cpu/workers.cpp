@@ -1,3 +1,4 @@
+#include "../../src/memory/worker_observation.hpp"
 #include "callback_retirement.hpp"
 #include "fabric.hpp"
 #include <sched-flow/hosted.hpp>
@@ -1218,6 +1219,56 @@ void grant_funded_vector_yield_reacquires_admission() {
   fabric.finish();
   check(fabric.drive(0, admission::tick{1200ms}).retired);
 }
+struct allocation_probe {
+  std::binary_semaphore done{0};
+  sched_flow::memory::worker_resource *expected{};
+  void *allocation{};
+};
+
+struct allocation_receiver {
+  using receiver_concept = sched_flow::execution::receiver_t;
+  allocation_probe *probe;
+  void set_value() && noexcept {
+    auto *resource = sched_flow::memory::current_worker_resource();
+    check(resource == probe->expected);
+    probe->allocation = resource->try_allocate(32, 16);
+    probe->done.release();
+  }
+  void set_stopped() && noexcept { std::abort(); }
+  void set_error(sched_flow::execution::fixed_pool_error) && noexcept {
+    std::abort();
+  }
+};
+
+void idle_hosted_remote_collection() {
+#if defined(__linux__)
+  namespace mem = sched_flow::memory;
+  namespace ex = sched_flow::execution;
+  check(mem::current_worker_resource() == nullptr);
+  auto resource = std::make_shared<mem::worker_resource>();
+  std::array resources{resource};
+  ex::fixed_thread_pool pool{1, 1, ex::fixed_pool_placement::portable,
+                             resources};
+  allocation_probe probe;
+  probe.expected = resource.get();
+  auto operation = ex::connect(ex::schedule(pool.get_scheduler()),
+                               allocation_receiver{&probe});
+  ex::start(operation);
+  check(probe.done.try_acquire_for(2s));
+  check(probe.allocation != nullptr);
+  auto const before = mem::detail::worker_observation::collected(*resource);
+  resource->deallocate(probe.allocation, 32, 16);
+  auto const limit = workers::fabric::clock::now() + 5s;
+  while (mem::detail::worker_observation::collected(*resource) == before &&
+         workers::fabric::clock::now() < limit)
+    std::this_thread::sleep_for(1ms);
+  check(mem::detail::worker_observation::collected(*resource) > before);
+  pool.finish();
+  pool.join();
+  check(mem::current_worker_resource() == nullptr);
+#endif
+}
+
 void hosted_resource_lifetime() {
 #if defined(__linux__)
   auto resource = std::make_shared<sched_flow::memory::worker_resource>();
@@ -1277,6 +1328,8 @@ int main(int argc, char **argv) {
   }
 
   check(argc == 1);
+
+  idle_hosted_remote_collection();
 
   hosted_resource_lifetime();
 

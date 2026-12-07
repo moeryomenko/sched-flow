@@ -26,3 +26,8 @@ core-permit availability snapshot is the only occupancy signal: it cannot
 distinguish task and vector work or identify physical siblings. Collection is
 performed after releasing the fabric mutex and ledger gate. It does not purge
 extents. No allocator operation changes a scheduler permit.
+
+`current_worker_resource()` returns the calling thread's bound worker
+resource, or `nullptr` when it is unbound. The pointer is borrowed and valid
+only until that thread retires its binding; the call is nonblocking, does not
+allocate, and does not throw. Each thread observes only its own binding.

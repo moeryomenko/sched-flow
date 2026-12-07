@@ -189,9 +189,11 @@ fixed_thread_pool::fixed_thread_pool(
       resources.size() != workers)
     throw std::invalid_argument("invalid fixed thread pool resources");
   for (std::size_t i = 0; i != resources.size(); ++i) {
-    if (!resources[i] || std::find(resources.begin(), resources.begin() + i,
-                                   resources[i]) != resources.begin() + i)
+    if (!resources[i])
       throw std::invalid_argument("invalid fixed thread pool resources");
+    for (std::size_t j = 0; j != i; ++j)
+      if (resources[i] == resources[j])
+        throw std::invalid_argument("invalid fixed thread pool resources");
   }
   pool_size const size{workers, capacity};
   impl_ = std::make_unique<impl>(

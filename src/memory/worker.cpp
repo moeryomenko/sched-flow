@@ -1,4 +1,6 @@
+#include "worker_observation.hpp"
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <sched-flow/memory/worker.hpp>
 #if defined(SCHED_FLOW_MEMORY_LINUX_VM)
@@ -8,8 +10,9 @@
 #endif
 
 namespace sched_flow::memory {
-#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
 thread_local worker_resource *bound_worker = nullptr;
+worker_resource *current_worker_resource() noexcept { return bound_worker; }
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
 struct worker_resource::implementation {
   static constexpr std::size_t window = 16 * 1024 * 1024;
   linux_vm::reservation reservation;
@@ -19,6 +22,7 @@ struct worker_resource::implementation {
   detail::worker_heap_control control;
   std::optional<detail::worker_heap> heap;
   std::mutex binding_mutex;
+  std::atomic<std::size_t> collected{};
   explicit implementation(linux_vm::reservation &&r) noexcept
       : reservation(std::move(r)),
         directory(reservation.range().data(), entries),
@@ -70,7 +74,10 @@ std::size_t worker_resource::collect(std::size_t blocks,
                                      std::size_t slabs) noexcept {
   if (bound_worker != this)
     return 0;
-  return impl_->heap->collect_remote(blocks, slabs);
+  auto const count = impl_->heap->collect_remote(blocks, slabs);
+  if (count)
+    impl_->collected.fetch_add(count, std::memory_order_relaxed);
+  return count;
 }
 void *worker_resource::try_allocate(std::size_t bytes, std::size_t alignment,
                                     allocation_properties) noexcept {
@@ -87,7 +94,17 @@ void worker_resource::deallocate(void *pointer, std::size_t,
   else
     detail::worker_heap::deallocate_remote(impl_->directory, pointer);
 }
+std::size_t detail::worker_observation::collected(
+    worker_resource const &resource) noexcept {
+  return resource.impl_
+             ? resource.impl_->collected.load(std::memory_order_relaxed)
+             : 0;
+}
 #else
+std::size_t
+detail::worker_observation::collected(worker_resource const &) noexcept {
+  return 0;
+}
 struct worker_resource::implementation {};
 worker_resource::worker_resource() = default;
 worker_resource::~worker_resource() = default;

@@ -6,9 +6,11 @@ void check(bool value) {
     std::abort();
 }
 int main() {
+  check(sched_flow::memory::current_worker_resource() == nullptr);
   sched_flow::memory::worker_resource resource;
 #if defined(__linux__)
   check(resource.bind());
+  check(sched_flow::memory::current_worker_resource() == &resource);
   check(!resource.bind());
   std::thread outsider([&] {
     check(!resource.try_allocate(32, 16));
@@ -25,6 +27,7 @@ int main() {
   check(resource.collect(1, 256) == 1);
   check(resource.try_allocate(32, 16) == p);
   resource.retire();
+  check(sched_flow::memory::current_worker_resource() == nullptr);
   std::thread successor([&] {
     resource.deallocate(p, 32, 16);
     check(resource.bind());

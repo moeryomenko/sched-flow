@@ -6,6 +6,17 @@
 
 namespace sched_flow::memory {
 
+class worker_resource;
+namespace detail {
+struct worker_observation;
+}
+
+// Returns the calling thread's bound resource, or nullptr when unbound.
+// The pointer is borrowed until this thread retires the binding. This is
+// nonblocking, allocation-free and noexcept; other threads have their own
+// binding.
+[[nodiscard]] worker_resource *current_worker_resource() noexcept;
+
 // One owner thread at a time; all other threads may deallocate. Keep this
 // resource, its binding and all adapters alive as documented in docs/memory.
 class worker_resource final : public memory_resource {
@@ -29,6 +40,7 @@ public:
   bool is_equal(memory_resource const &other) const noexcept override;
 
 private:
+  friend struct detail::worker_observation;
   struct implementation;
   std::unique_ptr<implementation> impl_;
 };
