@@ -9,8 +9,10 @@ for reserves. Callers must validate the complete frozen request independently.
 Create a fresh SQLite database with `initialize(connection)`, close it, then
 use `connect(path)` for each operation and close each connection when done.
 The caller owns store creation and its private directory. `claim(connection,
-request_sha256, phase, attempts)` atomically reserves the ordered complete
+request_sha256, phase, attempts, primary_ordinals)` atomically reserves the ordered complete
 attempt list, including reserves, and each ordered effective-block digest.
+`primary_ordinals` is a set of zero-based positions independently derived from
+the validated plans; this synthetic model cannot verify that classification.
 Each attempt has exactly `family`, `case`, `load`, `slot_id`,
 `descriptor_sha256`, `effective_block_sha256` (nonempty list), `order`
 (`fixed-first` or `candidate-first`), and `arms` (two labels in execution
@@ -27,13 +29,18 @@ ordinal is the zero-based request attempt position. The nonempty ordered
 `effective_blocks` list must exactly match the reserved digests in the same
 order, on each arm; phase must match the claim. The row stores that list as
 compact ASCII JSON as an internal representation, not a wire commitment.
-The operation also enforces arm order. Schema version 2 rejects earlier
+The operation also enforces arm order. Schema version 3 rejects earlier
 synthetic databases; no migration or reset is provided. After synthetic capture and teardown,
 `captured(connection, handle, capture_sha256)` records the supplied hash.
+After the first arm it returns a live continuation, which must be supplied as
+the final argument to `start` for the second arm on the same connection.
 A handle is usable only with its original live connection, once. A started
 row without a capture blocks either arm of that attempt after interruption;
-it is never replayed. A completed first arm permits the second arm, while a
-completed second arm ends the attempt. This state does not establish a quality
+it is never replayed. A completed first arm permits the second arm only through that live
+continuation; after reconnect no recovery is supported. Any incomplete
+attempt blocks starts of other attempts. A completed second arm ends the
+attempt. Starts of reserves are always refused: this model has no independent
+quality-eligibility decision. This state does not establish a quality
 failure or authorize a reserve. Exceptions propagate for unavailable or
 corrupt SQLite state; callers must fail closed.
 

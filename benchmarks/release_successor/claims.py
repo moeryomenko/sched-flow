@@ -42,7 +42,7 @@ def initialize(db):
     CREATE TABLE attempts (
         request TEXT NOT NULL REFERENCES claims, ordinal INTEGER NOT NULL,
         family TEXT NOT NULL, case_name TEXT NOT NULL, load_name TEXT NOT NULL,
-        slot TEXT NOT NULL, descriptor TEXT NOT NULL, first_arm TEXT NOT NULL,
+        slot TEXT NOT NULL, descriptor TEXT NOT NULL, first_arm TEXT NOT NULL, is_primary INTEGER NOT NULL,
         PRIMARY KEY (request, ordinal), UNIQUE (family, case_name, load_name, slot)
     );
     CREATE TABLE blocks (
@@ -57,7 +57,7 @@ def initialize(db):
         UNIQUE (request, ordinal, position),
         FOREIGN KEY (request, ordinal) REFERENCES attempts(request, ordinal)
     );
-    PRAGMA user_version = 2;
+    PRAGMA user_version = 3;
     """)
 
 
@@ -66,17 +66,20 @@ def connect(path):
     db = sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=5)
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA synchronous = EXTRA")
-    if db.execute("PRAGMA user_version").fetchone() != (2,):
+    if db.execute("PRAGMA user_version").fetchone() != (3,):
         db.close()
         raise Refused("not a synthetic claim store")
     return db
 
 
-def claim(db, request_sha256, phase, attempts):
+def claim(db, request_sha256, phase, attempts, primary_ordinals):
     """Reserve every supplied attempt and ordered effective block atomically."""
     _digest(request_sha256)
     if phase not in ("calibration", "held-out") or not attempts:
         raise Refused("invalid phase or empty request")
+    if (not isinstance(primary_ordinals, set) or not primary_ordinals
+            or any(type(n) is not int or n < 0 or n >= len(attempts) for n in primary_ordinals)):
+        raise Refused("invalid primary ordinals")
     try:
         with _transaction(db):
             db.execute("INSERT INTO claims VALUES (?, ?)", (request_sha256, phase))
@@ -92,8 +95,8 @@ def claim(db, request_sha256, phase, attempts):
                 blocks = attempt["effective_block_sha256"]
                 if not isinstance(blocks, list) or not blocks:
                     raise Refused("missing effective blocks")
-                db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (request_sha256, ordinal, family, case, load, slot, descriptor, arms[0]))
+                db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (request_sha256, ordinal, family, case, load, slot, descriptor, arms[0], int(ordinal in primary_ordinals)))
                 for position, block in enumerate(blocks):
                     db.execute("INSERT INTO blocks VALUES (?, ?, ?, ?)",
                                (_digest(block), request_sha256, ordinal, position))
@@ -108,7 +111,15 @@ class _Started:
         self.used = False
 
 
-def start(db, request_sha256, phase, ordinal, arm, effective_blocks):
+class _Continuation:
+    def __init__(self, db, request, ordinal, sequence):
+        self.db = db
+        self.request = request
+        self.ordinal = ordinal
+        self.sequence = sequence
+
+
+def start(db, request_sha256, phase, ordinal, arm, effective_blocks, continuation=None):
     """Commit a started arm before synthetic work and return its sequence."""
     _digest(request_sha256)
     if not isinstance(effective_blocks, list) or not effective_blocks:
@@ -119,16 +130,24 @@ def start(db, request_sha256, phase, ordinal, arm, effective_blocks):
     if type(ordinal) is not int or ordinal < 0:
         raise Refused("invalid ordinal")
     with _transaction(db):
-        row = db.execute("SELECT first_arm FROM attempts JOIN claims USING (request) WHERE request = ? AND ordinal = ? AND phase = ?", (request_sha256, ordinal, phase)).fetchone()
+        row = db.execute("SELECT first_arm, is_primary FROM attempts JOIN claims USING (request) WHERE request = ? AND ordinal = ? AND phase = ?", (request_sha256, ordinal, phase)).fetchone()
         if row is None:
             raise Refused("unknown attempt")
+        if not row[1]:
+            raise Refused("reserve eligibility is unsupported")
+        unfinished = db.execute("SELECT request, ordinal FROM arms GROUP BY request, ordinal HAVING COUNT(*) < 2 OR SUM(capture_sha256 IS NULL) > 0").fetchall()
+        if any(item != (request_sha256, ordinal) for item in unfinished):
+            raise Refused("another attempt is unfinished")
         frozen = [row[0] for row in db.execute("SELECT digest FROM blocks WHERE request = ? AND ordinal = ? ORDER BY position", (request_sha256, ordinal))]
         if frozen != effective_blocks:
             raise Refused("effective blocks differ from claim")
-        prior = db.execute("SELECT position, capture_sha256, input_commitment FROM arms WHERE request = ? AND ordinal = ? ORDER BY position", (request_sha256, ordinal)).fetchall()
+        prior = db.execute("SELECT position, capture_sha256, input_commitment, sequence FROM arms WHERE request = ? AND ordinal = ? ORDER BY position", (request_sha256, ordinal)).fetchall()
         if not prior:
             position, expected = 0, row[0]
-        elif len(prior) == 1 and prior[0][1] is not None and prior[0][2] == input_commitment:
+        elif (len(prior) == 1 and prior[0][1] is not None and prior[0][2] == input_commitment
+              and isinstance(continuation, _Continuation) and continuation.db is db
+              and continuation.request == request_sha256 and continuation.ordinal == ordinal
+              and continuation.sequence == prior[0][3]):
             position, expected = 1, "candidate" if row[0] == "fixed" else "fixed"
         else:
             raise Refused("attempt spent or already complete")
@@ -148,3 +167,6 @@ def captured(db, started, capture_sha256):
         if changed != 1:
             raise Refused("unknown or completed arm")
     started.used = True
+    row = db.execute("SELECT request, ordinal, position FROM arms WHERE sequence = ?", (started.sequence,)).fetchone()
+    if row[2] == 0:
+        return _Continuation(db, row[0], row[1], started.sequence)
