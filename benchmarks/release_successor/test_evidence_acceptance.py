@@ -106,7 +106,7 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
             original['manifest_sha256'] = trust['phase_manifest_sha256']
             args['original_request_bytes'] = encoded(original)
             args['expected_original_request_sha256'] = digest(args['original_request_bytes'])
-            descriptors = [b'descriptor one', b'descriptor two']
+            descriptors = [encoded(dict(format='release-evidence-v3', family=cell[0], case=cell[1], load=cell[2], phase=phase, manifest_sha256=trust['phase_manifest_sha256'], build_receipt_sha256=trust['build_receipt_sha256'], score_plan_sha256='a' * 64, receipts_sha256='a' * 64, qualification_sha256=None, artifact_scope={}, capture_scope={}, attempts=[])) for cell in cells]
             index = dict(format='release-evidence-index-v3', manifest_sha256=trust['phase_manifest_sha256'], entries=[dict(path='index/' + str(i), sha256=digest(data)) for i, data in enumerate(descriptors)])
             args['evidence_index_bytes'] = encoded(index)
             acceptance = encoded(dict(format='release-evidence-acceptance-request-v3', request_sha256=args['expected_original_request_sha256'], evidence_index_sha256=digest(args['evidence_index_bytes']), store_id='store'))
@@ -134,6 +134,20 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
             with self.assertRaises(ValueError): resolver(swapped).validate_evidence_acceptance(**kwargs)
             with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, expected_original_request_sha256='f' * 64))
             with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**dict(kwargs, now_ns=20))
+            # Re-sign a coherent index and map whose descriptor contents are swapped.
+            swapped_data = list(reversed(descriptors))
+            for i, data in enumerate(swapped_data):
+                index['entries'][i]['sha256'] = digest(data)
+                (self.root / entries[-2 + i]['path']).write_bytes(data)
+                entries[-2 + i]['sha256'] = digest(data)
+            index_bytes = encoded(index)
+            (self.root / entries[2]['path']).write_bytes(index_bytes)
+            entries[2]['sha256'] = digest(index_bytes)
+            acceptance = encoded(dict(format='release-evidence-acceptance-request-v3', request_sha256=args['expected_original_request_sha256'], evidence_index_sha256=digest(index_bytes), store_id='store'))
+            for i, data in ((3, acceptance), (4, self.signed('owner', acceptance)), (5, self.signed('custodian', acceptance))):
+                (self.root / entries[i]['path']).write_bytes(data)
+                entries[i]['sha256'] = digest(data)
+            with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**kwargs)
 
 
 if __name__ == '__main__':

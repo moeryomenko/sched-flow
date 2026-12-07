@@ -246,6 +246,18 @@ class RoleResolver:
                                 for cell, pin in zip(expected_cells, pins))
         except (KeyError, TypeError) as exc:
             raise ValueError("invalid cell or index binding") from exc
+        fields = {"format", "family", "case", "load", "phase", "score_plan_sha256",
+                  "receipts_sha256", "qualification_sha256", "build_receipt_sha256",
+                  "manifest_sha256", "artifact_scope", "capture_scope", "attempts"}
+        for cell, raw in zip(expected_cells, descriptors):
+            descriptor = authority._parse(raw)
+            if (not isinstance(descriptor, dict) or set(descriptor) != fields or
+                    descriptor["format"] != "release-evidence-v3" or
+                    tuple(descriptor[k] for k in ("family", "case", "load")) != cell or
+                    descriptor["phase"] != expected_phase or
+                    descriptor["manifest_sha256"] != trust["phase_manifest_sha256"] or
+                    descriptor["build_receipt_sha256"] != trust["build_receipt_sha256"]):
+                raise ValueError("evidence descriptor identity or pin mismatch")
         evidence_acceptance.validate(
             trust_bytes=trust_bytes, expected_trust_sha256=expected_trust_sha256,
             expected_mode=expected_mode, expected_phase=expected_phase, now_ns=now_ns,
