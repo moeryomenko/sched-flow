@@ -110,19 +110,11 @@ def validate_qualification(qualification, cell, *, scorer=None, plan=None):
         return _validate_registry_qualification(qualification, cell, scorer, plan)
     if not isinstance(qualification, dict) or set(qualification) != _QUALIFICATION_KEYS:
         return ["invalid qualification fields"]
-    reasons = []
+    reasons = _qualification_bindings(qualification, cell)
     if qualification["format"] != "release-qualification-v3":
         reasons.append("incorrect qualification format")
     if not isinstance(cell, dict):
-        return reasons + ["invalid manifest cell"]
-    for key in ("family", "case", "load", "geometry", "controls", "classes", "objective"):
-        if key not in cell or not _same(qualification[key], cell[key]):
-            reasons.append(f"qualification {key} mismatch")
-    for key in ("calibration_evidence_sha256", "calibration_manifest_sha256"):
-        if not _digest(qualification[key]):
-            reasons.append(f"invalid {key}")
-    if not _same(qualification["independence_rules"], _INDEPENDENCE):
-        reasons.append("invalid independence rules")
+        return reasons
     metrics, rules = qualification["required_metrics"], qualification["observation_rules"]
     if (not isinstance(metrics, list) or not metrics or
         any(not isinstance(metric, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", metric) is None for metric in metrics) or
@@ -140,6 +132,22 @@ def validate_qualification(qualification, cell, *, scorer=None, plan=None):
 
 
 
+def _qualification_bindings(qualification, cell):
+    """Validate fields shared by both diagnostic qualification formats."""
+    reasons = []
+    if not isinstance(cell, dict):
+        return ["invalid manifest cell"]
+    for key in ("family", "case", "load", "geometry", "controls", "classes", "objective"):
+        if key not in cell or not _same(qualification[key], cell[key]):
+            reasons.append(f"qualification {key} mismatch")
+    for key in ("calibration_evidence_sha256", "calibration_manifest_sha256"):
+        if not _digest(qualification[key]):
+            reasons.append(f"invalid {key}")
+    if not _same(qualification["independence_rules"], _INDEPENDENCE):
+        reasons.append("invalid independence rules")
+    return reasons
+
+
 def _validate_registry_qualification(qualification, cell, scorer, plan):
     """Fail closed unless a trusted caller supplies the independently bound plan."""
     import metric_registry
@@ -147,11 +155,9 @@ def _validate_registry_qualification(qualification, cell, scorer, plan):
     keys = (_QUALIFICATION_KEYS - {"required_metrics", "observation_rules"}) | {"metric_registry", "metric_requirements"}
     if set(qualification) != keys:
         return ["invalid qualification fields"]
-    legacy = {key: value for key, value in qualification.items()
-              if key not in ("metric_registry", "metric_requirements")}
-    legacy.update(format="release-qualification-v3", required_metrics=["p99"],
-                  observation_rules={"p99": {"scope": "class", "source": "placeholder", "minimum_count": 0}})
-    reasons = validate_qualification(legacy, cell)
+    reasons = _qualification_bindings(qualification, cell)
+    if not isinstance(cell, dict):
+        return reasons
     if qualification["metric_registry"] != metric_registry.VERSION:
         reasons.append("unsupported metric registry")
     try:

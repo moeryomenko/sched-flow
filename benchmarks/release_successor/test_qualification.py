@@ -186,6 +186,65 @@ class QualificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'descriptor identity or build mismatch'):
                     qualification.validate(**args)
 
+    def test_signed_v4_native_plan_binding(self):
+        import json
+        import metric_registry
+        import test_plan_binding
+        from whole_arm_descriptor import commitment
+
+        plan, cell, build = test_plan_binding.native_plan("held-out")
+        build.update(revision=self.trust["candidate_revision"], tree=self.trust["candidate_tree"])
+        for slot in plan["primary"] + plan["reserve"]:
+            slot["arm_descriptor"]["build"] = dict(build)
+            slot["ledger_sha256"] = commitment(slot["arm_descriptor"])
+        plan_bytes = test_authority.encoded(plan)
+        cell["score_plan_sha256"] = test_authority.digest(plan_bytes)
+        cell["evidence_schema"] = "release-evidence-v3"
+        index = 4
+        # Match the existing independently bound calibration cell identity.
+        plan["case"] = self.expected[index][1]
+        for slot in plan["primary"] + plan["reserve"]:
+            slot["arm_descriptor"]["case"] = plan["case"]
+            slot["ledger_sha256"] = commitment(slot["arm_descriptor"])
+        cell["case"] = plan["case"]
+        plan_bytes = test_authority.encoded(plan)
+        cell["score_plan_sha256"] = test_authority.digest(plan_bytes)
+        registry = metric_registry.derive(test_plan_binding.score, plan)
+        qual = {k: copy.deepcopy(cell[k]) for k in ("family", "case", "load", "geometry", "controls", "classes", "objective")}
+        qual.update(format="release-qualification-v4", metric_registry=metric_registry.VERSION,
+                    metric_requirements=registry, independence_rules=dict(scoring._INDEPENDENCE),
+                    calibration_evidence_sha256=test_authority.digest(self.args["calibration_report_bytes"]),
+                    calibration_manifest_sha256=test_authority.digest(self.args["calibration_manifest_bytes"]))
+
+        def signed_args(qualification_record):
+            q = test_authority.encoded(qualification_record)
+            held = json.loads(self.args["heldout_manifest_bytes"])
+            held["cells"][index] = dict(cell, qualification_sha256=test_authority.digest(q))
+            held_bytes = test_authority.encoded(held)
+            trust = json.loads(self.args["trust_bytes"])
+            trust["phase_manifest_sha256"] = test_authority.digest(held_bytes)
+            self.trust = trust
+            trust_bytes = test_authority.encoded(trust)
+            request = json.loads(self.args["request_bytes"])
+            request["qualification_sha256"] = test_authority.digest(q)
+            request_bytes = test_authority.encoded(request)
+            return dict(self.args, qualification_bytes=q, heldout_manifest_bytes=held_bytes,
+                        trust_bytes=trust_bytes, expected_trust_sha256=test_authority.digest(trust_bytes),
+                        request_bytes=request_bytes, owner_bytes=self.sign("owner", request_bytes),
+                        custodian_bytes=self.sign("custodian", request_bytes),
+                        cell_identity=self.expected[index], scorer=test_plan_binding.score,
+                        plan_bytes=plan_bytes, independent_build=build)
+        args = signed_args(qual)
+        self.assertIsNone(qualification.validate(**args))
+        with self.assertRaises(ValueError):
+            qualification.validate(**dict(args, plan_bytes=plan_bytes + b" "))
+        with self.assertRaises(ValueError):
+            qualification.validate(**dict(args, independent_build=dict(build, manifest_sha256="f" * 64)))
+        bad = copy.deepcopy(qual)
+        bad["metric_requirements"][0]["source"] = "sampled"
+        with self.assertRaises(ValueError):
+            qualification.validate(**signed_args(bad))
+
     def test_binding_and_tampering(self):
         self.assertIsNone(qualification.validate(**self.args))
         for key in ('request_bytes', 'owner_bytes', 'custodian_bytes', 'qualification_bytes', 'heldout_manifest_bytes',

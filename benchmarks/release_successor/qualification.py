@@ -14,7 +14,7 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
              calibration_report_bytes, calibration_index_bytes,
              calibration_descriptor_sha256s, calibration_descriptors, verified_artifact_scope,
              v2_manifest_bytes, expected_cells,
-             cell_identity):
+             cell_identity, scorer=None, plan_bytes=None, independent_build=None):
     """Raise ValueError on an invalid binding; return no qualification verdict.
 
     Inputs are immutable snapshots. The trust pin, v2 bytes, expected ordered
@@ -24,6 +24,9 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     The caller must independently resolve and audit the exact receipt and
     its contents, as well as the descriptor paths and underlying captures.
     verified_artifact_scope must come from that independently verified receipt.
+    For v4, the caller independently authenticates the native scorer and the
+    build manifest identity (including its digest), and supplies immutable plan
+    bytes. This is a design binding, not an audit or qualification verdict.
     """
     records = (trust_bytes, request_bytes, owner_bytes, custodian_bytes,
                qualification_bytes, heldout_manifest_bytes,
@@ -67,7 +70,18 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     qhash = authority._sha(qualification_bytes)
     require(req["qualification_sha256"] == qhash == cell["qualification_sha256"],
             "qualification digest mismatch")
-    reasons = scoring.validate_qualification(qual, cell)
+    plan = None
+    if qual.get("format") == "release-qualification-v4":
+        require(isinstance(independent_build, dict) and isinstance(verified_artifact_scope, dict) and
+                independent_build.get("revision") == trust["candidate_revision"] and
+                independent_build.get("tree") == trust["candidate_tree"] and
+                independent_build.get("revision") == verified_artifact_scope.get("revision") and
+                independent_build.get("tree") == verified_artifact_scope.get("tree"),
+                "independent build identity mismatch")
+        plan = scoring.validate_score_plan(scorer, plan_bytes, cell["score_plan_sha256"],
+                                           cell, "held-out", cell_identity,
+                                           independent_build)
+    reasons = scoring.validate_qualification(qual, cell, scorer=scorer, plan=plan)
     require(not reasons, f"invalid qualification: {reasons}")
     cal_hash = authority._sha(calibration_manifest_bytes)
     require(qual["calibration_manifest_sha256"] == cal_hash, "calibration manifest mismatch")
