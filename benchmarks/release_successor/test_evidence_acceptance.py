@@ -7,6 +7,8 @@ from pathlib import Path
 
 import evidence_acceptance
 import role_resolution
+from test_plan_binding import prepare, score
+from test_whole_arm_score import fixture
 from test_authority import encoded, digest
 
 
@@ -180,6 +182,73 @@ class RoleCompositionTests(EvidenceAcceptanceTests):
                 (self.root / entries[i]['path']).write_bytes(data)
                 entries[i]['sha256'] = digest(data)
             with self.assertRaises(ValueError): resolver().validate_evidence_acceptance(**kwargs)
+
+
+class SignedReplayControl(EvidenceAcceptanceTests):
+    def test_signed_single_cell_synthetic_matrix(self):
+        # One synthetic cell exercises the composition; it is not a release matrix.
+        captures = self.root / 'nested' / 'captures'
+        captures.mkdir(parents=True)
+        plan, receipts = fixture(captures, count=1, repeats=6, reserves=0)
+        _, cell = prepare()
+        plan_bytes = encoded(plan)
+        cell.update(score_plan_sha256=digest(plan_bytes),
+                    geometry=plan['primary'][0]['arm_descriptor']['geometry'],
+                    controls=plan['settings'], classes=plan['classes'], objective=plan['objective'])
+        key = tuple(cell[k] for k in ('family', 'case', 'load'))
+        receipts['plan_sha256'] = digest(plan_bytes)
+        receipts_bytes = encoded(receipts)
+        manifest = encoded(dict(format='release-calibration-manifest-v3',
+            candidate_revision=self.trust['candidate_revision'], candidate_tree=self.trust['candidate_tree'],
+            v2_manifest_sha256=self.trust['v2_manifest_sha256'], cells=[cell]))
+        self.trust['phase_manifest_sha256'] = digest(manifest)
+        h = self.trust['build_receipt_sha256']
+        original = encoded(dict(format='release-request-v3', phase='calibration', store_id='store',
+            manifest_sha256=digest(manifest), build_receipt_sha256=h, reservation_sha256=h,
+            cohort_commitment_sha256=h, score_plan_sha256=h, evidence_index_sha256=None, attempts=[]))
+        artifact = dict(revision='x', tree='y', binaries={}, dependencies={})
+        capture = dict(host_id='host', boot_id='boot', cgroup_id='group', cpus=[1, 2],
+            memory_max_bytes=1, memory_swap_max_bytes=0, scratch_max_bytes=1, network='none')
+        pins = {(slot['id'], arm): receipts['pairs'].get(slot['id'], {}).get(arm, {}).get('sha256')
+                for slot in plan['primary'] for arm in ('fixed', 'candidate')}
+        descriptor = encoded(dict(format='release-evidence-v3', **{k: cell[k] for k in ('family', 'case', 'load')},
+            phase='calibration', score_plan_sha256=digest(plan_bytes), receipts_sha256=digest(receipts_bytes),
+            qualification_sha256=None, build_receipt_sha256=h, manifest_sha256=digest(manifest),
+            artifact_scope=artifact, capture_scope=capture, attempts=[
+                dict(slot_id=slot['id'], order=slot['order'], descriptor_sha256=slot['ledger_sha256'],
+                     fixed_sha256=pins[(slot['id'], 'fixed')], candidate_sha256=pins[(slot['id'], 'candidate')])
+                for slot in plan['primary']]))
+        index = encoded(dict(format='release-evidence-index-v3', manifest_sha256=digest(manifest),
+                             entries=[dict(path='descriptor', sha256=digest(descriptor))]))
+        acceptance = encoded(dict(format='release-evidence-acceptance-request-v3', request_sha256=digest(original),
+                                  evidence_index_sha256=digest(index), store_id='store'))
+        objects = [('request', original, 'request'), ('phase-manifest', manifest, 'manifest'),
+            ('evidence-index', index, 'index'), ('evidence-acceptance-request', acceptance, 'acceptance'),
+            ('evidence-owner-decision', self.signed('owner', acceptance), 'owner-decision'),
+            ('evidence-custodian-decision', self.signed('custodian', acceptance), 'custodian-decision'),
+            (role_resolution.cell_role('evidence', *key), descriptor, 'descriptor'),
+            (role_resolution.cell_role('score-plan', *key), plan_bytes, 'plan'),
+            (role_resolution.cell_role('receipts', *key), receipts_bytes, 'nested/captures/receipts')]
+        entries = []
+        for role, data, path in objects:
+            (self.root / path).write_bytes(data)
+            entries.append(dict(role=role, path=path, sha256=digest(data)))
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        def resolver(items):
+            return role_resolution.RoleResolver(fd, encoded(dict(format='release-inputs-v3', objects=items)),
+                max_map_bytes=100000, max_file_bytes=1000000, max_total_bytes=10000000)
+        trust = encoded(self.trust)
+        args = dict(scorer=score, trust_bytes=trust, expected_trust_sha256=digest(trust),
+            expected_mode='synthetic', expected_phase='calibration', now_ns=10,
+            expected_original_request_sha256=digest(original), expected_cells=[key], build=None,
+            artifact_scope=artifact, cell_bindings={key: dict(capture_scope=capture, capture_pins=pins,
+                arm_binary_roles={}, max_capture_bytes=1000000, max_total_bytes=20000000)})
+        reports = resolver(entries).replay_accepted_cells(**args)
+        self.assertEqual(list(reports), [key])
+        self.assertEqual(reports[key]['format'], 'paired-score-report-v1')
+        with self.assertRaises(ValueError):
+            resolver([entry for entry in entries if entry['role'] != 'evidence-owner-decision']).replay_accepted_cells(**args)
 
 
 if __name__ == '__main__':
