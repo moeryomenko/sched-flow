@@ -71,6 +71,39 @@ class RegistryTests(unittest.TestCase):
                 bad["metric_requirements"][0][field] = "wrong"
                 self.assertTrue(scoring.validate_qualification(bad, cell, scorer=score, plan=plan))
 
+    def test_native_counts_require_coverage_and_boundary_cpu(self):
+        entries = self.derive(self.plan("scan", ["work"]))
+        entries = [e for e in entries if e["metric"] in ("p99", "throughput", "cpu-seconds-per-on-time")]
+        population = {"offered": 1, "on_time": 0, "offers_without_deadline": 0, "completed": 1,
+                      "score_tail_population": "offer_to_completion_ns",
+                      "exact_timing": {"offer_to_completion_ns": {"n": 10000}}}
+        arm = {"matched": True, "audit": {"uncaptured_offers": 0, "duration_ns": 1,
+                                            "classes": {"work": population}},
+               "resource_observation_blocks": {"@run": {"cpu_ns": 2}},
+               "resources": {"@run": {"cpu_ns": 4}}}
+        observations = registry.normalize_native_observations(entries, arm, 2)
+        self.assertEqual(registry.validate_observations(entries, observations), [])
+        cpu = next(o for o in observations if o["requirement"]["metric"] == "cpu-seconds-per-on-time")
+        self.assertEqual(cpu["count"], 0)
+        from captures import UNDEFINED_DENOMINATOR
+        self.assertEqual(score.compare_metric("cpu_seconds_per_on_time", [(UNDEFINED_DENOMINATOR, 1)], absolute=2)["mode"], "maximum_absolute")
+        self.assertEqual(score.compare_metric("cpu_seconds_per_on_time", [(None, 1)], absolute=2)["observed_pairs"], 0)
+        for mutate in (lambda a: a["resource_observation_blocks"]["@run"].update(cpu_ns=1),
+                       lambda a: a["audit"].update(uncaptured_offers=1),
+                       lambda a: a["audit"]["classes"]["work"].update(completed=0),
+                       lambda a: a["audit"]["classes"]["work"]["exact_timing"]["offer_to_completion_ns"].update(n=9999)):
+            bad = copy.deepcopy(arm)
+            mutate(bad)
+            self.assertTrue(registry.validate_observations(entries, registry.normalize_native_observations(entries, bad, 2)))
+
+    def test_missing_lifecycle_and_sampled_resources_remain_unavailable(self):
+        entries = self.derive(self.plan("shutdown", ["pre/work"]))
+        entries = [e for e in entries if e["metric"] in ("lifecycle-p99", "peak-retained-bytes")]
+        arm = {"matched": True, "audit": {"uncaptured_offers": 0, "classes": {"pre/work": {}}},
+               "lifecycle": {}, "resources": {"@run": {"sampled_peak_retained_bytes": 20}}}
+        results = registry.normalize_native_observations(entries, arm, 1)
+        self.assertEqual(len(registry.validate_observations(entries, results)), len(entries))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,13 +12,13 @@ SPECS = {
     "deadline-failure": ("deadline_failure", "deadline-dispositions", "due-offers", 1),
     "unfinished": ("unfinished", "cutoff-state", "in-window-offers", 1),
     "oldest-age-ns": ("oldest_age_ns", "cutoff-state", "in-window-offers", 1),
-    "throughput": ("throughput", "cutoff-completions", "measurement-duration", 0),
+    "throughput": ("throughput", "cutoff-completions", "measurement-duration", 1),
     "goodput": ("goodput", "on-time-completions", "measurement-duration", 0),
     "p99": ("p99", "offer-to-completion", "exact-samples", 10_000),
     "p99-99": ("p99.99", "offer-to-completion", "exact-samples", 1_000_000),
     "p99-999": ("p99.999", "offer-to-completion", "exact-samples", 10_000_000),
     "lifecycle-p99": ("@lifecycle/p99", "shutdown-to-quiescence", "complete-lifecycles", 10_000),
-    "cpu-seconds-per-on-time": ("cpu_seconds_per_on_time", "boundary-cpu", "on-time-completions", 1),
+    "cpu-seconds-per-on-time": ("cpu_seconds_per_on_time", "boundary-cpu", "on-time-completions", 0),
     "peak-retained-bytes": ("peak_retained_bytes", "boundary-retention", "contributing-blocks", 1),
     "incremental-peak-rss-bytes": ("incremental_peak_rss_bytes", "boundary-incremental-rss", "contributing-blocks", 1),
 }
@@ -75,3 +75,65 @@ def validate_observations(entries, observations):
                 or observed["count"] < entry["minimum_count"]):
             reasons.append(f"unavailable observation: {entry['scope']}/{entry['population']}/{entry['metric']}")
     return reasons
+
+
+def normalize_native_observations(entries, arm, block_count):
+    """Extract supported counts from an independently replayed native arm.
+
+    This is not a capture parser or an authenticity check. The trusted caller
+    must bind the arm to the frozen native replay and block count, and pass the
+    exact derived registry entries. Unknown or
+    unsupported fields stay unavailable, including sampled resource peaks.
+    """
+    if type(block_count) is not int or block_count <= 0 or not isinstance(arm, dict):
+        raise ValueError("invalid audited arm or block count")
+    audit = arm.get("audit", {})
+    populations = audit.get("classes", {}) if isinstance(audit, dict) else {}
+    complete = (arm.get("matched") is True and isinstance(populations, dict)
+                and audit.get("uncaptured_offers") == 0
+                and "unknown/work" not in populations)
+    results = []
+    for entry in entries:
+        count = None
+        scope, name, metric = entry["scope"], entry["population"], entry["metric"]
+        population = populations.get(name, {}) if scope == "class" else {}
+        if not isinstance(population, dict):
+            population = {}
+        if complete and metric in ("p99", "p99-99", "p99-999"):
+            timing = population.get("exact_timing", {})
+            key = ("stop_to_payload_return_ns" if entry["source"] == "stop-to-payload-return"
+                   else "offer_to_completion_ns")
+            if isinstance(timing, dict) and population.get("score_tail_population") == key:
+                report = timing.get(key, {})
+                if isinstance(report, dict):
+                    count = report.get("n")
+        elif complete and metric == "lifecycle-p99":
+            lifecycle = arm.get("lifecycle", {})
+            if isinstance(lifecycle, dict):
+                report = lifecycle.get("shutdown_to_quiescence_ns", {})
+                if isinstance(report, dict):
+                    count = report.get("n")
+        elif complete and metric == "cpu-seconds-per-on-time":
+            counts = arm.get("resource_observation_blocks", {})
+            resources = arm.get("resources", {})
+            blocks = counts.get(name, {}) if isinstance(counts, dict) else {}
+            resource = resources.get(name, {}) if isinstance(resources, dict) else {}
+            if (isinstance(blocks, dict) and blocks.get("cpu_ns") == block_count
+                    and isinstance(resource, dict) and type(resource.get("cpu_ns")) is int
+                    and resource["cpu_ns"] >= 0):
+                relevant = populations.values() if scope == "run" else [population]
+                relevant = list(relevant)
+                if (scope == "run" or (type(population.get("offered")) is int
+                                        and population["offered"] > 0)) and relevant and all(isinstance(p, dict) and p.get("offers_without_deadline") == 0
+                                    and type(p.get("on_time")) is int and p["on_time"] >= 0
+                                    for p in relevant):
+                    count = sum(p["on_time"] for p in relevant)
+        elif complete and metric == "throughput":
+            count = population.get("completed")
+            if (type(population.get("offered")) is not int or population["offered"] <= 0
+                    or type(audit.get("duration_ns")) is not int or audit["duration_ns"] <= 0):
+                count = None
+        valid = type(count) is int and count >= 0
+        results.append({"requirement": entry, "count": count if valid else 0,
+                        "exact": valid, "complete": valid})
+    return results
