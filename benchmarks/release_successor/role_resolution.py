@@ -127,11 +127,11 @@ class RoleResolver:
             return data
 
     def resolve_replay_inputs(self, *, scorer, descriptor_bytes, cell, phase,
-                              expected_cell, build, synthetic_test=False):
+                              expected_cell, manifest_sha256, build, synthetic_test=False):
         """Resolve plan and receipts for an accepted descriptor and manifest cell.
 
         The caller authenticates the descriptor through the evidence index and
-        independently authenticates the manifest cell, phase and build. Returned
+        independently authenticates the manifest digest, cell, phase and build. Returned
         bytes are immutable snapshots. Capture directory resolution and the full
         receipt, attempt and raw capture audit remain replay responsibilities.
         """
@@ -143,6 +143,8 @@ class RoleResolver:
                 phase not in ("calibration", "held-out") or
                 descriptor.get("format") != "release-evidence-v3" or
                 descriptor.get("phase") != phase or
+                not isinstance(manifest_sha256, str) or not _DIGEST.fullmatch(manifest_sha256) or
+                descriptor.get("manifest_sha256") != manifest_sha256 or
                 tuple(descriptor.get(k) for k in ("family", "case", "load")) != expected_cell or
                 tuple(cell.get(k) for k in ("family", "case", "load")) != expected_cell):
             raise ValueError("descriptor cell or phase mismatch")

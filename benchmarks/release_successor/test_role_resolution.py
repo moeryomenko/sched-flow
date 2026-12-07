@@ -43,12 +43,14 @@ class Tests(unittest.TestCase):
                             path="plan" if swap else "receipts")]
             descriptor = dict(format="release-evidence-v3", family=identity[0],
                               case=identity[1], load=identity[2], phase="calibration",
-                              score_plan_sha256=plan_pin, receipts_sha256=receipt_pin)
+                              score_plan_sha256=plan_pin, receipts_sha256=receipt_pin,
+                              manifest_sha256="a" * 64)
             descriptor.update(descriptor_changes or {})
             resolver = self.resolver(entries, file=1000000, total=2000000)
             return resolver.resolve_replay_inputs(
                 scorer=score, descriptor_bytes=json.dumps(descriptor).encode(),
-                cell=cell, phase="calibration", expected_cell=identity, build=build)
+                cell=cell, phase="calibration", expected_cell=identity,
+                manifest_sha256="a" * 64, build=build)
 
         result = resolve(receipts)
         self.assertEqual(result[0], plan_bytes)
@@ -61,6 +63,8 @@ class Tests(unittest.TestCase):
             resolve(receipts, descriptor_changes={"phase": "held-out"})
         with self.assertRaises(ValueError):
             resolve(receipts, descriptor_changes={"score_plan_sha256": "f" * 64})
+        with self.assertRaises(ValueError):
+            resolve(receipts, descriptor_changes={"manifest_sha256": "b" * 64})
 
     def test_pins_and_bounds(self):
         obj = self.resolver()
