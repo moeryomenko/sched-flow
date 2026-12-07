@@ -84,6 +84,7 @@ class FileArmRetentionTest(unittest.TestCase):
         args["controls"]["cpu"] = cpu
         args["plan"]["geometry"].update(placement=[cpu], measurement_ns=50000000)
         adapter = args["adapter"]
+        launches = []
         for i, slot in enumerate(args["plan"]["slots"]):
             trace = adapter["generate"](
                 "file",
@@ -97,7 +98,13 @@ class FileArmRetentionTest(unittest.TestCase):
             args["ledger_pins"][i]["blocks"][0] = test_file_arm.digest(
                 file_arm._render(trace)
             )
-            for arm, mode in file_arm.CONTRAST.items():
+            order = (
+                ("fixed", "candidate")
+                if slot["order"] == "fixed-first"
+                else ("candidate", "fixed")
+            )
+            for arm in order:
+                mode = file_arm.CONTRAST[arm]
                 raw = subprocess.run(
                     [binary, "file", mode, str(cpu), "--retention-witness"],
                     input=adapter["native_input"](trace),
@@ -106,8 +113,19 @@ class FileArmRetentionTest(unittest.TestCase):
                     check=True,
                     timeout=15,
                 ).stdout.encode()
+                launches.append((slot["id"], arm))
                 args["captures"][i]["arms"][arm][0] = raw
                 args["pins"][i]["arms"][arm][0] = test_file_arm.digest(raw)
+        self.assertEqual(
+            launches,
+            [
+                (f"s{i}", arm)
+                for i in range(6)
+                for arm in (
+                    ("fixed", "candidate") if i % 2 == 0 else ("candidate", "fixed")
+                )
+            ],
+        )
         result = file_arm.assemble(**args, retention=True)
         for slot in result["slots"]:
             for arm in file_arm.ARMS:
