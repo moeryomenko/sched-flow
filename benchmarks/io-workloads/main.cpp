@@ -29,8 +29,7 @@ int main(int argc, char **argv) {
           "invalid workload arm");
 
   const bool input_witness = argc == 5;
-  require(!input_witness ||
-              (kind == "tcp" && std::string_view{argv[4]} == "--input-witness"),
+  require(!input_witness || std::string_view{argv[4]} == "--input-witness",
           "invalid input witness option");
 
   fixture input;
@@ -113,9 +112,14 @@ int main(int argc, char **argv) {
 
   std::cout << "]";
   if (input_witness) {
-    std::cout << ",\"input_witness\":{\"format\":\"tcp-input-v1\""
-              << ",\"frame_recipe\":\"tcp-frame-257-v1\""
-              << ",\"window_ns\":" << input.window << ",\"seed\":" << input.seed
+    std::cout << ",\"input_witness\":{\"format\":\""
+              << (kind == "tcp" ? "tcp-input-v1" : "file-input-v1") << "\",";
+    if (kind == "tcp")
+      std::cout << "\"frame_recipe\":\"tcp-frame-257-v1\"";
+    else
+      std::cout << "\"source_recipe\":\"file-affine-f32-v1\"";
+
+    std::cout << ",\"window_ns\":" << input.window << ",\"seed\":" << input.seed
               << ",\"count\":" << input.offers.size() << ",\"offers\":[";
     for (std::size_t id = 0; id != input.offers.size(); ++id) {
       auto const &item = input.offers[id];
