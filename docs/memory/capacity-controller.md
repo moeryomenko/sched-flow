@@ -14,11 +14,15 @@ the initial demand is caller supplied. Above 600 a slot grows, below 400 it
 shrinks, and the intervening hysteresis band leaves it unchanged. Each change
 is at most the configured step and requires the configured number of calls
 since the last adjustment; the first adjustment follows that same residence
-rule. These constants are experimental, not measured tuning.
+rule. Residence resets only when an adaptive step changes the final grant
+compared with the grant under the same hard constraints without that step.
+A zero step, fully clipped step, or hard clamp alone does not reset residence.
+Pressure always resets it. These constants are experimental, not measured
+tuning.
 
 A slot is clamped to its maximum. The budget first reserves each minimum,
-capped by its maximum, in stable caller order. If minima exceed the budget, later slots receive only what
-remains. Discretionary capacity is then granted in the same order. Subtracting
+capped by its maximum, in stable caller order. If minima exceed the budget,
+later slots receive only what remains. Discretionary capacity is then granted in the same order. Subtracting
 from the remaining budget avoids overflow. A capacity below its minimum is
 raised to the reserved minimum, including in disabled mode; capacities above
 the maximum are clamped. These corrections and budget cuts can exceed the

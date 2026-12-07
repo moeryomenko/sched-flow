@@ -23,6 +23,7 @@ bool propose_capacities(std::span<capacity_slot> slots,
     const auto ceiling = slot.maximum;
     const auto floor = std::min(slot.minimum, ceiling);
     auto capacity = std::min(slot.capacity, ceiling);
+    const auto unadjusted = capacity;
     if (pressure) {
       capacity = 0;
       slot.residence = 0;
@@ -37,10 +38,8 @@ bool propose_capacities(std::span<capacity_slot> slots,
         ++slot.residence;
       } else if (slot.demand > 600U && capacity < ceiling) {
         capacity += std::min(policy.step, ceiling - capacity);
-        slot.residence = 0;
       } else if (slot.demand < 400U && capacity > floor) {
         capacity -= std::min(policy.step, capacity - floor);
-        slot.residence = 0;
       }
     }
     // Reserve all feasible minima before distributing discretionary bytes.
@@ -48,6 +47,11 @@ bool propose_capacities(std::span<capacity_slot> slots,
     minimum_remaining -= minimum;
     const auto discretionary = capacity > minimum ? capacity - minimum : 0;
     const auto grant = pressure ? 0 : std::min(discretionary, extra);
+    const auto baseline = unadjusted > minimum ? unadjusted - minimum : 0;
+    const auto baseline_grant = pressure ? 0 : std::min(baseline, extra);
+    if (!pressure && policy.enabled && grant != baseline_grant) {
+      slot.residence = 0;
+    }
     extra -= grant;
     slot.capacity = minimum + grant;
   }

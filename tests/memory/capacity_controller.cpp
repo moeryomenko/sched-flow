@@ -57,6 +57,20 @@ int main() {
   check(propose_capacities(slots, samples, policy, false));
   check(slots[0].capacity == 3 && slots[1].capacity == 4);
 
+  slots = {{{10, 0, 20, 1000, 2}, {0, 0, 0}}};
+  samples = {{{1000, 1000, 1000, 1000}, {}}};
+  policy = {true, 20, 0, 2};
+  check(propose_capacities(slots, samples, policy, false));
+  check(slots[0].capacity == 10 && slots[0].residence == 2);
+  policy.step = 2;
+  policy.budget = 10;
+  check(propose_capacities(slots, samples, policy, false));
+  check(slots[0].capacity == 10 && slots[0].residence == 2);
+  policy.budget = 20;
+  check(propose_capacities(slots, samples, policy, false));
+  check(slots[0].capacity == 12 && slots[0].residence == 0);
+
+  policy = {true, 40, 2, 2};
   slots = {{{10, 0, 20, 500, 0}, {10, 0, 20, 500, 0}}};
   for (int i = 0; i < 20; ++i) {
     const auto value = i % 2 == 0 ? 600U : 400U;
