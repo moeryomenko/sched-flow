@@ -1,4 +1,5 @@
 #include <sched-flow/memory.hpp>
+#include <sched-flow/memory/object_pool.hpp>
 #include <sched-flow/memory/region.hpp>
 #include <sched-flow/memory/resource.hpp>
 #include <sched-flow/memory/vector.hpp>
@@ -17,6 +18,11 @@ int main() {
   namespace mem = sched_flow::memory;
 
   mem::system_resource resource;
+  mem::object_pool<int> pool(resource);
+  auto *pooled = pool.try_create(42);
+  if (!pooled || *pooled != 42)
+    return 21;
+  pool.destroy(pooled);
 
   auto *allocation = resource.try_allocate(0, 64);
   if (!allocation)

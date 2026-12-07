@@ -25,6 +25,7 @@ target_sources(sched-flow-memory
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
     FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/memory.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/resource.hpp"
+          "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/object_pool.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/region.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/vector.hpp"
 )
