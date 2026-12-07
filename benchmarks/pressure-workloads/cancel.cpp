@@ -205,6 +205,28 @@ void cancellation(input &fixture, int cpu) {
   const auto origin = clock::now() + 2ms;
   offer_schedule arrivals(fixture, origin);
 
+  struct retention_transition {
+    std::size_t id;
+    tick before, after;
+    std::size_t retained_before, retained_after;
+  };
+
+  const bool retention_witness =
+      fixture.successor_format == "cancel-successor-v1";
+
+  std::vector<retention_transition> retention;
+  if (retention_witness)
+    retention.reserve(2 * targets.size());
+
+  const auto usage = [&] {
+    const auto value = root.try_usage();
+    require(value.has_value(), "cancellation retention snapshot unavailable");
+
+    return value->retained;
+  };
+  const auto initial_retained = retention_witness ? usage() : 0;
+  const auto initial_at = retention_witness ? elapsed(origin) : 0;
+
   std::size_t submitted = 0;
 
   std::array<unsigned, 3> reached{};
@@ -281,11 +303,21 @@ void cancellation(input &fixture, int cpu) {
       state.payload.fill(static_cast<std::byte>(item.pattern));
       const mem::reserve_request request{&unit, state.payload, payload_size, 1};
 
+      const auto before = retention_witness ? elapsed(origin) : 0;
+      const auto retained_before = retention_witness ? usage() : 0;
+
       mem::reservation reserved;
       require(root.try_reserve(std::span{&request, 1}, std::span{&reserved, 1})
                   .has_value(),
               "could not reserve target payload");
       payload = reserved.materialize();
+
+      if (retention_witness) {
+        const auto retained_after = usage();
+        retention.push_back({item.id, before, elapsed(origin), retained_before,
+                             retained_after});
+      }
+
       const std::array bindings{fl::binding{&payload, payload.identity()}};
 
       const std::array ranges{fl::access{0, 0, payload_size}};
@@ -384,14 +416,41 @@ void cancellation(input &fixture, int cpu) {
 
       verify_target(state, item, observer.value);
 
+      const auto before = retention_witness ? elapsed(origin) : 0;
+      const auto retained_before = retention_witness ? usage() : 0;
+
       payload.reset();
+
+      if (retention_witness) {
+        const auto retained_after = usage();
+        retention.push_back({item.id, before, elapsed(origin), retained_before,
+                             retained_after});
+      }
 
       require(unit.idle() && root.try_usage()->retained == 0,
               "target payload still owned after return");
 
       state.returned = elapsed(origin);
+    } else if (retention_witness && item.planned < fixture.cutoff) {
+      const auto before = elapsed(origin);
+
+      const auto retained_before = usage();
+
+      payload.reset();
+
+      const auto retained_after = usage();
+      retention.push_back(
+          {item.id, before, elapsed(origin), retained_before, retained_after});
+
+      require(unit.idle(), "unadmitted target payload still owned");
     }
   }
+  if (retention_witness)
+    std::this_thread::sleep_until(origin + ns{fixture.cutoff});
+
+  const auto final_retained = retention_witness ? usage() : 0;
+  const auto final_at = retention_witness ? elapsed(origin) : 0;
+
   arrivals.join();
 
   runtime.request_shutdown(sf::shutdown_mode::drain);
@@ -478,6 +537,27 @@ void cancellation(input &fixture, int cpu) {
   }
 
   std::cout << ']';
+  if (retention_witness) {
+    std::cout << ",\"retention_witness\":{\"format\":\"cancel-retention-v1\""
+              << ",\"initial_ns\":" << initial_at
+              << ",\"initial_retained_bytes\":" << initial_retained
+              << ",\"final_ns\":" << final_at
+              << ",\"final_retained_bytes\":" << final_retained
+              << ",\"transitions\":[";
+
+    for (std::size_t index = 0; index < retention.size(); ++index) {
+      const auto &event = retention[index];
+      if (index)
+        std::cout << ',';
+
+      std::cout << "{\"id\":" << event.id << ",\"before_ns\":" << event.before
+                << ",\"after_ns\":" << event.after
+                << ",\"before_bytes\":" << event.retained_before
+                << ",\"after_bytes\":" << event.retained_after << '}';
+    }
+
+    std::cout << "]}";
+  }
 
   write_counts(metrics);
 
