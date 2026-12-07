@@ -61,6 +61,10 @@ enum class allocation_origin { null, slab, extent, system };
 // Shared fixed-capacity small-block resource with system fallback. Operations
 // are thread-safe and may block. The handle must outlive all allocations; use
 // retained_allocator when allocations can outlive their original owner.
+namespace detail {
+struct adaptive_resource_access;
+}
+
 class scheduler_resource final : public memory_resource {
 public:
   explicit scheduler_resource(std::size_t slab_bytes = 1048576);
@@ -86,6 +90,7 @@ public:
   bool is_equal(const memory_resource &other) const noexcept override;
 
 private:
+  friend struct detail::adaptive_resource_access;
   struct state;
   std::unique_ptr<state> state_;
 };

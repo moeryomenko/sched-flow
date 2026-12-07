@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in adaptive scheduler cache credit with worker and shared resources,
+  pressure handling, and backlog diagnostics.
+
 - Add an opt-in cache budget domain for allocator resource slots.
 
 - Add a scheduler resource allocation origin query.

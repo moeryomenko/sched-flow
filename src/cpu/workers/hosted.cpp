@@ -1,3 +1,4 @@
+#include "../../memory/adaptive_resource.hpp"
 #include "fabric.hpp"
 #include "kernels.hpp"
 
@@ -99,6 +100,11 @@ struct fixed_thread_pool::impl {
 
           bool const is_bound =
               !this->resources.empty() && this->resources[index]->bind();
+          if (is_bound && !cpus.empty() && detected[index])
+            memory::detail::adaptive_resource_access::observe_core(
+                *this->resources[index],
+                static_cast<std::uint64_t>(cpus[index]));
+
           bound[index] = is_bound;
 
           started.count_down();
@@ -122,6 +128,9 @@ struct fixed_thread_pool::impl {
                     if (std::chrono::steady_clock::now() >= deadline)
                       break;
                   }
+
+                  memory::detail::adaptive_resource_access::service(
+                      *self.resources[lane]);
                 }};
             fabric.run(index, hook);
             this->resources[index]->retire();

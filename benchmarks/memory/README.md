@@ -145,3 +145,43 @@ measured completions after cutoff in latency, and counts only measured offers
 completed before cutoff for throughput. The throughput denominator is the
 exact measurement interval. Warmup work can remain active during measurement.
 Legacy traces retain their original offer-window interpretation.
+
+## Local adaptive comparison
+
+The local fixture adds an explicit `adaptive` mode. It binds the profile's
+worker resources to the hosted pool and uses its shared resource for future
+allocation. Adaptive credit and return diagnostics are written to stderr as
+a single JSON record after the drained operations have been destroyed.
+System and fixed traces retain their existing formats. The pressure
+fixture accepts the same modes and an optional duration. With a duration,
+it reuses one allocator instance across validated allocation, purge, refill
+and release cycles.
+
+Build both fixtures against the exact installed candidate with
+`SCHED_FLOW_MEMORY_SCHEDULER_BENCH=ON` and
+`SCHED_FLOW_MEMORY_PRESSURE_BENCH=ON`. Save the source revision, candidate
+manifest hash, compiler, flags and installed package identity in the
+provenance file. Run the comparison on the current host without overlapping
+builds or other benchmark processes.
+
+```sh
+python3 benchmarks/memory/local_adaptive.py \
+  --scheduler /tmp/memory-bench/sched-flow-memory-scheduler \
+  --pressure /tmp/memory-bench/sched-flow-memory-pressure \
+  --provenance /tmp/memory-build.txt --output /tmp/memory-local-results
+python3 benchmarks/memory/local_adaptive.py \
+  --replay /tmp/memory-local-results > /tmp/memory-local-replayed.json
+```
+
+By default the comparison runs 15 counterbalanced triplets, with 10 seconds
+of warmup and 30 seconds of measurement per profile. It retains each raw
+trace, checks allocation provenance and adaptive credit accounting, and
+reports bootstrap intervals over independent runs and paired effects over
+triplets. Throughput counts successful measured offers that complete within
+the measurement window. Latency includes measured offers that complete
+during drain. It then verifies pressure for each profile and runs adaptive
+reclamation for at least 30 minutes. Use the separate saturated SMT fixture
+for measurements requiring continuously runnable work. Its
+`allocation-adaptive-local` workload uses the same allocation payload as
+the system and fixed allocation workloads and adds adaptive credit diagnostics.
+These local results do not replace release qualification evidence.

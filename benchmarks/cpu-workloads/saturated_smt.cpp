@@ -4,6 +4,7 @@
 #include "saturated_kernels.hpp"
 #include "state.hpp"
 
+#include <sched-flow/memory/adaptive.hpp>
 #include <sched-flow/memory/resource.hpp>
 
 #include <algorithm>
@@ -172,9 +173,10 @@ enum class workload {
   mixed,
   phase,
   allocate_system,
-  allocate_fixed
+  allocate_fixed,
+  allocate_adaptive
 };
-constexpr std::array<std::string_view, 10> names{"scalar-integer",
+constexpr std::array<std::string_view, 11> names{"scalar-integer",
                                                  "branch",
                                                  "avx2-fma",
                                                  "avx512-fma",
@@ -183,7 +185,8 @@ constexpr std::array<std::string_view, 10> names{"scalar-integer",
                                                  "mixed",
                                                  "phase-switch",
                                                  "allocation-system",
-                                                 "allocation-fixed-fallback"};
+                                                 "allocation-fixed-fallback",
+                                                 "allocation-adaptive-local"};
 
 auto parse_workload(std::string_view name) -> workload {
   const auto found = std::ranges::find(names, name);
@@ -358,6 +361,7 @@ struct slot {
             break;
           }
           case workload::allocate_system:
+          case workload::allocate_adaptive:
           case workload::allocate_fixed: {
             auto value = self.input;
 
@@ -482,7 +486,8 @@ struct run_core {
   bool thread_link;
   memory_work memory;
   sf::memory::system_resource system_resource;
-  std::unique_ptr<sf::memory::scheduler_resource> fixed_resource;
+  std::unique_ptr<sf::memory::adaptive_cache> adaptive_cache;
+  std::shared_ptr<sf::memory::scheduler_resource> fixed_resource;
   std::uint64_t branch_expected{};
   saturated::vector_data input_vector{}, reference_vector{};
   sf::memory::root_account root;
@@ -518,9 +523,16 @@ struct run_core {
         mixed_witness(witness_mixed), thread_link(witness_thread),
         memory(kind, bytes, steps, seed), vector_percent(ves_percent) {
     if (kind == workload::allocate_fixed) {
-      fixed_resource = std::make_unique<sf::memory::scheduler_resource>();
+      fixed_resource = sf::memory::make_scheduler_resource();
       if (!fixed_resource->fixed_available())
         throw cpu_fixture::unsupported("fixed allocation resource unavailable");
+    }
+    if (kind == workload::allocate_adaptive) {
+      sf::memory::adaptive_cache_options options;
+
+      options.workers = 2;
+      adaptive_cache = std::make_unique<sf::memory::adaptive_cache>(options);
+      fixed_resource = adaptive_cache->shared_resource();
     }
 
     if (use_adaptive)
@@ -569,6 +581,9 @@ struct run_core {
     config.storage = {&root, &reclamation};
     config.control = &control;
 
+    if (adaptive_cache)
+      config.worker_resources = adaptive_cache->workers();
+
     auto runtime = dev::make_development_smt_runtime(config, trial);
     if (!runtime) {
       const auto error = runtime.error();
@@ -598,6 +613,7 @@ struct run_core {
   bool correct(slot const &task) const noexcept {
     switch (task.kind) {
     case workload::allocate_system:
+    case workload::allocate_adaptive:
     case workload::allocate_fixed:
       return task.allocation_ok &&
              task.output == expected(task.input, task.steps * 2);
@@ -753,7 +769,7 @@ struct run_core {
       task.permit_sequence = &permit_sequence;
       task.memory = &memory;
       task.resource =
-          kind == workload::allocate_fixed
+          fixed_resource
               ? static_cast<sf::memory::memory_resource *>(fixed_resource.get())
               : &system_resource;
       task.offset = task.kind == workload::stream
@@ -901,12 +917,21 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
             << ",\"occupancy_at_limit\":" << runtime.observed_limit
             << ",\"occupancy_violations\":" << runtime.occupancy_violations;
   if (runtime.kind == workload::allocate_system ||
+      runtime.kind == workload::allocate_adaptive ||
       runtime.kind == workload::allocate_fixed)
     std::cout << ",\"allocation_provenance\":{\"slab\":" << runtime.slab
               << ",\"extent\":" << runtime.extent
               << ",\"system\":" << runtime.system << ",\"successes\":"
               << runtime.slab + runtime.extent + runtime.system
               << ",\"failures\":" << runtime.allocation_failures << "}";
+
+  if (runtime.adaptive_cache) {
+    auto const usage = runtime.adaptive_cache->usage();
+
+    std::cout << ",\"adaptive_cache\":{\"committed\":" << usage.committed
+              << ",\"cached_or_reserved\":" << usage.cached_or_reserved
+              << ",\"debt\":" << usage.debt << "}";
+  }
 
   if (mixed_witness) {
     std::cout << ",\"mixed_cycle\":[";

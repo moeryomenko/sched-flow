@@ -1,6 +1,7 @@
 #include "../../src/memory/worker_heap.hpp"
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <cstdlib>
 #include <sched.h>
@@ -12,7 +13,75 @@ void check(bool v) {
   if (!v)
     std::abort();
 }
+void check_adaptive_reclaim() {
+  auto region = vm::reservation::reserve(65536, 65536);
+  check(region.has_value());
+
+  std::array<m::slab_directory::entry, 4> directory_entries{};
+
+  std::array<m::worker_slab, 4> records{};
+
+  m::slab_directory directory(region->range().data(), directory_entries);
+
+  auto domain = std::make_shared<m::adaptive_credit_domain>(1, 0);
+
+  m::worker_heap_control control(*region, directory, records);
+
+  auto const owner = domain->attach(0).value();
+  control.enable_adaptive(domain, owner);
+  m::worker_heap heap(control, &control);
+  auto *original = heap.allocate(32, 16);
+  check(original);
+  m::worker_heap::deallocate_remote(directory, original);
+
+  check(heap.collect_remote(1, 4) == 1);
+
+  check(control.pending().withheld_bytes == 32);
+
+  auto *uncached = heap.allocate(32, 16);
+  check(uncached && uncached != original);
+
+  domain->set_budget(32);
+  check(domain->grow(owner, 32));
+
+  check(heap.allocate(32, 16) == original);
+
+  check(control.pending().withheld_bytes == 0);
+
+  domain->set_budget(0);
+  check(domain->request_shrink(owner, 0).has_value());
+
+  heap.drain_credit(4);
+  heap.deallocate(uncached);
+  heap.deallocate(original);
+
+  std::barrier handoff{2};
+  std::thread observer([&] {
+    auto guard = directory.lookup(original);
+    check(static_cast<bool>(guard.get()));
+
+    handoff.arrive_and_wait();
+    handoff.arrive_and_wait();
+  });
+  handoff.arrive_and_wait();
+
+  check(heap.reclaim_backing(4) == 0);
+
+  handoff.arrive_and_wait();
+
+  observer.join();
+
+  check(heap.reclaim_backing(4) == 16384);
+
+  check(!directory.lookup(original).get());
+
+  auto *reused = heap.allocate(32, 16);
+  check(reused == original);
+  heap.deallocate(reused);
+}
 int main() {
+  check_adaptive_reclaim();
+
   constexpr std::size_t window_size = std::size_t{16} * 1024 * 1024;
   auto reservation = vm::reservation::reserve(window_size, 65536);
   check(reservation.has_value());

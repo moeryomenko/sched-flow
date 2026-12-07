@@ -1,3 +1,4 @@
+#include "../memory/adaptive_resource.hpp"
 #include "state.hpp"
 
 #include <algorithm>
@@ -144,6 +145,21 @@ auto online_affinity() noexcept
         initialization_failure::unsupported, runtime_field::cpu});
   CPU_AND(&allowed, &allowed, &*online);
   return allowed;
+}
+
+std::optional<std::uint64_t> effective_core(int cpu) noexcept {
+  cpu_set_t allowed{};
+  if (cpu < 0 || cpu >= CPU_SETSIZE ||
+      ::sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
+      CPU_COUNT(&allowed) != 1 || !CPU_ISSET(cpu, &allowed))
+    return {};
+  auto const siblings = read_siblings(cpu);
+  if (!siblings || !CPU_ISSET(cpu, &*siblings))
+    return {};
+  for (int id = 0; id < CPU_SETSIZE; ++id)
+    if (CPU_ISSET(id, &*siblings))
+      return static_cast<std::uint64_t>(id);
+  return {};
 }
 
 bool certified_siblings(int primary, int peer) noexcept {
@@ -680,6 +696,9 @@ void state::collect_worker(void *context, std::size_t lane,
     if (std::chrono::steady_clock::now() >= deadline)
       break;
   }
+
+  memory::detail::adaptive_resource_access::service(
+      *self.worker_resources[lane]);
 }
 
 void *state::entry(void *argument) noexcept {
@@ -706,9 +725,15 @@ void *state::entry(void *argument) noexcept {
     self.cpu_domain =
         kernels::pin_worker(self.config.cpu).value_or(kernels::capabilities{});
 
-    if (self.worker_resources[0])
-      self.cpu_bound.store(self.worker_resources[0]->bind(),
-                           std::memory_order_release);
+    if (self.worker_resources[0]) {
+      auto const bound = self.worker_resources[0]->bind();
+      if (bound && memory::detail::adaptive_resource_access::enabled(
+                       *self.worker_resources[0]))
+        memory::detail::adaptive_resource_access::observe_core(
+            *self.worker_resources[0], effective_core(self.config.cpu));
+
+      self.cpu_bound.store(bound, std::memory_order_release);
+    }
 
     self.cpu_ready.store(true, std::memory_order_release);
     self.cpu_ready.notify_one();
@@ -770,9 +795,15 @@ void *state::cpu_entry(void *argument) noexcept {
   worker.capabilities =
       kernels::pin_worker(worker.cpu).value_or(kernels::capabilities{});
 
-  if (self.worker_resources[worker.lane])
-    worker.bound.store(self.worker_resources[worker.lane]->bind(),
-                       std::memory_order_release);
+  if (self.worker_resources[worker.lane]) {
+    auto const bound = self.worker_resources[worker.lane]->bind();
+    if (bound && memory::detail::adaptive_resource_access::enabled(
+                     *self.worker_resources[worker.lane]))
+      memory::detail::adaptive_resource_access::observe_core(
+          *self.worker_resources[worker.lane], effective_core(worker.cpu));
+
+    worker.bound.store(bound, std::memory_order_release);
+  }
 
   worker.ready.store(true, std::memory_order_release);
   worker.ready.notify_one();

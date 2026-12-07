@@ -1,3 +1,5 @@
+#include "adaptive_resource.hpp"
+#include <algorithm>
 #include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/resource.hpp>
 
@@ -78,6 +80,41 @@ struct scheduler_resource::state {
 #endif
   std::mutex mutex;
   system_resource system;
+  adaptive_statistics statistics{adaptive_statistics::disabled};
+  adaptive_cache_metrics external_metrics;
+
+  void record_external_allocation(void *p, std::size_t bytes,
+                                  bool extent_backed) noexcept {
+    if (statistics == adaptive_statistics::disabled)
+      return;
+
+    std::lock_guard lock(mutex);
+
+    if (p) {
+      ++external_metrics.allocations;
+
+      if (!extent_backed) {
+        external_metrics.requested_live += bytes;
+        external_metrics.usable_live += std::max(bytes, std::size_t{1});
+      }
+    } else {
+      ++external_metrics.failures;
+    }
+  }
+
+  void record_external_free(std::size_t bytes, bool extent_backed) noexcept {
+    if (statistics == adaptive_statistics::disabled)
+      return;
+
+    std::lock_guard lock(mutex);
+
+    ++external_metrics.deallocations;
+
+    if (!extent_backed) {
+      external_metrics.requested_live -= bytes;
+      external_metrics.usable_live -= std::max(bytes, std::size_t{1});
+    }
+  }
 
   explicit state(scheduler_resource_options options,
                  cache_budget_domain::lease grant = {})
@@ -132,11 +169,122 @@ scheduler_resource::scheduler_resource(scheduler_resource_options options,
   state_ = std::make_unique<state>(options, std::move(grant));
 }
 scheduler_resource::~scheduler_resource() = default;
+std::optional<detail::credit_owner_id> detail::adaptive_resource_access::enable(
+    scheduler_resource &resource,
+    std::shared_ptr<adaptive_credit_domain> domain, std::size_t slot,
+    adaptive_statistics statistics) noexcept {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto &state = *resource.state_;
+
+  if (domain && !state.budget && state.control &&
+      state.control->can_enable_adaptive()) {
+    auto const owner = domain->attach(slot);
+    if (owner) {
+      state.statistics = statistics;
+      state.control->enable_adaptive(std::move(domain), *owner, statistics);
+    }
+
+    return owner;
+  }
+#else
+  (void)resource;
+  (void)domain;
+  (void)slot;
+  (void)statistics;
+#endif
+  return {};
+}
+
+std::size_t
+detail::adaptive_resource_access::maintain(scheduler_resource &resource,
+                                           std::size_t blocks,
+                                           std::size_t slabs) noexcept {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto &state = *resource.state_;
+
+  std::lock_guard lock(state.mutex);
+
+  if (state.control && state.control->adaptive()) {
+    auto const start = state.control->maintenance_start();
+    state.heap->drain_credit(blocks);
+    auto const reclaimed = state.heap->reclaim_backing(slabs);
+    state.control->maintenance_end(start);
+
+    return reclaimed;
+  }
+#else
+  (void)resource;
+  (void)blocks;
+  (void)slabs;
+#endif
+  return 0;
+}
+
+std::optional<detail::adaptive_counters>
+detail::adaptive_resource_access::counters(
+    scheduler_resource const &resource) noexcept {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto &state = *resource.state_;
+
+  std::lock_guard lock(state.mutex);
+
+  if (state.control && state.control->adaptive())
+    return state.control->owner_counters();
+#else
+  (void)resource;
+#endif
+  return {};
+}
+
+adaptive_cache_metrics detail::adaptive_resource_access::metrics(
+    scheduler_resource const &resource) noexcept {
+#ifdef SCHED_FLOW_MEMORY_LINUX_VM
+  auto &state = *resource.state_;
+
+  if (state.statistics != adaptive_statistics::disabled) {
+    adaptive_cache_metrics result;
+    {
+      std::lock_guard lock(state.mutex);
+      result = state.control->owner_metrics();
+      auto const &external = state.external_metrics;
+
+      result.allocations += external.allocations;
+      result.deallocations += external.deallocations;
+      result.failures += external.failures;
+      result.requested_live += external.requested_live;
+      result.usable_live += external.usable_live;
+      result.purged += external.purged;
+    }
+
+    auto const extent = state.extent.statistics();
+
+    result.requested_live += extent.requested_live;
+    result.usable_live += extent.usable_live;
+    result.mapped += extent.mapped;
+    result.free += extent.free;
+    result.metadata += extent.metadata;
+    result.padding += extent.padding;
+    result.retained += extent.retained;
+
+    return result;
+  }
+#else
+  (void)resource;
+#endif
+  return {};
+}
+
 pressure_progress
 scheduler_resource::relieve_pressure(std::size_t budget) noexcept {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   if (!state_->extent_range.empty()) {
     auto const p = state_->extent.purge_incremental(budget);
+    if (state_->statistics != adaptive_statistics::disabled) {
+      std::lock_guard lock(state_->mutex);
+      state_->external_metrics.purged += p.advised * state_->extent.page_size();
+      state_->external_metrics.failures += p.failed;
+    }
+
     return {p.inspected, p.advised, true, p.deferred, p.failed};
   }
 #else
@@ -181,8 +329,10 @@ scheduler_resource::try_allocate(std::size_t bytes, std::size_t alignment,
                                  allocation_properties properties) noexcept {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   if (bytes > 4096 && !state_->extent_range.empty())
-    if (auto *p = state_->extent.allocate(bytes, alignment))
+    if (auto *p = state_->extent.allocate(bytes, alignment)) {
+      state_->record_external_allocation(p, bytes, true);
       return p;
+    }
   {
     std::lock_guard lock(state_->mutex);
     if (state_->heap)
@@ -190,7 +340,10 @@ scheduler_resource::try_allocate(std::size_t bytes, std::size_t alignment,
         return p;
   }
 #endif
-  return state_->system.try_allocate(bytes, alignment, properties);
+  auto *p = state_->system.try_allocate(bytes, alignment, properties);
+  state_->record_external_allocation(p, bytes, false);
+
+  return p;
 }
 void scheduler_resource::deallocate(void *p, std::size_t bytes,
                                     std::size_t alignment) noexcept {
@@ -200,16 +353,19 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
   auto const allocation = origin(p);
   if (allocation == allocation_origin::extent) {
     state_->extent.deallocate(p);
+    state_->record_external_free(bytes, true);
+
     return;
   }
   if (allocation == allocation_origin::slab) {
     std::lock_guard lock(state_->mutex);
-    state_->heap->deallocate(p);
+    state_->heap->deallocate(p, bytes);
 
     return;
   }
 #endif
   state_->system.deallocate(p, bytes, alignment);
+  state_->record_external_free(bytes, false);
 }
 bool scheduler_resource::is_equal(const memory_resource &other) const noexcept {
   return this == &other;

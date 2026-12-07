@@ -1,5 +1,6 @@
 #include <sched-flow/ext/scope.hpp>
 #include <sched-flow/hosted.hpp>
+#include <sched-flow/memory/adaptive.hpp>
 #include <sched-flow/memory/execution.hpp>
 #include <sched-flow/sync_wait.hpp>
 
@@ -9,6 +10,7 @@
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -58,23 +60,80 @@ template <class Future> struct offer_operation {
       : op(ex::connect(std::move(future), offer_receiver{result})) {}
 };
 
-int open_loop(std::string_view mode, unsigned workers, unsigned count,
-              unsigned period_us, unsigned timeout_ms, unsigned warmup_ms = 0,
-              unsigned measurement_ms = 0) {
+struct scheduler_fixture {
+  std::unique_ptr<mem::adaptive_cache> adaptive;
   std::shared_ptr<mem::memory_resource> resource;
-  if (mode == "system")
-    resource = std::make_shared<mem::system_resource>();
-  else {
+  std::unique_ptr<ex::fixed_thread_pool> pool;
+};
+
+bool valid_mode(std::string_view mode) noexcept {
+  return mode == "system" || mode == "fixed" || mode == "adaptive";
+}
+
+scheduler_fixture make_fixture(std::string_view mode, unsigned workers) {
+  scheduler_fixture fixture;
+
+  if (mode == "adaptive") {
+    mem::adaptive_cache_options options;
+
+    options.workers = workers;
+    try {
+      fixture.adaptive = std::make_unique<mem::adaptive_cache>(options);
+    } catch (std::runtime_error const &error) {
+      std::cerr << error.what() << '\n';
+      return fixture;
+    }
+
+    fixture.resource = fixture.adaptive->shared_resource();
+    fixture.pool = std::make_unique<ex::fixed_thread_pool>(
+        workers, 1024, ex::fixed_pool_placement::portable,
+        fixture.adaptive->workers());
+
+    return fixture;
+  }
+  if (mode == "system") {
+    fixture.resource = std::make_shared<mem::system_resource>();
+  } else {
     auto fixed = mem::make_scheduler_resource();
     if (!fixed->fixed_available()) {
       std::cerr << "fixed resource unavailable\n";
-      return 1;
+      return fixture;
     }
 
-    resource = std::move(fixed);
+    fixture.resource = std::move(fixed);
   }
 
-  ex::fixed_thread_pool pool{workers, 1024};
+  fixture.pool = std::make_unique<ex::fixed_thread_pool>(workers, 1024);
+
+  return fixture;
+}
+
+void report_adaptive(scheduler_fixture const &fixture) {
+  if (!fixture.adaptive)
+    return;
+
+  auto const usage = fixture.adaptive->usage();
+
+  std::cerr << "{\"type\":\"adaptive_usage\",\"committed\":" << usage.committed
+            << ",\"cached_or_reserved\":" << usage.cached_or_reserved
+            << ",\"debt\":" << usage.debt
+            << ",\"remote_pending\":" << usage.remote_pending
+            << ",\"remote_withheld\":" << usage.remote_withheld
+            << ",\"allocations\":" << usage.metrics.allocations
+            << ",\"deallocations\":" << usage.metrics.deallocations
+            << ",\"refills\":" << usage.metrics.refills << "}\n";
+}
+
+int open_loop(std::string_view mode, unsigned workers, unsigned count,
+              unsigned period_us, unsigned timeout_ms, unsigned warmup_ms = 0,
+              unsigned measurement_ms = 0) {
+  auto fixture = make_fixture(mode, workers);
+
+  if (!fixture.pool)
+    return 1;
+
+  auto &pool = *fixture.pool;
+  auto const &resource = fixture.resource;
 
   ext::simple_counting_scope scope;
   auto token = scope.get_token();
@@ -199,6 +258,14 @@ int open_loop(std::string_view mode, unsigned workers, unsigned count,
               << names[code] << "\"}\n";
   }
 
+  if (valid) {
+    ts_ops.clear();
+
+    ves_ops.clear();
+  }
+
+  report_adaptive(fixture);
+
   return valid ? 0 : 1;
 }
 
@@ -217,7 +284,7 @@ int main(int argc, char **argv) {
     };
 
     std::string_view mode{argv[2]};
-    if ((mode != "system" && mode != "fixed") || !parse(argv[3], workers) ||
+    if (!valid_mode(mode) || !parse(argv[3], workers) ||
         !parse(argv[4], count) || !parse(argv[5], period) ||
         !parse(argv[6], timeout) || workers < 1 || workers > 32 || count < 2 ||
         count > 10000 || period < 1 || period > 100000 || timeout < 1 ||
@@ -241,7 +308,9 @@ int main(int argc, char **argv) {
                      measurement);
   }
   if (argc != 4) {
-    std::cerr << "usage: scheduler-bench system|fixed workers operations\n";
+    std::cerr
+        << "usage: scheduler-bench system|fixed|adaptive workers operations\n";
+
     return 2;
   }
 
@@ -256,27 +325,20 @@ int main(int argc, char **argv) {
 
     return error == std::errc{} && end == text.data() + text.size();
   };
-  if ((mode != "system" && mode != "fixed") || !parse(argv[2], workers) ||
+  if (!valid_mode(mode) || !parse(argv[2], workers) ||
       !parse(argv[3], operations) || workers < 1 || workers > 32 ||
       operations < 2 || operations > 100000) {
     std::cerr << "invalid mode, workers (1..32), or operations (2..100000)\n";
     return 2;
   }
 
-  std::shared_ptr<mem::memory_resource> resource;
-  if (mode == "system")
-    resource = std::make_shared<mem::system_resource>();
-  else {
-    auto fixed = mem::make_scheduler_resource();
-    if (!fixed->fixed_available()) {
-      std::cerr << "fixed resource unavailable\n";
-      return 1;
-    }
+  auto fixture = make_fixture(mode, workers);
 
-    resource = std::move(fixed);
-  }
+  if (!fixture.pool)
+    return 1;
 
-  ex::fixed_thread_pool pool{workers, 1024};
+  auto &pool = *fixture.pool;
+  auto const &resource = fixture.resource;
 
   ext::simple_counting_scope scope;
 
@@ -352,6 +414,8 @@ int main(int argc, char **argv) {
             << " busy=" << busy << " queue_full=" << queue_full
             << " operations_ns=" << elapsed(begin, enqueued)
             << " total_ns=" << elapsed(begin, end) << '\n';
+
+  report_adaptive(fixture);
 
   return count == submitted ? 0 : 1;
 }

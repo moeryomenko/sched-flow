@@ -1,17 +1,72 @@
 #pragma once
 
+#include "adaptive_resource.hpp"
 #include "linux/virtual_memory.hpp"
 #include "slab_directory.hpp"
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <memory>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 namespace sched_flow::memory::detail {
+
+struct remote_backlog {
+  using clock = std::chrono::steady_clock;
+  std::atomic<std::size_t> bytes{};
+  std::atomic<std::size_t> withheld{};
+  std::atomic<clock::rep> started{};
+
+  void publish(std::size_t count) noexcept {
+    if (bytes.fetch_add(count, std::memory_order_relaxed) == 0)
+      started.store(clock::now().time_since_epoch().count(),
+                    std::memory_order_release);
+  }
+
+  void collect(std::size_t count) noexcept {
+    bytes.fetch_sub(count, std::memory_order_relaxed);
+  }
+
+  adaptive_remote_snapshot snapshot() const noexcept {
+    auto const pending = bytes.load(std::memory_order_relaxed);
+    auto const start = started.load(std::memory_order_acquire);
+    auto const retained =
+        std::min(pending, withheld.load(std::memory_order_relaxed));
+    if (!pending || !start)
+      return {pending - retained, retained, {}};
+    auto const elapsed =
+        clock::now().time_since_epoch() - clock::duration{start};
+    return {pending - retained, retained, std::max(elapsed, clock::duration{})};
+  }
+};
+
+struct counter_publication {
+  std::atomic<std::uint64_t> sequence{};
+  std::atomic<std::uint64_t> attempts{}, misses{}, frees{}, overflows{};
+
+  void publish(adaptive_counters count) noexcept {
+    sequence.fetch_add(1);
+    attempts.store(count.attempts);
+    misses.store(count.misses);
+    frees.store(count.frees);
+    overflows.store(count.overflows);
+    sequence.fetch_add(1);
+  }
+
+  std::optional<adaptive_counters> read() const noexcept {
+    auto const first = sequence.load();
+    if (first % 2)
+      return {};
+    adaptive_counters const count{attempts.load(), misses.load(), frees.load(),
+                                  overflows.load()};
+    return first == sequence.load() ? std::optional{count} : std::nullopt;
+  }
+};
 
 // Caller-owned, stable until its directory entry is erased. Remote publication
 // takes a directory guard before the slab mutex; erase must not hold that
@@ -20,14 +75,20 @@ namespace sched_flow::memory::detail {
 struct worker_slab {
   struct free_node {
     free_node *next;
+    std::size_t requested{};
   };
   void *owner{};
   std::byte *base{};
   std::size_t size{};
   std::size_t class_index{};
+  std::size_t block_size{};
   std::size_t capacity{};
   std::size_t outstanding{};
+  remote_backlog *backlog{};
   free_node *free{};
+  free_node *backing_free{};
+  free_node *withheld{};
+  std::size_t withheld_blocks{};
   worker_slab *next{};
   std::mutex remote_mutex;
   free_node *remote_pending{};
@@ -47,6 +108,76 @@ public:
       std::size_t grant = std::numeric_limits<std::size_t>::max()) noexcept
       : reservation_(reservation), directory_(directory), slabs_(slabs),
         grant_(grant) {}
+  void enable_adaptive(
+      std::shared_ptr<adaptive_credit_domain> domain, credit_owner_id owner,
+      adaptive_statistics statistics = adaptive_statistics::disabled) noexcept {
+    assert(!credit_ && offset_ == 0);
+    credit_.emplace(std::move(domain), owner);
+    statistics_ = statistics;
+  }
+  bool adaptive() const noexcept { return credit_.has_value(); }
+  void service() const noexcept {
+    if (credit_)
+      credit_->service();
+  }
+  void observe_core(std::optional<std::uint64_t> core) const noexcept {
+    if (credit_)
+      credit_->observe_core(core);
+  }
+  auto counter_sample() const noexcept { return publication_.read(); }
+  adaptive_counters owner_counters() const noexcept { return counters_; }
+  adaptive_cache_metrics metrics_sample() const noexcept {
+    std::lock_guard lock(metrics_mutex_);
+    return published_metrics_;
+  }
+  adaptive_cache_metrics owner_metrics() const noexcept {
+    auto result = metrics_;
+    if (statistics_ != adaptive_statistics::disabled) {
+      result.mapped = reservation_.mapped_bytes();
+      result.metadata = slabs_.size_bytes() + reservation_.range().size() /
+                                                  slab_directory::segment_size *
+                                                  sizeof(slab_directory::entry);
+      result.padding = result.mapped - reservation_.range().size();
+      result.retained = reservation_.range().size() - charged_;
+      result.free = charged_ - std::min(charged_, result.usable_live);
+    }
+    return result;
+  }
+  void publish_metrics(bool retired = false) noexcept {
+    if (statistics_ == adaptive_statistics::disabled)
+      return;
+    if (statistics_ == adaptive_statistics::sampled && !retired &&
+        ++metric_turn_ % 8 != 0)
+      return;
+    auto snapshot = owner_metrics();
+    if (retired)
+      for (auto const &slab : slabs_)
+        snapshot.abandoned_slabs += slab.base && slab.outstanding;
+    std::lock_guard lock(metrics_mutex_);
+    published_metrics_ = snapshot;
+  }
+  auto maintenance_start() const noexcept {
+    using clock = std::chrono::steady_clock;
+    return statistics_ == adaptive_statistics::detailed
+               ? std::optional{clock::now()}
+               : std::nullopt;
+  }
+  void
+  maintenance_end(std::optional<std::chrono::steady_clock::time_point> start,
+                  bool retired = false) noexcept {
+    if (start)
+      metrics_.maintenance +=
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - *start);
+    publish_metrics(retired);
+  }
+  adaptive_remote_snapshot pending() const noexcept {
+    return backlog_.snapshot();
+  }
+  bool can_enable_adaptive() const noexcept {
+    return !credit_ && offset_ == 0 &&
+           grant_ == std::numeric_limits<std::size_t>::max();
+  }
   worker_heap_control(worker_heap_control const &) = delete;
   worker_heap_control &operator=(worker_heap_control const &) = delete;
   ~worker_heap_control() {
@@ -89,16 +220,36 @@ public:
 
 private:
   void *allocate(std::size_t bytes, std::size_t alignment) noexcept {
-    auto const cls = slab_class_for(bytes, alignment);
-    if (!owner_ || !cls || poisoned_)
+    auto const request = credit_ ? std::max(bytes, std::size_t{1}) : bytes;
+    auto const cls = slab_class_for(request, alignment);
+    if (!owner_ || !cls || poisoned_) {
+      if (statistics_ != adaptive_statistics::disabled)
+        ++metrics_.failures;
       return nullptr;
+    }
     auto *slab = available_[cls->index];
+    if (credit_) {
+      ++counters_.attempts;
+      if (!slab) {
+        ++counters_.misses;
+        auto *p = allocate_from_backing(*cls);
+        if (p)
+          account_allocation(bytes, cls->size, false);
+        else if (statistics_ != adaptive_statistics::disabled)
+          ++metrics_.failures;
+        return p;
+      }
+    }
     if (!slab)
       slab = refill(*cls);
     if (!slab)
       return nullptr;
     auto *node = slab->free;
     slab->free = node->next;
+    if (credit_) {
+      credit_->consume(cls->size);
+      account_allocation(bytes, cls->size, true);
+    }
     ++slab->outstanding;
     if (!slab->free)
       available_[cls->index] = slab->next;
@@ -107,7 +258,8 @@ private:
 
   // p is a live allocation, destroyed and freed exactly once. The directory
   // and its entry must remain alive through this call.
-  static void deallocate_remote(slab_directory &directory, void *p) noexcept {
+  static void deallocate_remote(slab_directory &directory, void *p,
+                                std::size_t requested) noexcept {
     if (!p)
       return;
     auto guard = directory.lookup(p);
@@ -115,18 +267,20 @@ private:
     assert(slab);
     std::lock_guard lock(slab->remote_mutex);
     auto *node = std::construct_at(static_cast<worker_slab::free_node *>(p),
-                                   worker_slab::free_node{nullptr});
+                                   worker_slab::free_node{nullptr, requested});
     if (slab->remote_tail)
       slab->remote_tail->next = node;
     else
       slab->remote_pending = node;
     slab->remote_tail = node;
+    if (slab->backlog)
+      slab->backlog->publish(slab->block_size);
   }
 
   // Owner-only; examines at most max_slabs and collects at most max_blocks.
   // Repeated calls visit all records, including after an idle interval.
-  std::size_t collect_remote(std::size_t max_blocks,
-                             std::size_t max_slabs) noexcept {
+  std::size_t collect_remote(std::size_t max_blocks, std::size_t max_slabs,
+                             bool allow_admission) noexcept {
     std::size_t collected = 0;
     for (std::size_t visited = 0;
          visited < max_slabs && visited < slabs_.size() &&
@@ -136,48 +290,231 @@ private:
       collect_cursor_ = (collect_cursor_ + 1) % slabs_.size();
       if (!slab.base)
         continue;
-      std::lock_guard lock(slab.remote_mutex);
+      std::unique_lock lock(slab.remote_mutex);
       while (slab.remote_pending && collected < max_blocks) {
         auto *node = slab.remote_pending;
         slab.remote_pending = node->next;
         if (!slab.remote_pending)
           slab.remote_tail = nullptr;
-        bool const was_full = slab.free == nullptr;
-        node->next = slab.free;
-        slab.free = node;
+        if (credit_)
+          lock.unlock();
         assert(slab.outstanding);
         --slab.outstanding;
         ++collected;
-        if (was_full) {
-          slab.next = available_[slab.class_index];
-          available_[slab.class_index] = &slab;
+        if (credit_) {
+          ++counters_.frees;
+          account_deallocation(node->requested, slab.block_size, true);
+          if (allow_admission && (credit_->recycle(slab.block_size) ||
+                                  credit_->admit(slab.block_size, 1))) {
+            add_cached(slab, node);
+            backlog_.collect(slab.block_size);
+          } else {
+            ++counters_.overflows;
+            if (statistics_ != adaptive_statistics::disabled)
+              ++metrics_.overflows;
+            node->next = slab.withheld;
+            slab.withheld = node;
+            ++slab.withheld_blocks;
+            backlog_.withheld.fetch_add(slab.block_size,
+                                        std::memory_order_relaxed);
+          }
+        } else {
+          add_cached(slab, node);
         }
+        if (credit_)
+          lock.lock();
       }
     }
     return collected;
   }
 
   // p must be a live allocation from this heap, freed exactly once by owner.
-  void deallocate(void *p) noexcept {
+  void deallocate(void *p, std::size_t requested) noexcept {
     if (!p)
       return;
     auto guard = directory_.lookup(p);
     auto *slab = static_cast<worker_slab *>(guard.get());
     assert(slab && slab->owner == owner_ && slab->outstanding);
-    bool const was_full = slab->free == nullptr;
+    account_deallocation(requested, slab->block_size, false);
     auto *node = std::construct_at(static_cast<worker_slab::free_node *>(p),
-                                   worker_slab::free_node{slab->free});
-    slab->free = node;
+                                   worker_slab::free_node{nullptr});
     --slab->outstanding;
+    return_block(*slab, node);
+  }
+
+  void add_cached(worker_slab &slab, worker_slab::free_node *node) noexcept {
+    bool const was_full = slab.free == nullptr;
+    node->next = slab.free;
+    slab.free = node;
     if (was_full) {
-      slab->next = available_[slab->class_index];
-      available_[slab->class_index] = slab;
+      slab.next = available_[slab.class_index];
+      available_[slab.class_index] = &slab;
     }
+  }
+
+  void return_block(worker_slab &slab, worker_slab::free_node *node) noexcept {
+    if (credit_)
+      ++counters_.frees;
+    if (!credit_ || credit_->recycle(slab.block_size) ||
+        credit_->admit(slab.block_size, 1)) {
+      add_cached(slab, node);
+    } else {
+      ++counters_.overflows;
+      if (statistics_ != adaptive_statistics::disabled)
+        ++metrics_.overflows;
+      node->next = slab.backing_free;
+      slab.backing_free = node;
+    }
+  }
+
+  void *allocate_from_backing(slab_class cls) noexcept {
+    worker_slab *slab = nullptr;
+    for (auto &candidate : slabs_) {
+      if (!candidate.base || candidate.class_index != cls.index)
+        continue;
+      if (candidate.withheld && credit_->admit(cls.size, 1)) {
+        auto *node = candidate.withheld;
+        candidate.withheld = node->next;
+        --candidate.withheld_blocks;
+        backlog_.withheld.fetch_sub(cls.size, std::memory_order_relaxed);
+        backlog_.collect(cls.size);
+        credit_->consume(cls.size);
+        ++candidate.outstanding;
+        return node;
+      }
+      if (candidate.backing_free && !slab)
+        slab = &candidate;
+    }
+    if (!slab)
+      slab = refill(cls);
+    if (!slab)
+      return nullptr;
+
+    // This block goes straight from backing to live. Neither it nor other
+    // backing-only blocks are visible to the reusable cache fast path.
+    auto *node = slab->backing_free;
+    slab->backing_free = node->next;
+    ++slab->outstanding;
+    auto *end = slab->backing_free;
+    std::size_t count = 0;
+    for (; end && count < 32; ++count)
+      end = end->next;
+    auto admitted = credit_->admit(cls.size, count);
+    while (admitted--) {
+      auto *next = slab->backing_free;
+      slab->backing_free = next->next;
+      add_cached(*slab, next);
+    }
+    return node;
+  }
+
+  void drain_credit(std::size_t blocks) noexcept {
+    if (!credit_)
+      return;
+    publication_.publish(counters_);
+    credit_->reconcile();
+    auto const state = credit_->snapshot();
+    if (!state || !state->shrink_target)
+      return;
+    auto remaining =
+        state->cached - std::min(state->cached, *state->shrink_target);
+    for (auto &head : available_) {
+      while (head && blocks && remaining) {
+        auto &slab = *head;
+        auto *node = slab.free;
+        slab.free = node->next;
+        if (!slab.free)
+          head = slab.next;
+        node->next = slab.backing_free;
+        slab.backing_free = node;
+        credit_->consume(slab.block_size);
+        remaining -= std::min(remaining, slab.block_size);
+        --blocks;
+      }
+    }
+    credit_->reconcile();
+  }
+
+  void account_allocation(std::size_t requested, std::size_t usable,
+                          bool hit) noexcept {
+    if (statistics_ == adaptive_statistics::disabled)
+      return;
+    ++metrics_.allocations;
+    metrics_.cache_hits += hit;
+    metrics_.requested_live += requested;
+    metrics_.usable_live += usable;
+  }
+
+  void account_deallocation(std::size_t requested, std::size_t usable,
+                            bool remote) noexcept {
+    if (statistics_ == adaptive_statistics::disabled)
+      return;
+    ++metrics_.deallocations;
+    metrics_.remote_frees += remote;
+    metrics_.requested_live -= requested;
+    metrics_.usable_live -= usable;
+  }
+
+  std::size_t reclaim_backing(std::size_t records) noexcept {
+    if (!credit_ || slabs_.empty())
+      return 0;
+    std::size_t reclaimed = 0;
+    for (std::size_t i = 0; i < std::min(records, slabs_.size()); ++i) {
+      auto &slab = slabs_[reclaim_cursor_];
+      reclaim_cursor_ = (reclaim_cursor_ + 1) % slabs_.size();
+      if (!slab.base || slab.outstanding || slab.free)
+        continue;
+      auto const result = directory_.try_erase(slab.base, slab.size, &slab);
+      if (result == slab_directory::erase_result::busy)
+        continue;
+      if (result != slab_directory::erase_result::erased)
+        std::abort();
+      auto const start =
+          static_cast<std::size_t>(slab.base - reservation_.range().data());
+      if (!reservation_.protect(start, slab.size, false))
+        poisoned_ = true;
+      charged_ -= slab.size;
+      reclaimed += slab.size;
+      if (statistics_ != adaptive_statistics::disabled)
+        ++metrics_.reclaimed_slabs;
+      auto const returned = slab.withheld_blocks * slab.block_size;
+      backlog_.withheld.fetch_sub(returned, std::memory_order_relaxed);
+      backlog_.collect(returned);
+      slab.base = nullptr;
+    }
+    return reclaimed;
+  }
+
+  std::optional<std::size_t> find_range(std::size_t size) const noexcept {
+    auto const window = reservation_.range();
+    auto const base = reinterpret_cast<std::uintptr_t>(window.data());
+    auto next = credit_ ? 0 : offset_;
+    while (next <= window.size()) {
+      auto const padding = (size - (base + next) % size) % size;
+      if (padding > window.size() - next ||
+          size > window.size() - next - padding)
+        break;
+      auto const start = next + padding;
+      if (!credit_)
+        return start;
+      next = start;
+      for (auto const &slab : slabs_) {
+        if (!slab.base)
+          continue;
+        auto const occupied =
+            static_cast<std::size_t>(slab.base - window.data());
+        if (occupied < start + size && start < occupied + slab.size)
+          next = std::max(next, occupied + slab.size);
+      }
+      if (next == start)
+        return start;
+    }
+    return {};
   }
 
 private:
   worker_slab *refill(slab_class cls) noexcept {
-    if (cls.slab_size > grant_ - charged_)
+    if (!credit_ && cls.slab_size > grant_ - charged_)
       return nullptr;
     worker_slab *slab = nullptr;
     for (auto &candidate : slabs_)
@@ -187,28 +524,25 @@ private:
       }
     if (!slab)
       return nullptr;
-    auto window = reservation_.range();
-    auto const base = reinterpret_cast<std::uintptr_t>(window.data());
-    if (offset_ > window.size())
+    auto const start = find_range(cls.slab_size);
+    if (!start)
       return nullptr;
-    auto const address = base + offset_;
-    auto const padding =
-        (cls.slab_size - address % cls.slab_size) % cls.slab_size;
-    if (padding > window.size() - offset_ ||
-        cls.slab_size > window.size() - offset_ - padding)
-      return nullptr;
-    auto const start = offset_ + padding;
-    auto *data = window.data() + start;
-    if (!reservation_.protect(start, cls.slab_size, true))
+    auto *data = reservation_.range().data() + *start;
+    if (!reservation_.protect(*start, cls.slab_size, true))
       return nullptr;
     charged_ += cls.slab_size;
     slab->owner = owner_;
     slab->base = data;
     slab->size = cls.slab_size;
     slab->class_index = cls.index;
+    slab->block_size = cls.size;
     slab->capacity = cls.slab_size / cls.size;
     slab->outstanding = 0;
+    slab->backlog = credit_ ? &backlog_ : nullptr;
     slab->free = nullptr;
+    slab->backing_free = nullptr;
+    slab->withheld = nullptr;
+    slab->withheld_blocks = 0;
     slab->next = nullptr;
     slab->remote_pending = nullptr;
     slab->remote_tail = nullptr;
@@ -216,19 +550,24 @@ private:
       slab->base = nullptr;
       // If permission restoration fails, the unused range remains reserved
       // and potentially accessible. Do not reuse it or refill again.
-      if (!reservation_.protect(start, cls.slab_size, false))
+      if (!reservation_.protect(*start, cls.slab_size, false))
         poisoned_ = true;
       else
         charged_ -= cls.slab_size;
       return nullptr;
     }
+    auto &list = credit_ ? slab->backing_free : slab->free;
     for (std::size_t i = 0; i < slab->capacity; ++i)
-      slab->free = std::construct_at(
+      list = std::construct_at(
           reinterpret_cast<worker_slab::free_node *>(data + i * cls.size),
-          worker_slab::free_node{slab->free});
-    offset_ = start + cls.slab_size;
-    slab->next = available_[cls.index];
-    available_[cls.index] = slab;
+          worker_slab::free_node{list});
+    offset_ = *start + cls.slab_size;
+    if (statistics_ != adaptive_statistics::disabled)
+      ++metrics_.refills;
+    if (!credit_) {
+      slab->next = available_[cls.index];
+      available_[cls.index] = slab;
+    }
     return slab;
   }
   friend class worker_heap;
@@ -243,7 +582,17 @@ private:
   std::array<worker_slab *, slab_class_count> available_{};
   std::size_t offset_{};
   std::size_t collect_cursor_{};
+  std::size_t reclaim_cursor_{};
   bool poisoned_{};
+  remote_backlog backlog_;
+  adaptive_counters counters_;
+  counter_publication publication_;
+  adaptive_statistics statistics_{adaptive_statistics::disabled};
+  adaptive_cache_metrics metrics_;
+  mutable std::mutex metrics_mutex_;
+  adaptive_cache_metrics published_metrics_;
+  unsigned metric_turn_{};
+  std::optional<adaptive_heap_credit> credit_;
 };
 // The control and its reservation, directory and slab records must outlive all
 // handles, allocations and directory guards. A handle is worker-exclusive;
@@ -276,15 +625,25 @@ public:
   void *allocate(std::size_t bytes, std::size_t alignment) noexcept {
     return control_ ? control_->allocate(bytes, alignment) : nullptr;
   }
-  void deallocate(void *p) noexcept {
+  void deallocate(void *p, std::size_t requested = 0) noexcept {
     assert(control_);
-    control_->deallocate(p);
+    control_->deallocate(p, requested);
   }
-  std::size_t collect_remote(std::size_t blocks, std::size_t slabs) noexcept {
-    return control_ ? control_->collect_remote(blocks, slabs) : 0;
+  std::size_t collect_remote(std::size_t blocks, std::size_t slabs,
+                             bool allow_admission = true) noexcept {
+    return control_ ? control_->collect_remote(blocks, slabs, allow_admission)
+                    : 0;
   }
-  static void deallocate_remote(slab_directory &directory, void *p) noexcept {
-    worker_heap_control::deallocate_remote(directory, p);
+  void drain_credit(std::size_t blocks) noexcept {
+    if (control_)
+      control_->drain_credit(blocks);
+  }
+  std::size_t reclaim_backing(std::size_t records) noexcept {
+    return control_ ? control_->reclaim_backing(records) : 0;
+  }
+  static void deallocate_remote(slab_directory &directory, void *p,
+                                std::size_t requested = 0) noexcept {
+    worker_heap_control::deallocate_remote(directory, p, requested);
   }
 
 private:

@@ -1,4 +1,5 @@
 #include <sched-flow/memory.hpp>
+#include <sched-flow/memory/adaptive.hpp>
 #include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/execution.hpp>
 #include <sched-flow/memory/object_pool.hpp>
@@ -19,6 +20,27 @@
 
 int main() {
   namespace mem = sched_flow::memory;
+
+#if defined(__linux__) && !defined(TEST_WITHOUT_EXCEPTIONS)
+  mem::adaptive_cache_options adaptive_options;
+
+  adaptive_options.budget = 64;
+  adaptive_options.minimum = 64;
+  adaptive_options.maximum = 128;
+
+  mem::adaptive_cache adaptive{adaptive_options};
+  auto adaptive_shared = adaptive.shared_resource();
+
+  auto *adaptive_block = adaptive_shared->try_allocate(32, 16);
+  if (!adaptive_block || adaptive.usage().committed != 64)
+    return 24;
+
+  adaptive_shared->deallocate(adaptive_block, 32, 16);
+
+  adaptive.update(0, true);
+  if (adaptive.usage().committed != 0)
+    return 25;
+#endif
 
   auto property =
       mem::with_memory_resource(sched_flow::execution::empty_env{}, {});

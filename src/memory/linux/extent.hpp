@@ -61,6 +61,7 @@ public:
   auto range() const noexcept -> std::span<std::byte> {
     return mapping_.range();
   }
+  auto page_size() const noexcept -> std::size_t { return page_size_; }
 
 private:
   struct page {

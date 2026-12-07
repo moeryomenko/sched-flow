@@ -1,5 +1,67 @@
 # Experimental capacity controller
 
+The adaptive proposal path takes stable worker identities and optional
+physical-core identities, both including their lifetime generation. It
+reserves floors before discretionary bytes. Each core has one entitlement,
+split among its workers by their positive integer weights. Unknown cores use
+one entitlement per worker. Saturated requests return capacity to eligible
+peers. Integer remainders rotate by stable identity and epoch. The function
+uses caller-owned scratch and does no allocation or synchronization.
+
+A valid worker sample updates fixed-point demand using refill misses and
+utilization. Remote backlog and overflow do not increase worker demand.
+The controller projects the current grants onto hard constraints first,
+then applies eligible decreases ahead of eligible growth. Pressure overrides
+floors and residence. The caller supplies the worker budget after any
+transfer quota and reconciles each proposal with acknowledged owner credit
+before publishing new grants.
+
+The experimental installed entry point is
+`<sched-flow/memory/adaptive.hpp>`. Construct an `adaptive_cache` to obtain
+participating worker resources and a shared scheduler resource. Pass the
+worker span to the hosted pool or runtime options. The ordinary system and
+fixed resource entry points select their existing policies.
+
+Construction allocates control storage and reserves resource backing. Invalid
+options throw `std::invalid_argument`; unavailable slab backing throws
+`std::runtime_error`; allocation can throw `std::bad_alloc`. The worker span
+is borrowed from the controller. Copy the resource handles to keep their
+backing alive after controller destruction. Keep the controller alive while
+adaptive changes are desired.
+
+The scheduler services the controller at its existing bounded maintenance
+hooks. `update` also supplies an explicit budget and pressure event and can
+be used when only the shared resource is active. The pressure flag persists
+until changed. Recovery requires two valid pressure-free epochs. A cut
+reports committed debt until owners drain and acknowledge. Observations may
+include conservative cache charges pending owner reconciliation. Remote
+pending and withheld bytes are reported separately from reusable cache credit.
+Calls to update, change topology, or read usage serialize with the control
+writer and may block. Do not call them under scheduler queue or permit locks.
+
+The `statistics` option defaults to sampled publication of worker metrics.
+Detailed mode publishes on each worker maintenance turn and records its
+elapsed maintenance time. Disabled mode keeps credit and return diagnostics
+and the controller's internal demand samples. Worker live-byte statistics
+include remote frees until the owner collects them. Shared extent statistics
+are taken independently of the slab and system-fallback counters. The
+system fallback reports requested bytes and the minimum usable amount
+provided through the allocator contract. Mapped, retained, and free bytes
+describe address space and backing capacity. The profile does not infer
+resident bytes or external fragmentation from those counters. Internal
+fragmentation can be computed as
+`(usable_live - requested_live) / requested_live` when requested live
+bytes are nonzero.
+
+Pinned workers report their certified placement when they bind. Use
+`set_worker_cores` to supply explicit stable physical-core identities.
+A missing identity gives the worker a singleton entitlement. A topology
+update invalidates affected counter baselines for the next epoch. Pressure
+decisions come from the supplied event; extent purge remains under the
+extent manager.
+
+## Legacy ordered proposals
+
 This private control-plane function returns proposals in caller-owned slots.
 The [fixed cache budget domain](cache-budget.md) uses it at construction with
 adaptation disabled to assign immutable grants. The controller does not

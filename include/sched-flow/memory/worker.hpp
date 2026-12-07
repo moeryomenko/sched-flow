@@ -9,6 +9,7 @@ namespace sched_flow::memory {
 class cache_budget_domain;
 class worker_resource;
 namespace detail {
+struct adaptive_resource_access;
 struct worker_observation;
 }
 
@@ -44,6 +45,7 @@ public:
   bool is_equal(memory_resource const &other) const noexcept override;
 
 private:
+  friend struct detail::adaptive_resource_access;
   friend struct detail::worker_observation;
   struct implementation;
   std::unique_ptr<implementation> impl_;

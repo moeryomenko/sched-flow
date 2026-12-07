@@ -1,3 +1,4 @@
+#include "../../src/memory/adaptive_resource.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -14,6 +15,114 @@ void check(bool value) {
     std::abort();
 }
 namespace {
+
+#if defined(__linux__)
+void check_adaptive_resources() {
+  namespace memory = sched_flow::memory;
+
+  namespace detail = memory::detail;
+
+  auto domain = std::make_shared<detail::adaptive_credit_domain>(2, 128);
+
+  memory::worker_resource worker;
+
+  memory::scheduler_resource shared{65536};
+
+  auto const worker_id =
+      detail::adaptive_resource_access::enable(worker, domain, 0).value();
+  auto const shared_id =
+      detail::adaptive_resource_access::enable(shared, domain, 1).value();
+  check(domain->grow(worker_id, 64) && domain->grow(shared_id, 64));
+
+  check(worker.bind());
+  auto *remote = worker.try_allocate(32, 16);
+  auto *live = static_cast<char *>(worker.try_allocate(32, 16));
+
+  auto *external = shared.try_allocate(32, 16);
+  check(remote && live && external);
+  live[0] = 51;
+
+  check(shared.origin(external) == memory::allocation_origin::slab);
+
+  check(domain->snapshot(worker_id)->cached == 64);
+  check(domain->snapshot(shared_id)->cached == 64);
+  domain->set_budget(0);
+  check(domain->request_shrink(worker_id, 0).has_value());
+  check(domain->request_shrink(shared_id, 0).has_value());
+
+  std::thread producer([&] { worker.deallocate(remote, 32, 16); });
+  producer.join();
+
+  check(detail::adaptive_resource_access::pending(worker).pending_bytes == 32);
+  check(worker.collect(1, 256) == 1);
+  check(detail::adaptive_resource_access::pending(worker).pending_bytes == 0);
+  check(detail::adaptive_resource_access::pending(worker).withheld_bytes == 32);
+
+  check(domain->snapshot(worker_id)->committed == 0 && live[0] == 51);
+  check(domain->debt() == 64);
+
+  shared.deallocate(external, 32, 16);
+  check(detail::adaptive_resource_access::maintain(shared, 8, 8) == 16384);
+
+  check(domain->debt() == 0);
+
+  worker.retire();
+  std::thread successor([&] { worker.deallocate(live, 32, 16); });
+  successor.join();
+
+  check(domain->snapshot(worker_id)->cached == 0);
+
+  check(detail::adaptive_resource_access::maintain(worker, 8, 256) == 0);
+  check(detail::adaptive_resource_access::pending(worker).withheld_bytes == 0);
+  check(worker.bind());
+  auto *uncached = worker.try_allocate(32, 16);
+  check(uncached && domain->snapshot(worker_id)->cached == 0);
+  worker.deallocate(uncached, 32, 16);
+  worker.retire();
+
+  // Remote publication and collection overlap while admission is frozen.
+  constexpr std::size_t per_thread = 64;
+
+  std::array<void *, 2 * per_thread> blocks{};
+
+  check(worker.bind());
+  for (auto &block : blocks) {
+    block = worker.try_allocate(32, 16);
+
+    check(block);
+  }
+
+  std::barrier start{3};
+  auto return_range = [&](std::size_t first) {
+    start.arrive_and_wait();
+
+    for (auto i = first; i < first + per_thread; ++i)
+      worker.deallocate(blocks[i], 32, 16);
+  };
+  std::thread a(return_range, 0);
+  std::thread b(return_range, per_thread);
+
+  start.arrive_and_wait();
+
+  std::size_t returned = worker.collect(16, 256);
+
+  a.join();
+
+  b.join();
+
+  while (auto const count = worker.collect(16, 256))
+    returned += count;
+
+  check(returned == blocks.size());
+
+  check(detail::adaptive_resource_access::pending(worker).pending_bytes == 0);
+  check(detail::adaptive_resource_access::pending(worker).withheld_bytes == 0);
+
+  check(domain->snapshot(worker_id)->cached == 0);
+
+  worker.retire();
+}
+#endif
 
 void check_domain_lifetime() {
   namespace memory = sched_flow::memory;
@@ -157,6 +266,9 @@ void check_shared_budget() {
 } // namespace
 
 int main() {
+#if defined(__linux__)
+  check_adaptive_resources();
+#endif
   check_domain_lifetime();
 
   check_exclusive_claim();

@@ -1,3 +1,4 @@
+#include "adaptive_resource.hpp"
 #include "worker_observation.hpp"
 #include <algorithm>
 #include <atomic>
@@ -65,7 +66,7 @@ worker_resource::~worker_resource() {
     std::abort();
   {
     detail::worker_heap successor(impl_->control, impl_.get());
-    while (successor.collect_remote(1024, impl_->slabs.size())) {
+    while (successor.collect_remote(1024, impl_->slabs.size(), false)) {
     }
   }
 }
@@ -94,6 +95,12 @@ void worker_resource::retire() noexcept {
   std::lock_guard lock(impl_->binding_mutex);
   if (!impl_->heap)
     return;
+  if (impl_->control.adaptive()) {
+    auto const start = impl_->control.maintenance_start();
+    (void)impl_->heap->collect_remote(64, 4, false);
+    impl_->heap->drain_credit(64);
+    impl_->control.maintenance_end(start, true);
+  }
 
   impl_->heap.reset();
 
@@ -104,7 +111,14 @@ std::size_t worker_resource::collect(std::size_t blocks,
   if (bound_worker != this)
     return 0;
 
+  auto const start = impl_->control.maintenance_start();
+
   auto const count = impl_->heap->collect_remote(blocks, slabs);
+  if (impl_->control.adaptive()) {
+    impl_->heap->drain_credit(blocks);
+    (void)impl_->heap->reclaim_backing(slabs);
+    impl_->control.maintenance_end(start);
+  }
   if (count)
     impl_->collected.fetch_add(count, std::memory_order_relaxed);
 
@@ -115,16 +129,31 @@ void *worker_resource::try_allocate(std::size_t bytes, std::size_t alignment,
   if (bound_worker != this)
     return nullptr;
 
-  return impl_->heap->allocate(std::max(bytes, std::size_t{1}), alignment);
+  auto const size =
+      impl_->control.adaptive() ? bytes : std::max(bytes, std::size_t{1});
+
+  return impl_->heap->allocate(size, alignment);
 }
-void worker_resource::deallocate(void *pointer, std::size_t,
+void worker_resource::deallocate(void *pointer, std::size_t bytes,
                                  std::size_t) noexcept {
   if (!pointer)
     return;
   if (bound_worker == this)
-    impl_->heap->deallocate(pointer);
-  else
-    detail::worker_heap::deallocate_remote(impl_->directory, pointer);
+    impl_->heap->deallocate(pointer, bytes);
+  else {
+    detail::worker_heap::deallocate_remote(impl_->directory, pointer, bytes);
+    if (impl_->control.adaptive()) {
+      std::lock_guard lock(impl_->binding_mutex);
+      if (!impl_->heap) {
+        auto const start = impl_->control.maintenance_start();
+        detail::worker_heap successor(impl_->control, impl_.get());
+        (void)successor.collect_remote(64, impl_->slabs.size(), false);
+        successor.drain_credit(64);
+
+        impl_->control.maintenance_end(start, true);
+      }
+    }
+  }
 }
 std::size_t detail::worker_observation::collected(
     worker_resource const &resource) noexcept {
@@ -160,6 +189,126 @@ void *worker_resource::try_allocate(std::size_t, std::size_t,
 }
 void worker_resource::deallocate(void *, std::size_t, std::size_t) noexcept {}
 #endif
+std::optional<detail::credit_owner_id> detail::adaptive_resource_access::enable(
+    worker_resource &resource, std::shared_ptr<adaptive_credit_domain> domain,
+    std::size_t slot, adaptive_statistics statistics) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (domain && resource.impl_ && !resource.impl_->heap &&
+      !resource.impl_->reservation.range().empty() &&
+      resource.impl_->control.can_enable_adaptive()) {
+    auto const owner = domain->attach(slot);
+    if (owner)
+      resource.impl_->control.enable_adaptive(std::move(domain), *owner,
+                                              statistics);
+
+    return owner;
+  }
+#else
+  (void)resource;
+  (void)domain;
+  (void)slot;
+  (void)statistics;
+#endif
+  return {};
+}
+
+std::size_t detail::adaptive_resource_access::maintain(
+    worker_resource &resource, std::size_t blocks, std::size_t slabs) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (bound_worker == &resource)
+    return resource.collect(blocks, slabs);
+
+  if (resource.impl_ && resource.impl_->control.adaptive()) {
+    auto &impl = *resource.impl_;
+
+    std::lock_guard lock(impl.binding_mutex);
+
+    if (!impl.heap) {
+      auto const start = impl.control.maintenance_start();
+      detail::worker_heap successor(impl.control, &impl);
+      auto const count = successor.collect_remote(blocks, slabs, false);
+      successor.drain_credit(blocks);
+      (void)successor.reclaim_backing(slabs);
+
+      impl.control.maintenance_end(start, true);
+
+      return count;
+    }
+  }
+#else
+  (void)resource;
+  (void)blocks;
+  (void)slabs;
+#endif
+  return 0;
+}
+
+detail::adaptive_remote_snapshot detail::adaptive_resource_access::pending(
+    worker_resource const &resource) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (resource.impl_ && resource.impl_->control.adaptive())
+    return resource.impl_->control.pending();
+#else
+  (void)resource;
+#endif
+  return {};
+}
+
+std::optional<detail::adaptive_counters>
+detail::adaptive_resource_access::counters(
+    worker_resource const &resource) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (resource.impl_ && resource.impl_->control.adaptive())
+    return resource.impl_->control.counter_sample();
+#else
+  (void)resource;
+#endif
+  return {};
+}
+
+void detail::adaptive_resource_access::service(
+    worker_resource const &resource) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (resource.impl_)
+    resource.impl_->control.service();
+#else
+  (void)resource;
+#endif
+}
+
+bool detail::adaptive_resource_access::enabled(
+    worker_resource const &resource) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  return resource.impl_ && resource.impl_->control.adaptive();
+#else
+  (void)resource;
+  return false;
+#endif
+}
+
+adaptive_cache_metrics detail::adaptive_resource_access::metrics(
+    worker_resource const &resource) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (resource.impl_ && resource.impl_->control.adaptive())
+    return resource.impl_->control.metrics_sample();
+#else
+  (void)resource;
+#endif
+  return {};
+}
+
+void detail::adaptive_resource_access::observe_core(
+    worker_resource const &resource,
+    std::optional<std::uint64_t> core) noexcept {
+#if defined(SCHED_FLOW_MEMORY_LINUX_VM)
+  if (resource.impl_)
+    resource.impl_->control.observe_core(core);
+#else
+  (void)resource;
+  (void)core;
+#endif
+}
+
 bool worker_resource::is_equal(memory_resource const &other) const noexcept {
   return this == &other;
 }

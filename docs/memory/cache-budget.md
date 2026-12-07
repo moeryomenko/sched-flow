@@ -30,3 +30,46 @@ scheduler's existing extent pressure handling applies only to extents.
 The opting-in resource's claim is released after its backing is destroyed.
 The configured budget does not cap total virtual address space or RSS.
 Adaptive resizing and comparisons are separate from fixed budget admission.
+
+## Adaptive credit reconciliation
+
+The private adaptive ledger tracks each owner's committed grant, cached
+charges and one in-flight reservation. An unpublished reservation consumes
+grant headroom. Publication and cancellation each settle its ticket once.
+A budget cut below committed credit freezes growth and admissions, and
+invalidates publication of outstanding reservations. Reservations stay
+charged until their owner settles them.
+
+A shrink keeps the old grant committed until the matching acknowledgement.
+The owner must make enough cached blocks unavailable, report the corresponding
+released bytes, and settle any reservation before acknowledging. A superseded
+or duplicate acknowledgement releases no credit. Detachment requires a zero
+grant with all tickets settled. Attaching again assigns a new owner generation.
+
+Transfer reserves space in the destination grant and moves the cached charge
+from the source in one serialized transaction. If the destination cannot
+accept the charge, the source retains it until the caller chooses how to
+dispose of the block. The reference ledger is caller-serialized. An exclusive
+owner may consume a cached block locally and report the released charge before
+its next refill or shrink acknowledgement. Delayed reporting conservatively
+reduces available headroom.
+
+The worker and shared slab heaps use the same adaptive admission path.
+Backing-only slots are outside the reusable cache and can supply one live
+allocation on a slow-path miss, including at a zero grant. Only
+usable-size-charged blocks appear on reusable free lists. Each local cache
+hit journals its consumed credit using owner-local state. The same owner
+can recycle the still-charged bytes without a ledger operation until a
+budget cut or shrink closes that route. Shrink acknowledgements come from
+the owner after the relevant reusable entries are removed.
+
+Remote producers publish intrusive, uncredited returns while holding the
+directory guard and slab mutex. The heap reports pending bytes and the age
+of the current nonempty backlog. The collector releases the slab mutex
+before any ledger operation. At zero headroom the collector moves the
+return to a withheld list. Withheld bytes remain visible in backlog
+diagnostics until credit is obtained or backing retirement removes them.
+They cannot supply an uncached allocation.
+For adaptive heaps, bounded maintenance can retire an empty slab range
+after the directory grants exclusive removal. This makes its address range
+eligible for reuse; changing permissions does not imply physical purge.
