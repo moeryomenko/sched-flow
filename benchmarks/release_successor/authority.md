@@ -54,3 +54,20 @@ digests supplied to it are independently published pre-capture commitments;
 matching them is not an audit of captured effective work. It returns no
 readiness verdict or authority, does not inspect a store or open sealed
 inputs, and cannot dispatch. Only the synthetic interface can claim a store.
+
+`capture_binding.bind` is a pure per-cell cross-check for the replay caller.
+It requires the exact previously validated reservation bytes and independently
+authenticated reservation, phase-manifest and build-receipt pins and candidate
+identity. Both decisions must already have authenticated those inputs. The
+caller must separately validate the build receipt, supply trusted custody
+observations and an independently trusted boot identity, and pass the returned
+scope to replay. It does not validate signatures, reservation timing, custody,
+isolation or execution; it does not compare monotonic observations to wall
+clock times. Synthetic authority and observations remain test-only and cannot
+be promoted to real authority.
+
+The current contract requires a phase reservation with a TCP cell to use the
+private network, while non-TCP capture scopes must use `none` and also match
+the reservation. A mixed phase therefore fails this strict per-cell binding for
+non-TCP cells. No network projection is assumed; resolving that conflict
+requires a contract decision before such a phase can pass.
