@@ -150,3 +150,15 @@ plan, pin and per-cell and matrix byte budget before decoding any capture;
 it rejects effective work and raw capture reuse across cells and phases.
 Same-slot, same-arm repeated blocks remain ordered and distinct. As with the
 single-cell diagnostic, these checks do not establish custody or qualification.
+
+
+## Mixed native matrix
+
+`native_matrix.assemble` takes one independently authenticated ordered
+phase/cell list and the existing per-cell SMT or pressure inputs. It checks
+all projected plans, per-cell capture pins and the combined raw-byte and SMT
+JSONL-record limits before either family is replayed. Pressure captures are
+single JSON documents bounded by bytes. Unsupported families fail closed.
+The existing single-family interfaces use the same coordinator and retain
+their family restrictions and budget forms. Outputs remain diagnostic; callers
+must independently authenticate inputs, budget memory, and establish custody.
