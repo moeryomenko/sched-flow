@@ -3,6 +3,7 @@
 #include <array>
 #include <sched.h>
 #include <semaphore>
+#include <sys/resource.h>
 #include <thread>
 #include <unistd.h>
 
@@ -149,6 +150,12 @@ void shutdown(input &fixture, int cpu) {
                                .output = &storage.arena}}};
   auto &runtime = session.runtime();
 
+  rusage cpu_before{}, cpu_after{};
+
+  const bool cpu_witness = fixture.successor_format == "shutdown-successor-v1";
+  if (cpu_witness)
+    require(::getrusage(RUSAGE_SELF, &cpu_before) == 0,
+            "could not measure shutdown CPU start");
   const auto origin = clock::now() + 5ms;
   held.origin = quiescence.origin = origin;
 
@@ -276,6 +283,10 @@ void shutdown(input &fixture, int cpu) {
   trace.collect(runtime, sf::runtime_trace_lane::io);
   trace.collect(runtime, sf::runtime_trace_lane::cpu);
 
+  if (cpu_witness)
+    require(::getrusage(RUSAGE_SELF, &cpu_after) == 0,
+            "could not measure shutdown CPU end");
+
   const auto final_metrics = runtime.metrics();
 
   const auto after_join = storage.domain.used();
@@ -375,6 +386,18 @@ void shutdown(input &fixture, int cpu) {
                                          : "park-quiescence")
             << "\",\"blocking_waits\":" << blocking_waits
             << ",\"polling_attempts\":" << polling_attempts << '}';
+
+  if (cpu_witness) {
+    const auto micros = [](timeval value) {
+      return value.tv_sec * 1'000'000LL + value.tv_usec;
+    };
+    std::cout << ",\"run_cpu_witness\":{\"format\":\"shutdown-rusage-self-v1\""
+              << ",\"quantum_ns\":1000,\"before_user_us\":"
+              << micros(cpu_before.ru_utime)
+              << ",\"before_system_us\":" << micros(cpu_before.ru_stime)
+              << ",\"after_user_us\":" << micros(cpu_after.ru_utime)
+              << ",\"after_system_us\":" << micros(cpu_after.ru_stime) << '}';
+  }
 
   session.write_runtime_limits();
 

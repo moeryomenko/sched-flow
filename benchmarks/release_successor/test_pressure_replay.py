@@ -72,6 +72,25 @@ class PressureReplayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bind(trace, controls, capture)
 
+    def test_shutdown_cpu_witness_recomputes_and_rejects_bad_endpoints(self):
+        controls = dict(load="nominal", cutoff_ns=72000000, seal_coordinate=7, timeout_control=False)
+        trace = shutdown_input.make_input(**controls, rank=1)
+        witness = dict(format="shutdown-rusage-self-v1", quantum_ns=1000,
+                       before_user_us=2, before_system_us=3, after_user_us=7, after_system_us=5)
+        capture = {"workload": "shutdown", "input_witness": pressure_replay._expected_witness(shutdown_input.wire(trace)),
+                   "run_cpu_witness": witness, "events": [dict(id=i, status="unsubmitted") for i in range(24)],
+                   "quiescent_ns": 1, "joined_ns": 2, "reclaimed_ns": 3,
+                   "reclamation": {"bytes_after_reclaim": 0}}
+        self.assertEqual(bind(trace, controls, capture)["run_cpu_ns"], 7000)
+        for change in (lambda w: w.update(after_user_us=1),
+                       lambda w: w.update(after_system_us=True),
+                       lambda w: w.update(quantum_ns=1),
+                       lambda w: w.update(extra=0)):
+            broken = copy.deepcopy(capture)
+            change(broken["run_cpu_witness"])
+            with self.assertRaises(ValueError):
+                bind(trace, controls, broken)
+
     def test_contrast_binds_arm_to_frozen_policy(self):
         cases = (
             (memory_input, dict(load="nominal", cutoff_ns=54000000, no_observers=False),
@@ -158,8 +177,13 @@ class PressureReplayTests(unittest.TestCase):
             return pressure_replay.bind(trace, controls, data, hashlib.sha256(data).hexdigest(),
                                         pressure=runpy.run_path(str(PRESSURE)),
                                         native_blocks=native_blocks, native_policy=native_policy)
-        self.assertEqual(audit(result.stdout)["offered"], 24)
+        summary = audit(result.stdout)
+        self.assertEqual(summary["offered"], 24)
         capture = json.loads(result.stdout)
+        cpu = capture["run_cpu_witness"]
+        expected = 1000 * (cpu["after_user_us"] - cpu["before_user_us"] +
+                           cpu["after_system_us"] - cpu["before_system_us"])
+        self.assertEqual(summary["run_cpu_ns"], expected)
         for mutate in (lambda c: c["reclamation"].update(bytes_after_reclaim=1),
                        lambda c: c["events"][0].update(seal_phase="post")):
             broken = copy.deepcopy(capture)

@@ -182,3 +182,11 @@ bounded no-follow snapshots and returns per-cell pins and bytes in the existing
 native coordinator shape. Its total-byte bound includes index bytes and every
 block read. The caller must budget memory for those snapshots and the later
 replay expansion; hashes and paths do not grant release authority.
+
+Shutdown successor captures include a `shutdown-rusage-self-v1` run CPU
+witness. Its RUSAGE_SELF user and system endpoints are in microseconds (1000 ns
+serialization quantum). The first follows runtime setup and precedes origin;
+the second follows producer and runtime joins and final trace collection,
+before final metrics, reconciliation, cleanup and serialization. Replay checks
+endpoint order and recomputes their combined delta. It is process-wide and
+does not attribute CPU to individual classes. Memory has no such witness.

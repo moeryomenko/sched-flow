@@ -72,6 +72,20 @@ def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_bl
         resources = (native_blocks["pressure_resources"] if isinstance(native_blocks, dict)
                      else native_blocks.pressure_resources)
         resources(mode, capture)
+        if "run_cpu_witness" in capture:
+            witness = capture["run_cpu_witness"]
+            keys = {"format", "quantum_ns", "before_user_us", "before_system_us",
+                    "after_user_us", "after_system_us"}
+            if (mode != "shutdown" or type(witness) is not dict or set(witness) != keys or
+                    witness["format"] != "shutdown-rusage-self-v1" or
+                    type(witness["quantum_ns"]) is not int or witness["quantum_ns"] != 1000 or
+                    any(type(witness[k]) is not int or witness[k] < 0 for k in keys - {"format"}) or
+                    witness["after_user_us"] < witness["before_user_us"] or
+                    witness["after_system_us"] < witness["before_system_us"]):
+                raise ValueError("invalid shutdown CPU witness")
+            cpu_ns = 1000 * (witness["after_user_us"] - witness["before_user_us"] +
+                             witness["after_system_us"] - witness["before_system_us"])
+            summary = dict(summary, run_cpu_ns=cpu_ns)
         if mode == "shutdown":
             chronology = (native_policy["shutdown_chronology"] if isinstance(native_policy, dict)
                           else native_policy.shutdown_chronology)
