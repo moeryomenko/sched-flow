@@ -28,46 +28,76 @@ flow and built-in kernel descriptions from annotated C++23.
 
 ## Format C and C++ sources
 
-Use Python 3 and [clang-wsl](https://github.com/moeryomenko/clang-wsl).
-The formatting baseline uses `clang-wsl-format` 1.0.0 with LLVM 23.1.5.
-The script looks for the formatter on `PATH` and then in `~/.local/bin`.
-It reads the repository's `.clang-format` and `.clang-wsl` files.
+The formatting profile uses Python 3.10+, Linux x86-64, Bubblewrap, and
+the Arch package versions pinned in `tools/format-toolchain.json`. Normal
+builds use the existing GCC and Clang presets independently of this profile.
+
+Build [clang-wsl](https://github.com/moeryomenko/clang-wsl) from the signed
+commit in the manifest. Verify the commit against the listed maintainer
+fingerprint, and install the matching signature-verified Arch packages.
+Build with GCC 16.2.1, Ninja, and the system LLVM 23.1.5 packages.
 
 ```sh
-cmake --preset clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-python3 tools/format-source.py write --build-dir build/clang examples/hosted.cpp
-python3 tools/format-source.py check --build-dir build/clang examples/hosted.cpp
+cmake -S /path/to/clang-wsl -B /path/to/clang-wsl-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/usr/lib/cmake/llvm \
+  -DClang_DIR=/usr/lib/cmake/clang
+cmake --build /path/to/clang-wsl-build --target clang-wsl-format --parallel 2
+formatter=/path/to/clang-wsl-build/clang-wsl-format
+python3 tools/format-source.py prepare --clang-dir /usr/lib/cmake/clang
+python3 tools/format-source.py check --formatter "$formatter"
+python3 tools/format-source.py write --formatter "$formatter" examples/hosted.cpp
 ```
 
-Pass paths relative to the repository root, or omit them to scan all tracked
-`.c`, `.cpp`, `.h`, and `.hpp` files. Check mode reports formatting drift
-and exits nonzero without editing sources. The formatter can fall back to
-vertical whitespace only when LibFormat encounters a protected region.
+The driver verifies a byte pin from a clean rebuild, the loader and shared
+library closure, and the pinned system header inventories. It runs the
+verified files from a private read-only filesystem with fixed source and
+database paths. It uses no formatter search path or host include fallback.
 
-For a full-tree run, configure with io_uring, transport, try-schedule,
-and the Clang recipe analyzer enabled so the compilation database covers
-those targets. Use the installed liburing version and the Clang CMake
-package directory described in [the analyzer guide](docs/compiler.md).
+Use `prepare` to configure the canonical `format` preset and generate the
+recipe headers under the worktree lock. Pass the installed Clang 23.1.5
+CMake package directory as `--clang-dir`. Use the same lock for any other
+cooperating writer of these inputs. Supply `--build-dir` to select an alternate
+database, repeating it for standalone builds, and `--recipe-include` if
+those builds generate plans in a different directory. During publication
+cooperating format checks and writes hold the same worktree lock.
+Independent worktrees use separate locks.
+
+By default, the driver selects all tracked `.c`, `.cpp`, `.h`, and `.hpp`
+files. For a compile command, identical normalized contexts collapse.
+Conflicting commands fail except for `tests/consumer/erased-allocation.cpp`,
+which uses the named `sched-flow-erased-test` target. Search path order and
+feature flags are significant. Response files and unsupported flags fail
+validation. Execution and scope headers use explicit translation units.
+Other headers and standalone test sources use the checked-in synthetic
+contexts in the driver. Header templates remain outside the input set.
+
+Provision the CI runner with the same profile and the `sched-flow-format`
+label. Set the repository variable `SCHED_FLOW_FORMATTER` to the absolute
+path of the pinned formatter on that runner.
+
+Strict mode is the default and is required for CI and agent checks. Use
+`--allow-wsl-only` for explicitly local runs that permit the upstream
+protected-region fallback. The driver labels those runs and forwards
+fallback notices. It still rejects parse errors. Use `--jobs` to set the
+worker budget, which defaults to two, and `--timeout` for the per-invocation
+time limit in seconds.
+
+Check mode writes only private staging inputs. Write mode validates two
+formatting passes and compares the bytes before it replaces any source
+file. Each replacement preserves permissions. If a replacement fails,
+the driver attempts to restore previously replaced inputs. If a process
+dies during publication or rollback fails, the worktree Git directory may
+contain `sched-flow-format.recovery.json` with paths to the originals,
+staged files, and destinations. Review each destination before restoring
+its original from the listed backup. Remove the journal and leftover
+staging files after recovery, then rerun strict check. Publication is
+atomic per file. Editors and build tools outside the lock can observe
+intermediate states and must stay idle during publication.
 
 ```sh
-cmake --preset clang -B build/format -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-  -DSCHED_FLOW_BUILD_URING=ON -DSCHED_FLOW_LIBURING_VERSION=2.15 \
-  -DSCHED_FLOW_ENABLE_TRANSPORT=ON -DSCHED_FLOW_ENABLE_TRY_SCHEDULE=ON \
-  -DSCHED_FLOW_ENABLE_COMPILER=ON -DClang_DIR=/path/to/clang/cmake
-cmake --build build/format --target sched-flow-compiler
-tool=build/format/tools/compiler/sched-flow-compiler
-manifest=build/format/package/features-selected.json
-plans=build/format/format-recipes
-mkdir -p "$plans/recipe" "$plans/ranges"
-"$tool" generate tests/compiler/consumer/recipe.cpp "$manifest" "$plans/recipe"
-"$tool" generate tests/compiler/consumer/ranges.cpp "$manifest" "$plans/ranges"
-python3 tools/format-source.py check --build-dir build/format --recipe-include "$plans"
+python3 -B -m unittest discover -s tests/format -v
+SCHED_FLOW_TEST_FORMATTER="$formatter" python3 -B -m unittest discover -s tests/format -v
 ```
-
-Use `write` with the same arguments to apply the formatting. Source files
-from standalone builds can also use their own compilation database via an
-additional `--build-dir`. CMake header templates (`.hpp.in`) contain
-substitution tokens and are outside the formatter's input set.
 
 ## Consume the installed package
 

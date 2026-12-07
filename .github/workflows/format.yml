@@ -1,0 +1,22 @@
+name: Strict source formatting
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strict-format:
+    runs-on: [self-hosted, linux, x64, sched-flow-format]
+    env:
+      SCHED_FLOW_TEST_FORMATTER: ${{ vars.SCHED_FLOW_FORMATTER }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: test -n "$SCHED_FLOW_TEST_FORMATTER"
+      - run: python3 -B tools/format-source.py prepare --clang-dir /usr/lib/cmake/clang
+      - run: python3 -B -m unittest discover -s tests/format -v
+      - run: python3 -B tools/format-source.py check --formatter "$SCHED_FLOW_TEST_FORMATTER"

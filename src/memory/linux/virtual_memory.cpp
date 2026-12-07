@@ -16,12 +16,14 @@ reservation::reservation(reservation &&other) noexcept {
 auto reservation::operator=(reservation &&other) noexcept -> reservation & {
   if (this != &other) {
     release();
+
     mapping_ = std::exchange(other.mapping_, nullptr);
     mapped_size_ = std::exchange(other.mapped_size_, 0);
     base_ = std::exchange(other.base_, nullptr);
     size_ = std::exchange(other.size_, 0);
     page_size_ = std::exchange(other.page_size_, 0);
   }
+
   return *this;
 }
 reservation::~reservation() { release(); }
@@ -42,13 +44,16 @@ auto reservation::reserve(std::size_t bytes, std::size_t alignment) noexcept
   if (raw == MAP_FAILED)
     return std::unexpected(errno);
   reservation result;
+
   result.mapping_ = static_cast<std::byte *>(raw);
   result.mapped_size_ = total;
+
   auto const address = reinterpret_cast<std::uintptr_t>(raw);
   auto const offset = (alignment - address % alignment) % alignment;
   result.base_ = result.mapping_ + offset;
   result.size_ = bytes;
   result.page_size_ = page_size;
+
   return result;
 }
 auto reservation::valid(std::size_t offset, std::size_t bytes) const noexcept
@@ -79,6 +84,7 @@ auto reservation::advise(std::size_t offset, std::size_t bytes,
     -> advice_result {
   if (!valid(offset, bytes))
     return advice_result::failed;
+
   int value = 0;
   switch (operation) {
   case advice::populate_write:
@@ -123,6 +129,7 @@ auto reservation::advise(std::size_t offset, std::size_t bytes,
 void reservation::release() noexcept {
   if (mapping_ && munmap(mapping_, mapped_size_) != 0)
     std::terminate();
+
   mapping_ = nullptr;
   mapped_size_ = 0;
   base_ = nullptr;

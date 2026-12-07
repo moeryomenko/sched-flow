@@ -1091,13 +1091,14 @@ void fabric::park(std::size_t worker, std::unique_lock<std::mutex> &lock,
     if (due) {
       const auto horizon = std::chrono::duration_cast<std::chrono::nanoseconds>(
           clock::time_point::max() - epoch_);
-
       const auto delay = std::min(*due, *admission::to_tick(horizon));
+
       auto deadline = epoch_ + std::chrono::ceil<clock::duration>(
                                    std::chrono::nanoseconds(delay.count()));
       if (maintenance)
         deadline =
             std::min(deadline, clock::now() + std::chrono::milliseconds(10));
+
       if (!waiting.changed.wait_until(lock, deadline, changed))
         break;
     } else if (maintenance) {
@@ -1191,28 +1192,41 @@ void fabric::run(std::size_t worker, maintenance_hook hook) noexcept {
     run(worker);
     return;
   }
+
   std::unique_lock lock(mutex_);
+
   if (worker >= lanes_.size())
     std::terminate();
+
   unsigned batch = 0;
+
   while (!retired()) {
     logical_now_ = steady_now();
+
     auto const action = select(worker, inspect());
     if (action.chosen != nullptr) {
       dispatch(action, worker, lock, true);
+
       if (++batch < 16)
         continue;
     } else {
       park(worker, lock, true);
     }
+
     batch = 0;
+
     auto const available = ledger_.try_available(lanes_[worker].core);
     auto const free = available ? available->core : 0U;
+
     lock.unlock();
+
     hook.run(hook.context, worker, free);
+
     lock.lock();
   }
+
   lock.unlock();
+
   hook.run(hook.context, worker, 0);
 }
 

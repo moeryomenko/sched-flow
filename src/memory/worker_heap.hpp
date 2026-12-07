@@ -11,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <span>
-
 namespace sched_flow::memory::detail {
 
 // Caller-owned, stable until its directory entry is erased. Remote publication
@@ -42,11 +41,12 @@ struct worker_slab {
 // Refill can block; nonempty allocation touches only owner-local state.
 class worker_heap_control {
 public:
-  worker_heap_control(linux_vm::reservation &reservation,
-              slab_directory &directory, std::span<worker_slab> slabs,
-              std::size_t grant = std::numeric_limits<std::size_t>::max()) noexcept
-      : reservation_(reservation), directory_(directory),
-        slabs_(slabs), grant_(grant) {}
+  worker_heap_control(
+      linux_vm::reservation &reservation, slab_directory &directory,
+      std::span<worker_slab> slabs,
+      std::size_t grant = std::numeric_limits<std::size_t>::max()) noexcept
+      : reservation_(reservation), directory_(directory), slabs_(slabs),
+        grant_(grant) {}
   worker_heap_control(worker_heap_control const &) = delete;
   worker_heap_control &operator=(worker_heap_control const &) = delete;
   ~worker_heap_control() {
@@ -286,6 +286,7 @@ public:
   static void deallocate_remote(slab_directory &directory, void *p) noexcept {
     worker_heap_control::deallocate_remote(directory, p);
   }
+
 private:
   worker_heap_control *control_{};
 };

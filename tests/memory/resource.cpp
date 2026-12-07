@@ -42,6 +42,7 @@ int main() {
       mem::make_scheduler_resource({65536, std::size_t{2} * 1024 * 1024});
   if (extent->origin(nullptr) != mem::allocation_origin::null)
     return 36;
+
   auto pressure = extent->relieve_pressure(1);
 #ifdef SCHED_FLOW_TEST_LINUX_VM
   if (!pressure.supported || pressure.inspected != 1)
@@ -75,9 +76,9 @@ int main() {
   auto *overflow = extent->try_allocate(3 * 1024 * 1024, 64);
   if (!overflow)
     return 35;
-
   if (extent->origin(overflow) != mem::allocation_origin::system)
     return 38;
+
   extent->deallocate(overflow, 3 * 1024 * 1024, 64);
 
   auto fixed = mem::make_scheduler_resource(65536);
@@ -95,7 +96,9 @@ int main() {
                                            : mem::allocation_origin::system;
   if (fixed->origin(first) != expected)
     return 39;
+
   bool concurrent_ok = false;
+
   std::thread reader([&] {
     concurrent_ok = true;
     for (int i = 0; i != 1000; ++i)
@@ -106,9 +109,12 @@ int main() {
     if (other)
       fixed->deallocate(other, 32, 16);
   }
+
   reader.join();
+
   if (!concurrent_ok)
     return 40;
+
   std::thread remote([&] { fixed->deallocate(first, 32, 16); });
   remote.join();
 

@@ -83,8 +83,10 @@ struct fixed_thread_pool::impl {
         join();
         throw;
       }
+
       return;
     }
+
     std::vector<std::optional<kernels::capabilities>> detected(cpus.size());
 
     std::vector<unsigned char> bound(size.threads);
@@ -94,22 +96,29 @@ struct fixed_thread_pool::impl {
         threads.emplace_back([this, index, &cpus, &detected, &bound] {
           if (!cpus.empty())
             detected[index] = kernels::pin_worker(cpus[index]);
+
           bool const is_bound =
               !this->resources.empty() && this->resources[index]->bind();
           bound[index] = is_bound;
+
           started.count_down();
           launch.wait(false, std::memory_order_acquire);
+
           if (is_bound) {
             workers::fabric::maintenance_hook hook{
                 this, +[](void *context, std::size_t lane,
                           std::uint32_t free) noexcept {
                   auto &self = *static_cast<impl *>(context);
+
                   auto const deadline = std::chrono::steady_clock::now() +
                                         std::chrono::milliseconds(1);
+
                   auto const slabs = free ? 16U : 4U;
+
                   auto const blocks = free ? 4U : 2U;
                   for (unsigned i = 0; i != slabs; ++i) {
                     (void)self.resources[lane]->collect(blocks, 1);
+
                     if (std::chrono::steady_clock::now() >= deadline)
                       break;
                   }
@@ -121,18 +130,24 @@ struct fixed_thread_pool::impl {
           }
         });
       }
+
       started.wait();
+
       if (!this->resources.empty() &&
           std::find(bound.begin(), bound.end(), 0) != bound.end())
         throw std::runtime_error("cannot bind worker resource");
+
       if (!cpus.empty()) {
         domain = {true, true, true};
+
         for (auto const &worker : detected) {
           if (!worker)
             throw std::runtime_error("cannot certify a pinned CPU worker");
+
           domain = kernels::intersect(domain, *worker);
         }
       }
+
       open_launch();
     } catch (...) {
       join();
@@ -195,6 +210,7 @@ fixed_thread_pool::fixed_thread_pool(
       if (resources[i] == resources[j])
         throw std::invalid_argument("invalid fixed thread pool resources");
   }
+
   pool_size const size{workers, capacity};
   impl_ = std::make_unique<impl>(
       size, pool_cpus(size, placement),

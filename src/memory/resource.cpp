@@ -128,6 +128,7 @@ scheduler_resource::scheduler_resource(scheduler_resource_options options,
   auto grant = domain.try_acquire(slot);
   if (!grant)
     throw std::invalid_argument("scheduler resource cache slot is unavailable");
+
   state_ = std::make_unique<state>(options, std::move(grant));
 }
 scheduler_resource::~scheduler_resource() = default;
@@ -156,7 +157,9 @@ allocation_origin scheduler_resource::origin(const void *p) const noexcept {
 #ifdef SCHED_FLOW_MEMORY_LINUX_VM
   auto contains = [p](std::span<std::byte> range) noexcept {
     auto const base = reinterpret_cast<std::uintptr_t>(range.data());
+
     auto const address = reinterpret_cast<std::uintptr_t>(p);
+
     return detail::range_contains(base, range.size(), address);
   };
   if (contains(state_->extent_range))
@@ -202,6 +205,7 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
   if (allocation == allocation_origin::slab) {
     std::lock_guard lock(state_->mutex);
     state_->heap->deallocate(p);
+
     return;
   }
 #endif

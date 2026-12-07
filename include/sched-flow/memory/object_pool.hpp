@@ -29,10 +29,10 @@ public:
           resource->deallocate(pointer, sizeof(T), alignof(T));
       }
     } guard{resource_, storage};
-
     T *object = std::construct_at(static_cast<T *>(storage),
                                   std::forward<Args>(args)...);
     guard.pointer = nullptr;
+
     return object;
   }
 

@@ -975,6 +975,7 @@ void fixed_generations_and_retirement() {
   check(backing.fixed_available() &&
             backing.origin(bytes.data()) == allocation_origin::slab,
         "fixed registration fixture did not use slab backing");
+
   std::array<std::byte, 8> other{};
   const std::array requests{reserve_request{&first, bytes, 8},
                             reserve_request{&second, other, 8}};

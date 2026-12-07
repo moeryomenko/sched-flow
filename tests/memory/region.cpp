@@ -38,6 +38,7 @@ int main() {
   auto *object = flow.try_allocate(8, 8);
   CHECK(object && !flow.reset());
   flow.deallocate(object, 8, 8);
+
   operation.reset();
   CHECK(!flow.rewind(point));
   auto moved = std::move(callback);

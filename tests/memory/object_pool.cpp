@@ -18,7 +18,9 @@ struct bounded_resource : mem::memory_resource {
                      mem::allocation_properties = {}) noexcept override {
     if (occupied || size > sizeof(storage) || alignment > 128)
       return nullptr;
+
     occupied = true;
+
     return storage;
   }
   void deallocate(void *pointer, std::size_t, std::size_t) noexcept override {
@@ -43,20 +45,26 @@ struct throwing {
 int main() {
   bounded_resource resource;
   mem::object_pool<item> pool(resource);
+
   bool alive = false;
   auto *value = pool.try_create(alive);
   check(value && alive && reinterpret_cast<std::uintptr_t>(value) % 128 == 0);
   check(pool.try_create(alive) == nullptr);
   pool.destroy(value);
+
   check(!alive && !resource.occupied);
+
   pool.destroy(nullptr);
+
   mem::object_pool<throwing> throwing_pool(resource);
   try {
     (void)throwing_pool.try_create();
+
     check(false);
   } catch (std::runtime_error const &) {
     check(!resource.occupied);
   }
+
   value = pool.try_create(alive);
   check(value && alive);
   pool.destroy(value);

@@ -49,6 +49,7 @@ worker_resource::worker_resource(cache_budget_domain const &domain,
   auto grant = domain.try_acquire(slot);
   if (!grant)
     throw std::invalid_argument("worker resource cache slot is unavailable");
+
   auto reservation =
       linux_vm::reservation::reserve(implementation::window, 65536);
   impl_ = std::make_unique<implementation>(
@@ -71,39 +72,49 @@ worker_resource::~worker_resource() {
 bool worker_resource::bind() noexcept {
   if (!impl_ || impl_->reservation.range().empty() || bound_worker)
     return false;
+
   std::lock_guard lock(impl_->binding_mutex);
   if (impl_->heap)
     return false;
+
   impl_->heap.emplace(impl_->control, impl_.get());
   if (!*impl_->heap) {
     impl_->heap.reset();
     return false;
   }
+
   bound_worker = this;
+
   return true;
 }
 void worker_resource::retire() noexcept {
   if (bound_worker != this)
     return;
+
   std::lock_guard lock(impl_->binding_mutex);
   if (!impl_->heap)
     return;
+
   impl_->heap.reset();
+
   bound_worker = nullptr;
 }
 std::size_t worker_resource::collect(std::size_t blocks,
                                      std::size_t slabs) noexcept {
   if (bound_worker != this)
     return 0;
+
   auto const count = impl_->heap->collect_remote(blocks, slabs);
   if (count)
     impl_->collected.fetch_add(count, std::memory_order_relaxed);
+
   return count;
 }
 void *worker_resource::try_allocate(std::size_t bytes, std::size_t alignment,
                                     allocation_properties) noexcept {
   if (bound_worker != this)
     return nullptr;
+
   return impl_->heap->allocate(std::max(bytes, std::size_t{1}), alignment);
 }
 void worker_resource::deallocate(void *pointer, std::size_t,

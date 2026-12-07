@@ -12,6 +12,7 @@ bool rejects(cache_budget_slot slot) {
   } catch (std::invalid_argument const &) {
     return true;
   }
+
   return false;
 }
 
@@ -22,6 +23,8 @@ int main() {
                          cache_budget_slot{8, 4, 10}};
   cache_budget_domain normal(10, slots);
   cache_budget_domain zero(0, slots);
+
   cache_budget_domain empty(0, {});
+
   return rejects({0, 3, 2}) && rejects({3, 0, 2}) ? 0 : 1;
 }

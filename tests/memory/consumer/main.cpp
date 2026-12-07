@@ -32,6 +32,7 @@ int main() {
     auto *p = worker.try_allocate(32, 16);
     if (!p)
       return 21;
+
     worker.deallocate(p, 32, 16);
     worker.retire();
   }
@@ -39,42 +40,54 @@ int main() {
   constexpr std::array budget_slots{mem::cache_budget_slot{},
                                     mem::cache_budget_slot{}};
   mem::cache_budget_domain budget(0, budget_slots);
+
   mem::worker_resource bounded_worker(budget, 0);
   if (bounded_worker.bind()) {
     if (bounded_worker.try_allocate(32, 16))
       return 26;
+
     bounded_worker.retire();
   }
+
   mem::scheduler_resource bounded_shared({}, budget, 1);
+
   auto *bounded_allocation = bounded_shared.try_allocate(32, 16);
   if (!bounded_allocation || bounded_shared.origin(bounded_allocation) !=
                                  mem::allocation_origin::system)
     return 27;
+
   bounded_shared.deallocate(bounded_allocation, 32, 16);
 
   auto opted =
       mem::make_scheduler_resource({1048576, std::size_t{2} * 1024 * 1024});
+
   auto *large = opted->try_allocate(8192, 64);
   if (!large)
     return 24;
   if (opted->origin(nullptr) != mem::allocation_origin::null ||
       opted->origin(large) == mem::allocation_origin::null)
     return 25;
+
   (void)opted->relieve_pressure(1);
   opted->deallocate(large, 8192, 64);
+
   auto fixed = mem::make_scheduler_resource();
   auto shared =
       std::allocate_shared<int>(mem::retained_allocator<int>(fixed), 42);
   fixed.reset();
+
   if (*shared != 42)
     return 23;
+
   shared.reset();
 
   mem::system_resource resource;
   mem::object_pool<int> pool(resource);
+
   auto *pooled = pool.try_create(42);
   if (!pooled || *pooled != 42)
     return 21;
+
   pool.destroy(pooled);
 
   auto *allocation = resource.try_allocate(0, 64);

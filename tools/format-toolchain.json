@@ -1,0 +1,70 @@
+{
+  "arch_packages": {
+    "c-ares": "1.34.9-1",
+    "clang": "23.1.5-1",
+    "clang-libs": "23.1.5-1",
+    "gcc": "16.2.1+r23+gd564253eb6c8-1",
+    "glibc": "2.44+r83+g625054f30f0e-1",
+    "icu": "78.3-1",
+    "libedit": "20260512_3.1-1",
+    "libffi": "3.8.3-1",
+    "libgcc": "16.2.1+r23+gd564253eb6c8-1",
+    "libmnl": "1.0.5-2",
+    "libstdc++": "16.2.1+r23+gd564253eb6c8-1",
+    "liburing": "2.15-1",
+    "libxml2": "2.15.4-1",
+    "linux-api-headers": "7.3-1",
+    "llvm": "23.1.5-1",
+    "llvm-libs": "23.1.5-1",
+    "ncurses": "6.6-2",
+    "openssl": "4.1.1-1",
+    "zlib": "1:1.4-1",
+    "zstd": "1.6.0-1"
+  },
+  "clang_wsl": "1.0.0",
+  "compilers": [
+    "/usr/bin/clang-23",
+    "/usr/bin/gcc",
+    "/usr/bin/g++"
+  ],
+  "external_roots": [
+    "/usr/include",
+    "/usr/lib/clang/23/include"
+  ],
+  "formatter_sha256": "f5c4a022335e98e1c3f362ef03ae66dc448c78417c9b48d040915b01b66e23b1",
+  "llvm": "23.1.5",
+  "source_commit": "cae2522fbd46cdbb69645a9a5467344e5682a5ff",
+  "source_signer": "3D3402F3FE8E3D561C9FFFC096CEC3E0EA4A4553",
+  "system_files": {
+    "/usr/bin/clang-23": "ff89ab5fa1c49c203cd4eb4fd61acab7672fd34cd8d33762542c1e1218b4f298",
+    "/usr/lib/gcc/x86_64-pc-linux-gnu/16/32/crtbegin.o": "9b074b2e2b9d36f0b7c39e7d0fe0cb611c319cc2e1762c7ff416b62972fd49f9",
+    "/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbegin.o": "2b44995703051fd5ee884e5095012b603767499309208531cf6ad4acfd5c8654",
+    "/usr/lib/ld-linux-x86-64.so.2": "0460a979877b7d7c1524d800b38205b70a7b27b294f933f05cbc92a77890b3ff",
+    "/usr/lib/libLLVM.so.23.1": "071470d254752d0b7019af3f260a05590f2f7e24425978ad4a5e815727a0d719",
+    "/usr/lib/libc.so.6": "a45c0c113b23b94bfb2b68e0ad9581794b32903d1b96ed9b1540fae53ad98e41",
+    "/usr/lib/libclang-cpp.so.23.1": "35dfeecde7e1d9bdba57385d5ee9b0eb8e78cbc1e703a205de6827255f1a6252",
+    "/usr/lib/libedit.so.0": "0bb14cee691695fd88a63c3cea14030ba4973c725239e15c1cd637c39d6a2007",
+    "/usr/lib/libffi.so.8": "c949cd28d784cfa677917431170e191475dcc5c1a8ce3ef59f23a28e9e2694a6",
+    "/usr/lib/libgcc_s.so.1": "e618cb9c90c2eb3a1dad1cfea5b6c1eebcf2e799ad805976f4ae47bdd61c716a",
+    "/usr/lib/libicudata.so.78": "d72003b08760852bee4c80cff32c1e6248ae6b1fda5bd313482733a4d5e70dc9",
+    "/usr/lib/libicuuc.so.78": "c99f0dd0c797c07f9ab64413d36c595393cdded6fa04cc4edd6f6a521fd155ca",
+    "/usr/lib/libm.so.6": "05ce19136f2bbf9c588abc4a747d09c3adb9a5a1216de344f2609cca50f262e8",
+    "/usr/lib/libncursesw.so.6": "7498a0b0f75deb5417e109d1853679f1a6b201e52e03b247c914fec0a36e3a5b",
+    "/usr/lib/libstdc++.so.6": "f5fc7380f2ae46fa4053a64be04e7b98109f1066a4bbfff3c37042488aa0be0e",
+    "/usr/lib/libxml2.so.16": "5ff12cee1e6992555ba638190cce88a0aab40acad51d5c826f6487888a0160ab",
+    "/usr/lib/libz.so.1": "c2c5f54b3ec754b47e843ca661ada7448d73a33d7fa241f342550f1ed87c7f82",
+    "/usr/lib/libzstd.so.1": "a93dbe27817aef15efc5c75599234174a77b1897b1ecd60500cd5f205c54232e"
+  },
+  "system_header_packages": {
+    "c-ares-1.34.9-1": "9699da41c91bd29ef2d98ffa427395b1d802d039991ce1d3e64b8b681d92e80c",
+    "clang-23.1.5-1": "2b52b1b1aadfdd8d5dfd7e8fa3b925ada5521940babe24dbb4cc66d93bae1047",
+    "clang-libs-23.1.5-1": "bc4796e5c307f0abf20081223fd5a6ebbdb82579a512551259f474341f995794",
+    "gcc-16.2.1+r23+gd564253eb6c8-1": "bf2da791fa572ad5fbf02f79cd2b4382dfbd65d8cbb65529a404ee1ca7d1369e",
+    "glibc-2.44+r83+g625054f30f0e-1": "792022881a3203badc670d87a0b6052f267aa3546ce140a55bdf91787cafc814",
+    "libmnl-1.0.5-2": "2fcec2b2d37310e60e05b0fd8930515caaf19877117aa18e950210ca797fb5b3",
+    "liburing-2.15-1": "89eaf018f77da07c0bd363c8da58d068f76edfdab40766ca490b60a9271543e3",
+    "linux-api-headers-7.3-1": "65cb982cda9ee2bff50430da1df1d2a40e91475db93e1f9d94f97d1743bd435e",
+    "llvm-23.1.5-1": "8d022665efa80569995c68754b1ebed26ffdd008f74447951bc721a04934240f",
+    "openssl-4.1.1-1": "592faecf9e6c862e99576081600cbbea0d0fd6d4d1951bcbba8bf33db982ae0a"
+  }
+}

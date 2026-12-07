@@ -54,10 +54,12 @@ int main() {
   auto resource = std::make_shared<sf::memory::worker_resource>();
   std::array resources{resource};
   config.worker_resources = resources;
+
   const auto caller_resources = sf::runtime_requirements(config);
   if (caller_resources ||
       caller_resources.error().field != sf::runtime_field::worker_resources)
     std::abort();
+
   config.worker_resources = {};
 
   const sf::runtime_fixed_cpu_profile fixed{.rate = {1, 1, 1, 1},
@@ -120,14 +122,18 @@ int main() {
   auto ordinary_config = smt;
 
   ordinary_config.authorized_threads = 3;
-
   ordinary_config.worker_resources = resources;
+
   if (!sf::runtime_requirements(ordinary_config))
     std::abort();
+
   resources[0].reset();
+
   if (sf::runtime_requirements(ordinary_config))
     std::abort();
+
   ordinary_config.worker_resources = {};
+
   const auto ordinary = sf::runtime_requirements(ordinary_config);
   if (!ordinary)
     std::abort();

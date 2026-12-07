@@ -15,20 +15,25 @@ namespace {
 
 void check_domain_lifetime() {
   namespace memory = sched_flow::memory;
+
   std::unique_ptr<memory::scheduler_resource> resource;
   {
     constexpr std::array slots{memory::cache_budget_slot{}};
     memory::cache_budget_domain domain{0, slots};
+
     bool rejected = false;
     try {
       memory::worker_resource missing{domain, 1};
     } catch (std::invalid_argument const &) {
       rejected = true;
     }
+
     check(rejected);
+
     resource = std::make_unique<memory::scheduler_resource>(
         memory::scheduler_resource_options{}, domain, 0);
   }
+
   auto *p = resource->try_allocate(32, 16);
   check(p && resource->origin(p) == memory::allocation_origin::system);
   resource->deallocate(p, 32, 16);
@@ -36,14 +41,19 @@ void check_domain_lifetime() {
 
 void check_exclusive_claim() {
   namespace memory = sched_flow::memory;
+
   constexpr std::array slots{memory::cache_budget_slot{}};
   memory::cache_budget_domain domain{0, slots};
+
   std::barrier both_attempted{2};
+
   std::atomic<unsigned> winners{};
   auto compete = [&] {
     try {
       memory::scheduler_resource resource{{}, domain, 0};
+
       winners.fetch_add(1, std::memory_order_relaxed);
+
       both_attempted.arrive_and_wait();
     } catch (std::invalid_argument const &) {
       both_attempted.arrive_and_wait();
@@ -51,13 +61,17 @@ void check_exclusive_claim() {
   };
   std::thread first(compete);
   std::thread second(compete);
+
   first.join();
+
   second.join();
+
   check(winners.load(std::memory_order_relaxed) == 1);
 }
 
 void check_shared_budget() {
   namespace memory = sched_flow::memory;
+
   constexpr auto slab = std::size_t{16} * 1024;
   constexpr std::array slots{memory::cache_budget_slot{slab, slab, slab},
                              memory::cache_budget_slot{slab, slab, slab},
@@ -68,9 +82,11 @@ void check_shared_budget() {
   check(denied_allocation &&
         denied.origin(denied_allocation) == memory::allocation_origin::system);
   denied.deallocate(denied_allocation, 32, 16);
+
   memory::scheduler_resource shared{{}, domain, 1};
   {
     memory::worker_resource worker{domain, 0};
+
     std::barrier both_ready{2};
     std::thread owner([&] {
 #if defined(__linux__)
@@ -81,8 +97,10 @@ void check_shared_budget() {
       auto *p = static_cast<unsigned char *>(worker.try_allocate(32, 16));
       check(p);
       *p = 42;
+
       check(!worker.try_allocate(256, 16));
       worker.retire();
+
       check(*p == 42);
       worker.deallocate(p, 32, 16);
       check(worker.bind());
@@ -95,9 +113,11 @@ void check_shared_budget() {
 #endif
     });
     both_ready.arrive_and_wait();
+
     auto *p = static_cast<unsigned char *>(shared.try_allocate(32, 16));
     check(p);
     *p = 42;
+
     auto *fallback = shared.try_allocate(256, 16);
     check(fallback);
 #if defined(__linux__)
@@ -105,16 +125,21 @@ void check_shared_budget() {
 #endif
     check(shared.origin(fallback) == memory::allocation_origin::system);
     (void)shared.relieve_pressure(1);
+
     check(*p == 42);
+
     shared.deallocate(fallback, 256, 16);
     shared.deallocate(p, 32, 16);
+
     owner.join();
+
     bool rejected = false;
     try {
       memory::scheduler_resource duplicate{{}, domain, 0};
     } catch (std::invalid_argument const &) {
       rejected = true;
     }
+
     check(rejected);
   }
 
@@ -131,9 +156,13 @@ void check_shared_budget() {
 
 int main() {
   check_domain_lifetime();
+
   check_exclusive_claim();
+
   check_shared_budget();
+
   check(sched_flow::memory::current_worker_resource() == nullptr);
+
   sched_flow::memory::worker_resource resource;
 #if defined(__linux__)
   check(resource.bind());
@@ -146,15 +175,19 @@ int main() {
     check(!resource.bind());
   });
   outsider.join();
+
   auto *p = resource.try_allocate(32, 16);
   check(p);
   std::thread producer([&] { resource.deallocate(p, 32, 16); });
   producer.join();
+
   check(resource.collect(0, 1) == 0);
   check(resource.collect(1, 256) == 1);
   check(resource.try_allocate(32, 16) == p);
   resource.retire();
+
   check(sched_flow::memory::current_worker_resource() == nullptr);
+
   std::thread successor([&] {
     resource.deallocate(p, 32, 16);
     check(resource.bind());

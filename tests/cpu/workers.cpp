@@ -1243,28 +1243,40 @@ struct allocation_receiver {
 void idle_hosted_remote_collection() {
 #if defined(__linux__)
   namespace mem = sched_flow::memory;
+
   namespace ex = sched_flow::execution;
+
   check(mem::current_worker_resource() == nullptr);
+
   auto resource = std::make_shared<mem::worker_resource>();
   std::array resources{resource};
   ex::fixed_thread_pool pool{1, 1, ex::fixed_pool_placement::portable,
                              resources};
+
   allocation_probe probe;
+
   probe.expected = resource.get();
+
   auto operation = ex::connect(ex::schedule(pool.get_scheduler()),
                                allocation_receiver{&probe});
   ex::start(operation);
+
   check(probe.done.try_acquire_for(2s));
   check(probe.allocation != nullptr);
+
   auto const before = mem::detail::worker_observation::collected(*resource);
   resource->deallocate(probe.allocation, 32, 16);
+
   auto const limit = workers::fabric::clock::now() + 5s;
   while (mem::detail::worker_observation::collected(*resource) == before &&
          workers::fabric::clock::now() < limit)
     std::this_thread::sleep_for(1ms);
+
   check(mem::detail::worker_observation::collected(*resource) > before);
+
   pool.finish();
   pool.join();
+
   check(mem::current_worker_resource() == nullptr);
 #endif
 }
@@ -1272,13 +1284,19 @@ void idle_hosted_remote_collection() {
 void busy_fabric_remote_collection() {
 #if defined(__linux__)
   namespace mem = sched_flow::memory;
+
   admission::configuration_policy policy{};
+
   policy.root = {{64, 0, 0, 0}, {64, 0, 0, 0}};
   policy.classes[2] = policy.root;
+
   std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
   std::array<workers::slot, 32> queue{};
+
   std::array lanes{workers::lane{0, true}};
   workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
+
   struct state {
     mem::worker_resource resource;
     std::binary_semaphore allocated{0};
@@ -1289,10 +1307,13 @@ void busy_fabric_remote_collection() {
     unsigned completed{};
     unsigned collected_at{};
   } probe;
+
   struct task_context {
     state *probe;
   };
+
   std::array<task_context, 32> contexts{};
+
   workers::work task{{admission::service_class::normal, {1, 0, 0, 0}, {}},
                      workers::placement::task,
                      nullptr,
@@ -1301,18 +1322,24 @@ void busy_fabric_remote_collection() {
                      },
                      +[](void *context, workers::outcome result) noexcept {
                        check(result == workers::outcome::value);
+
                        auto &s = *static_cast<task_context *>(context)->probe;
+
                        if (++s.completed == 32)
                          s.done.release();
                      }};
+
   for (auto &context : contexts) {
     context.probe = &probe;
     task.context = &context;
+
     check(fabric.publish(task) == workers::publication::accepted);
   }
+
   workers::fabric::maintenance_hook hook{
       &probe, +[](void *context, std::size_t, std::uint32_t) noexcept {
         auto &s = *static_cast<state *>(context);
+
         if (s.resource.collect(4, 1) != 0)
           s.collected_at = s.executed;
       }};
@@ -1322,15 +1349,21 @@ void busy_fabric_remote_collection() {
     check(probe.block != nullptr);
     probe.allocated.release();
     probe.released.acquire();
+
     fabric.run(0, hook);
+
     probe.resource.retire();
   });
+
   check(probe.allocated.try_acquire_for(2s));
   probe.resource.deallocate(probe.block, 32, 16);
   probe.released.release();
   check(probe.done.try_acquire_for(2s));
+
   fabric.finish();
+
   driver.join();
+
   check(probe.completed == 32 && probe.executed == 32);
   check(probe.collected_at == 16);
   check(mem::detail::worker_observation::collected(probe.resource) == 1);
@@ -1343,9 +1376,12 @@ void hosted_resource_lifetime() {
   std::array resources{resource};
   sched_flow::execution::fixed_thread_pool pool{
       1, 1, sched_flow::execution::fixed_pool_placement::portable, resources};
+
   check(!resource->bind());
+
   pool.finish();
   pool.join();
+
   check(resource->bind());
   resource->retire();
 #endif
@@ -1353,8 +1389,11 @@ void hosted_resource_lifetime() {
 
 void idle_maintenance_reenters_fabric() {
   admission::configuration_policy policy{};
+
   std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
   std::array<workers::slot, 1> queue{};
+
   std::array lanes{workers::lane{0, true}};
   workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
   struct state {
@@ -1366,18 +1405,23 @@ void idle_maintenance_reenters_fabric() {
       &probe,
       +[](void *context, std::size_t worker, std::uint32_t free) noexcept {
         auto &s = *static_cast<state *>(context);
+
         (void)s.fabric->inspect_parking(worker);
         s.available.store(free, std::memory_order_relaxed);
         s.calls.fetch_add(1, std::memory_order_release);
       }};
   std::thread driver([&] { fabric.run(0, hook); });
+
   auto const limit = workers::fabric::clock::now() + 2s;
   while (probe.calls.load(std::memory_order_acquire) == 0 &&
          workers::fabric::clock::now() < limit)
     std::this_thread::yield();
+
   check(probe.calls.load(std::memory_order_acquire) != 0);
   check(probe.available.load(std::memory_order_relaxed) == 1);
+
   fabric.finish();
+
   driver.join();
 }
 } // namespace

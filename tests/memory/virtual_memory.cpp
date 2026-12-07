@@ -48,18 +48,25 @@ int main() {
   require(mapping.advise(1, page, advice::huge) == advice_result::failed);
   require(mapping.protect(0, page, true).has_value());
   require(mapping.protect(page, page, true).has_value());
+
   bytes.front() = std::byte{42};
   // Optional advice may be unavailable on the running kernel; either outcome
   // keeps the reservation usable.
   require(mapping.advise(advice::discard_immediate, unsupported) ==
           advice_result::unsupported);
+
   require(bytes.front() == std::byte{42});
+
   auto const hint = mapping.advise(advice::huge);
   require(hint == advice_result::applied || hint == advice_result::unsupported);
+
   require(bytes.front() == std::byte{42});
+
   require(mapping.advise(0, page, advice::discard_immediate) ==
           advice_result::applied);
+
   require(bytes.front() == std::byte{});
+
   require(mapping.protect(false).has_value());
   require(mapping.protect(true).has_value());
   auto moved = std::move(mapping);
@@ -67,6 +74,7 @@ int main() {
   moved.release();
   require(moved.range().empty());
   require(!moved.protect(true));
+
   unsigned char resident{};
   require(mincore(bytes.data(), page, &resident) == -1);
 }

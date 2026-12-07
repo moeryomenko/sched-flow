@@ -12,19 +12,26 @@ void *scratch_resource::try_allocate(std::size_t bytes, std::size_t alignment,
   if (!std::has_single_bit(alignment) ||
       live_ == std::numeric_limits<std::size_t>::max())
     return nullptr;
+
   if (bytes == 0)
     bytes = 1;
+
   if (offset_ >= backing_.size())
     return nullptr;
+
   void *pointer = backing_.data() + offset_;
+
   const auto address = reinterpret_cast<std::uintptr_t>(pointer);
   if (address > std::numeric_limits<std::uintptr_t>::max() - (alignment - 1))
     return nullptr;
+
   std::size_t remaining = backing_.size() - offset_;
   if (!std::align(alignment, bytes, pointer, remaining))
     return nullptr;
+
   offset_ = backing_.size() - remaining + bytes;
   ++live_;
+
   return pointer;
 }
 void scratch_resource::deallocate(void *pointer, std::size_t,
@@ -42,16 +49,20 @@ bool scratch_resource::rewind(checkpoint point) noexcept {
       point.offset_ > offset_ || live_ != 0 || !dependencies_complete() ||
       generation_ == std::numeric_limits<std::uint64_t>::max())
     return false;
+
   offset_ = point.offset_;
   ++generation_;
+
   return true;
 }
 bool scratch_resource::reset() noexcept {
   if (live_ != 0 || !dependencies_complete() ||
       generation_ == std::numeric_limits<std::uint64_t>::max())
     return false;
+
   offset_ = 0;
   ++generation_;
+
   return true;
 }
 flow_resource::dependency flow_resource::retain() noexcept {
@@ -59,7 +70,9 @@ flow_resource::dependency flow_resource::retain() noexcept {
   if (dependencies_.load(std::memory_order_relaxed) ==
       std::numeric_limits<std::size_t>::max())
     std::terminate();
+
   dependencies_.fetch_add(1, std::memory_order_relaxed);
+
   return dependency(*this);
 }
 flow_resource::dependency::dependency(dependency &&other) noexcept
@@ -68,8 +81,10 @@ flow_resource::dependency &
 flow_resource::dependency::operator=(dependency &&other) noexcept {
   if (this != &other) {
     reset();
+
     owner_ = std::exchange(other.owner_, nullptr);
   }
+
   return *this;
 }
 flow_resource::dependency::~dependency() { reset(); }

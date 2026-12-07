@@ -336,6 +336,7 @@ struct slot {
           case workload::allocate_system:
           case workload::allocate_fixed: {
             auto value = self.input;
+
             for (unsigned index = 0; index != self.steps; ++index) {
               auto *p =
                   static_cast<allocation_payload *>(self.resource->try_allocate(
@@ -343,24 +344,30 @@ struct slot {
               if (!p) {
                 ++self.allocation_failures;
                 self.allocation_ok = false;
+
                 break;
               }
+
               const auto origin = self.provenance_resource
                                       ? self.provenance_resource->origin(p)
                                       : sf::memory::allocation_origin::system;
               switch (origin) {
               case sf::memory::allocation_origin::slab:
                 ++self.slab;
+
                 break;
               case sf::memory::allocation_origin::extent:
                 ++self.extent;
+
                 break;
               case sf::memory::allocation_origin::system:
                 ++self.system;
+
                 break;
               case sf::memory::allocation_origin::null:
                 std::terminate();
               }
+
               const auto first = step(value);
               const auto second = step(first);
               p->first = first;
@@ -371,6 +378,7 @@ struct slot {
                                         alignof(allocation_payload));
               self.output = value;
             }
+
             break;
           }
           case workload::mixed:
@@ -481,6 +489,7 @@ struct run_core {
       if (!fixed_resource->fixed_available())
         throw cpu_fixture::unsupported("fixed allocation resource unavailable");
     }
+
     if (use_adaptive)
       adaptive.emplace(ves_percent);
 
@@ -855,6 +864,7 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
               << ",\"system\":" << runtime.system << ",\"successes\":"
               << runtime.slab + runtime.extent + runtime.system
               << ",\"failures\":" << runtime.allocation_failures << "}";
+
   std::cout << "}\n";
 
   constexpr std::array<std::string_view, 4> reasons{

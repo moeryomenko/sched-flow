@@ -13,6 +13,7 @@ void check(bool value) {
 int main() {
   for (std::size_t n = 1; n <= 4096; ++n) {
     auto c = m::slab_class_for(n, 1);
+
     check(c && c->index < m::slab_class_count && c->size >= n &&
           c->size - n < (n <= 128    ? 16
                          : n <= 256  ? 32
@@ -22,26 +23,36 @@ int main() {
                                      : 512));
     if (!c)
       std::abort();
+
     check(c->slab_size == (c->size <= 256    ? 16384U
                            : c->size <= 1024 ? 32768U
                                              : 65536U));
   }
+
   check(!m::slab_class_for(0, 1));
+
   check(!m::slab_class_for(4097, 1));
+
   check(!m::slab_class_for(1, 3));
+
   check(!m::slab_class_for(1, 8192));
+
   check(!m::slab_class_for(std::numeric_limits<std::size_t>::max(), 16));
+
   for (std::size_t a = 1; a <= 4096; a *= 2) {
     for (std::size_t n = 1; n <= 4096; ++n) {
       auto c = m::slab_class_for(n, a);
       check(c && c->size >= n && c->size % a == 0);
     }
   }
+
   alignas(m::slab_directory::segment_size)
       std::array<std::byte, 4 * m::slab_directory::segment_size>
           data{};
+
   std::array<m::slab_directory::entry, 4> entries{};
   m::slab_directory directory(data.data(), entries);
+
   int first = 1, second = 2;
   check(directory.insert(data.data(), 2 * m::slab_directory::segment_size,
                          &first));
@@ -57,10 +68,13 @@ int main() {
         directory.lookup(data.data() + m::slab_directory::segment_size + 1);
     check(found.get() == &first);
   }
+
   check(!directory.erase(data.data(), 2 * m::slab_directory::segment_size,
                          &second));
   check(!directory.erase(data.data(), m::slab_directory::segment_size, &first));
+
   using result = m::slab_directory::erase_result;
+
   std::atomic<result> outcome = result::invalid;
   {
     auto protected_ref = directory.lookup(data.data());
@@ -69,9 +83,12 @@ int main() {
           data.data(), 2 * m::slab_directory::segment_size, &first);
     });
     retire.join();
+
     check(outcome.load() == result::busy);
+
     check(protected_ref.get() == &first);
   }
+
   check(directory.erase(data.data(), 2 * m::slab_directory::segment_size,
                         &first));
   check(!directory.lookup(data.data()).get());
@@ -81,6 +98,7 @@ int main() {
     auto found = directory.lookup(data.data());
     check(found.get() == &second);
   }
+
   check(!directory.lookup(data.data() + data.size()).get());
   check(directory.erase(data.data(), 2 * m::slab_directory::segment_size,
                         &second));

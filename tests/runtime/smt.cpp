@@ -136,12 +136,14 @@ auto run_sibling_trial(sf::runtime_config config,
   config.worker_resources = resources;
   auto duplicate = resources;
   duplicate[1] = duplicate[0];
+
   auto invalid_resources = config;
+
   invalid_resources.worker_resources = duplicate;
+
   require(!(production
                 ? sf::runtime_requirements(invalid_resources)
                 : dev::development_smt_requirements(invalid_resources, trial)));
-
   const auto make = [&] {
     return production ? sf::make_runtime(config)
                       : dev::make_development_smt_runtime(config, trial);
@@ -295,8 +297,10 @@ auto run_sibling_trial(sf::runtime_config config,
     second.resume();
 
     require((*owner)->join() == sf::runtime_join::joined);
+
     for (auto const &resource : resources) {
       require(resource->bind());
+
       resource->retire();
     }
 

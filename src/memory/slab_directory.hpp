@@ -27,26 +27,35 @@ slab_class_for(std::size_t bytes, std::size_t alignment) noexcept {
       alignment > 4096) {
     return std::nullopt;
   }
+
   struct range_class {
     std::size_t size;
     std::size_t slab_size;
   };
+
   constexpr range_class ranges[] = {{128, 16384},  {256, 16384},
                                     {512, 32768},  {1024, 32768},
                                     {2048, 65536}, {4096, 65536}};
+
   std::size_t lower = 0;
+
   std::size_t quantum = 16;
+
   std::size_t index = 0;
+
   for (auto const range : ranges) {
     for (auto size = lower + quantum; size <= range.size; size += quantum) {
       if (size >= bytes && size % alignment == 0) {
         return slab_class{index, size, range.slab_size};
       }
+
       ++index;
     }
+
     lower = range.size;
     quantum *= 2;
   }
+
   return std::nullopt;
 }
 
@@ -93,6 +102,7 @@ public:
         lock_ = std::move(other.lock_);
         metadata_ = std::exchange(other.metadata_, nullptr);
       }
+
       return *this;
     }
     reference(reference const &) = delete;
@@ -111,7 +121,9 @@ public:
     std::size_t first = 0, count = 0;
     if (!metadata || !range(base, size, first, count))
       return false;
+
     std::unique_lock lock(mutex_);
+
     for (auto const &slot : entries_) {
       if (slot.metadata == metadata)
         return false;
@@ -121,6 +133,7 @@ public:
         return false;
     for (std::size_t i = first; i < first + count; ++i)
       entries_[i] = {metadata, first, count};
+
     return true;
   }
 
@@ -130,7 +143,9 @@ public:
     std::size_t first = 0, count = 0;
     if (!metadata || !range(base, size, first, count))
       return false;
+
     std::unique_lock lock(mutex_);
+
     return erase_locked(first, count, metadata);
   }
 
@@ -142,19 +157,24 @@ public:
     std::size_t first = 0, count = 0;
     if (!metadata || !range(base, size, first, count))
       return erase_result::invalid;
+
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock())
       return erase_result::busy;
+
     return erase_locked(first, count, metadata) ? erase_result::erased
                                                 : erase_result::invalid;
   }
 
   reference lookup(void const *address) noexcept {
     std::shared_lock lock(mutex_);
+
     auto const value = reinterpret_cast<std::uintptr_t>(address);
     if (value < base_)
       return reference(std::move(lock), nullptr);
+
     auto const index = (value - base_) / segment_size;
+
     return reference(std::move(lock), index < entries_.size()
                                           ? entries_[index].metadata
                                           : nullptr);
@@ -169,6 +189,7 @@ private:
         return false;
     for (std::size_t i = first; i < first + count; ++i)
       entries_[i] = {};
+
     return true;
   }
 
@@ -178,8 +199,10 @@ private:
     if (base_ % segment_size || value < base_ || value % segment_size ||
         size == 0 || size % segment_size)
       return false;
+
     first = (value - base_) / segment_size;
     count = size / segment_size;
+
     return first < entries_.size() && count <= entries_.size() - first;
   }
   std::uintptr_t base_;

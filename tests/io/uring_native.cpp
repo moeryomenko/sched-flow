@@ -328,14 +328,16 @@ void live_fixed(ring_owner &ring, native_service &service) {
             backing.origin(bytes.data()) == allocation_origin::slab &&
             bytes[3] == source[0] && bytes[4] == source[1],
         "registered backing was released while still registered");
+
   check(table.remove_buffer(*replaced).has_value(),
         "fixed-buffer removal not accepted");
+
   check(!slot.idle() &&
             backing.origin(bytes.data()) == allocation_origin::slab &&
             bytes[3] == source[0] && bytes[4] == source[1],
         "registered backing was released before the retirement event");
-
   drive([&] { return slot.idle(); });
+
   check(bytes[3] == source[0] && bytes[4] == source[1],
         "fixed buffer contents changed during retirement");
 
