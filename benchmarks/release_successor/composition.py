@@ -5,6 +5,7 @@ import copy
 import authority
 import claims
 import request
+import scoring
 
 
 def _check(*, trust_bytes, expected_trust_sha256, owner_bytes, custodian_bytes,
@@ -50,7 +51,8 @@ def validate_synthetic(**inputs):
 
 
 def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
-                           expected_real_custodian_key_id, **inputs):
+                           expected_real_custodian_key_id, scorer, expected_cells,
+                           verified_build, **inputs):
     """Check real-designated metadata only; never claim, dispatch, or report readiness.
 
     Key identities, trust hash and conditions hash must be independently
@@ -61,6 +63,10 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
     """
     if type(v2_manifest_bytes) is not bytes:
         raise ValueError("v2 manifest must be immutable bytes")
+    inputs = dict(inputs)
+    inputs["plans"] = dict(inputs["plans"])
+    expected_cells = tuple(tuple(cell) for cell in expected_cells)
+    verified_build = copy.deepcopy(verified_build)
     trust = request.parse(inputs["trust_bytes"])
     for key in (expected_real_owner_key_id, expected_real_custodian_key_id):
         request.digest(key)
@@ -74,6 +80,20 @@ def validate_real_metadata(*, v2_manifest_bytes, expected_real_owner_key_id,
     if manifest.get("v2_manifest_sha256") != trust["v2_manifest_sha256"]:
         raise ValueError("phase manifest v2 pin mismatch")
     _check(**inputs, expected_mode="real")
+    v2 = request.parse(v2_manifest_bytes)
+    reasons = scoring.validate_phase_manifest(manifest, v2, trust["v2_manifest_sha256"],
+                                              inputs["expected_phase"], expected_cells)
+    if reasons:
+        raise ValueError(f"invalid phase manifest: {reasons}")
+    expected_build = {"revision": trust["candidate_revision"],
+                      "tree": trust["candidate_tree"],
+                      "manifest_sha256": trust["v2_manifest_sha256"]}
+    if verified_build != expected_build:
+        raise ValueError("independently verified build identity mismatch")
+    for cell, identity in zip(manifest["cells"], expected_cells):
+        scoring.validate_score_plan(scorer, inputs["plans"][identity],
+                                    cell["score_plan_sha256"], cell,
+                                    inputs["expected_phase"], identity, verified_build)
 
 
 def claim_synthetic(db, **inputs):

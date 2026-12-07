@@ -2,6 +2,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import authority
@@ -9,6 +10,7 @@ import claims
 import composition
 import request
 import test_authority
+import test_plan_binding
 from test_authority import encoded, digest
 from test_request import fixture
 
@@ -46,7 +48,7 @@ class CompositionTests(unittest.TestCase):
     def real_inputs(self, phase_v2=None):
         # Generated synthetic keys encode real-mode records solely for this test.
         args = self.args.copy()
-        v2 = b"original v2 manifest bytes"
+        v2 = encoded({"quality": {}, "methodology_sha256": "a" * 64, "spec_sha256": "a" * 64})
         manifest = request.parse(args["manifest_bytes"])
         manifest["v2_manifest_sha256"] = phase_v2 or digest(v2)
         args["manifest_bytes"] = encoded(manifest)
@@ -77,11 +79,22 @@ class CompositionTests(unittest.TestCase):
                 key_id=trust[role + "_key_id"], payload=payload, signature=signature.read_bytes().hex()))
             args["expected_real_" + role + "_key_id"] = trust[role + "_key_id"]
         args["v2_manifest_bytes"] = v2
+        args["scorer"] = test_plan_binding.score
+        args["expected_cells"] = [("scan", "case", "load")]
+        args["verified_build"] = dict(revision=trust["candidate_revision"],
+                                      tree=trust["candidate_tree"],
+                                      manifest_sha256=digest(v2))
         return args
 
     def test_real_metadata_is_pinned_and_never_claims(self):
         args = self.real_inputs()
-        self.assertIsNone(composition.validate_real_metadata(**args))
+        # Signatures and request bindings are valid, but the minimal v1 plan
+        # does not satisfy the frozen scorer or the complete phase manifest.
+        with self.assertRaises(ValueError):
+            composition.validate_real_metadata(**args)
+        with patch.object(composition.scoring, "validate_phase_manifest", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "invalid score plan binding"):
+                composition.validate_real_metadata(**args)
         for field in ("v2_manifest_bytes", "expected_real_owner_key_id",
                       "expected_real_custodian_key_id", "owner_bytes", "cohort_bytes"):
             changed = args.copy()
@@ -97,7 +110,7 @@ class CompositionTests(unittest.TestCase):
         with self.assertRaises(authority.InvalidAuthority):
             composition.claim_synthetic(self.db, **{k: v for k, v in args.items()
                 if k not in ("v2_manifest_bytes", "expected_real_owner_key_id",
-                             "expected_real_custodian_key_id")})
+                             "expected_real_custodian_key_id", "scorer", "expected_cells", "verified_build")})
         with self.assertRaises(TypeError):
             composition.claim_synthetic(self.db, expected_mode="real", **self.args)
         self.assertEqual(self.db.execute("SELECT count(*) FROM claims").fetchone(), (0,))

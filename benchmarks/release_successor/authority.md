@@ -45,7 +45,11 @@ signature bindings for independently designated real-mode trust, including
 the phase manifest's pin to the exact supplied v2 manifest bytes. Its caller
 must independently authenticate the trust hash, conditions hash and both
 real key IDs, ensure those keys are separately controlled and exclude test
-keys, and fully validate every R01 plan before calling. The ordered block
+keys, supply the independently derived ordered cells and trusted frozen scorer,
+and independently validate the build receipt against actual artifacts before
+supplying its build identity. The function validates the phase manifest and
+each native score plan against that identity and the exact request plan bytes.
+This does not qualify the plans or prove artifact execution. The ordered block
 digests supplied to it are independently published pre-capture commitments;
 matching them is not an audit of captured effective work. It returns no
 readiness verdict or authority, does not inspect a store or open sealed
