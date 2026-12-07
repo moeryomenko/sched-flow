@@ -827,3 +827,121 @@ def replay_cell(*, scorer, evidence_bytes, evidence_sha256, plan_bytes,
                                     max_capture_bytes, max_total_bytes)
     except (AttributeError, KeyError, TypeError, OverflowError) as error:
         raise ValueError("invalid cell replay input") from error
+
+
+def validate_report_bindings(matrix_bytes, matrix_sha256, manifest_sha256,
+                             evidence_index_sha256, expected_cells,
+                             cell_reports, replay_reports, cell_outcomes):
+    """Verify pinned report bytes and frozen direct-replay content.
+
+    The caller independently authenticates all pins, resolves report bytes, and
+    obtains replay_reports from replay_cell over independently bound inputs.
+    cell_reports maps each ordered cell tuple to (independent digest, bytes).
+    cell_outcomes maps each cell to independently established {status, reasons};
+    it must come from an audit, not the submitted report or replay alone.
+    Only primary/reserve arm capture paths are transport locators; every other
+    report field is compared. CLI source envelopes are not direct replay output
+    and are rejected. The returned matrix contains submitted claims, not an
+    audit or eligibility decision; native matched hard failures can only veto
+    a non-fail claim, never upgrade a status.
+    """
+    def decode(raw, pin):
+        if type(raw) is not bytes or not _digest(pin) or hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError("report byte pin mismatch")
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate report member")
+                result[key] = value
+            return result
+        def invalid_constant(value):
+            raise ValueError("non-finite report number")
+        try:
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs,
+                              parse_constant=invalid_constant)
+        except (UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError("invalid report JSON") from error
+
+    def comparable(report):
+        # Work on an independent JSON copy, preserving all non-locator fields.
+        try:
+            value = json.loads(json.dumps(report, allow_nan=False, default=float))
+            for section in ("primary", "reserve"):
+                if not isinstance(value[section], list):
+                    raise ValueError("invalid replay attempts")
+                for attempt in value[section]:
+                    arms = attempt["arms"]
+                    if not isinstance(arms, dict):
+                        raise ValueError("invalid replay arms")
+                    for arm in arms.values():
+                        if not isinstance(arm, dict):
+                            raise ValueError("invalid replay arm")
+                        if "path" in arm:
+                            if not isinstance(arm["path"], str):
+                                raise ValueError("invalid capture locator")
+                            arm["path"] = "<capture-locator>"
+            return value
+        except (TypeError, KeyError, ValueError) as error:
+            raise ValueError("invalid direct replay report") from error
+
+    matrix = decode(matrix_bytes, matrix_sha256)
+    if (not isinstance(matrix, dict) or
+        set(matrix) != {"format", "manifest_sha256", "evidence_index_sha256", "cells", "status"} or
+        matrix["format"] != "release-score-v3" or
+        not _digest(manifest_sha256) or matrix["manifest_sha256"] != manifest_sha256 or
+        not _digest(evidence_index_sha256) or matrix["evidence_index_sha256"] != evidence_index_sha256):
+        raise ValueError("invalid matrix report or root bindings")
+    if (not isinstance(expected_cells, list) or not expected_cells or
+        any(not isinstance(cell, tuple) or len(cell) != 3 or
+            any(not isinstance(part, str) or not part for part in cell) for cell in expected_cells) or
+        len(set(expected_cells)) != len(expected_cells)):
+        raise ValueError("invalid independent cell coverage")
+    if (not isinstance(cell_reports, dict) or not isinstance(replay_reports, dict) or
+        not isinstance(cell_outcomes, dict) or set(cell_outcomes) != set(expected_cells) or
+        set(cell_reports) != set(expected_cells) or set(replay_reports) != set(expected_cells) or
+        not isinstance(matrix["cells"], list) or len(matrix["cells"]) != len(expected_cells)):
+        raise ValueError("report coverage mismatch")
+    statuses = []
+    for key, row in zip(expected_cells, matrix["cells"]):
+        if (not isinstance(row, dict) or
+            set(row) != {"family", "case", "load", "status", "report_sha256", "reasons"} or
+            tuple(row[name] for name in ("family", "case", "load")) != key or
+            row["status"] not in ("pass", "fail", "inconclusive") or
+            not isinstance(row["reasons"], list) or
+            any(not isinstance(reason, str) for reason in row["reasons"])):
+            raise ValueError("invalid matrix cell or order")
+        outcome = cell_outcomes[key]
+        if (not isinstance(outcome, dict) or set(outcome) != {"status", "reasons"} or
+            not _same(outcome, {"status": row["status"], "reasons": row["reasons"]})):
+            raise ValueError("cell outcome differs from independent audit")
+        source = cell_reports[key]
+        if not isinstance(source, tuple) or len(source) != 2:
+            raise ValueError("invalid independently pinned cell report")
+        pin, raw = source
+        if row["report_sha256"] != pin:
+            raise ValueError("cell report digest mismatch")
+        report = decode(raw, pin)
+        replay = replay_reports[key]
+        if (not isinstance(report, dict) or not isinstance(replay, dict) or
+            report.get("format") != "paired-score-report-v1" or
+            report.get("case") != key[1] or report.get("load") != key[2] or
+            "sources" in report or
+            (isinstance(report.get("qualification"), dict) and "sources" in report["qualification"]) or
+            not _same(comparable(report), comparable(replay))):
+            raise ValueError("cell report differs from frozen replay")
+        if replay.get("adapter") == "synthetic-blocks" and row["status"] != "inconclusive":
+            raise ValueError("synthetic replay cannot establish a release outcome")
+        native_hard_failure = (replay.get("adapter") == "native-blocks" and
+            any(arm.get("matched") is True and bool(arm.get("hard_failures"))
+                for section in ("primary", "reserve")
+                for attempt in replay[section]
+                for arm in attempt["arms"].values()))
+        if native_hard_failure and row["status"] != "fail":
+            raise ValueError("matched native hard failure requires fail status")
+        statuses.append(row["status"])
+    expected_status = ("fail" if "fail" in statuses else
+                       "inconclusive" if "inconclusive" in statuses else "pass")
+    if matrix["status"] != expected_status:
+        raise ValueError("matrix aggregate status mismatch")
+    return matrix

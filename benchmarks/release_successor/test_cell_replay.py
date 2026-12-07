@@ -12,7 +12,7 @@ from test_whole_arm_score import fixture
 
 
 def encoded(value):
-    return json.dumps(value).encode()
+    return json.dumps(value, default=float).encode()
 
 
 def digest(value):
@@ -41,6 +41,74 @@ class CellReplayTest(unittest.TestCase):
                 report = scoring.replay_cell(**args)
                 self.assertEqual(report, scoring.score_verified_spool(score, scoring.validate_score_plan(score, plan_bytes, plan_hash, cell, "calibration", args["expected_cell"], None, synthetic_test=True), receipts, fd, {key: value for key, value in pins.items() if value is not None}, 1000000, 20000000))
                 self.assertEqual(report["format"], "paired-score-report-v1")
+                key = args["expected_cell"]
+                report_bytes = encoded(report)
+                matrix = dict(format="release-score-v3", manifest_sha256="a" * 64,
+                              evidence_index_sha256="c" * 64, status="inconclusive",
+                              cells=[dict(family=key[0], case=key[1], load=key[2],
+                                          status="inconclusive", report_sha256=digest(report_bytes), reasons=[])])
+                def check(m, raw=report_bytes, replay=report, outcome=None):
+                    body = encoded(m)
+                    return scoring.validate_report_bindings(body, digest(body), "a" * 64,
+                        "c" * 64, [key], {key: (digest(raw), raw)}, {key: replay},
+                        {key: outcome if outcome is not None else {"status": "inconclusive", "reasons": []}})
+                self.assertEqual(check(matrix), matrix)
+                moved = copy.deepcopy(report)
+                arm = moved["primary"][0]["arms"]["fixed"]
+                arm["path"] = "other/capture"
+                moved_bytes = encoded(moved)
+                moved_matrix = copy.deepcopy(matrix)
+                moved_matrix["cells"][0]["report_sha256"] = digest(moved_bytes)
+                self.assertEqual(check(moved_matrix, moved_bytes), moved_matrix)
+                for mutate in (lambda x: x.update(status="pass"),
+                               lambda x: x["cells"][0].update(load="wrong"),
+                               lambda x: x["cells"][0].update(report_sha256="0" * 64),
+                               lambda x: x.update(extra=True),
+                               lambda x: x.update(evidence_index_sha256="0" * 64)):
+                    bad_matrix = copy.deepcopy(matrix)
+                    mutate(bad_matrix)
+                    with self.assertRaises(ValueError):
+                        check(bad_matrix)
+                false_pass = copy.deepcopy(matrix)
+                false_pass["status"] = false_pass["cells"][0]["status"] = "pass"
+                with self.assertRaises(ValueError):
+                    check(false_pass)
+                with self.assertRaises(ValueError):
+                    check(false_pass, outcome={"status": "pass", "reasons": []})
+                swapped_reasons = copy.deepcopy(matrix)
+                swapped_reasons["cells"][0]["reasons"] = ["substituted"]
+                with self.assertRaises(ValueError):
+                    check(swapped_reasons)
+                changed = copy.deepcopy(report)
+                changed["primary"][0]["arms"]["fixed"]["path"] = "other"
+                changed["primary"][0]["arms"]["fixed"]["sha256"] = "0" * 64
+                changed_bytes = encoded(changed)
+                changed_matrix = copy.deepcopy(matrix)
+                changed_matrix["cells"][0]["report_sha256"] = digest(changed_bytes)
+                with self.assertRaises(ValueError):
+                    check(changed_matrix, changed_bytes)
+                hard = copy.deepcopy(report)
+                hard["adapter"] = "native-blocks"
+                hard_arm = hard["primary"][0]["arms"]["fixed"]
+                hard_arm["matched"] = True
+                hard_arm["hard_failures"] = ["hard failure"]
+                hard_bytes = encoded(hard)
+                hard_matrix = copy.deepcopy(matrix)
+                hard_matrix["cells"][0]["report_sha256"] = digest(hard_bytes)
+                with self.assertRaises(ValueError):
+                    check(hard_matrix, hard_bytes, hard)
+                hard_matrix["status"] = hard_matrix["cells"][0]["status"] = "fail"
+                self.assertEqual(check(hard_matrix, hard_bytes, hard, {"status": "fail", "reasons": []}), hard_matrix)
+                hard["adapter"] = "synthetic-blocks"
+                hard_bytes = encoded(hard)
+                hard_matrix["cells"][0]["report_sha256"] = digest(hard_bytes)
+                hard_matrix["status"] = hard_matrix["cells"][0]["status"] = "inconclusive"
+                self.assertEqual(check(hard_matrix, hard_bytes, hard), hard_matrix)
+                duplicate = report_bytes[:-1] + b', "format": "paired-score-report-v1"}'
+                duplicate_matrix = copy.deepcopy(matrix)
+                duplicate_matrix["cells"][0]["report_sha256"] = digest(duplicate)
+                with self.assertRaises(ValueError):
+                    check(duplicate_matrix, duplicate)
                 self.assertEqual(report["release_status"], "inconclusive")
                 utf16 = json.dumps(evidence).encode("utf-16")
                 with self.assertRaises(ValueError):
