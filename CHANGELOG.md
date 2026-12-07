@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an opt-in cache budget domain for allocator resource slots.
+
 - Add a scheduler resource allocation origin query.
 
 - Expose the calling thread’s bound worker resource.

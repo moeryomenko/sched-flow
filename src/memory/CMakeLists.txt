@@ -19,11 +19,12 @@ target_compile_options(sched-flow-memory PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4;/EHs-;/EHc->"
 )
 target_sources(sched-flow-memory
-  PRIVATE account.cpp arena.cpp arena_native.cpp capacity_controller.cpp resource.cpp region.cpp vector.cpp worker.cpp
+  PRIVATE cache_budget.cpp account.cpp arena.cpp arena_native.cpp capacity_controller.cpp resource.cpp region.cpp vector.cpp worker.cpp
   PUBLIC
     FILE_SET HEADERS
     BASE_DIRS "${PROJECT_SOURCE_DIR}/include"
     FILES "${PROJECT_SOURCE_DIR}/include/sched-flow/memory.hpp"
+          "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/cache_budget.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/resource.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/object_pool.hpp"
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/execution.hpp"
@@ -32,7 +33,7 @@ target_sources(sched-flow-memory
           "${PROJECT_SOURCE_DIR}/include/sched-flow/memory/worker.hpp"
 )
 
-set_source_files_properties(resource.cpp worker.cpp PROPERTIES COMPILE_OPTIONS
+set_source_files_properties(cache_budget.cpp resource.cpp worker.cpp PROPERTIES COMPILE_OPTIONS
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-fexceptions>;$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/EHsc>"
 )
 

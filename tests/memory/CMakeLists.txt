@@ -132,3 +132,9 @@ target_compile_options(sched-flow-capacity-controller-test PRIVATE
   "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>")
 add_test(NAME sched-flow.capacity-controller COMMAND sched-flow-capacity-controller-test)
 set_tests_properties(sched-flow.capacity-controller PROPERTIES LABELS unit TIMEOUT 20)
+
+add_executable(sched-flow-cache-budget-test cache_budget.cpp)
+target_link_libraries(sched-flow-cache-budget-test PRIVATE sched_flow::memory)
+set_target_properties(sched-flow-cache-budget-test PROPERTIES CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+add_test(NAME sched-flow.cache-budget COMMAND sched-flow-cache-budget-test)
+set_tests_properties(sched-flow.cache-budget PROPERTIES LABELS unit TIMEOUT 20)
