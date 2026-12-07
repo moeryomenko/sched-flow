@@ -3,14 +3,14 @@
 The caller authenticates each pin independently before reading its role, and
 validates the final role set against the authenticated phase and manifest.
 The map is transport, never an authority. No lifecycle decision is made here.
-Signed roots without independent byte pins must be staged and authenticated by
-the caller outside this pinned-reader interface.
+Signed roots are staged only by the fixed-role authenticated loader below.
 """
 
 import json
 import re
 import threading
 
+import authority
 import scoring
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -123,3 +123,39 @@ class RoleResolver:
             data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
             self._remaining -= len(data)
             return data
+
+    def load_signed_root(self, trust_bytes, expected_trust_sha256, *,
+                         expected_mode, expected_phase, now_ns, cell=None):
+        """Return the exact signed triplet after both decisions authenticate it.
+
+        The map digests are transport checks only. For qualification, cell
+        selects locator roles; callers must bind the signed qualification digest
+        to the independently selected cell before accepting qualification.
+        """
+        if expected_phase in ("calibration", "held-out") and cell is None:
+            roles = ("request", "owner-decision", "custodian-decision")
+        elif expected_phase == "evidence-acceptance" and cell is None:
+            roles = ("evidence-acceptance-request", "evidence-owner-decision",
+                     "evidence-custodian-decision")
+        elif expected_phase == "qualification" and isinstance(cell, tuple) and len(cell) == 3:
+            roles = tuple(cell_role(kind, *cell) for kind in (
+                "qualification-request", "qualification-owner-decision",
+                "qualification-custodian-decision"))
+        else:
+            raise ValueError("invalid signed root phase or cell")
+        with self._lock:
+            staged = []
+            for role in roles:
+                entry = self._entries.get(role)
+                if entry is None:
+                    raise ValueError("signed root role missing")
+                data = scoring.read_capture_snapshot(
+                    self._directory_fd, entry[1], entry[0],
+                    min(self._max_file, self._remaining))
+                self._remaining -= len(data)
+                staged.append(data)
+            authority.validate_authority(
+                trust_bytes, expected_trust_sha256, *staged,
+                expected_mode=expected_mode, expected_phase=expected_phase,
+                now_ns=now_ns)
+            return tuple(staged)
