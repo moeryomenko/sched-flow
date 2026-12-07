@@ -34,26 +34,22 @@ struct worker_slab {
   free_node *remote_tail{};
 };
 
-// Exclusive worker identity is supplied by the caller and is independent of
-// the executing CPU. Owner operations require exclusive access by that worker.
-// Remote frees require explicit publication and collection. The reservation,
-// directory and slab records outlive the heap. This heap exclusively owns the
-// reservation window, initially empty slab records, and corresponding directory
-// entries for its lifetime; no other user may reserve subranges or alter
-// permissions. Each allocation must be freed and collected before destruction,
-// and all producers must be quiescent. Allocation returns null on invalid input
-// or exhaustion; no operation throws. Refills can block in the directory and
-// kernel. A nonempty slab allocation only follows owner-local pointers and
-// changes owner-local counters.
-class worker_heap {
+// Stable caller-owned control. The reservation, directory and slab records
+// outlive the control and all producers. Its exclusive owner handle must
+// retire before destruction; every allocation must be freed and collected.
+// This control exclusively owns the reservation window and its entries.
+// Refill can block; nonempty allocation touches only owner-local state.
+class worker_heap_control {
 public:
-  worker_heap(void *owner, linux_vm::reservation &reservation,
+  worker_heap_control(linux_vm::reservation &reservation,
               slab_directory &directory, std::span<worker_slab> slabs) noexcept
-      : owner_(owner), reservation_(reservation), directory_(directory),
+      : reservation_(reservation), directory_(directory),
         slabs_(slabs) {}
-  worker_heap(worker_heap const &) = delete;
-  worker_heap &operator=(worker_heap const &) = delete;
-  ~worker_heap() {
+  worker_heap_control(worker_heap_control const &) = delete;
+  worker_heap_control &operator=(worker_heap_control const &) = delete;
+  ~worker_heap_control() {
+    if (owner_)
+      std::abort();
     for (auto &slab : slabs_) {
       if (slab.base) {
         if (slab.outstanding != 0)
@@ -66,6 +62,30 @@ public:
     }
   }
 
+  // Retired-only. Once reclamation starts, adoption is disabled. Directory
+  // guards defer removal; live and pending blocks are counted outstanding.
+  bool try_reclaim() noexcept {
+    std::lock_guard lock(ownership_mutex_);
+    if (owner_)
+      return false;
+    for (auto const &slab : slabs_)
+      if (slab.base && slab.outstanding)
+        return false;
+    reclaiming_ = true;
+    for (auto &slab : slabs_) {
+      if (!slab.base)
+        continue;
+      auto const result = directory_.try_erase(slab.base, slab.size, &slab);
+      if (result == slab_directory::erase_result::busy)
+        return false;
+      if (result != slab_directory::erase_result::erased)
+        std::abort();
+      slab.base = nullptr;
+    }
+    return true;
+  }
+
+private:
   void *allocate(std::size_t bytes, std::size_t alignment) noexcept {
     auto const cls = slab_class_for(bytes, alignment);
     if (!owner_ || !cls || poisoned_)
@@ -204,7 +224,10 @@ private:
     available_[cls.index] = slab;
     return slab;
   }
-  void *owner_;
+  friend class worker_heap;
+  std::mutex ownership_mutex_;
+  bool reclaiming_{};
+  void *owner_{};
   linux_vm::reservation &reservation_;
   slab_directory &directory_;
   std::span<worker_slab> slabs_;
@@ -212,5 +235,49 @@ private:
   std::size_t offset_{};
   std::size_t collect_cursor_{};
   bool poisoned_{};
+};
+// The control and its reservation, directory and slab records must outlive all
+// handles, allocations and directory guards. A handle is worker-exclusive;
+// retirement requires its owner operations to have quiesced.
+class worker_heap {
+public:
+  worker_heap(worker_heap_control &control, void *owner) noexcept {
+    if (!owner)
+      return;
+    std::lock_guard lock(control.ownership_mutex_);
+    if (control.owner_ || control.reclaiming_)
+      return;
+    control.owner_ = owner;
+    for (auto &slab : control.slabs_)
+      if (slab.base)
+        slab.owner = owner;
+    control_ = &control;
+  }
+  worker_heap(worker_heap const &) = delete;
+  worker_heap &operator=(worker_heap const &) = delete;
+  ~worker_heap() { retire(); }
+  explicit operator bool() const noexcept { return control_ != nullptr; }
+  void retire() noexcept {
+    if (!control_)
+      return;
+    std::lock_guard lock(control_->ownership_mutex_);
+    control_->owner_ = nullptr;
+    control_ = nullptr;
+  }
+  void *allocate(std::size_t bytes, std::size_t alignment) noexcept {
+    return control_ ? control_->allocate(bytes, alignment) : nullptr;
+  }
+  void deallocate(void *p) noexcept {
+    assert(control_);
+    control_->deallocate(p);
+  }
+  std::size_t collect_remote(std::size_t blocks, std::size_t slabs) noexcept {
+    return control_ ? control_->collect_remote(blocks, slabs) : 0;
+  }
+  static void deallocate_remote(slab_directory &directory, void *p) noexcept {
+    worker_heap_control::deallocate_remote(directory, p);
+  }
+private:
+  worker_heap_control *control_{};
 };
 } // namespace sched_flow::memory::detail

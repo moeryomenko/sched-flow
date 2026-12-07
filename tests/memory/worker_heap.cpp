@@ -16,26 +16,37 @@ int main() {
   constexpr std::size_t window_size = std::size_t{16} * 1024 * 1024;
   auto reservation = vm::reservation::reserve(window_size, 65536);
   check(reservation.has_value());
+
   std::array<m::slab_directory::entry, window_size / 16384> entries{};
+
   std::array<m::worker_slab, 256> slabs{};
+
   m::slab_directory directory(reservation->range().data(), entries);
+
   int owner = 0, conflict = 0;
   check(directory.insert(reservation->range().data(), 16384, &conflict));
   {
-    m::worker_heap heap(&owner, *reservation, directory, slabs);
+    m::worker_heap_control control(*reservation, directory, slabs);
+    m::worker_heap heap(control, &owner);
     check(!heap.allocate(16, 16));
+
     check(directory.erase(reservation->range().data(), 16384, &conflict));
+
     check(!heap.allocate(0, 1));
     check(!heap.allocate(4097, 1));
     check(!heap.allocate(1, 3));
+
     std::vector<void *> blocks;
+
     for (std::size_t n = 1; n <= 4096; ++n) {
       auto p = heap.allocate(n, 16);
       check(p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0);
       blocks.push_back(p);
     }
+
     for (auto p : blocks)
       heap.deallocate(p);
+
     auto p = heap.allocate(32, 16);
     check(p);
     {
@@ -43,6 +54,7 @@ int main() {
       auto *s = static_cast<m::worker_slab *>(ref.get());
       check(s && s->owner == &owner && s->outstanding == 1);
     }
+
     cpu_set_t oldset;
     CPU_ZERO(&oldset);
     if (sched_getaffinity(0, sizeof(oldset), &oldset) == 0) {
@@ -59,6 +71,7 @@ int main() {
       heap.deallocate(p);
       p = heap.allocate(32, 16);
       check(p);
+
       check(sched_setaffinity(0, sizeof(oldset), &oldset) == 0);
     }
     heap.deallocate(p);
@@ -67,67 +80,178 @@ int main() {
     check(!slot.metadata);
   {
     std::array<m::worker_slab, 1> one_slab{};
-    m::worker_heap heap(&owner, *reservation, directory, one_slab);
+    m::worker_heap_control control(*reservation, directory, one_slab);
+    m::worker_heap heap(control, &owner);
+
     std::vector<void *> full;
+
     while (auto p = heap.allocate(4096, 4096)) {
       check(reinterpret_cast<std::uintptr_t>(p) % 4096 == 0);
       full.push_back(p);
     }
+
     check(full.size() == 16);
+
     check(!heap.allocate(4096, 4096));
     heap.deallocate(full.back());
     full.pop_back();
+
     auto p = heap.allocate(4096, 4096);
     check(p);
+
     heap.deallocate(p);
     for (auto block : full)
       heap.deallocate(block);
   }
   {
     std::array<m::worker_slab, 1> remote_slabs{};
-    m::worker_heap heap(&owner, *reservation, directory, remote_slabs);
+    m::worker_heap_control control(*reservation, directory, remote_slabs);
+    m::worker_heap heap(control, &owner);
+
     std::array<void *, 512> blocks{};
     for (auto &block : blocks) {
       block = heap.allocate(32, 16);
+
       check(block);
     }
+
     m::worker_heap::deallocate_remote(directory, blocks[0]);
     m::worker_heap::deallocate_remote(directory, blocks[1]);
+
     check(heap.collect_remote(1, 1) == 1);
     check(heap.allocate(32, 16) == blocks[0]);
     check(heap.collect_remote(1, 1) == 1);
     check(heap.allocate(32, 16) == blocks[1]);
+
     std::atomic<bool> start{false};
+
     std::atomic<unsigned> done{0};
+
     std::array<std::thread, 4> producers;
     for (std::size_t t = 0; t < producers.size(); ++t) {
       producers[t] = std::thread([&, t] {
         while (!start.load(std::memory_order_acquire))
           std::this_thread::yield();
+
         for (std::size_t i = t; i < blocks.size(); i += producers.size())
           m::worker_heap::deallocate_remote(directory, blocks[i]);
+
         done.fetch_add(1, std::memory_order_release);
       });
     }
+
     check(heap.collect_remote(64, 4) == 0); // publication deliberately delayed
     check(!heap.allocate(32, 16));
+
     start.store(true, std::memory_order_release);
+
     std::size_t collected = 0;
     while (done.load(std::memory_order_acquire) != producers.size())
       collected += heap.collect_remote(7, 2);
     for (auto &producer : producers)
       producer.join();
+
     while (collected < blocks.size()) {
       auto const count = heap.collect_remote(7, 2);
       check(count <= 7);
       collected += count;
     }
+
     check(collected == blocks.size());
     for (auto &block : blocks) {
       block = heap.allocate(32, 16);
+
       check(block);
     }
     for (auto block : blocks)
       heap.deallocate(block);
+  }
+  {
+    std::array<m::worker_slab, 1> records{};
+    m::worker_heap_control control(*reservation, directory, records);
+
+    void *block = nullptr;
+    {
+      m::worker_heap old(control, &owner);
+      block = old.allocate(32, 16);
+      check(block);
+
+      old.retire();
+      check(!old.allocate(32, 16));
+
+      check(!control.try_reclaim()); // live block protects the endpoint
+    }
+
+    m::worker_heap::deallocate_remote(directory, block);
+
+    check(!control.try_reclaim()); // pending block is still outstanding
+    int next = 0;
+    {
+      std::atomic<int> ready{0}, winners{0};
+
+      std::atomic<bool> release{false};
+
+      std::array<int, 2> identities{};
+
+      std::array<std::thread, 2> candidates;
+      for (std::size_t i = 0; i < candidates.size(); ++i)
+        candidates[i] = std::thread([&, i] {
+          m::worker_heap candidate(control, &identities[i]);
+          if (candidate)
+            winners.fetch_add(1);
+
+          ready.fetch_add(1);
+
+          while (!release.load())
+            std::this_thread::yield();
+        });
+
+      while (ready.load() != 2)
+        std::this_thread::yield();
+
+      check(winners.load() == 1);
+
+      release.store(true);
+
+      for (auto &candidate : candidates)
+        candidate.join();
+    }
+    {
+      m::worker_heap successor(control, &next);
+      check(static_cast<bool>(successor));
+
+      m::worker_heap competitor(control, &owner);
+      check(!competitor);
+
+      check(successor.collect_remote(1, 1) == 1);
+      check(successor.allocate(32, 16) == block);
+      successor.deallocate(block);
+      successor.retire();
+    }
+    {
+      std::atomic<bool> held{false}, release{false};
+
+      std::thread reader([&] {
+        auto guard = directory.lookup(block);
+        check(guard.get());
+
+        held.store(true);
+
+        while (!release.load())
+          std::this_thread::yield();
+      });
+      while (!held.load())
+        std::this_thread::yield();
+
+      check(!control.try_reclaim());
+
+      release.store(true);
+
+      reader.join();
+    }
+
+    check(control.try_reclaim());
+    m::worker_heap after_reclaim(control, &next);
+    check(!after_reclaim);
   }
 }
