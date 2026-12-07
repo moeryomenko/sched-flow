@@ -524,32 +524,42 @@ def aggregate_comparisons(coverage, reports):
             "families": result}
 
 
-def check_matrix_independence(attempts, expected_attempts):
+def check_matrix_independence(attempts, expected_attempts, unused_reserves):
     """Diagnose reuse across audited attempts; never establish release eligibility.
 
     Each item is (cell tuple, slot, native audited pair, effective block digests,
     arm observations). The caller must independently authenticate the audits,
     block digests and observations, including their association with each capture.
-    Observations are either None or {host_id, boot_id, process_id, start_ns,
-    end_ns}; these are external observations, not capture-supplied claims. The
+    Each arm observation is an ordered list, one independently bound record per
+    audited block, of {host_id, boot_id, process_id, start_ns, end_ns} for the
+    full process lifetime; these are external observations,
+    not capture-supplied claims. The
     frozen native audit does not itself establish process or host identity.
-    expected_attempts is the independently derived ordered list of (cell, slot)
-    identities, including reserves. Missing or inconsistent evidence remains
+    expected_attempts is the independently derived ordered list of
+    (cell, slot, kind), where kind is primary or reserve. unused_reserves is
+    the independently authenticated set of (cell, slot) reserve identities
+    confirmed never started. It cannot include a primary or a supplied attempt.
+    Missing or inconsistent evidence remains
     unresolved. An empty reason list is not a qualification or release decision.
     """
     reasons = []
     seen_attempts, block_owners, process_owners = set(), {}, {}
     actual_attempts = []
     if (not isinstance(expected_attempts, list) or not expected_attempts or
-        any(not isinstance(x, tuple) or len(x) != 2 or
+        any(not isinstance(x, tuple) or len(x) != 3 or
             not isinstance(x[0], tuple) or len(x[0]) != 3 or
             any(not isinstance(v, str) or not v for v in x[0]) or
-            not isinstance(x[1], str) or not x[1] for x in expected_attempts) or
-        len(set(expected_attempts)) != len(expected_attempts)):
+            not isinstance(x[1], str) or not x[1] or
+            x[2] not in ("primary", "reserve") for x in expected_attempts) or
+        len({(x[0], x[1]) for x in expected_attempts}) != len(expected_attempts)):
         return ["invalid independent expected attempts"]
     intervals, host_boot = [], set()
     if not isinstance(attempts, list) or not attempts:
         return ["missing audited attempts"]
+    if (not isinstance(unused_reserves, set) or
+        not unused_reserves <= {(cell, slot) for cell, slot, kind in expected_attempts
+                                if kind == "reserve"}):
+        return ["invalid independently authenticated unused reserves"]
     for item in attempts:
         if not isinstance(item, tuple) or len(item) != 5:
             reasons.append("invalid audited attempt")
@@ -566,7 +576,9 @@ def check_matrix_independence(attempts, expected_attempts):
             reasons.append(f"{key}: duplicate attempt")
             continue
         seen_attempts.add(key)
-        if (not isinstance(pair, dict) or not isinstance(pair.get("arms"), dict) or
+        if (not isinstance(pair, dict) or not isinstance(pair.get("arm_descriptor"), dict) or
+            pair["arm_descriptor"].get("adapter") != "native-blocks" or
+            not isinstance(pair.get("arms"), dict) or
             not isinstance(blocks, (list, tuple)) or not blocks or
             any(not _digest(x) for x in blocks)):
             reasons.append(f"{key}: missing audit or effective blocks")
@@ -586,26 +598,39 @@ def check_matrix_independence(attempts, expected_attempts):
             reasons.append(f"{key}: missing independent arm observations")
             continue
         for arm in ("fixed", "candidate"):
-            obs = observations[arm]
-            if (not isinstance(obs, dict) or set(obs) != {"host_id", "boot_id", "process_id", "start_ns", "end_ns"} or
-                any(not isinstance(obs[x], str) or not obs[x] for x in ("host_id", "boot_id", "process_id")) or
-                type(obs["start_ns"]) is not int or type(obs["end_ns"]) is not int or
-                obs["start_ns"] < 0 or obs["end_ns"] <= obs["start_ns"]):
-                reasons.append(f"{key}/{arm}: missing independent process, host, boot or interval")
+            records = observations[arm]
+            if not isinstance(records, list) or len(records) != len(blocks):
+                reasons.append(f"{key}/{arm}: missing independent block observations")
                 continue
-            audit = arms.get(arm, {})
-            if (audit.get("started_monotonic_ns") != obs["start_ns"] or
-                audit.get("finished_monotonic_ns") != obs["end_ns"]):
-                reasons.append(f"{key}/{arm}: interval differs from native audit")
+            valid = True
+            for index, obs in enumerate(records):
+                if (not isinstance(obs, dict) or set(obs) != {"host_id", "boot_id", "process_id", "start_ns", "end_ns"} or
+                    any(not isinstance(obs[x], str) or not obs[x] for x in ("host_id", "boot_id", "process_id")) or
+                    type(obs["start_ns"]) is not int or type(obs["end_ns"]) is not int or
+                    obs["start_ns"] < 0 or obs["end_ns"] <= obs["start_ns"]):
+                    reasons.append(f"{key}/{arm}/{index}: missing independent process, host, boot or interval")
+                    valid = False
+                    continue
+                host = (obs["host_id"], obs["boot_id"])
+                host_boot.add(host)
+                process = (*host, obs["process_id"])
+                owner = process_owners.setdefault(process, (key, arm, index))
+                if owner != (key, arm, index):
+                    reasons.append(f"{key}/{arm}/{index}: process reused from {owner}")
+                intervals.append((host, obs["start_ns"], obs["end_ns"], key, f"{arm}/{index}"))
+            if not valid:
                 continue
-            host = (obs["host_id"], obs["boot_id"])
-            host_boot.add(host)
-            process = (*host, obs["process_id"])
-            owner = process_owners.setdefault(process, (key, arm))
-            if owner != (key, arm):
-                reasons.append(f"{key}/{arm}: process reused from {owner}")
-            intervals.append((host, obs["start_ns"], obs["end_ns"], key, arm))
-    if actual_attempts != expected_attempts:
+            audit = arms.get(arm)
+            if (not isinstance(audit, dict) or
+                type(audit.get("started_monotonic_ns")) is not int or
+                type(audit.get("finished_monotonic_ns")) is not int or
+                not (records[0]["start_ns"] <= audit["started_monotonic_ns"] < records[0]["end_ns"] and
+                     records[-1]["start_ns"] < audit["finished_monotonic_ns"] <= records[-1]["end_ns"]) or
+                any(records[i]["start_ns"] > records[i + 1]["start_ns"] for i in range(len(records) - 1))):
+                reasons.append(f"{key}/{arm}: block lifetimes do not cover ordered native audit boundaries")
+    expected_captured = [(cell, slot) for cell, slot, _ in expected_attempts
+                         if (cell, slot) not in unused_reserves]
+    if actual_attempts != expected_captured:
         reasons.append("attempt order or coverage differs from independent plan")
     if len(host_boot) > 1:
         reasons.append("host or boot differs across attempts")
