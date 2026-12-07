@@ -104,8 +104,10 @@ _INDEPENDENCE = {"fresh_process": True, "nonoverlap": True,
                  "distinct_effective_work": True, "same_host_boot": True}
 
 
-def validate_qualification(qualification, cell):
+def validate_qualification(qualification, cell, *, scorer=None, plan=None):
     """Check qualification structure and cell bindings, not its authority or truth."""
+    if isinstance(qualification, dict) and qualification.get("format") == "release-qualification-v4":
+        return _validate_registry_qualification(qualification, cell, scorer, plan)
     if not isinstance(qualification, dict) or set(qualification) != _QUALIFICATION_KEYS:
         return ["invalid qualification fields"]
     reasons = []
@@ -136,6 +138,38 @@ def validate_qualification(qualification, cell):
             reasons.append(f"invalid observation rule for {metric}")
     return reasons
 
+
+
+def _validate_registry_qualification(qualification, cell, scorer, plan):
+    """Fail closed unless a trusted caller supplies the independently bound plan."""
+    import metric_registry
+
+    keys = (_QUALIFICATION_KEYS - {"required_metrics", "observation_rules"}) | {"metric_registry", "metric_requirements"}
+    if set(qualification) != keys:
+        return ["invalid qualification fields"]
+    legacy = {key: value for key, value in qualification.items()
+              if key not in ("metric_registry", "metric_requirements")}
+    legacy.update(format="release-qualification-v3", required_metrics=["p99"],
+                  observation_rules={"p99": {"scope": "class", "source": "placeholder", "minimum_count": 0}})
+    reasons = validate_qualification(legacy, cell)
+    if qualification["metric_registry"] != metric_registry.VERSION:
+        reasons.append("unsupported metric registry")
+    try:
+        if scorer is None or plan is None:
+            raise ValueError("missing independently bound plan")
+        for key in ("case", "load", "classes", "objective"):
+            if not _same(plan[key], cell[key]):
+                raise ValueError("plan cell mismatch")
+        if not _same(plan["primary"][0]["arm_descriptor"]["geometry"], cell["geometry"]):
+            raise ValueError("plan geometry mismatch")
+        if not _same(plan["settings"], cell["controls"]):
+            raise ValueError("plan controls mismatch")
+        expected = metric_registry.derive(scorer, plan)
+        if not _same(qualification["metric_requirements"], expected):
+            reasons.append("metric requirements differ from registry")
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+        reasons.append("invalid independently bound plan")
+    return reasons
 
 def validate_evidence_index(index, manifest_sha256, descriptor_sha256s):
     """Check ordered descriptor pins; the caller must resolve and hash every path."""
