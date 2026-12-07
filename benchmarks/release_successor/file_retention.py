@@ -29,6 +29,11 @@ def inspect(
         native_blocks=scope["native_blocks"],
         kind="file",
     )
+    return _inspect_audited(trace, capture, cutoff_ns)
+
+
+def _inspect_audited(trace, capture, cutoff_ns):
+    """Inspect an already pinned and frozen-audited FILE capture."""
     try:
         if type(cutoff_ns) is not int or cutoff_ns != trace["window_ns"]:
             raise ValueError("FILE cutoff mismatch")

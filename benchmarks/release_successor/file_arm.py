@@ -13,6 +13,7 @@ import re
 
 import native_geometry
 import file_input_witness
+import file_retention
 
 ARMS = ("fixed", "candidate")
 CONTRAST = {"fixed": "fixed", "candidate": "wait-for-offer"}
@@ -174,9 +175,12 @@ def assemble(
     contrast,
     *,
     adapter,
-    native_blocks
+    native_blocks,
+    retention=False,
 ):
-    """Audit ordered FILE blocks using independently authenticated inputs."""
+    """Audit pinned FILE blocks; optional retention remains run-scoped."""
+    if type(retention) is not bool:
+        raise ValueError("invalid FILE retention option")
     plan, ledger_pins, pins, captures, controls, contrast = copy.deepcopy(
         (plan, ledger_pins, pins, captures, controls, contrast)
     )
@@ -195,8 +199,10 @@ def assemble(
         plan["slots"], ledger_pins, pins, captures, strict=True
     ):
         arms = {}
+        retention_arms = {}
         for arm in ARMS:
             reports = []
+            peaks = []
             for block, ledger_pin, raw, pin in zip(
                 slot["blocks"],
                 ledgers["blocks"],
@@ -220,6 +226,14 @@ def assemble(
                 )
                 decoded = native_blocks.read_json(raw, strict_numbers=True)
                 stages = decoded.get("file_stages") if type(decoded) is dict else None
+                if retention:
+                    peak = None
+                    if type(decoded) is dict and "retention_witness" in decoded:
+                        evidence = file_retention._inspect_audited(
+                            block["trace"], decoded, geometry["measurement_ns"]
+                        )
+                        peak = evidence["peak_retained_bytes"]
+                    peaks.append(peak)
                 complete = (
                     type(stages) is list
                     and len(stages) == len(block["trace"]["offers"])
@@ -232,6 +246,14 @@ def assemble(
                     dict(sha256=pin, replay=report, sink_readback_complete=complete)
                 )
             arms[arm] = reports
+            if retention:
+                retention_arms[arm] = dict(
+                    exact_blocks=sum(peak is not None for peak in peaks),
+                    blocks=len(peaks),
+                    peak_retained_bytes=(
+                        max(peaks) if all(peak is not None for peak in peaks) else None
+                    ),
+                )
         unavailable = any(
             item["replay"].get("status") != "captured"
             or item["replay"].get("effective", {}).get("mailbox")
@@ -247,6 +269,17 @@ def assemble(
                 order=slot["order"],
                 arms=arms,
                 comparison="unavailable" if unavailable else "not-scored",
+                **(
+                    {
+                        "retention": {
+                            "format": "file-arm-retention-diagnostic-v1",
+                            "cutoff_ns": geometry["measurement_ns"],
+                            "arms": retention_arms,
+                        }
+                    }
+                    if retention
+                    else {}
+                ),
             )
         )
     return dict(

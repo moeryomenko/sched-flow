@@ -206,12 +206,17 @@ def assemble(
     native_blocks=None,
     native_policy=None,
     expected_controls,
-    expected_contrast
+    expected_contrast,
+    file_retention=False,
 ):
     """Audit snapshots only after independently matching signed controls."""
+    if type(file_retention) is not bool:
+        raise ValueError("invalid FILE retention option")
     kind = family(plan, None, None, None, file_adapter, cancel_pressure)
     if kind not in ("file", "cancel"):
         raise ValueError("FILE or cancellation plan required")
+    if file_retention and kind != "file":
+        raise ValueError("FILE retention option requires FILE plan")
     key = tuple(plan["cell"])
     validate_pins_and_controls(
         [plan],
@@ -240,6 +245,7 @@ def assemble(
             contrast,
             adapter=file_adapter,
             native_blocks=native_blocks,
+            retention=file_retention,
         )
     return cancel_pairs.assemble(
         simplified,
