@@ -23,6 +23,45 @@ class Tests(unittest.TestCase):
         data = json.dumps(dict(format='release-inputs-v3', objects=entries if entries is not None else [self.entry])).encode()
         return r.RoleResolver(self.fd, data, max_map_bytes=map_limit, max_file_bytes=file, max_total_bytes=total)
 
+    def test_replay_inputs_bind_receipts_and_roles(self):
+        from test_plan_binding import native_plan, score
+        plan, cell, build = native_plan("calibration")
+        plan_bytes = json.dumps(plan).encode()
+        plan_pin = hashlib.sha256(plan_bytes).hexdigest()
+        cell["score_plan_sha256"] = plan_pin
+        identity = (cell["family"], cell["case"], cell["load"])
+        receipts = {"format": "paired-score-receipts-v1", "plan_sha256": plan_pin, "pairs": {}}
+
+        def resolve(receipts, swap=False, descriptor_changes=None):
+            raw = json.dumps(receipts).encode()
+            receipt_pin = hashlib.sha256(raw).hexdigest()
+            (self.root / "plan").write_bytes(plan_bytes)
+            (self.root / "receipts").write_bytes(raw)
+            entries = [dict(role=r.cell_role("score-plan", *identity), sha256=plan_pin,
+                            path="receipts" if swap else "plan"),
+                       dict(role=r.cell_role("receipts", *identity), sha256=receipt_pin,
+                            path="plan" if swap else "receipts")]
+            descriptor = dict(format="release-evidence-v3", family=identity[0],
+                              case=identity[1], load=identity[2], phase="calibration",
+                              score_plan_sha256=plan_pin, receipts_sha256=receipt_pin)
+            descriptor.update(descriptor_changes or {})
+            resolver = self.resolver(entries, file=1000000, total=2000000)
+            return resolver.resolve_replay_inputs(
+                scorer=score, descriptor_bytes=json.dumps(descriptor).encode(),
+                cell=cell, phase="calibration", expected_cell=identity, build=build)
+
+        result = resolve(receipts)
+        self.assertEqual(result[0], plan_bytes)
+        self.assertEqual(json.loads(result[1]), receipts)
+        with self.assertRaises(ValueError):
+            resolve(dict(receipts, plan_sha256="f" * 64))
+        with self.assertRaises(ValueError):
+            resolve(receipts, swap=True)
+        with self.assertRaises(ValueError):
+            resolve(receipts, descriptor_changes={"phase": "held-out"})
+        with self.assertRaises(ValueError):
+            resolve(receipts, descriptor_changes={"score_plan_sha256": "f" * 64})
+
     def test_pins_and_bounds(self):
         obj = self.resolver()
         obj.require_roles(['spec'])

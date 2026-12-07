@@ -126,6 +126,46 @@ class RoleResolver:
             self._remaining -= len(data)
             return data
 
+    def resolve_replay_inputs(self, *, scorer, descriptor_bytes, cell, phase,
+                              expected_cell, build, synthetic_test=False):
+        """Resolve plan and receipts for an accepted descriptor and manifest cell.
+
+        The caller authenticates the descriptor through the evidence index and
+        independently authenticates the manifest cell, phase and build. Returned
+        bytes are immutable snapshots. Capture directory resolution and the full
+        receipt, attempt and raw capture audit remain replay responsibilities.
+        """
+        if type(descriptor_bytes) is not bytes:
+            raise ValueError("invalid descriptor snapshot")
+        descriptor = authority._parse(descriptor_bytes)
+        if (not isinstance(cell, dict) or not isinstance(descriptor, dict) or
+                not isinstance(expected_cell, tuple) or len(expected_cell) != 3 or
+                phase not in ("calibration", "held-out") or
+                descriptor.get("format") != "release-evidence-v3" or
+                descriptor.get("phase") != phase or
+                tuple(descriptor.get(k) for k in ("family", "case", "load")) != expected_cell or
+                tuple(cell.get(k) for k in ("family", "case", "load")) != expected_cell):
+            raise ValueError("descriptor cell or phase mismatch")
+        plan_pin = cell.get("score_plan_sha256")
+        if descriptor.get("score_plan_sha256") != plan_pin:
+            raise ValueError("descriptor plan mismatch")
+        plan_bytes = self.read(cell_role("score-plan", *expected_cell), plan_pin)
+        scoring.validate_score_plan(scorer, plan_bytes, plan_pin, cell, phase,
+                                    expected_cell, build, synthetic_test=synthetic_test)
+        receipts_bytes = self.read(cell_role("receipts", *expected_cell),
+                                   descriptor.get("receipts_sha256"))
+        try:
+            receipts = scorer.decode_json(receipts_bytes)
+            if (not isinstance(receipts, dict) or
+                    set(receipts) != {"format", "plan_sha256", "pairs"} or
+                    receipts["format"] != "paired-score-receipts-v1" or
+                    receipts["plan_sha256"] != plan_pin or
+                    not isinstance(receipts["pairs"], dict)):
+                raise ValueError("receipts plan mismatch")
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("invalid receipts binding") from exc
+        return plan_bytes, receipts_bytes
+
     def load_signed_root(self, trust_bytes, expected_trust_sha256, *,
                          expected_mode, expected_phase, now_ns, cell=None):
         """Return the exact signed triplet after both decisions authenticate it.
