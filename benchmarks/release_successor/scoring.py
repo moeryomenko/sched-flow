@@ -128,3 +128,98 @@ def validate_qualification(qualification, cell):
             or type(rule["minimum_count"]) is not int or rule["minimum_count"] < 0):
             reasons.append(f"invalid observation rule for {metric}")
     return reasons
+
+
+def validate_evidence_index(index, manifest_sha256, descriptor_sha256s):
+    """Check ordered descriptor pins; the caller must resolve and hash every path."""
+    if not isinstance(index, dict) or set(index) != {"format", "manifest_sha256", "entries"}:
+        return ["invalid evidence index fields"]
+    reasons = []
+    if index["format"] != "release-evidence-index-v3":
+        reasons.append("incorrect evidence index format")
+    if not _digest(manifest_sha256) or index["manifest_sha256"] != manifest_sha256:
+        reasons.append("evidence index manifest mismatch")
+    entries = index["entries"]
+    if not isinstance(entries, list):
+        return reasons + ["evidence entries must be an array"]
+    hashes, paths = [], []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+            reasons.append("invalid evidence index entry")
+            continue
+        path = entry["path"]
+        if (not isinstance(path, str) or not path or path.startswith("/") or
+            "\\" in path or any(part in ("", ".", "..") for part in path.split("/"))):
+            reasons.append("invalid evidence path")
+        else:
+            paths.append(path)
+        if not _digest(entry["sha256"]):
+            reasons.append("invalid evidence digest")
+        hashes.append(entry["sha256"])
+    if len(set(paths)) != len(paths):
+        reasons.append("duplicate evidence path")
+    if not isinstance(descriptor_sha256s, list) or hashes != descriptor_sha256s:
+        reasons.append("evidence descriptor order or digest mismatch")
+    return reasons
+
+
+def validate_evidence(evidence, cell, phase, manifest_sha256, plan_sha256,
+                      receipts_sha256, build_receipt_sha256, plan, receipts,
+                      artifact_scope, capture_scope):
+    """Check evidence bindings against independently resolved inputs.
+
+    This is structural validation only. It does not authenticate scopes, read or
+    audit captures, establish independence, or produce a scoring decision.
+    """
+    keys = {"format", "family", "case", "load", "phase", "score_plan_sha256",
+            "receipts_sha256", "qualification_sha256", "build_receipt_sha256",
+            "manifest_sha256", "artifact_scope", "capture_scope", "attempts"}
+    if not isinstance(evidence, dict) or set(evidence) != keys:
+        return ["invalid evidence descriptor fields"]
+    reasons = []
+    if evidence["format"] != "release-evidence-v3" or phase not in ("calibration", "held-out") or evidence["phase"] != phase:
+        reasons.append("evidence format or phase mismatch")
+    if not isinstance(cell, dict):
+        return reasons + ["invalid manifest cell"]
+    for key in ("family", "case", "load"):
+        if key not in cell or evidence[key] != cell[key]:
+            reasons.append(f"evidence {key} mismatch")
+    for key, expected in (("manifest_sha256", manifest_sha256),
+                          ("score_plan_sha256", plan_sha256),
+                          ("receipts_sha256", receipts_sha256),
+                          ("build_receipt_sha256", build_receipt_sha256)):
+        if not _digest(expected) or evidence[key] != expected:
+            reasons.append(f"evidence {key} mismatch")
+    if cell.get("score_plan_sha256") != plan_sha256:
+        reasons.append("manifest plan mismatch")
+    qualification = cell.get("qualification_sha256") if phase == "held-out" else None
+    if (phase == "held-out" and not _digest(qualification)) or evidence["qualification_sha256"] != qualification:
+        reasons.append("evidence qualification mismatch")
+    for key, expected in (("artifact_scope", artifact_scope), ("capture_scope", capture_scope)):
+        if not isinstance(expected, dict) or not expected or not _same(evidence[key], expected):
+            reasons.append(f"evidence {key} mismatch")
+    try:
+        slots = plan["primary"] + plan["reserve"]
+        pairs = receipts["pairs"]
+        if receipts["format"] != "paired-score-receipts-v1" or receipts["plan_sha256"] != plan_sha256:
+            raise ValueError("receipts plan mismatch")
+        attempts = evidence["attempts"]
+        if not isinstance(attempts, list) or len(attempts) != len(slots):
+            raise ValueError("attempt count mismatch")
+        if set(pairs) - {slot["id"] for slot in slots}:
+            raise ValueError("undeclared receipt")
+        for attempt, slot in zip(attempts, slots):
+            if not isinstance(attempt, dict) or set(attempt) != {"slot_id", "order", "descriptor_sha256", "fixed_sha256", "candidate_sha256"}:
+                raise ValueError("invalid attempt fields")
+            if (attempt["slot_id"] != slot["id"] or attempt["order"] != slot["order"] or
+                attempt["descriptor_sha256"] != slot["ledger_sha256"] or not _digest(attempt["descriptor_sha256"])):
+                raise ValueError("attempt plan mismatch")
+            receipt = pairs.get(slot["id"], {})
+            for arm in ("fixed", "candidate"):
+                source = receipt.get(arm)
+                sha = None if source is None else source["sha256"]
+                if (sha is not None and not _digest(sha)) or attempt[f"{arm}_sha256"] != sha:
+                    raise ValueError("attempt capture mismatch")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        reasons.append(str(error) or "invalid plan or receipts")
+    return reasons

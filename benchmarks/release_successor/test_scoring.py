@@ -70,6 +70,35 @@ class PhaseManifestTests(unittest.TestCase):
         qualification["geometry"] = {}
         self.assertGreaterEqual(len(scoring.validate_qualification(qualification, cell)), 2)
 
+    def test_evidence_index_detects_order_and_path_errors(self):
+        index = {"format": "release-evidence-index-v3", "manifest_sha256": self.sha,
+                 "entries": [{"path": "evidence/one.json", "sha256": self.sha}]}
+        self.assertEqual(scoring.validate_evidence_index(index, self.sha, [self.sha]), [])
+        index["entries"][0]["path"] = "../escape"
+        self.assertTrue(scoring.validate_evidence_index(index, self.sha, [self.sha]))
+        self.assertTrue(scoring.validate_evidence_index(index, self.sha, []))
+
+    def test_evidence_attempts_bind_plan_and_receipts(self):
+        cell = self.manifest["cells"][0]
+        slot = {"id": "one", "order": "fixed-first", "ledger_sha256": self.sha}
+        plan = {"primary": [slot], "reserve": []}
+        receipts = {"format": "paired-score-receipts-v1", "plan_sha256": self.sha,
+                    "pairs": {"one": {"fixed": {"sha256": self.sha}}}}
+        scope = {"independently_resolved": "example"}
+        evidence = {"format": "release-evidence-v3", "family": cell["family"],
+                    "case": cell["case"], "load": cell["load"], "phase": "calibration",
+                    "score_plan_sha256": self.sha, "receipts_sha256": self.sha,
+                    "qualification_sha256": None, "build_receipt_sha256": self.sha,
+                    "manifest_sha256": self.sha, "artifact_scope": scope,
+                    "capture_scope": scope, "attempts": [{"slot_id": "one",
+                    "order": "fixed-first", "descriptor_sha256": self.sha,
+                    "fixed_sha256": self.sha, "candidate_sha256": None}]}
+        args = (evidence, cell, "calibration", self.sha, self.sha, self.sha,
+                self.sha, plan, receipts, scope, scope)
+        self.assertEqual(scoring.validate_evidence(*args), [])
+        evidence["attempts"][0]["fixed_sha256"] = "b" * 64
+        self.assertTrue(scoring.validate_evidence(*args))
+
     def test_bad_types_fail_closed(self):
         self.manifest["cells"] = [None]
         self.assertTrue(self.reasons())
