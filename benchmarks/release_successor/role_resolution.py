@@ -9,12 +9,24 @@ the caller outside this pinned-reader interface.
 
 import json
 import re
+import threading
 
 import scoring
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-_SINGLETONS = frozenset(("v2-manifest", "v2-preflight", "phase-manifest", "methodology", "spec", "build-receipt", "reservation", "reservation-conditions", "cohort", "score-plan-index", "request", "owner-decision", "custodian-decision", "matrix-score", "evidence-index", "evidence-acceptance-request", "evidence-owner-decision", "evidence-custodian-decision"))
-_CELL = frozenset(("score-plan", "qualification", "evidence", "receipts", "score-report", "qualification-request", "qualification-owner-decision", "qualification-custodian-decision", "calibration-report", "calibration-manifest"))
+_SINGLETONS = frozenset((
+    "v2-manifest", "v2-preflight", "phase-manifest", "methodology", "spec",
+    "build-receipt", "reservation", "reservation-conditions", "cohort",
+    "score-plan-index", "request", "owner-decision", "custodian-decision",
+    "matrix-score", "evidence-index", "evidence-acceptance-request",
+    "evidence-owner-decision", "evidence-custodian-decision",
+))
+_CELL = frozenset((
+    "score-plan", "qualification", "evidence", "receipts", "score-report",
+    "qualification-request", "qualification-owner-decision",
+    "qualification-custodian-decision", "calibration-report",
+    "calibration-manifest",
+))
 
 
 def cell_role(kind, family, case, load):
@@ -62,6 +74,7 @@ class RoleResolver:
     map_bytes is an already bounded transport snapshot, relative to directory_fd.
     max_file_bytes and max_total_bytes bound returned object bytes; repeated reads
     count again. The caller retains ownership of directory_fd and must keep it open.
+    Reads on an instance are serialized to enforce the total byte bound.
     Call require_roles once the authoritative complete role set is known.
     """
 
@@ -88,6 +101,7 @@ class RoleResolver:
         self._directory_fd = directory_fd
         self._max_file = max_file_bytes
         self._remaining = max_total_bytes
+        self._lock = threading.Lock()
 
     def require_roles(self, roles):
         """Reject absent, duplicate or extra roles against a trusted role list."""
@@ -105,6 +119,7 @@ class RoleResolver:
         entry = self._entries.get(role)
         if entry is None or entry[0] != expected_sha256:
             raise ValueError("role missing or pin mismatch")
-        data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
-        self._remaining -= len(data)
-        return data
+        with self._lock:
+            data = scoring.read_capture_snapshot(self._directory_fd, entry[1], expected_sha256, min(self._max_file, self._remaining))
+            self._remaining -= len(data)
+            return data

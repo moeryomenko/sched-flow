@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -35,6 +36,18 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): obj.read('spec', self.pin)
         with self.assertRaises(ValueError): self.resolver(file=2).read('spec', self.pin)
         with self.assertRaises(ValueError): self.resolver(map_limit=1)
+
+    def test_concurrent_reads_share_budget(self):
+        obj = self.resolver(total=3)
+        def read():
+            try:
+                return obj.read('spec', self.pin)
+            except ValueError:
+                return None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: read(), range(2)))
+        self.assertEqual(results.count(b'abc'), 1)
+        self.assertEqual(results.count(None), 1)
 
     def test_paths(self):
         (self.root / 'link').symlink_to('file')
