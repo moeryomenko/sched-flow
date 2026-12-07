@@ -29,3 +29,13 @@ Run the focused tests with:
 ```sh
 python3 -B -m unittest discover -s benchmarks/release_successor -p test_authority.py
 ```
+
+`evidence_acceptance.validate` composes fresh evidence-acceptance decisions
+with the independently pinned exact original pre-capture request, selected
+phase manifest, and evidence index. The original request must have been
+validated at operation time; its decisions do not need to remain current. The
+caller independently authenticates the original request pin, resolves every
+index path and supplies the ordered descriptor digests. This check does not
+validate custody state, audit evidence, score a release, or authorize dispatch.
+It is a stateless check, so a successful check can be repeated; one-use
+custody is a separate responsibility.
