@@ -358,3 +358,15 @@ No R02 implementation opens real held-out inputs or launches a real process;
 that boundary requires separate operational approval and a separately approved
 real dispatcher. Synthetic transactions must use an isolated synthetic store
 and cannot be promoted or interpreted as real claims or permissions.
+
+The successor pressure replay accepts an optional version 1 `contrast` request
+with `arm` (`fixed` or `candidate`) and independently committed native policy
+controls (`policy_evidence_version`, CPU, and, for shutdown, caller affinity).
+It audits the pinned raw capture with the frozen native policy inspector: memory
+binds fixed to `discard-on-return` and candidate to `keep-pages`; shutdown binds
+fixed to `park-quiescence` and candidate to `poll-quiescence`. The returned
+`policy_contrast` reports effective settings, resource limits, and whether the
+policy was exercised. A false `exercised` value is not qualification evidence.
+The caller must authenticate the arm, controls, frozen inspector, and raw digest;
+this check does not establish custody, independent observations, or qualification.
+Omitting `contrast` preserves the earlier diagnostic replay behavior.

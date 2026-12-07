@@ -38,7 +38,7 @@ def _expected_witness(wire):
                 count=int(count), rows=rows)
 
 
-def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_blocks, native_policy):
+def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_blocks, native_policy, contrast=None):
     """Return frozen reconciliation summary after exact witness and digest checks.
 
     pressure, native_blocks and native_policy are independently pinned frozen
@@ -76,6 +76,24 @@ def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_bl
             chronology = (native_policy["shutdown_chronology"] if isinstance(native_policy, dict)
                           else native_policy.shutdown_chronology)
             chronology(trace, capture)
+        if contrast is not None:
+            if not isinstance(contrast, dict) or set(contrast) != {"version", "arm", "controls"}:
+                raise ValueError("invalid pressure contrast request")
+            if type(contrast["version"]) is not int or contrast["version"] != 1:
+                raise ValueError("invalid pressure contrast version")
+            arm = contrast["arm"]
+            if arm not in ("fixed", "candidate") or not isinstance(contrast["controls"], dict):
+                raise ValueError("invalid pressure contrast arm or controls")
+            policy_controls = contrast["controls"]
+            if policy_controls.get("policy_evidence_version") != 1 or type(policy_controls.get("policy_evidence_version")) is not int:
+                raise ValueError("pressure contrast requires policy evidence version 1")
+            policy_mode = {"memory": {"fixed": "memory", "candidate": "keep-pages"},
+                           "shutdown": {"fixed": "shutdown", "candidate": "poll-quiescence"}}[mode][arm]
+            inspect = (native_policy["inspect_policy"] if isinstance(native_policy, dict)
+                       else native_policy.inspect_policy)
+            effective, limits, exercised = inspect(mode, trace, capture, policy_controls, policy_mode)
+            summary = dict(summary, policy_contrast=dict(version=1, arm=arm,
+                           effective=effective, limits=limits, exercised=exercised))
         return summary
     except (KeyError, TypeError, IndexError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("malformed successor pressure capture") from error

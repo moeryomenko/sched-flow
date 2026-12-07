@@ -72,6 +72,61 @@ class PressureReplayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bind(trace, controls, capture)
 
+    def test_contrast_binds_arm_to_frozen_policy(self):
+        cases = (
+            (memory_input, dict(load="nominal", cutoff_ns=54000000, no_observers=False),
+             "memory", "discard-on-return", "keep-pages"),
+            (shutdown_input, dict(load="nominal", cutoff_ns=72000000, seal_coordinate=7, timeout_control=False),
+             "shutdown", "park-quiescence", "poll-quiescence"),
+        )
+        for adapter, controls, workload, fixed, candidate in cases:
+            trace = adapter.make_input(**controls, rank=1)
+            capture = {"workload": workload, "input_witness": pressure_replay._expected_witness(adapter.wire(trace)),
+                       "cpu": 2, "events": [dict(id=i, status="unsubmitted") for i in range(len(trace["offers"]))]}
+            if workload == "memory":
+                capture.update(mapping_cap_bytes=4096, retention_cap_bytes=4096)
+            else:
+                capture.update(runtime_threads=3, runtime_backing_bytes=4096, caller_affinity=[2],
+                               reclamation={"bytes_after_join": 4096}, held_callback_returned_ns=None)
+            policy_controls = dict(policy_evidence_version=1, cpu=2, caller_affinity=[2])
+            policy = dict(inspect_policy=native_policy.inspect_policy, shutdown_chronology=lambda *args: None)
+            for arm, setting in (("fixed", fixed), ("candidate", candidate)):
+                capture["policy"] = dict(setting=setting, discarded_units=0, blocking_waits=0, polling_attempts=0)
+                data = encode(capture)
+                def audit(requested):
+                    return pressure_replay.bind(trace, controls, data, hashlib.sha256(data).hexdigest(),
+                        pressure={"reconcile": lambda *args: {}}, native_blocks=NOOP_BLOCKS,
+                        native_policy=policy, contrast=dict(version=1, arm=requested, controls=policy_controls))
+                result = audit(arm)["policy_contrast"]
+                self.assertEqual(result["arm"], arm)
+                self.assertFalse(result["exercised"])
+                with self.assertRaises(ValueError):
+                    audit("candidate" if arm == "fixed" else "fixed")
+
+    @unittest.skipUnless(os.environ.get("SCHED_FLOW_PRESSURE_BINARY"), "requires local pressure binary")
+    def test_native_contrast_rejects_relabeling(self):
+        cpu = min(os.sched_getaffinity(0))
+        cases = (
+            (memory_input, dict(load="nominal", cutoff_ns=54000000, no_observers=False), "keep-pages"),
+            (shutdown_input, dict(load="nominal", cutoff_ns=72000000, seal_coordinate=7, timeout_control=False), "poll-quiescence"),
+        )
+        for adapter, controls, alternate in cases:
+            trace = adapter.make_input(**controls, rank=1)
+            for arm, args in (("fixed", []), ("candidate", [alternate])):
+                result = subprocess.run([os.environ["SCHED_FLOW_PRESSURE_BINARY"], str(cpu), *args],
+                                        input=adapter.wire(trace).encode(), capture_output=True, timeout=12, check=True)
+                data = result.stdout
+                raw = json.loads(data)
+                policy_controls = dict(policy_evidence_version=1, cpu=cpu,
+                                       caller_affinity=raw.get("caller_affinity"))
+                def audit(requested):
+                    return pressure_replay.bind(trace, controls, data, hashlib.sha256(data).hexdigest(),
+                        pressure=runpy.run_path(str(PRESSURE)), native_blocks=native_blocks,
+                        native_policy=native_policy, contrast=dict(version=1, arm=requested, controls=policy_controls))
+                self.assertEqual(audit(arm)["policy_contrast"]["arm"], arm)
+                with self.assertRaises(ValueError):
+                    audit("candidate" if arm == "fixed" else "fixed")
+
     @unittest.skipUnless(os.environ.get("SCHED_FLOW_PRESSURE_BINARY"), "requires local pressure binary")
     def test_actual_memory_raw_capture(self):
         controls = dict(load="nominal", cutoff_ns=54000000, no_observers=False)
