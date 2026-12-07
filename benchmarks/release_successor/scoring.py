@@ -223,3 +223,68 @@ def validate_evidence(evidence, cell, phase, manifest_sha256, plan_sha256,
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         reasons.append(str(error) or "invalid plan or receipts")
     return reasons
+
+
+def score_verified_snapshots(scorer, plan, receipts, captures):
+    """Run the frozen whole-arm scorer on immutable capture byte snapshots.
+
+    captures maps each (slot ID, arm) to bytes independently read and pinned by
+    the caller. Receipt paths are discarded. The scorer argument must be the
+    imported frozen paired-score module; this function returns its comparison
+    report unchanged and does not establish release authorization or qualification.
+    Missing captures remain missing. This function performs no filesystem I/O.
+    """
+    import hashlib
+    import io
+
+    if not isinstance(plan, dict) or plan.get("adapter") not in ("native-blocks", "synthetic-blocks"):
+        raise ValueError("only whole-arm adapters are supported")
+    if not isinstance(receipts, dict) or not isinstance(captures, dict):
+        raise ValueError("invalid receipts or captures")
+    pairs = receipts.get("pairs")
+    if not isinstance(pairs, dict):
+        raise ValueError("invalid receipt pairs")
+    copied = dict(receipts)
+    copied["pairs"] = {}
+    streams = {}
+    used = set()
+    for slot, receipt in pairs.items():
+        if not isinstance(slot, str) or not isinstance(receipt, dict):
+            raise ValueError("invalid receipt")
+        copied_receipt = dict(receipt)
+        for arm in ("fixed", "candidate"):
+            if arm not in receipt:
+                continue
+            source = receipt[arm]
+            key = (slot, arm)
+            if not isinstance(source, dict) or set(source) != {"path", "sha256"}:
+                raise ValueError("invalid capture receipt")
+            data = captures.get(key)
+            if not isinstance(data, bytes) or not _digest(source["sha256"]):
+                raise ValueError("missing capture snapshot or pin")
+            if hashlib.sha256(data).hexdigest() != source["sha256"]:
+                raise ValueError("capture snapshot digest mismatch")
+            name = f"capture-{len(streams)}"
+            streams[name] = data
+            copied_receipt[arm] = {"path": name, "sha256": source["sha256"]}
+            used.add(key)
+        copied["pairs"][slot] = copied_receipt
+    if set(captures) != used:
+        raise ValueError("unreferenced capture snapshot")
+
+    class Snapshot:
+        def __init__(self, data):
+            self.data = data
+
+        def open(self, mode):
+            if mode != "rb":
+                raise ValueError("snapshot is read-only")
+            return io.BytesIO(self.data)
+
+    class Directory:
+        def __truediv__(self, name):
+            if name not in streams:
+                raise FileNotFoundError(name)
+            return Snapshot(streams[name])
+
+    return scorer.score(plan, copied, Directory())

@@ -1,4 +1,8 @@
 import copy
+import hashlib
+import sys
+import tempfile
+from pathlib import Path
 import unittest
 
 import scoring
@@ -98,6 +102,48 @@ class PhaseManifestTests(unittest.TestCase):
         self.assertEqual(scoring.validate_evidence(*args), [])
         evidence["attempts"][0]["fixed_sha256"] = "b" * 64
         self.assertTrue(scoring.validate_evidence(*args))
+
+    def test_snapshot_adapter_checks_bytes_and_hides_paths(self):
+        data = b"synthetic snapshot"
+        digest = hashlib.sha256(data).hexdigest()
+        receipts = {"format": "paired-score-receipts-v1", "pairs": {
+            "one": {"fixed": {"path": "../../untrusted", "sha256": digest}}}}
+        class Scorer:
+            @staticmethod
+            def score(plan, copied, directory):
+                path = copied["pairs"]["one"]["fixed"]["path"]
+                self.assertEqual(path, "capture-0")
+                with (directory / path).open("rb") as stream:
+                    self.assertEqual(stream.read(), data)
+                return {"status": "pass", "release_status": "inconclusive"}
+        plan = {"adapter": "synthetic-blocks"}
+        report = scoring.score_verified_snapshots(Scorer, plan, receipts, {("one", "fixed"): data})
+        self.assertEqual(report["release_status"], "inconclusive")
+        with self.assertRaises(ValueError):
+            scoring.score_verified_snapshots(Scorer, plan, receipts, {("one", "fixed"): b"altered"})
+        with self.assertRaises(ValueError):
+            scoring.score_verified_snapshots(Scorer, plan, receipts, {})
+
+    def test_snapshot_adapter_runs_frozen_scorer(self):
+        benchmark_dir = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(benchmark_dir))
+        sys.path.insert(0, str(benchmark_dir / "paired-score"))
+        try:
+            import score as frozen_score
+            from test_whole_arm_score import fixture
+            with tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                plan, receipts = fixture(directory, count=1)
+                snapshots = {(slot, arm): (directory / source["path"]).read_bytes()
+                             for slot, receipt in receipts["pairs"].items()
+                             for arm, source in receipt.items() if arm in ("fixed", "candidate")}
+                actual = scoring.score_verified_snapshots(frozen_score, plan, receipts, snapshots)
+                expected = frozen_score.score(plan, receipts, directory)
+                self.assertEqual(actual["status"], expected["status"])
+                self.assertEqual(actual["release_status"], "inconclusive")
+                self.assertEqual(actual["selected"], expected["selected"])
+        finally:
+            del sys.path[:2]
 
     def test_bad_types_fail_closed(self):
         self.manifest["cells"] = [None]
