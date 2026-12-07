@@ -38,7 +38,7 @@ def _expected_witness(wire):
                 count=int(count), rows=rows)
 
 
-def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_blocks, native_policy, contrast=None):
+def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_blocks, native_policy, contrast=None, include_populations=False):
     """Return frozen reconciliation summary after exact witness and digest checks.
 
     pressure, native_blocks and native_policy are independently pinned frozen
@@ -94,6 +94,17 @@ def bind(trace, controls, capture_bytes, expected_sha256, *, pressure, native_bl
             effective, limits, exercised = inspect(mode, trace, capture, policy_controls, policy_mode)
             summary = dict(summary, policy_contrast=dict(version=1, arm=arm,
                            effective=effective, limits=limits, exercised=exercised))
+        if type(include_populations) is not bool:
+            raise ValueError("invalid population request")
+        if include_populations:
+            populations = {}
+            for offer, event in zip(trace["offers"], capture["events"], strict=True):
+                if mode == "shutdown":
+                    category = "unsubmitted" if event["status"] == "unsubmitted" else event["seal_phase"] + "/" + event["status"]
+                else:
+                    category = offer["kind"] + "/" + event["status"]
+                populations[category] = populations.get(category, 0) + 1
+            summary = dict(summary, populations=populations)
         return summary
     except (KeyError, TypeError, IndexError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("malformed successor pressure capture") from error

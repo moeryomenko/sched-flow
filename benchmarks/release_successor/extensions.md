@@ -118,3 +118,28 @@ budgets, and a combined matrix byte/record budget. It rejects seed-only work
 reuse and capture reuse across cells and phases before decoding any block.
 The caller remains responsible for authentication, custody and the memory
 budget, and a passing matrix is diagnostic rather than qualification evidence.
+
+## Offline memory and shutdown arm assembly
+
+`pressure_arm.assemble` takes one independently authenticated geometry plan,
+ordered slot and arm capture pins and bytes, an aggregate byte budget, policy
+controls, and pinned frozen pressure audit modules. A block descriptor holds a
+successor input trace; both arms replay that same intent. Geometry binds the
+cell load, cutoff, offer kinds and CPU placement. The caller authenticates the
+case and remaining geometry, each pin and all modules. Capture bytes are bounded
+and hashed before any capture is parsed. Identical captures cannot be reused
+across arms or slots; repeated blocks in one arm and slot remain distinct.
+
+Each block retains the reconciled native summary and actual populations. Memory
+counts audited dispositions by planned offer kind; shutdown counts submitted
+rows by audited seal phase and disposition, and counts unsubmitted rows
+separately. These actual shutdown classes are observations, not committed
+outcome classes. Policy exercise is reported separately. Neither counts nor a
+passing replay establish eligibility, independent custody or qualification.
+The caller must budget memory for capture snapshots and expanded per-block
+replay as well as output summaries. This diagnostic does not launch a workload.
+
+The adapter rejects schedules with any offer at or after the cutoff, including
+otherwise valid cropped memory inputs; planned offer counts therefore describe
+in-window offers only. Warmup, drain and quiescence geometry are conservative
+caller-supplied bounds, not durations verified by this adapter.
