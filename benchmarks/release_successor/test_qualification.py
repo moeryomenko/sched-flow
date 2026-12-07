@@ -20,13 +20,17 @@ class QualificationTests(unittest.TestCase):
         calibration = fixture.manifest
         calibration['v2_manifest_sha256'] = test_authority.digest(v2)
         cal = test_authority.encoded(calibration)
+        self.artifact_scope = dict(revision=self.trust['candidate_revision'],
+                                   tree=self.trust['candidate_tree'],
+                                   binaries={'fixture': 'a' * 64, 'other': 'b' * 64},
+                                   dependencies={'lib': 'c' * 64})
         descriptors = [test_authority.encoded(dict(
             format='release-evidence-v3', family=f, case=c, load=l, phase='calibration',
             score_plan_sha256=calibration['cells'][i]['score_plan_sha256'],
             receipts_sha256='d' * 64, qualification_sha256=None,
             build_receipt_sha256=self.trust['build_receipt_sha256'],
             manifest_sha256=test_authority.digest(cal),
-            artifact_scope=dict(revision=self.trust['candidate_revision'], tree=self.trust['candidate_tree']),
+            artifact_scope=copy.deepcopy(self.artifact_scope),
             capture_scope={}, attempts=[])) for i, (f, c, l) in enumerate(self.expected)]
         hashes = [test_authority.digest(raw) for raw in descriptors]
         index = test_authority.encoded(dict(format='release-evidence-index-v3', manifest_sha256=test_authority.digest(cal),
@@ -55,7 +59,7 @@ class QualificationTests(unittest.TestCase):
                          request_bytes=req, owner_bytes=self.sign('owner', req), custodian_bytes=self.sign('custodian', req),
                          qualification_bytes=q, heldout_manifest_bytes=held, calibration_manifest_bytes=cal,
                          calibration_report_bytes=report, calibration_index_bytes=index, calibration_descriptor_sha256s=hashes,
-                         calibration_descriptors=descriptors,
+                         calibration_descriptors=descriptors, verified_artifact_scope=self.artifact_scope,
                          v2_manifest_bytes=v2, expected_cells=self.expected, cell_identity=self.expected[0])
 
     def sign(self, role, req):
@@ -88,7 +92,7 @@ class QualificationTests(unittest.TestCase):
                 max_map_bytes=100000, max_file_bytes=100000, max_total_bytes=600000)
             kwargs = {k: data[k] for k in ('trust_bytes', 'expected_trust_sha256', 'expected_mode', 'now_ns',
                 'heldout_manifest_bytes', 'v2_manifest_bytes', 'expected_cells', 'calibration_index_bytes',
-                'calibration_descriptor_sha256s', 'calibration_descriptors')}
+                'calibration_descriptor_sha256s', 'calibration_descriptors', 'verified_artifact_scope')}
             kwargs.update(overrides)
             return resolver.validate_qualification(cell_identity=cell, **kwargs)
         finally:
@@ -120,12 +124,25 @@ class QualificationTests(unittest.TestCase):
         import json
 
         for field in ('build_receipt_sha256', 'family', 'phase', 'qualification_sha256',
-                      'manifest_sha256', 'score_plan_sha256', 'revision', 'tree'):
+                      'manifest_sha256', 'score_plan_sha256', 'revision', 'tree',
+                      'binary_changed', 'dependency_changed', 'binary_missing',
+                      'dependency_extra', 'binary_swap'):
             with self.subTest(field=field):
                 args = dict(self.args)
                 descriptors = list(args['calibration_descriptors'])
                 descriptor = json.loads(descriptors[0])
-                if field in ('revision', 'tree'):
+                if field == 'binary_changed':
+                    descriptor['artifact_scope']['binaries']['fixture'] = 'f' * 64
+                elif field == 'dependency_changed':
+                    descriptor['artifact_scope']['dependencies']['lib'] = 'f' * 64
+                elif field == 'binary_missing':
+                    del descriptor['artifact_scope']['binaries']['fixture']
+                elif field == 'dependency_extra':
+                    descriptor['artifact_scope']['dependencies']['other'] = 'd' * 64
+                elif field == 'binary_swap':
+                    binaries = descriptor['artifact_scope']['binaries']
+                    binaries['fixture'], binaries['other'] = binaries['other'], binaries['fixture']
+                elif field in ('revision', 'tree'):
                     descriptor['artifact_scope'][field] = 'f' * 40
                 elif field == 'family':
                     descriptor[field] = 'chase'

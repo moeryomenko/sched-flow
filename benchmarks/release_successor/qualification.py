@@ -12,7 +12,8 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
              request_bytes, owner_bytes, custodian_bytes, qualification_bytes,
              heldout_manifest_bytes, calibration_manifest_bytes,
              calibration_report_bytes, calibration_index_bytes,
-             calibration_descriptor_sha256s, calibration_descriptors, v2_manifest_bytes, expected_cells,
+             calibration_descriptor_sha256s, calibration_descriptors, verified_artifact_scope,
+             v2_manifest_bytes, expected_cells,
              cell_identity):
     """Raise ValueError on an invalid binding; return no qualification verdict.
 
@@ -22,6 +23,7 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     captures and reports; index path syntax alone does not resolve files.
     The caller must independently resolve and audit the exact receipt and
     its contents, as well as the descriptor paths and underlying captures.
+    verified_artifact_scope must come from that independently verified receipt.
     """
     records = (trust_bytes, request_bytes, owner_bytes, custodian_bytes,
                qualification_bytes, heldout_manifest_bytes,
@@ -89,6 +91,16 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
     require(not reasons and len(calibration_descriptor_sha256s) == len(expected_cells),
             f"invalid calibration index: {reasons}")
 
+    require(isinstance(verified_artifact_scope, dict) and
+            set(verified_artifact_scope) == {"revision", "tree", "binaries", "dependencies"} and
+            verified_artifact_scope["revision"] == trust["candidate_revision"] and
+            verified_artifact_scope["tree"] == trust["candidate_tree"] and
+            all(isinstance(verified_artifact_scope[name], dict) and
+                bool(verified_artifact_scope[name]) and
+                all(isinstance(role, str) and bool(role) and scoring._digest(pin)
+                    for role, pin in verified_artifact_scope[name].items())
+                for name in ("binaries", "dependencies")),
+            "invalid independently verified artifact scope")
     require(isinstance(calibration_descriptors, (list, tuple)) and
             len(calibration_descriptors) == len(expected_cells),
             "calibration descriptor coverage mismatch")
@@ -111,7 +123,5 @@ def validate(*, trust_bytes, expected_trust_sha256, expected_mode, now_ns,
                 descriptor["manifest_sha256"] == cal_hash and
                 descriptor["score_plan_sha256"] == cal_cell["score_plan_sha256"] and
                 descriptor["build_receipt_sha256"] == trust["build_receipt_sha256"] and
-                isinstance(artifact, dict) and
-                artifact.get("revision") == trust["candidate_revision"] and
-                artifact.get("tree") == trust["candidate_tree"],
+                scoring._same(artifact, verified_artifact_scope),
                 "calibration descriptor identity or build mismatch")
