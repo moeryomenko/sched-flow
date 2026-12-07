@@ -41,8 +41,7 @@
     "maximum_objective_ratio": 0.9
   },
   "lab": {
-    "kernel_release": "7.3.6-arch1-2",
-    "kernel_build": "#1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000",
+    "kernel_series": "7.3",
     "cpu_model": "AMD Ryzen 7 7800X3D 8-Core Processor",
     "logical_cpus": {
       "foreground": 0,

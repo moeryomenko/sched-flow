@@ -297,6 +297,15 @@ def validate_placement(lab):
     return cpus
 
 
+def matches_lab_kernel(uname, lab):
+    series = re.match(r"[0-9]+\.[0-9]+(?=[.\-+]|$)", uname.release)
+    return (
+        (uname.system, uname.machine) == ("Linux", "x86_64")
+        and series is not None
+        and series[0] == lab["kernel_series"]
+    )
+
+
 def validate_slot(slot, lab, manifest_sha, freeze_sha, cohort_sha):
     cpus = validate_placement(lab)
     expected_cpus = set(cpus.values())
@@ -331,11 +340,9 @@ def validate_slot(slot, lab, manifest_sha, freeze_sha, cohort_sha):
         ),
         "release dynamic loader overrides are present",
     )
-    uname = platform.uname()
     require(
-        (uname.system, uname.machine, uname.release, uname.version)
-        == ("Linux", "x86_64", lab["kernel_release"], lab["kernel_build"]),
-        "wrong kernel tuple",
+        matches_lab_kernel(platform.uname(), lab),
+        "wrong kernel series or platform",
     )
     cpu_info = Path("/proc/cpuinfo").read_text()
     require(

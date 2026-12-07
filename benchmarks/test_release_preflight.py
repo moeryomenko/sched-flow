@@ -5,11 +5,27 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import release_preflight as release
 
 
 class ReleasePlanTests(unittest.TestCase):
+    def test_lab_kernel_pin_matches_only_major_and_minor(self):
+        lab = release.load_manifest()["lab"]
+        for system, machine, version, matches in (
+            ("Linux", "x86_64", "7.3.6-arch1-2", True),
+            ("Linux", "x86_64", "7.3.7-arch1-1", True),
+            ("Linux", "x86_64", "7.30.0", False),
+            ("Linux", "x86_64", "8.3.0", False),
+            ("Linux", "x86_64", "7.3invalid", False),
+            ("Linux", "aarch64", "7.3.7", False),
+            ("FreeBSD", "x86_64", "7.3.7", False),
+        ):
+            with self.subTest(system=system, machine=machine, version=version):
+                uname = SimpleNamespace(system=system, machine=machine, release=version)
+                self.assertEqual(release.matches_lab_kernel(uname, lab), matches)
+
     def test_pairs_balance_first_arm_and_never_relax_sample_floor(self):
         manifest = release.load_manifest()
         names = {row["family"] for row in manifest["workloads"]}
