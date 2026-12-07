@@ -231,3 +231,21 @@ The default producer output omits the input witness. The optional
 ledger. This verifies reported parser input only; it does not establish
 execution identity, custody, runtime phases, qualification or release
 authorization. The diagnostic remains outside matrix and signed resolution.
+
+## Opt-in scan whole-arm and mixed matrix diagnostic
+
+`scan_arm.assemble` audits ordered fixed and candidate scan captures using
+committed scan plans, independently pinned canonical JSON ledgers and pinned
+capture bytes. It verifies producer-parsed input witnesses and the frozen
+fixed/observe policy checks. `scan_matrix.assemble` combines scan, saturated
+SMT and pressure diagnostics; it checks the entire matrix's ordered geometry,
+effective-work uniqueness, pins and byte bounds before decoding captures.
+Scan cells extend the pressure-shaped matrix cell with `ledger_pins`: an
+ordered slot list containing `id`, `coordinate`, `order`, and `blocks`, where
+each block pin hashes the canonical ASCII JSON rendering of its committed
+trace (sorted keys, compact separators, non-finite numbers rejected).
+
+These are opt-in diagnostics. The existing native matrix and signed evidence
+resolver do not accept scan through this path. Witnesses report producer-parsed
+inputs; they do not prove execution identity, independent custody, runtime
+phases, qualification or release authorization.
