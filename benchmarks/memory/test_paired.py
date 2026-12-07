@@ -19,7 +19,7 @@ class PairedTest(unittest.TestCase):
         for pair in data["pairs"]:
             pair["fixed"]["p99_ns"] = 15
         result = paired.analyze(data, seed=3, resamples=200)
-        self.assertTrue(result["protocol_eligible"])
+        self.assertTrue(result["minimum_pair_count_met"])
         self.assertEqual(result["effects"]["p99_ns"],
                          {"mean_difference": 5, "ci95": [5, 5]})
         self.assertEqual(result["outcomes"]["fixed"],
@@ -27,7 +27,7 @@ class PairedTest(unittest.TestCase):
         self.assertEqual(result, paired.analyze(data, seed=3, resamples=200))
 
     def test_short_series_is_ineligible(self):
-        self.assertFalse(paired.analyze(fixture(14), resamples=20)["protocol_eligible"])
+        self.assertFalse(paired.analyze(fixture(14), resamples=20)["minimum_pair_count_met"])
 
     def test_rejects_bad_inputs(self):
         for mutate in (
@@ -35,6 +35,7 @@ class PairedTest(unittest.TestCase):
             lambda d: d["pairs"][0]["fixed"]["configuration"].update(load="closed"),
             lambda d: d["pairs"][0]["fixed"]["provenance"].update(revision="c" * 40),
             lambda d: d["pairs"][0]["fixed"].update(p99_ns=float("nan")),
+            lambda d: d["pairs"][0]["fixed"].update(p99_ns=10**1000),
             lambda d: d["pairs"][0]["fixed"].update(offered=True),
             lambda d: d["pairs"][0]["fixed"].update(completed=91),
             lambda d: d["pairs"][0]["fixed"].update(p999_ns=1),

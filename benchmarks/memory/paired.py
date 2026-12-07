@@ -27,14 +27,16 @@ def _finite_tree(value):
 
 
 def analyze(data, seed=0, resamples=10000):
-    if type(seed) is not int or type(resamples) is not int or resamples < 2:
-        raise ValueError("seed must be an integer and resamples must be at least 2")
+    if type(seed) is not int or type(resamples) is not int or not 2 <= resamples <= 100000:
+        raise ValueError("seed must be an integer and resamples must be between 2 and 100000")
     _object(data, ("schema_version", "pairs"), "document")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("unsupported schema_version")
     pairs = data["pairs"]
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("pairs must be a nonempty array")
+    if len(pairs) > 10000 or len(pairs) * resamples > 10000000:
+        raise ValueError("too many pairs or bootstrap draws")
     ids = set()
     reference = None
     outcomes = {arm: {k: 0 for k in COUNTS} for arm in ("system", "fixed")}
@@ -71,7 +73,11 @@ def analyze(data, seed=0, resamples=10000):
             samples[name].append(arm["completed"])
             for key in METRICS:
                 value = arm[key]
-                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                try:
+                    valid = type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1e100
+                except OverflowError:
+                    valid = False
+                if not valid:
                     raise ValueError(f"{name}.{key} must be finite and nonnegative")
             if arm["p999_ns"] < arm["p99_ns"]:
                 raise ValueError("p999_ns must be at least p99_ns")
@@ -86,7 +92,7 @@ def analyze(data, seed=0, resamples=10000):
                         "ci95": [draws[int(0.025 * (resamples - 1))],
                                  draws[int(0.975 * (resamples - 1))]]}
     return {"schema_version": 1, "pair_count": len(pairs),
-            "protocol_eligible": len(pairs) >= 15, "seed": seed,
+            "minimum_pair_count_met": len(pairs) >= 15, "seed": seed,
             "resamples": resamples, "configuration": json.loads(reference)[0],
             "provenance": json.loads(reference)[1], "outcomes": outcomes,
             "pair_ids": [pair["pair_id"] for pair in pairs],

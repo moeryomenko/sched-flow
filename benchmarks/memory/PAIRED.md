@@ -5,7 +5,7 @@ The JSON result estimates the mean fixed-minus-system difference for throughput,
 p99 and p99.9. Its percentile bootstrap 95% intervals resample complete,
 independent run pairs with replacement, using the given seed and resample count.
 It does not resample individual operations, choose a threshold, or issue a
-release verdict. Protocol eligibility here checks only the minimum of 15
+release verdict. The `minimum_pair_count_met` field checks only for at least 15
 pairs; it does not verify run independence, randomization, duration, environment,
 or any other requirement in the memory specification.
 
@@ -19,8 +19,8 @@ array. Each element has a unique nonempty string `pair_id` and two objects,
   64-hex `binary_sha256`. The same binary supplies both allocator modes.
 - `offered`, `completed`, `rejected`: nonnegative integer offer counts,
   with offered equal to completed plus rejected and completed greater than zero.
-- `throughput_per_second`: completed operations divided by the measurement
-  interval in seconds.
+- `throughput_per_second`: on-time completed operations divided by the offer
+  window in seconds. Late drain completions do not contribute.
 - `p99_ns`, `p999_ns`: per-run completion latency percentiles in nanoseconds,
   measured from scheduled offer to terminal completion, for completed offers.
 
@@ -48,3 +48,28 @@ N/1000 lie above that quantile, so small runs can be dominated by one or a few
 observations. Bootstrap intervals describe variation between supplied run-level
 summaries, not uncertainty from limited within-run tail samples, and do not by
 themselves establish reliable tail evidence.
+
+## Importing open-loop traces
+
+Run `python3 benchmarks/memory/import_trace.py trace.jsonl --metadata meta.json
+--revision REVISION --binary-sha256 HASH` for each arm. Metadata is a nonempty
+JSON object describing the shared workload and environment; the caller must
+supply the same metadata, source revision and binary hash for both arms. The
+importer emits a wrapper with `mode`, `arm`, and `diagnostics`. Put each `arm`
+in the matching system or fixed field of a uniquely identified pair. Keep the
+wrapper and original trace for audit; the analyzer does not ingest wrappers.
+
+The importer validates summary dimensions, exact offer indices and schedulers,
+timestamps, and terminal outcomes. It rejects timeouts, missing records, errors,
+pending offers and runs without completed offers. It reports `busy`, `full`,
+and `stopped` separately and aggregates them as rejected. The offer window is
+`offers * period_us` starting at offset zero. An on-time value completes before
+the end of that window. Throughput divides on-time values by that window; a
+completion exactly at the end or later is late. All values, including late drain
+completions, contribute to the nearest-rank latency percentiles and completed
+count. Diagnostics show both on-time and late completions; preserve them when
+interpreting results. Zero on-time completions yield zero throughput.
+
+The analyzer permits at most 10,000 pairs, 100,000 resamples, and 10 million
+pair draws. Neither importer nor analyzer verifies metadata or provenance against
+the executing binary, independence of runs, or protocol compliance.
