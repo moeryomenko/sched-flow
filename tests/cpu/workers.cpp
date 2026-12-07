@@ -1269,6 +1269,74 @@ void idle_hosted_remote_collection() {
 #endif
 }
 
+void busy_fabric_remote_collection() {
+#if defined(__linux__)
+  namespace mem = sched_flow::memory;
+  admission::configuration_policy policy{};
+  policy.root = {{64, 0, 0, 0}, {64, 0, 0, 0}};
+  policy.classes[2] = policy.root;
+  std::array<admission::core_state, 1> cores{admission::core_state{1}};
+  std::array<workers::slot, 32> queue{};
+  std::array lanes{workers::lane{0, true}};
+  workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
+  struct state {
+    mem::worker_resource resource;
+    std::binary_semaphore allocated{0};
+    std::binary_semaphore released{0};
+    std::binary_semaphore done{0};
+    void *block{};
+    unsigned executed{};
+    unsigned completed{};
+    unsigned collected_at{};
+  } probe;
+  struct task_context {
+    state *probe;
+  };
+  std::array<task_context, 32> contexts{};
+  workers::work task{{admission::service_class::normal, {1, 0, 0, 0}, {}},
+                     workers::placement::task,
+                     nullptr,
+                     +[](void *context) noexcept {
+                       ++static_cast<task_context *>(context)->probe->executed;
+                     },
+                     +[](void *context, workers::outcome result) noexcept {
+                       check(result == workers::outcome::value);
+                       auto &s = *static_cast<task_context *>(context)->probe;
+                       if (++s.completed == 32)
+                         s.done.release();
+                     }};
+  for (auto &context : contexts) {
+    context.probe = &probe;
+    task.context = &context;
+    check(fabric.publish(task) == workers::publication::accepted);
+  }
+  workers::fabric::maintenance_hook hook{
+      &probe, +[](void *context, std::size_t, std::uint32_t) noexcept {
+        auto &s = *static_cast<state *>(context);
+        if (s.resource.collect(4, 1) != 0)
+          s.collected_at = s.executed;
+      }};
+  std::thread driver([&] {
+    check(probe.resource.bind());
+    probe.block = probe.resource.try_allocate(32, 16);
+    check(probe.block != nullptr);
+    probe.allocated.release();
+    probe.released.acquire();
+    fabric.run(0, hook);
+    probe.resource.retire();
+  });
+  check(probe.allocated.try_acquire_for(2s));
+  probe.resource.deallocate(probe.block, 32, 16);
+  probe.released.release();
+  check(probe.done.try_acquire_for(2s));
+  fabric.finish();
+  driver.join();
+  check(probe.completed == 32 && probe.executed == 32);
+  check(probe.collected_at == 16);
+  check(mem::detail::worker_observation::collected(probe.resource) == 1);
+#endif
+}
+
 void hosted_resource_lifetime() {
 #if defined(__linux__)
   auto resource = std::make_shared<sched_flow::memory::worker_resource>();
@@ -1330,6 +1398,8 @@ int main(int argc, char **argv) {
   check(argc == 1);
 
   idle_hosted_remote_collection();
+
+  busy_fabric_remote_collection();
 
   hosted_resource_lifetime();
 
