@@ -141,7 +141,7 @@ class SignedCpuTest(SigningFixture, unittest.TestCase):
         )
 
     def test_signed_metadata_and_frozen_assembly(self):
-        for family in ("chase", "mixed"):
+        for family in ("chase", "mixed", "affine-chase"):
             with self.subTest(family=family):
                 (
                     binding,
@@ -261,7 +261,7 @@ class SignedCpuTest(SigningFixture, unittest.TestCase):
         import test_native_role_resolver
 
         binding, plan, _, ledger_pins, _, captures, _, controls, contrast = self.make(
-            "chase"
+            "affine-chase"
         )
         descriptor = json.loads(binding["descriptor_bytes"][0])
         locators = []
@@ -303,6 +303,38 @@ class SignedCpuTest(SigningFixture, unittest.TestCase):
         resolver = test_native_role_resolver.NativeRoleResolverTest.resolver(self)
         snapshots = test_native_role_resolver.NativeRoleResolverTest.resolve(
             self, resolver, cpu_adapter=CPU, cpu_ledger_pins={self.key: ledger_pins}
+        )
+        import scoring
+        import test_native_capacity
+        import test_plan_binding
+
+        frozen = test_native_capacity.frozen_fixture()
+        frozen["case"] = plan["cell"][1]
+        for frozen_slot in frozen["primary"]:
+            frozen_slot["arm_descriptor"]["case"] = frozen["case"]
+            frozen_slot["ledger_sha256"] = test_plan_binding.commitment(
+                frozen_slot["arm_descriptor"]
+            )
+        test_plan_binding.score.validate_plan(frozen)
+        events = []
+        read = scoring.read_capture_snapshot
+
+        def observe(fd, path, pin, limit):
+            events.append(path)
+            return read(fd, path, pin, limit)
+
+        with patch.object(scoring, "read_capture_snapshot", side_effect=observe):
+            with self.assertRaisesRegex(ValueError, "fixture or classes mismatch"):
+                test_native_role_resolver.NativeRoleResolverTest.resolve(
+                    self,
+                    test_native_role_resolver.NativeRoleResolverTest.resolver(self),
+                    cpu_adapter=CPU,
+                    cpu_ledger_pins={self.key: ledger_pins},
+                    capacity_gate=test_native_capacity.params(frozen, self.key),
+                )
+        self.assertTrue(events)
+        self.assertFalse(
+            any(path.endswith("-index") or path.endswith("-block") for path in events)
         )
         with patch.object(cpu_input, "inspect", return_value={"status": "captured"}):
             result = native_cpu_binding.assemble(

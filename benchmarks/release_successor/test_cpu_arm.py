@@ -21,15 +21,17 @@ def digest(value):
 
 def fixture(family="chase"):
     slots, ledger_pins, pins, captures = [], [], [], []
+    affine = family == "affine-chase"
+    size = 4097 if affine else 64
     controls = dict(
         cpu=0,
         producer_cpu=1,
         cache="warm",
         working_set="fits-llc",
-        target_llc_bytes=1024,
+        target_llc_bytes=65536 if affine else 1024,
         pause_ns=0,
         line_bytes=64,
-        max_elements=64,
+        max_elements=size,
     )
     contrast = dict(
         fixed=dict(mode="fixed", prefetch="demand"),
@@ -44,7 +46,7 @@ def fixture(family="chase"):
                 window_ns=100,
                 spacing_ns=10,
                 deadline_ns=10,
-                table_elements=64,
+                table_elements=size,
                 chains=2,
                 hops=3,
                 mix_seed=None,
@@ -71,7 +73,15 @@ def fixture(family="chase"):
         )
     geometry = dict(
         blocks=1,
-        offers_per_block=({"ves": 4} if family == "chase" else {"ts": 2, "ves": 2}),
+        offers_per_block=(
+            {"ves": 4}
+            if family == "chase"
+            else (
+                {"affine": 2, "ves": 1, "background": 1}
+                if affine
+                else {"ts": 2, "ves": 2}
+            )
+        ),
         warmup_ns=1,
         measurement_ns=100,
         drain_ns=1,
@@ -80,12 +90,16 @@ def fixture(family="chase"):
         file_bytes=100000,
         record_bytes=100000,
         memory_bytes=100000,
-        scratch_bytes=100000,
+        scratch_bytes=200000 if affine else 100000,
     )
     plan = dict(
         version=1,
         phase="calibration",
-        cell=["chase" if family == "chase" else "mixed-ts-ves", "case", "nominal"],
+        cell=[
+            "chase" if family in ("chase", "affine-chase") else "mixed-ts-ves",
+            "affine-chase/warm/fits-llc" if affine else "case",
+            "nominal",
+        ],
         geometry=geometry,
         slots=slots,
     )
@@ -96,7 +110,7 @@ def fixture(family="chase"):
         file_bytes=600000,
         record_bytes=600000,
         memory_bytes=100000,
-        scratch_bytes=100000,
+        scratch_bytes=200000 if affine else 100000,
     )
     return plan, limits, ledger_pins, pins, captures, 1000000, controls, contrast
 
@@ -112,7 +126,7 @@ def assemble(values):
 
 class CpuArmTests(unittest.TestCase):
     def test_paired_audit_calls_for_both_families(self):
-        for family in ("chase", "mixed"):
+        for family in ("chase", "mixed", "affine-chase"):
             with self.subTest(family=family), patch.object(
                 cpu_input, "inspect", return_value={"status": "captured"}
             ) as inspect:
@@ -124,6 +138,45 @@ class CpuArmTests(unittest.TestCase):
                         inspect.call_args_list[i].kwargs["requested"],
                         inspect.call_args_list[i + 1].kwargs["requested"],
                     )
+
+    def test_affine_case_and_payload_bound(self):
+        plan, _, _, _, _, _, controls, _ = fixture()
+        trace = CPU["generate"](
+            SimpleNamespace(
+                workload="affine-chase",
+                seed=1,
+                count=4,
+                window_ns=100,
+                spacing_ns=10,
+                deadline_ns=10,
+                table_elements=4097,
+                chains=2,
+                hops=3,
+                mix_seed=None,
+            )
+        )
+        controls["max_elements"] = 4097
+        plan["cell"][1] = "affine-chase/warm/fits-llc"
+        plan["geometry"]["offers_per_block"] = {
+            kind: sum(row["kind"] == kind for row in trace["offers"])
+            for kind in ("affine", "ves", "background")
+        }
+        payload = 8 * 4097 + 8 * 2 * 4 + 4 * 4096 * 4
+        plan["geometry"]["memory_bytes"] = payload
+        plan["geometry"]["scratch_bytes"] = 200000
+        block = {"trace": trace}
+        cpu_arm._project(plan, block, CPU, controls)
+        plan["geometry"]["memory_bytes"] = payload - 1
+        with self.assertRaisesRegex(ValueError, "managed payload"):
+            cpu_arm._project(plan, block, CPU, controls)
+        plan["geometry"]["memory_bytes"] = payload
+        plan["cell"][1] = "affine-chase/cold/fits-llc"
+        with self.assertRaisesRegex(ValueError, "differs from cell"):
+            cpu_arm._project(plan, block, CPU, controls)
+        plan["cell"][1] = "affine-chase/warm/fits-llc"
+        block["trace"] = fixture()[0]["slots"][0]["blocks"][0]["trace"]
+        with self.assertRaisesRegex(ValueError, "differs from cell"):
+            cpu_arm._project(plan, block, CPU, controls)
 
     def test_same_slot_repeat_with_distinct_captures(self):
         values = list(fixture())

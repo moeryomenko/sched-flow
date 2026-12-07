@@ -1,4 +1,4 @@
-"""Bounded effective input projection for chase and mixed CPU fixtures.
+"""Bounded effective input projection for native CPU fixtures.
 
 This describes the generated cycle and offer starts, not runtime behavior,
 cache state, independently observed placement, custody or qualification.
@@ -34,7 +34,7 @@ def project(
     try:
         if (
             type(trace) is not dict
-            or trace.get("workload") not in ("chase", "mixed")
+            or trace.get("workload") not in ("chase", "mixed", "affine-chase")
             or type(trace.get("offers")) is not list
             or not 0 < len(trace["offers"]) <= max_offers
             or type(trace.get("table_elements")) is not int
@@ -62,7 +62,7 @@ def project(
             or type(row["positions"]) is not list
             or len(row["positions"]) != trace["chains"]
             or type(row["kind"]) is not str
-            or len(row["kind"]) > 8
+            or len(row["kind"]) > 16
             for row in trace["offers"]
         ):
             raise ValueError("unexpected CPU ledger fields")
@@ -92,18 +92,29 @@ def project(
             window_ns=trace["window_ns"],
             table_elements=size,
             chains=trace["chains"],
-            hops=trace["hops"],
+            **({} if trace["workload"] == "affine-chase" else {"hops": trace["hops"]}),
             line_bytes=line_bytes,
             graph_sha256=graph.hexdigest(),
-            offers=[
-                dict(
-                    id=row["id"],
-                    offer_ns=row["offer_ns"],
-                    kind=row["kind"],
-                    starts=[int(order[position]) for position in row["positions"]],
-                )
-                for row in trace["offers"]
-            ],
+            offers=[_offer(row, order, trace) for row in trace["offers"]],
         )
     except (KeyError, TypeError, IndexError, OverflowError) as error:
         raise ValueError("malformed CPU projection input") from error
+
+
+def _offer(row, order, trace):
+    result = dict(id=row["id"], offer_ns=row["offer_ns"], kind=row["kind"])
+    if row["kind"] == "affine":
+        # The affine kernel consumes the raw source window, not graph starts.
+        result.update(
+            source_start=row["positions"][0],
+            source_seed_mod_1024=trace["seed"] % 1024,
+            elements=4096,
+        )
+    else:
+        positions = (
+            row["positions"][:1] if row["kind"] == "background" else row["positions"]
+        )
+        result["starts"] = [int(order[position]) for position in positions]
+        if trace["workload"] == "affine-chase":
+            result["hops"] = 1 if row["kind"] == "background" else trace["hops"]
+    return result

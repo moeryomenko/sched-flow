@@ -27,7 +27,7 @@ def inspect(
     max_capture_bytes,
     max_ledger_bytes
 ):
-    """Bind parsed chase/mixed input to pinned ledger and frozen CPU checks.
+    """Bind parsed CPU input to pinned ledger and frozen CPU checks.
 
     Callers independently authenticate both pins, the controls, the requested
     contrast, the frozen modules and all resource limits.
@@ -63,7 +63,7 @@ def inspect(
         if (
             type(trace) is not dict
             or type(raw) is not dict
-            or trace.get("workload") not in ("chase", "mixed")
+            or trace.get("workload") not in ("chase", "mixed", "affine-chase")
             or type(trace.get("offers")) is not list
             or not 0 < len(trace["offers"]) <= max_offers
             or type(trace.get("window_ns")) is not int

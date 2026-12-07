@@ -43,6 +43,53 @@ class NativeCapacityTest(unittest.TestCase):
             geometry=dict(blocks=156250, offers_per_block={"file": 64}),
         )
 
+    def test_affine_frozen_fixture_and_classes(self):
+        frozen = frozen_fixture()
+        case = "affine-chase/warm/fits-llc"
+        area = test_plan_binding.geometry("affine-chase", "nominal", "warm", "fits-llc")
+        classes = sorted(area["populations"])
+        frozen.update(
+            case=case,
+            classes=classes,
+            offers_per_class=dict.fromkeys(classes, 1),
+            progress_budget_ns=dict.fromkeys(classes, 51000),
+        )
+        frozen["settings"].update(
+            cache="warm", working_set="fits-llc", target_llc_bytes=1048576
+        )
+        for slot in frozen["primary"]:
+            descriptor = slot["arm_descriptor"]
+            descriptor["case"] = case
+            descriptor["controls"] = frozen["settings"].copy()
+            descriptor["geometry"].update(
+                fixture="affine-chase",
+                cutoff_ns=area["cutoff_ns"],
+                cache="warm",
+                working_set="fits-llc",
+                target_llc_bytes=1048576,
+                elements=8192,
+            )
+            slot["ledger_sha256"] = test_plan_binding.commitment(descriptor)
+        test_plan_binding.score.validate_plan(frozen)
+        key = ("chase", case, "nominal")
+        plan = dict(
+            phase="calibration",
+            cell=list(key),
+            geometry=dict(blocks=1, offers_per_block=dict.fromkeys(classes, 1)),
+        )
+        with self.assertRaisesRegex(ValueError, "cannot reach floor"):
+            native_capacity.validate([plan], **params(frozen, key))
+        plan["geometry"]["offers_per_block"] = {"ves": 1}
+        with self.assertRaisesRegex(ValueError, "fixture or classes mismatch"):
+            native_capacity.validate([plan], **params(frozen, key))
+        plan["geometry"]["offers_per_block"] = dict.fromkeys(classes, 1)
+        wrong = copy.deepcopy(frozen)
+        for slot in wrong["primary"]:
+            slot["arm_descriptor"]["geometry"]["fixture"] = "chase"
+            slot["ledger_sha256"] = test_plan_binding.commitment(slot["arm_descriptor"])
+        with self.assertRaises(ValueError):
+            native_capacity.validate([plan], **params(wrong, key))
+
     def test_exact_frozen_plan_and_optimistic_capacity(self):
         result = native_capacity.validate([self.plan], **params(self.frozen, self.key))
         self.assertEqual(result["format"], "successor-native-capacity-necessary-v1")

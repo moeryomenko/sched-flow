@@ -64,7 +64,7 @@ class CpuInputTests(unittest.TestCase):
     )
     def test_native_families_pins_and_tampering(self):
         binary = os.environ["SCHED_FLOW_CPU_INPUT_BINARY"]
-        for family in ("chase", "mixed"):
+        for family in ("chase", "mixed", "affine-chase"):
             with self.subTest(family=family):
                 ledger = subprocess.run(
                     [sys.executable, str(DRIVER), "generate", "--workload", family],
@@ -97,6 +97,30 @@ class CpuInputTests(unittest.TestCase):
                         inspect(ledger, witnessed, controls)["input_binding"],
                         "producer-parsed-input-v1",
                     )
+                    if family == "affine-chase":
+                        for prefetch in ("demand", "next"):
+                            arm = subprocess.run(
+                                base
+                                + [
+                                    "--input-witness",
+                                    "--admission",
+                                    "fixed",
+                                    "--prefetch",
+                                    prefetch,
+                                ],
+                                capture_output=True,
+                                check=True,
+                            ).stdout
+                            report = inspect(
+                                ledger,
+                                arm,
+                                controls,
+                                dict(mode="fixed", prefetch=prefetch),
+                            )
+                            self.assertEqual(
+                                report["policy"],
+                                {"admission": "fixed", "prefetch": prefetch},
+                            )
                     if os.environ.get("SCHED_FLOW_CPU_BASELINE_BINARY"):
                         old_base = base.copy()
                         old_base[-1] = os.environ["SCHED_FLOW_CPU_BASELINE_BINARY"]

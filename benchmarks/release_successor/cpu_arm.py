@@ -37,7 +37,14 @@ def _project(plan, block, adapter, controls):
     ):
         raise ValueError("invalid CPU block")
     trace, geometry = block["trace"], plan["geometry"]
-    if trace.get("workload") != FAMILIES[plan["cell"][0]]:
+    family, case, _ = plan["cell"]
+    affine_case = f"affine-chase/{controls['cache']}/{controls['working_set']}"
+    if trace.get("workload") == "affine-chase":
+        if family != "chase" or case != affine_case:
+            raise ValueError("affine CPU workload differs from cell")
+    elif trace.get("workload") != FAMILIES[family] or (
+        family == "chase" and case.startswith("affine-chase/")
+    ):
         raise ValueError("CPU workload differs from cell")
     if type(trace.get("hops")) is not int or trace["hops"] < 2:
         raise ValueError("CPU prefetch contrast requires at least two hops")
@@ -45,7 +52,15 @@ def _project(plan, block, adapter, controls):
         type(trace.get("table_elements")) is not int
         or type(trace.get("chains")) is not int
         or type(trace.get("offers")) is not list
-        or 4 * trace["table_elements"] + 8 * trace["chains"] * len(trace["offers"])
+        or (
+            4 * trace["table_elements"]
+            + 8 * trace["chains"] * len(trace["offers"])
+            + (
+                4 * trace["table_elements"] + 4 * 4096 * len(trace["offers"])
+                if trace.get("workload") == "affine-chase"
+                else 0
+            )
+        )
         > geometry["memory_bytes"]
     ):
         raise ValueError("CPU managed payload exceeds plan memory")
@@ -205,7 +220,7 @@ def assemble(
     contrast,
     *,
     adapter,
-    native_blocks
+    native_blocks,
 ):
     """Audit paired pinned blocks with independently trusted modules and bounds."""
     plan, ledger_pins, pins, captures, controls, contrast = copy.deepcopy(

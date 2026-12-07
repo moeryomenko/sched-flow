@@ -155,7 +155,11 @@ def validate(
                 or frozen.get("case") != key[1]
                 or frozen.get("load") != key[2]
                 or frozen["primary"][0]["arm_descriptor"]["geometry"]["fixture"]
-                != FIXTURES[key[0]]
+                != (
+                    "affine-chase"
+                    if key[0] == "chase" and key[1].startswith("affine-chase/")
+                    else FIXTURES[key[0]]
+                )
                 or type(frozen.get("classes")) is not list
                 or set(frozen["classes"])
                 != (

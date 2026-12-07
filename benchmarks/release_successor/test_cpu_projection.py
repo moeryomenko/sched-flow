@@ -71,6 +71,45 @@ class CpuProjectionTests(unittest.TestCase):
                 self.assertNotEqual(first, project(changed))
                 self.assertNotEqual(first, project(original, line_bytes=128))
 
+    def test_affine_source_and_background_effective_work(self):
+        first = trace("affine-chase", size=4097, seed=1)
+        second = copy.deepcopy(first)
+        second["seed"] = 2
+        # A controlled identical cycle models graph-equivalent seeds; unlike a
+        # mocked validator it still uses the frozen ledger validator.
+        cycle = CPU["cycle_table"](4097, 1, 64)
+        adapter = dict(CPU, cycle_table=lambda size, seed, line: cycle)
+        options = dict(adapter=adapter, max_elements=4097, max_projection_bytes=200000)
+        original = project(first, **options)
+        changed = project(second, **options)
+        self.assertEqual(original["graph_sha256"], changed["graph_sha256"])
+        self.assertNotEqual(original, changed)
+        affine = next(
+            i for i, row in enumerate(first["offers"]) if row["kind"] == "affine"
+        )
+        background = next(
+            i for i, row in enumerate(first["offers"]) if row["kind"] == "background"
+        )
+        self.assertEqual(original["offers"][background]["hops"], 1)
+        self.assertEqual(len(original["offers"][background]["starts"]), 1)
+        bg_unused = copy.deepcopy(first)
+        bg_unused["offers"][background]["positions"][1] = (
+            bg_unused["offers"][background]["positions"][1] + 1
+        ) % 4097
+        self.assertEqual(project(bg_unused, **options), original)
+        self.assertEqual(original["offers"][affine]["elements"], 4096)
+        unused = copy.deepcopy(first)
+        unused["offers"][affine]["positions"][1] = (
+            unused["offers"][affine]["positions"][1] + 1
+        ) % 4097
+        self.assertEqual(project(unused, **options), original)
+        source = copy.deepcopy(first)
+        source["offers"][affine]["positions"][0] ^= 1
+        self.assertNotEqual(project(source, **options), original)
+        wrapped = copy.deepcopy(first)
+        wrapped["seed"] += 1024
+        self.assertEqual(project(wrapped, **options), original)
+
     def test_bounds_before_cycle_generation(self):
         bomb = Mock(side_effect=AssertionError("cycle generated"))
         adapter = dict(CPU, cycle_table=bomb)
