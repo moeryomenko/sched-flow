@@ -696,6 +696,7 @@ class RoleResolver:
         stream_sink=None,
         capacity_gate=None,
         chunked_limits=None,
+        disk_scratch=None,
     ):
         """Resolve synthetic native snapshots; establish no operational authority.
 
@@ -878,6 +879,7 @@ class RoleResolver:
                 cancel_pressure=cancel_pressure,
                 stream_sink=stream_sink,
                 chunked_limits=chunked_limits,
+                disk_scratch=disk_scratch,
             )
 
         # Failed loads retain their reservation. Legacy loading stays serialized;

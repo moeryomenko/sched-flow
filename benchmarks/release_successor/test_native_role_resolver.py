@@ -379,6 +379,16 @@ class NativeRoleResolverTest(SigningFixture, unittest.TestCase):
         )
         self.assertEqual(result["blocks"], 24)
         self.assertEqual([x[0] for x in seen], [0, 1] * 12)
+        seen.clear()
+        result = self.resolve(
+            self.resolver(),
+            chunked_limits=opts,
+            disk_scratch=dict(directory=str(self.root), max_bytes=1048576),
+            stream_sink=lambda meta, body: seen.append(meta["ordinal"]),
+        )
+        self.assertEqual(result["blocks"], 24)
+        self.assertEqual(seen, [0, 1] * 12)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
         (self.root / "s5-candidate-index-chunk-1").write_bytes(b"corrupt")
         seen.clear()
         reads = []
@@ -397,6 +407,38 @@ class NativeRoleResolverTest(SigningFixture, unittest.TestCase):
                 )
         self.assertFalse(seen)
         self.assertFalse(any(path.endswith("-block") for path in reads))
+        resolver = self.resolver()
+        before = resolver._remaining
+        seen.clear()
+        with self.assertRaises(ValueError):
+            self.resolve(
+                resolver,
+                chunked_limits=opts,
+                disk_scratch=dict(directory=str(self.root), max_bytes=1048576),
+                stream_sink=lambda meta, body: seen.append(body),
+            )
+        self.assertFalse(seen)
+        self.assertGreaterEqual(before - resolver._remaining, 500000)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+
+    def test_disk_mode_preserves_signed_distinct_capture_policy(self):
+        self.prepare_two_blocks("digest")
+        opts = dict(
+            chunk_bytes=20000,
+            max_chunks=100,
+            max_records=100,
+            max_metadata_bytes=100000,
+        )
+        seen = []
+        with self.assertRaisesRegex(ValueError, "digest reused"):
+            self.resolve(
+                self.resolver(),
+                chunked_limits=opts,
+                disk_scratch=dict(directory=str(self.root), max_bytes=1048576),
+                stream_sink=lambda meta, body: seen.append(body),
+            )
+        self.assertFalse(seen)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
 
     def test_signed_distinct_blocks_and_duplicate_rejection_before_payload(self):
         for duplicate in ("path", "digest", None):

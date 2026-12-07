@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import native_block_input
+import native_index_store
 import scoring
 from test_native_matrix import inputs, assemble
 
@@ -215,6 +216,28 @@ class BlockInputTest(unittest.TestCase):
         )
         self.assertEqual(result["blocks"], 1200)
         self.assertEqual(seen, list(range(100)) * 12)
+        seen.clear()
+        scratch = dict(directory=str(self.root), max_bytes=4 * 1024 * 1024)
+        result = self.load_chunked(
+            chunked_limits=opts,
+            distinct_blocks=True,
+            disk_scratch=scratch,
+            stream_sink=lambda meta, data: seen.append(meta["ordinal"]),
+        )
+        self.assertEqual(result["blocks"], 1200)
+        self.assertEqual(seen, list(range(100)) * 12)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+        seen.clear()
+        scratch["max_bytes"] = 65536
+        with self.assertRaisesRegex(ValueError, "scratch"):
+            self.load_chunked(
+                chunked_limits=opts,
+                distinct_blocks=True,
+                disk_scratch=scratch,
+                stream_sink=lambda meta, data: seen.append(meta["ordinal"]),
+            )
+        self.assertFalse(seen)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
 
     def test_chunk_reads_obey_index_file_cap(self):
         self.chunk_all()
@@ -320,6 +343,73 @@ class BlockInputTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "chunk path reused"):
             self.load_chunked()
+
+    def test_disk_uniqueness_matches_legacy_and_strict_policies(self):
+        scratch = dict(directory=str(self.root), max_bytes=1048576)
+        with native_index_store.open_store(scratch) as store:
+            first = dict(ordinal=0, path="same", sha256="1" * 64)
+            store.add_block(("a",), first, False)
+            store.add_block(("a",), dict(first, ordinal=1), False)
+            with self.assertRaisesRegex(ValueError, "path reused"):
+                store.add_block(("a",), dict(first, ordinal=2), True)
+            with self.assertRaisesRegex(ValueError, "path reused"):
+                store.add_block(("b",), first, False)
+            with self.assertRaisesRegex(ValueError, "digest reused"):
+                store.add_block(("b",), dict(first, path="different"), False)
+            with self.assertRaisesRegex(ValueError, "chunk path reused"):
+                store.add_chunk("same", "2" * 64)
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+
+    def test_disk_file_stays_within_page_budget(self):
+        self.chunk_all()
+        scratch = dict(directory=str(self.root), max_bytes=1024 * 1024 + 17)
+        observed = []
+
+        def sink(meta, data):
+            dirs = list(self.root.glob("sched-index-*"))
+            self.assertEqual(len(dirs), 1)
+            paths = list(dirs[0].iterdir())
+            self.assertEqual([p.name for p in paths], ["index.sqlite"])
+            observed.append(paths[0].stat().st_size)
+
+        self.load_chunked(disk_scratch=scratch, stream_sink=sink)
+        self.assertTrue(observed)
+        self.assertTrue(all(size <= scratch["max_bytes"] for size in observed))
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+
+    def test_disk_mode_requires_stream_and_cleans_up_on_sink_failure(self):
+        self.chunk_all()
+        scratch = dict(directory=str(self.root), max_bytes=1024 * 1024)
+        with self.assertRaisesRegex(ValueError, "requires chunked streaming"):
+            self.load_chunked(disk_scratch=scratch)
+        with self.assertRaisesRegex(RuntimeError, "sink failed"):
+            self.load_chunked(
+                disk_scratch=scratch,
+                stream_sink=Mock(side_effect=RuntimeError("sink failed")),
+            )
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+        path = self.root / "chunk-index-1-5-candidate"
+        path.write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            self.load_chunked(disk_scratch=scratch, stream_sink=Mock())
+        self.assertFalse(list(self.root.glob("sched-index-*")))
+
+    def test_disk_mode_rejects_late_chunk_payload_alias(self):
+        self.chunk_all()
+        body = (self.root / "chunk-index-1-5-candidate").read_bytes()
+        (self.root / "block-0-0-fixed").write_bytes(body)
+        self.rewrite(
+            "index-1-5-candidate",
+            lambda x: x["chunks"][0].update(path="block-0-0-fixed"),
+        )
+        sink = Mock()
+        with self.assertRaisesRegex(ValueError, "chunk path reused"):
+            self.load_chunked(
+                disk_scratch=dict(directory=str(self.root), max_bytes=1048576),
+                stream_sink=sink,
+            )
+        sink.assert_not_called()
+        self.assertFalse(list(self.root.glob("sched-index-*")))
 
     def test_pinned_load_feeds_existing_coordinator(self):
         result = self.load()

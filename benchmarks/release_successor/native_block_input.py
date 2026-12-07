@@ -9,6 +9,7 @@ import json
 import re
 
 import native_geometry
+import native_index_store
 import native_tcp_binding
 import native_file_cancel_binding
 import scoring
@@ -62,6 +63,50 @@ def load(
     cancel_pressure=None,
     stream_sink=None,
     chunked_limits=None,
+    disk_scratch=None,
+):
+    """Load synthetic blocks, optionally using private page-bounded scratch.
+
+    Disk mode requires chunked_limits and a streaming sink. Scratch bounds only
+    SQLite database pages; input plans, root chunk tables, one decoded chunk,
+    Python/SQLite caches and OS memory remain separately resident.
+    """
+    args = (directory_fd, expected, cells, arm_pins, limits, bounds)
+    opts = dict(
+        distinct_blocks=distinct_blocks,
+        scan_ledger=scan_ledger,
+        cpu_adapter=cpu_adapter,
+        tcp_adapter=tcp_adapter,
+        file_adapter=file_adapter,
+        cancel_pressure=cancel_pressure,
+        stream_sink=stream_sink,
+        chunked_limits=chunked_limits,
+    )
+    if disk_scratch is None:
+        return _load(*args, **opts)
+    if chunked_limits is None or stream_sink is None:
+        raise ValueError("disk index requires chunked streaming")
+    with native_index_store.open_store(disk_scratch) as store:
+        return _load(*args, **opts, disk_store=store)
+
+
+def _load(
+    directory_fd,
+    expected,
+    cells,
+    arm_pins,
+    limits,
+    bounds,
+    *,
+    distinct_blocks=False,
+    scan_ledger=None,
+    cpu_adapter=None,
+    tcp_adapter=None,
+    file_adapter=None,
+    cancel_pressure=None,
+    stream_sink=None,
+    chunked_limits=None,
+    disk_store=None,
 ):
     """Load pinned arm indexes and their ordered immutable block snapshots.
 
@@ -199,6 +244,33 @@ def load(
     indexes, owners, digests = {}, {}, {}
     chunk_paths, chunk_digests = set(), set()
     metadata_bytes = chunk_count = record_count = 0
+
+    def accept_block(block, ordinal, identity):
+        if (
+            type(block) is not dict
+            or set(block) != {"ordinal", "path", "sha256"}
+            or type(block["ordinal"]) is not int
+            or block["ordinal"] != ordinal
+            or not _digest(block["sha256"])
+        ):
+            raise ValueError("invalid block pin")
+        name = _path(block["path"])
+        if name in index_paths:
+            raise ValueError("block path reused")
+        if disk_store is not None:
+            disk_store.add_block(identity, block, distinct_blocks)
+            return
+        if name in owners and (
+            distinct_blocks or owners[name] != (identity, block["sha256"])
+        ):
+            raise ValueError("block path reused")
+        if block["sha256"] in digests and (
+            distinct_blocks or digests[block["sha256"]] != identity
+        ):
+            raise ValueError("block digest reused")
+        owners[name] = (identity, block["sha256"])
+        digests[block["sha256"]] = identity
+
     for plan, slot, arm, path, pin, identity in requests:
         raw = scoring.read_capture_snapshot(
             directory_fd,
@@ -254,15 +326,16 @@ def load(
             ):
                 raise ValueError("invalid chunked index root")
             blocks = []
+            next_ordinal = 0
             for chunk in value["chunks"]:
                 if (
                     type(chunk) is not dict
                     or set(chunk) != {"start", "count", "path", "sha256"}
                     or type(chunk["start"]) is not int
-                    or chunk["start"] != len(blocks)
+                    or chunk["start"] != next_ordinal
                     or type(chunk["count"]) is not int
                     or chunk["count"] <= 0
-                    or chunk["count"] > len(slot["blocks"]) - len(blocks)
+                    or chunk["count"] > len(slot["blocks"]) - next_ordinal
                     or not _digest(chunk["sha256"])
                 ):
                     raise ValueError("invalid chunk range or pin")
@@ -272,13 +345,16 @@ def load(
                 if (
                     chunk_count > chunked_limits["max_chunks"]
                     or record_count > chunked_limits["max_records"]
-                    or name in chunk_paths
                     or name in index_paths
-                    or chunk["sha256"] in chunk_digests
+                    or (disk_store is None and name in chunk_paths)
+                    or (disk_store is None and chunk["sha256"] in chunk_digests)
                 ):
                     raise ValueError("chunk count, records or identity exceeds bound")
-                chunk_paths.add(name)
-                chunk_digests.add(chunk["sha256"])
+                if disk_store is None:
+                    chunk_paths.add(name)
+                    chunk_digests.add(chunk["sha256"])
+                else:
+                    disk_store.add_chunk(name, chunk["sha256"])
                 raw_chunk = scoring.read_capture_snapshot(
                     directory_fd,
                     name,
@@ -310,10 +386,23 @@ def load(
                     or len(decoded["blocks"]) != chunk["count"]
                 ):
                     raise ValueError("index chunk scope or coverage mismatch")
-                blocks.extend(decoded["blocks"])
+                if disk_store is None:
+                    blocks.extend(decoded["blocks"])
+                else:
+                    for block in decoded["blocks"]:
+                        accept_block(block, next_ordinal, identity)
+                        next_ordinal += 1
+                if disk_store is None:
+                    next_ordinal += chunk["count"]
+                del decoded, raw_chunk
+            if next_ordinal != len(slot["blocks"]):
+                raise ValueError("arm index scope or coverage mismatch")
         else:
             raise ValueError("unsupported arm index format")
-        if len(blocks) != len(slot["blocks"]):
+        if (
+            disk_store is None
+            or value["format"] == "successor-native-arm-block-index-v1"
+        ) and len(blocks) != len(slot["blocks"]):
             raise ValueError("arm index scope or coverage mismatch")
         if (
             chunked_limits is not None
@@ -322,29 +411,15 @@ def load(
             record_count += len(blocks)
             if record_count > chunked_limits["max_records"]:
                 raise ValueError("index record budget exceeded")
-        for ordinal, block in enumerate(blocks):
-            if (
-                type(block) is not dict
-                or set(block) != {"ordinal", "path", "sha256"}
-                or type(block["ordinal"]) is not int
-                or block["ordinal"] != ordinal
-                or not _digest(block["sha256"])
-            ):
-                raise ValueError("invalid block pin")
-            name = _path(block["path"])
-            if name in index_paths or (
-                name in owners
-                and (distinct_blocks or owners[name] != (identity, block["sha256"]))
-            ):
-                raise ValueError("block path reused")
-            if block["sha256"] in digests and (
-                distinct_blocks or digests[block["sha256"]] != identity
-            ):
-                raise ValueError("block digest reused")
-            owners[name] = (identity, block["sha256"])
-            digests[block["sha256"]] = identity
-        indexes[identity] = blocks
-    if chunk_paths.intersection(owners):
+        if (
+            disk_store is None
+            or value["format"] == "successor-native-arm-block-index-v1"
+        ):
+            for ordinal, block in enumerate(blocks):
+                accept_block(block, ordinal, identity)
+        if disk_store is None:
+            indexes[identity] = blocks
+    if disk_store is None and chunk_paths.intersection(owners):
         raise ValueError("chunk path reused as block path")
     output = []
     block_count = 0
@@ -356,7 +431,11 @@ def load(
             for arm in ARMS:
                 identity = (plan["phase"], *plan["cell"], slot["id"], arm)
                 pin_arms[arm], capture_arms[arm] = [], []
-                for block in indexes[identity]:
+                for block in (
+                    indexes[identity]
+                    if disk_store is None
+                    else disk_store.blocks(identity)
+                ):
                     data = scoring.read_capture_snapshot(
                         directory_fd,
                         block["path"],
