@@ -109,6 +109,38 @@ class InstalledPressureTests(unittest.TestCase):
         self.assertIsNone(off["samples"][0]["resident_bytes"])
         self.assertIsNone(off["samples"][0]["cache_misses"])
 
+    def test_successor_memory_wire_and_invalid_permutations(self):
+        helper = runpy.run_path(str(Path(__file__).parent / "release_successor" / "memory_input.py"))
+        trace = helper["make_input"]("nominal", 54_000_000, False, 17)
+        wire = helper["wire"](trace)
+        binary = os.environ["SCHED_FLOW_PRESSURE_BINARY"]
+        cpu = str(min(os.sched_getaffinity(0)))
+
+        def run(data):
+            return subprocess.run([binary, cpu], input=data, capture_output=True,
+                                  text=True, timeout=12)
+
+        rows = wire.splitlines()
+        for index, replacement in ((2, rows[1].split()[3]),
+                                   (9, rows[8].split()[3])):
+            broken = rows.copy()
+            row = broken[index].split()
+            row[3] = replacement
+            broken[index] = " ".join(row)
+            result = run("\n".join(broken) + "\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid pressure offer row bounds", result.stderr)
+        for bad_wire in (wire.replace("memory-successor-v1", "memory", 1),
+                         wire.replace("memory-successor-v1", "memory-successor-v2", 1),
+                         wire + "extra\n"):
+            self.assertNotEqual(run(bad_wire).returncode, 0)
+        result = run(wire)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        capture = json.loads(result.stdout)
+        self.assertEqual(capture["workload"], "memory")
+        self.assertGreater(capture["capacity_rejections"], 0)
+        self.assertEqual(capture["samples"][-1]["mapped_bytes"], 0)
+
     def test_shutdown_continues_offers_and_recovers_timeout(self):
         for offset in (12_000_000, 21_000_000, 30_000_000):
             run = self.replay("shutdown", "--seal-ns", offset)

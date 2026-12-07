@@ -63,9 +63,15 @@ auto read_input() -> input {
   unsigned timeout{}, no_observers{};
 
   std::size_t count{};
+
   require(static_cast<bool>(std::cin >> fixture.mode >> fixture.cutoff >>
                             fixture.seal >> timeout >> no_observers >> count),
           "invalid pressure input header");
+
+  const bool successor_memory = fixture.mode == "memory-successor-v1";
+  if (successor_memory)
+    fixture.mode = "memory";
+
   const bool cancel = fixture.mode == "cancel";
   const bool memory = fixture.mode == "memory";
   const bool shutdown = fixture.mode == "shutdown";
@@ -111,6 +117,23 @@ auto read_input() -> input {
   constexpr std::array<int, 18> ramp{1,  2, 3, 4,  5,  6,  7,  8,  -1,
                                      -2, 7, 8, -3, -4, -5, -6, -7, -8};
 
+  std::array<std::size_t, 8> units{};
+
+  std::array<bool, 8> seen{};
+
+  if (successor_memory) {
+    for (std::size_t index = 0; index != units.size(); ++index) {
+      const auto unit = fixture.rows[index].argument;
+      require(unit < units.size() && !seen[unit],
+              "invalid pressure offer row bounds");
+      seen[unit] = true;
+      units[index] = unit;
+    }
+  } else {
+    for (std::size_t index = 0; index != units.size(); ++index)
+      units[index] = index;
+  }
+
   for (std::size_t index = 0; index != count; ++index) {
     const auto &item = fixture.rows[index];
     if (cancel && index % 2 == 0) {
@@ -130,8 +153,8 @@ auto read_input() -> input {
           ns{item.planned} == expected && item.planned_stop == 0 &&
               item.pattern == 0 &&
               (memory ? (item.kind == (ramp[index] > 0 ? "demand" : "return") &&
-                         item.argument == static_cast<std::size_t>(
-                                              std::abs(ramp[index]) - 1))
+                         item.argument == units[static_cast<std::size_t>(
+                                              std::abs(ramp[index]) - 1)])
                       : (item.kind == (cancel ? "background" : "work") &&
                          item.argument == 0)),
           "invalid pressure offer row bounds");

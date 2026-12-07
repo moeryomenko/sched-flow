@@ -3,12 +3,10 @@
 Each rank identifies one of 8! physical-unit permutations. Allocate ranks
 uniquely across all unrelated blocks, cells and phases before capture. The
 finite capacity cannot meet large cohorts by itself; no timing variations or
-feasibility claims are made here. The current native reader rejects this wire
-version and no capture or raw replay is authenticated by this module. A future
-native reader must separately recognize the versioned header, verify the
-complete permutation and every demand/return, timing and control field, reject
-trailing input, then bind independent raw replay to the exact committed wire.
-Legacy memory input must retain its existing fixed-order checks.
+feasibility claims are made here. The native reader accepts this version and validates the permutation, every
+demand/return, timing and control field, and trailing input. This module does
+not authenticate capture or bind independent raw replay to the committed wire.
+The legacy memory input retains its fixed-order checks.
 """
 
 import json
@@ -84,7 +82,7 @@ def effective(trace):
 
 
 def wire(trace):
-    """Serialize the proposed v1 wire; current native binaries reject it."""
+    """Serialize the v1 wire for the version-aware native reader."""
     _self_validate(trace)
     rows = [f"memory-successor-v1 {trace['cutoff_ns']} 0 0 "
             f"{int(trace['no_observers'])} {len(trace['offers'])}"]
