@@ -38,3 +38,15 @@ The caller owns and serializes access to slots and samples. Equal-sized spans
 are required; a mismatch returns false without changes. The function does not
 allocate, block, throw, access clocks or perform I/O. It is intended for
 periodic control-plane use, not a hot path.
+
+The private worker heap can take an immutable byte grant. It charges the
+whole backing size of each admitted slab before making that slab available,
+and refuses a refill that would exceed the grant. This conservative charge
+bounds all reusable slots even when a slab also contains live objects. It is
+not a measurement of free cache bytes: it includes live objects and internal
+fragmentation, and excludes the uncommitted virtual reservation and metadata.
+Slab granularity leaves any smaller remainder unusable. Charges remain with
+the control across retirement and reclamation; no live address is changed.
+A failed directory insertion releases the charge only if restoring protection
+succeeds; otherwise the heap is poisoned and retains the charge. The default
+grant is unbounded, and no global domain currently provisions these grants.

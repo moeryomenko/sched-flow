@@ -76,10 +76,12 @@ int main() {
         CPU_ZERO(&one);
         CPU_SET(cpus[0], &one);
         check(sched_setaffinity(0, sizeof(one), &one) == 0);
+
         check(sched_getcpu() == cpus[0]);
         CPU_ZERO(&one);
         CPU_SET(cpus[1], &one);
         check(sched_setaffinity(0, sizeof(one), &one) == 0);
+
         check(sched_getcpu() == cpus[1]);
       }
       for (std::size_t i = 0; i < 32; ++i)
@@ -89,15 +91,65 @@ int main() {
         auto *s = static_cast<m::worker_slab *>(ref.get());
         check(s && s->owner == &owner && s->outstanding == 1);
       }
+
       heap.deallocate(p);
       p = heap.allocate(32, 16);
       check(p);
+
       check(sched_setaffinity(0, sizeof(oldset), &oldset) == 0);
     }
     heap.deallocate(p);
   }
   for (auto const &slot : entries)
     check(!slot.metadata);
+  // A grant admits only complete slabs. Free slots remain charged through
+  // retirement and adoption, including when a live block is still present.
+  for (std::size_t grant : {std::size_t{0}, std::size_t{16383}}) {
+    std::array<m::worker_slab, 2> records{};
+    m::worker_heap_control control(*reservation, directory, records, grant);
+    m::worker_heap heap(control, &owner);
+    check(!heap.allocate(16, 16));
+
+    check(!directory.lookup(reservation->range().data()).get());
+  }
+  {
+    std::array<m::worker_slab, 3> records{};
+    m::worker_heap_control control(*reservation, directory, records, 32767);
+
+    void *live = nullptr;
+    {
+      m::worker_heap heap(control, &owner);
+      live = heap.allocate(16, 16);
+      check(live);
+
+      check(!heap.allocate(256, 16)); // another 16 KiB slab exceeds grant
+      heap.retire();
+    }
+
+    m::worker_heap::deallocate_remote(directory, live);
+
+    int successor_id = 0;
+    {
+      m::worker_heap heap(control, &successor_id);
+      check(heap.collect_remote(1, 3) == 1);
+      check(!heap.allocate(256, 16));
+      auto *reused = heap.allocate(16, 16);
+      check(reused);
+      heap.deallocate(reused);
+    }
+  }
+  {
+    std::array<m::worker_slab, 3> records{};
+    m::worker_heap_control control(*reservation, directory, records, 32768);
+    m::worker_heap heap(control, &owner);
+    auto *first = heap.allocate(16, 16);
+    auto *second = heap.allocate(256, 16);
+    check(first && second);
+
+    check(!heap.allocate(512, 16)); // 32 KiB slab does not fit
+    heap.deallocate(first);
+    heap.deallocate(second);
+  }
   {
     std::array<m::worker_slab, 1> one_slab{};
     m::worker_heap_control control(*reservation, directory, one_slab);

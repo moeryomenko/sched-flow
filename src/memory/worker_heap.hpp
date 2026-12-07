@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <span>
 
@@ -42,9 +43,10 @@ struct worker_slab {
 class worker_heap_control {
 public:
   worker_heap_control(linux_vm::reservation &reservation,
-              slab_directory &directory, std::span<worker_slab> slabs) noexcept
+              slab_directory &directory, std::span<worker_slab> slabs,
+              std::size_t grant = std::numeric_limits<std::size_t>::max()) noexcept
       : reservation_(reservation), directory_(directory),
-        slabs_(slabs) {}
+        slabs_(slabs), grant_(grant) {}
   worker_heap_control(worker_heap_control const &) = delete;
   worker_heap_control &operator=(worker_heap_control const &) = delete;
   ~worker_heap_control() {
@@ -175,6 +177,8 @@ private:
 
 private:
   worker_slab *refill(slab_class cls) noexcept {
+    if (cls.slab_size > grant_ - charged_)
+      return nullptr;
     worker_slab *slab = nullptr;
     for (auto &candidate : slabs_)
       if (!candidate.base) {
@@ -197,6 +201,7 @@ private:
     auto *data = window.data() + start;
     if (!reservation_.protect(start, cls.slab_size, true))
       return nullptr;
+    charged_ += cls.slab_size;
     slab->owner = owner_;
     slab->base = data;
     slab->size = cls.slab_size;
@@ -213,6 +218,8 @@ private:
       // and potentially accessible. Do not reuse it or refill again.
       if (!reservation_.protect(start, cls.slab_size, false))
         poisoned_ = true;
+      else
+        charged_ -= cls.slab_size;
       return nullptr;
     }
     for (std::size_t i = 0; i < slab->capacity; ++i)
@@ -231,6 +238,8 @@ private:
   linux_vm::reservation &reservation_;
   slab_directory &directory_;
   std::span<worker_slab> slabs_;
+  const std::size_t grant_;
+  std::size_t charged_{};
   std::array<worker_slab *, slab_class_count> available_{};
   std::size_t offset_{};
   std::size_t collect_cursor_{};
