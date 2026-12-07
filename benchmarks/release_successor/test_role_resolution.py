@@ -111,6 +111,43 @@ class Tests(unittest.TestCase):
         for role in ('score-plan/AA/61/62', 'score-plan/ff/61/62', 'score-plan/61/62/', 'score-plan/61/62/63/64'):
             with self.assertRaises(ValueError): self.resolver([{**self.entry, 'role': role}])
 
+    def test_phase_role_coverage(self):
+        cells = [("family", "é/a", "e\u0301"), ("other", "case", "load")]
+        roots = {"v2-manifest", "v2-preflight", "phase-manifest", "methodology",
+                 "spec", "build-receipt", "reservation", "reservation-conditions",
+                 "cohort", "score-plan-index", "request", "owner-decision",
+                 "custodian-decision"}
+        held = {"qualification", "qualification-request", "qualification-owner-decision",
+                "qualification-custodian-decision", "calibration-report", "calibration-manifest"}
+        post_roots = {"matrix-score", "evidence-index", "evidence-acceptance-request",
+                      "evidence-owner-decision", "evidence-custodian-decision"}
+        for phase in ("calibration", "held-out"):
+            for scope in ("pre-capture", "post-capture"):
+                with self.subTest(phase=phase, scope=scope):
+                    kinds = {"score-plan"} | (held if phase == "held-out" else set())
+                    if scope == "post-capture":
+                        kinds |= {"evidence", "receipts", "score-report"}
+                    expected = roots | (post_roots if scope == "post-capture" else set())
+                    expected |= {r.cell_role(kind, *cell) for kind in kinds for cell in cells}
+                    self.assertEqual(set(r.required_phase_roles(phase, scope, cells)), expected)
+                    self.assertIn("score-plan/66616d696c79/c3a92f61/65cc81", expected)
+                    entries = [dict(role=role, sha256=self.pin, path="nonexistent") for role in expected]
+                    self.resolver(entries).require_phase_roles(phase=phase, scope=scope, cells=cells)
+                    with self.assertRaises(ValueError):
+                        self.resolver(entries[:-1]).require_phase_roles(phase=phase, scope=scope, cells=cells)
+                    extra = "matrix-score" if scope == "pre-capture" else r.cell_role("score-plan", "extra", "c", "l")
+                    with self.assertRaises(ValueError):
+                        self.resolver(entries + [dict(role=extra, sha256=self.pin, path="nonexistent")]).require_phase_roles(phase=phase, scope=scope, cells=cells)
+                    with self.assertRaises(ValueError):
+                        self.resolver(entries + [dict(entries[0], sha256="f" * 64)])
+        for phase, scope, selected in (("unknown", "pre-capture", cells),
+                                       ("held-out", "unknown", cells),
+                                       ("held-out", "pre-capture", []),
+                                       ("held-out", "pre-capture", [cells[0], cells[0]]),
+                                       ("held-out", "pre-capture", [("a", "b", "\ud800")])):
+            with self.assertRaises(ValueError):
+                r.required_phase_roles(phase, scope, selected)
+
     def test_strict_json(self):
         for data in (b'\xff', b'{"format":"release-inputs-v3","objects":[],"objects":[]}', b'{"format":"release-inputs-v3","objects":[],"x":NaN}'):
             with self.assertRaises(ValueError): r.RoleResolver(self.fd, data, max_map_bytes=1000, max_file_bytes=1, max_total_bytes=1)

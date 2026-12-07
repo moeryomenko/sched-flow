@@ -45,6 +45,38 @@ def cell_role(kind, family, case, load):
         raise ValueError("invalid UTF-8 identity") from exc
 
 
+
+def required_phase_roles(phase, scope, cells):
+    """Derive exact locator roles from independently validated phase inputs.
+
+    This checks the selection's shape and uniqueness only. The caller must
+    authenticate the selected phase, scope and ordered cell list independently.
+    No mapped objects are opened and no authority or eligibility is established.
+    """
+    if (phase not in ("calibration", "held-out") or
+            scope not in ("pre-capture", "post-capture") or
+            not isinstance(cells, list) or not cells or
+            any(not isinstance(cell, tuple) or len(cell) != 3 or
+                any(not isinstance(part, str) or not part for part in cell)
+                for cell in cells) or len(set(cells)) != len(cells)):
+        raise ValueError("invalid independent phase, scope or cells")
+    roles = ["v2-manifest", "v2-preflight", "phase-manifest", "methodology",
+             "spec", "build-receipt", "reservation", "reservation-conditions",
+             "cohort", "score-plan-index", "request", "owner-decision",
+             "custodian-decision"]
+    kinds = ["score-plan"]
+    if phase == "held-out":
+        kinds += ["qualification", "qualification-request",
+                  "qualification-owner-decision", "qualification-custodian-decision",
+                  "calibration-report", "calibration-manifest"]
+    if scope == "post-capture":
+        roles += ["matrix-score", "evidence-index", "evidence-acceptance-request",
+                  "evidence-owner-decision", "evidence-custodian-decision"]
+        kinds += ["evidence", "receipts", "score-report"]
+    roles.extend(cell_role(kind, *cell) for cell in cells for kind in kinds)
+    return tuple(roles)
+
+
 def _role(value):
     if not isinstance(value, str):
         raise ValueError("invalid role")
@@ -116,6 +148,10 @@ class RoleResolver:
             _role(role)
         if len(set(roles)) != len(roles) or set(roles) != set(self._entries):
             raise ValueError("role set mismatch")
+
+    def require_phase_roles(self, *, phase, scope, cells):
+        """Check exact role coverage without opening mapped objects."""
+        self.require_roles(required_phase_roles(phase, scope, cells))
 
     def read(self, role, expected_sha256):
         """Return exact immutable bytes after checking an independent role pin."""
