@@ -1,7 +1,7 @@
 """Offline v3 scoring checks. No workloads or sealed inputs are executed.
 
-This module currently implements the phase-manifest validation slice only.
-An empty result does not qualify evidence or constitute a score.
+Structural checks and comparisons do not qualify evidence or constitute
+a release decision.
 """
 
 import json
@@ -116,7 +116,7 @@ def validate_qualification(qualification, cell):
         reasons.append("invalid independence rules")
     metrics, rules = qualification["required_metrics"], qualification["observation_rules"]
     if (not isinstance(metrics, list) or not metrics or
-        any(not isinstance(metric, str) or not metric for metric in metrics) or
+        any(not isinstance(metric, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", metric) is None for metric in metrics) or
         metrics != sorted(set(metrics))):
         return reasons + ["invalid required metrics"]
     if not isinstance(rules, dict) or set(rules) != set(metrics):
@@ -288,3 +288,109 @@ def score_verified_snapshots(scorer, plan, receipts, captures):
             return Snapshot(streams[name])
 
     return scorer.score(plan, copied, Directory())
+
+
+def derive_coverage(v2_manifest, designs):
+    """Derive ordered cells and unresolved families from the frozen v2 planner.
+
+    ``designs`` must be the independently verified output of the v2 planning
+    function for the v2 laboratory LLC. Unsupported geometries remain required;
+    an absent geometry, including the current SMT trial, is not invented.
+    This function establishes neither qualification nor operating points.
+    """
+    loads = ("nominal", "near-knee", "overload")
+    families = []
+    rows = v2_manifest.get("workloads") if isinstance(v2_manifest, dict) else None
+    if (not isinstance(rows, list) or
+        any(not isinstance(row, dict) for row in rows) or
+        tuple(row.get("family") for row in rows) != FAMILIES):
+        rows = []
+    by_family = {row["family"]: row for row in rows}
+    for family in FAMILIES:
+        reasons = []
+        cells = []
+        row = by_family.get(family)
+        design = designs.get(row.get("sample_family")) if isinstance(designs, dict) and row else None
+        if not isinstance(design, dict):
+            reasons.append("missing v2 family or planner design")
+        else:
+            entries = design.get("geometries")
+            if not isinstance(entries, list) or not entries:
+                reasons.append("no release geometry in v2 planner")
+            else:
+                cases = {}
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        reasons.append("invalid planner geometry")
+                        continue
+                    parts = (entry.get("fixture"), entry.get("cache"), entry.get("working_set"))
+                    if (not isinstance(parts[0], str) or not parts[0] or
+                        any(value is not None and (not isinstance(value, str) or not value)
+                            for value in parts[1:]) or entry.get("load") not in loads):
+                        reasons.append("invalid planner geometry")
+                        continue
+                    case = "/".join(value for value in parts if value is not None)
+                    available = cases.setdefault(case, [])
+                    if entry["load"] in available:
+                        reasons.append(f"duplicate planner load for {case}")
+                    available.append(entry["load"])
+                for case, actual_loads in cases.items():
+                    if tuple(actual_loads) != loads:
+                        reasons.append(f"incomplete or unordered planner loads for {case}")
+                    cells.extend((family, case, load) for load in loads)
+                if not cases:
+                    reasons.append("no usable planner cases")
+        families.append({"family": family, "cells": cells, "reasons": reasons})
+    return {"families": families,
+            "cells": [cell for family in families for cell in family["cells"]]}
+
+
+def aggregate_comparisons(coverage, reports):
+    """Aggregate frozen v1 comparison reports without declaring eligibility.
+
+    The caller must bind and audit each report independently. A comparison
+    failure is diagnostic here; this is not a release-score-v3 report. All
+    release eligibility remains inconclusive, including synthetic reports.
+    The complete source report is retained for attempt and reserve inspection.
+    """
+    if not isinstance(coverage, dict) or not isinstance(reports, dict):
+        raise ValueError("invalid coverage or reports")
+    families = coverage.get("families")
+    if (not isinstance(families, list) or len(families) != len(FAMILIES) or
+        any(not isinstance(item, dict) for item in families) or
+        tuple(item.get("family") for item in families) != FAMILIES):
+        raise ValueError("coverage must retain all nine families")
+    result = []
+    expected = []
+    problems = False
+    for family in families:
+        cells = family.get("cells")
+        reasons = family.get("reasons")
+        if not isinstance(cells, list) or not isinstance(reasons, list):
+            raise ValueError("invalid family coverage")
+        family_cells = []
+        problems |= bool(reasons) or not cells
+        for key in cells:
+            if (not isinstance(key, tuple) or len(key) != 3 or key[0] != family["family"] or
+                any(not isinstance(part, str) or not part for part in key) or key in expected):
+                raise ValueError("invalid or duplicate coverage cell")
+            expected.append(key)
+            report = reports.get(key)
+            comparison = "inconclusive"
+            if (isinstance(report, dict) and report.get("format") == "paired-score-report-v1" and
+                report.get("case") == key[1] and report.get("load") == key[2] and
+                report.get("status") in ("pass", "fail", "inconclusive")):
+                comparison = report["status"]
+            else:
+                problems = True
+            family_cells.append({"family": key[0], "case": key[1], "load": key[2],
+                                 "comparison_status": comparison, "report": report})
+        result.append({"family": family["family"], "reasons": list(reasons),
+                       "cells": family_cells})
+    if set(reports) != set(expected):
+        problems = True
+    statuses = [cell["comparison_status"] for family in result for cell in family["cells"]]
+    comparison = ("fail" if "fail" in statuses else
+                  "inconclusive" if problems or "inconclusive" in statuses or not statuses else "pass")
+    return {"comparison_status": comparison, "eligibility_status": "inconclusive",
+            "families": result}

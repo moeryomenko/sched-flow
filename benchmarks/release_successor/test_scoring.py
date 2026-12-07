@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -70,6 +71,10 @@ class PhaseManifestTests(unittest.TestCase):
             "calibration_manifest_sha256": self.sha,
         })
         self.assertEqual(scoring.validate_qualification(qualification, cell), [])
+        bad_metric = copy.deepcopy(qualification)
+        bad_metric["required_metrics"] = ["Bad_metric"]
+        bad_metric["observation_rules"] = {"Bad_metric": bad_metric["observation_rules"]["p99"]}
+        self.assertIn("invalid required metrics", scoring.validate_qualification(bad_metric, cell))
         qualification["observation_rules"]["p99"]["minimum_count"] = True
         qualification["geometry"] = {}
         self.assertGreaterEqual(len(scoring.validate_qualification(qualification, cell)), 2)
@@ -144,6 +149,61 @@ class PhaseManifestTests(unittest.TestCase):
                 self.assertEqual(actual["selected"], expected["selected"])
         finally:
             del sys.path[:2]
+
+    def test_frozen_planner_coverage_retains_unsupported_family(self):
+        benchmark_dir = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(benchmark_dir / "sample-workloads"))
+        try:
+            import sample_design
+            v2 = json.loads((benchmark_dir / "release-manifest.json").read_bytes())
+            coverage = scoring.derive_coverage(v2, sample_design.designs(v2["lab"]["effective_llc_bytes"]))
+        finally:
+            del sys.path[0]
+        self.assertEqual([row["family"] for row in coverage["families"]], list(scoring.FAMILIES))
+        smt = coverage["families"][3]
+        self.assertEqual(smt["cells"], [])
+        self.assertTrue(smt["reasons"])
+        self.assertIn(("scan", "scan/cold/fits-llc", "near-knee"), coverage["cells"])
+        result = scoring.aggregate_comparisons(coverage, {})
+        self.assertEqual(result["comparison_status"], "inconclusive")
+        self.assertEqual(result["eligibility_status"], "inconclusive")
+        self.assertTrue(result["families"][3]["reasons"])
+
+    def test_missing_planner_load_is_reported_without_dropping_cell(self):
+        rows = [{"family": name, "sample_family": name} for name in scoring.FAMILIES]
+        designs = {name: {"geometries": [{"fixture": name, "cache": None,
+                   "working_set": None, "load": load} for load in ("nominal", "near-knee", "overload")]}
+                   for name in scoring.FAMILIES}
+        designs["scan"]["geometries"].pop()
+        coverage = scoring.derive_coverage({"workloads": rows}, designs)
+        self.assertIn(("scan", "scan", "overload"), coverage["cells"])
+        self.assertTrue(coverage["families"][0]["reasons"])
+
+    def test_comparison_failure_survives_missing_family_and_retains_report(self):
+        coverage = {"families": [{"family": family,
+                    "cells": [(family, "case", "nominal")] if family != "saturated-smt" else [],
+                    "reasons": ["missing geometry"] if family == "saturated-smt" else []}
+                    for family in scoring.FAMILIES]}
+        report = {"format": "paired-score-report-v1", "case": "case", "load": "nominal",
+                  "status": "fail", "release_status": "inconclusive",
+                  "primary": [{"id": "attempt", "reasons": ["hard failure"]}], "reserve": []}
+        result = scoring.aggregate_comparisons(coverage, {("scan", "case", "nominal"): report})
+        self.assertEqual(result["comparison_status"], "fail")
+        self.assertEqual(result["eligibility_status"], "inconclusive")
+        self.assertEqual(result["families"][0]["cells"][0]["report"], report)
+
+    def test_comparison_pass_never_confers_eligibility(self):
+        coverage = {"families": [{"family": family, "cells": [(family, "case", "nominal")],
+                                  "reasons": []} for family in scoring.FAMILIES]}
+        reports = {(family, "case", "nominal"): {"format": "paired-score-report-v1",
+                   "case": "case", "load": "nominal", "status": "pass",
+                   "adapter": "synthetic-blocks", "release_status": "pass"}
+                   for family in scoring.FAMILIES}
+        result = scoring.aggregate_comparisons(coverage, reports)
+        self.assertEqual(result["comparison_status"], "pass")
+        self.assertEqual(result["eligibility_status"], "inconclusive")
+        reports[("scan", "case", "nominal")]["load"] = "wrong"
+        self.assertEqual(scoring.aggregate_comparisons(coverage, reports)["comparison_status"], "inconclusive")
 
     def test_bad_types_fail_closed(self):
         self.manifest["cells"] = [None]
