@@ -185,3 +185,125 @@ for measurements requiring continuously runnable work. Its
 `allocation-adaptive-local` workload uses the same allocation payload as
 the system and fixed allocation workloads and adds adaptive credit diagnostics.
 These local results do not replace release qualification evidence.
+
+## Staged capacity experiments
+
+`capacity_plan.py` generates 33 development cases from the effective
+CPU topology. It varies worker count, remote-free fraction, class mix,
+object size, lifetime, placement, and phase transitions in separate
+stages. The worker-count stage goes up to 32 workers and declares
+oversubscription when it reuses a permitted logical CPU. Each case
+records the maximum live payload implied by its geometry. A missing
+verified placement is explicit. Generated cases remain `NOT_RUN`
+until a native fixture supplies receipts.
+
+```sh
+python3 -B benchmarks/memory/capacity_plan.py --seed 51200 > "$plan"
+```
+
+For a measured interval, each active slot generation with eligible
+allocation demand contributes its satisfied bytes divided by its
+eligible bytes to the Jain index. Failed eligible requests remain
+in the denominator. The audit excludes inactive and zero-demand
+slots and reports an unavailable index for either no eligible demand
+or all-zero satisfaction. This metric describes allocation service.
+Controller grant fairness requires the separate requested and granted
+credit populations.
+
+The installed-package scheduler option also builds
+`sched-flow-memory-capacity` on Linux. For a qualification smoke, use
+two permitted worker CPUs and run both policies:
+
+```sh
+cmake --build "$build" --target sched-flow-memory-capacity --parallel 2
+for policy in fixed adaptive; do
+  flock /tmp/sched-flow-performance.lock "$build/sched-flow-memory-capacity" \
+    "$policy" 2 256 100 100 50 mixed "$worker_cpus"
+done
+```
+
+The parameters are policy, worker count, object bytes, batches,
+remote-free percent, VES allocation-tag percent, batch pattern, and
+a comma-separated CPU list. The fixture checks payload endpoints and
+balances successful allocations against frees. The adaptive arm reports
+sampled credit occupancy and separates pending returns at retirement
+from the final state after bounded cleanup. The VES percentage labels
+allocation requests. The current fixture compares worker allocator
+resources directly. The short profile frees every object in its issuing
+round. The mixed and heavy-tailed profiles retain selected objects for
+up to two and seven rounds respectively. The audit checks the retained
+payload at release and validates cross-round frees against the case.
+
+Use `capacity_run.py` to qualify a selected plan case or run its
+fixed-versus-adaptive comparison. Record the plan and binary digests
+before execution.
+
+```sh
+python3 -B benchmarks/memory/capacity_run.py "$plan" "$binary" \
+  --case "$case" --plan-sha256 "$plan_pin" --binary-sha256 "$binary_pin" \
+  --mode measurement --batches 100 --repetitions 8 --out "$evidence"
+```
+
+Qualification and evaluation use separate seeds. The paired evaluator
+checks planned demand, class mix, remote frees, CPU placement, sampled
+capacity and retirement before computing throughput and allocation
+failure fractions. The capture also reports per-owner demand
+satisfaction. The adaptive arm samples credit and explicitly advances
+its controller once per batch, so elapsed time includes that control
+activity.
+
+The budget-reduction and budget-recovery cases change the adaptive
+target at the midpoint. The fixed reference retains its initial
+budget. The reduced target is one quarter of the case's original
+ceiling. Credit receipts record the target, sampled commitment,
+cache occupancy, pending returns and debt in every round. The audit
+checks the original hard ceiling and reports sustained sampled debt
+clearance, expansion and direction changes across the measured rounds.
+
+The worker-retirement case retires the last owner at the midpoint. The
+surviving owners continue against the reduced owner ring. Owner zero
+checks and frees one object retained by the retired owner. This forced
+remote free is part of the seeded accounting, including when a single
+owner remains. The paired evaluator requires the retirement round and
+the late free in both policies.
+
+The runner assigns experiment-local core groups from discovered package
+and core IDs. Workers on the same physical core share a group. Missing
+IDs are recorded as unknown. Both receipts include the frozen groups,
+and the adaptive arm passes them to the existing controller before
+binding workers.
+
+Use the optional private controller replay to capture per-owner credit.
+
+```sh
+cmake -S benchmarks/memory -B build/memory-credit -G Ninja \
+  -DSCHED_FLOW_MEMORY_CREDIT_DIAGNOSTIC=ON
+cmake --build build/memory-credit --target sched-flow-memory-credit-diagnostic
+ctest --test-dir build/memory-credit -R '^memory-credit-diagnostic$' \
+  --output-on-failure --no-tests=error
+build/memory-credit/sched-flow-memory-credit-diagnostic > credit-diagnostic.jsonl
+```
+
+Each JSON line records a publication or reconciliation boundary for a
+scripted controller epoch, with a slot, generation, committed, cached,
+reserved, and pending shrink target for each owner. This replay uses the
+production controller and ledger with scripted demand and synthetic core
+groups. Its output qualifies as diagnostic evidence for that sequence.
+
+Objects above the worker allocator's 4 KiB limit use the existing shared
+scheduler resource in both policies. This profile leaves extents
+disabled, so successful large requests reach the system allocator.
+Receipts verify the allocation origin and report object counts and
+requested bytes for that route. Those bytes are outside the cache
+credit ceiling. Cross-thread freers in this profile call the shared
+resource directly.
+
+Use `capacity_run.py --mode diagnostic` for detailed allocator statistics.
+This mode publishes worker counters and samples live objects at a batch
+barrier. Internal fragmentation is usable bytes minus requested bytes
+for the same live sample. Remote backlog age is the largest sampled
+age after batch frees. The fixed resource reports these metrics as
+unavailable. The RSS receipt gives the increase in the process
+high-water mark from before allocator setup through cleanup. A zero
+increase can occur when the workload stays below an earlier high-water
+mark. Diagnostic captures receive no paired performance verdict.
