@@ -32,7 +32,10 @@ struct offer {
   stamp expire{absent};
   stamp failed{absent};
   stamp delivery{absent};
+  stamp response{absent}; // Integrated TCP RPC client completion.
   std::size_t confirmed{};
+  std::size_t initial_partial_bytes{};
+  std::size_t send_blocked_retries{};
   int error{};
 };
 
@@ -93,6 +96,14 @@ inline void field(std::string_view name, stamp value) {
     std::cout << ",\"" << name << "\":" << value;
 }
 
-void file(fixture &input, bool wait_for_offer, bool retention_witness);
-void tcp(fixture &input, bool multishot);
+void file(fixture &input, bool wait_for_offer, bool retention_witness,
+          char const *scratch_path = nullptr);
+inline constexpr std::size_t tcp_default_frame_bytes = 257;
+enum class service_profile { none, rpc, vector, mixed };
+void tcp(fixture &input, bool multishot,
+         std::size_t frame_bytes = tcp_default_frame_bytes,
+         bool cancel_probe = false, stamp scheduled_start_ns = 0,
+         stamp receive_pause_ns = 0,
+         service_profile service = service_profile::none);
+auto tcp_feature_probe(std::string_view arm) -> int;
 } // namespace replay

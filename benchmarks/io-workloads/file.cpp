@@ -1,4 +1,5 @@
 #include "replay.hpp"
+#include "storage_scratch.hpp"
 
 #include <sched-flow/runtime.hpp>
 
@@ -216,9 +217,28 @@ void emit_trace(std::vector<observation> const &records, fixture const &input,
 }
 } // namespace
 
-void file(fixture &input, bool wait_for_offer, bool retention_witness) {
-  descriptor source(::memfd_create("sched-flow-file-source", MFD_CLOEXEC));
-  descriptor sink(::memfd_create("sched-flow-file-sink", MFD_CLOEXEC));
+void file(fixture &input, bool wait_for_offer, bool retention_witness,
+          char const *scratch_path) {
+  std::optional<storage_fixture::scratch_directory> scratch;
+  const auto temporary = [&](char const *name) -> int {
+    try {
+      if (!scratch_path)
+        return ::memfd_create(name, MFD_CLOEXEC);
+      if (!scratch)
+        scratch.emplace(scratch_path);
+
+      return scratch->anonymous_file();
+    } catch (storage_fixture::unsupported const &error) {
+      std::cerr << "io-workloads: " << error.what() << '\n';
+
+      std::_Exit(77);
+    } catch (std::exception const &error) {
+      fail(error.what());
+    }
+  };
+  descriptor source(temporary("sched-flow-file-source"));
+  descriptor sink(temporary("sched-flow-file-sink"));
+
   const auto extent = static_cast<off_t>(input.offers.size() * block_bytes);
   require(source.get() >= 0 && sink.get() >= 0 &&
               ::ftruncate(source.get(), extent) == 0 &&
@@ -239,6 +259,10 @@ void file(fixture &input, bool wait_for_offer, bool retention_witness) {
                     block_bytes,
             "could not populate disposable file fixtures");
   }
+
+  if (scratch)
+    require(::fsync(source.get()) == 0 && ::fsync(sink.get()) == 0,
+            "could not flush initial hardware FILE fixtures");
 
   arenas memory;
 
@@ -584,8 +608,13 @@ void file(fixture &input, bool wait_for_offer, bool retention_witness) {
     std::cout << "]}";
   }
 
-  std::cout << ",\"backend\":\"managed-buffered-file-avx2\""
-            << ",\"policy\":{\"setting\":\""
+  if (scratch)
+    std::cout << ",\"storage_device\":\"" << scratch->device() << '"';
+
+  std::cout << ",\"backend\":\""
+            << (scratch ? "managed-hardware-buffered-file-avx2"
+                        : "managed-buffered-file-avx2")
+            << '"' << ",\"policy\":{\"setting\":\""
             << (wait_for_offer ? "wait-for-offer" : "yield-poll")
             << "\",\"acquires\":" << mailbox_acquires
             << ",\"yields\":" << mailbox_yields << '}'

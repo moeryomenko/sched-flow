@@ -1,14 +1,201 @@
 import errno
 from copy import deepcopy
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).with_name("io-workloads")))
-from replay import generate, native_delays, reconcile, validate_ledger
+from replay import (
+    generate,
+    native_delays,
+    reconcile,
+    replay,
+    tcp_delays,
+    validate_ledger,
+)
+from tcp_cohort import summarize
+from tcp_pair import compare_cohorts, exit_status, main as paired_main
+
+
+class TcpCohortSummaryTest(unittest.TestCase):
+    def test_goodput_and_fairness_use_offered_load_and_cutoff(self):
+        fixed = {
+            "cpu": 4,
+            "frame_bytes": 64,
+            "summary": {"offered": 2, "on_time": 2, "completed": 2},
+            "offers": [{"attempt_ns": 10, "delivery_ns": 30}],
+        }
+        peer = fixed | {
+            "cpu": 9,
+            "summary": {"offered": 2, "on_time": 0, "completed": 1},
+            "offers": [{"attempt_ns": 20, "delivery_ns": 50}],
+        }
+        result = summarize([fixed, peer], 1000, 100)
+        self.assertEqual(result["offered"], 4)
+        self.assertEqual(result["completed"], 3)
+        self.assertEqual(result["on_time"], 2)
+        self.assertEqual(result["jain_on_time_demand_satisfaction"], 0.5)
+        self.assertEqual(result["all_connection_active_envelope_overlap_ns"], 10)
+
+    def test_paired_aggregate_cannot_hide_a_connection_regression(self):
+        fixed = {
+            "workers": [
+                {"on_time": 9, "deadline_failures": 1, "deadlines_due": 10},
+                {"on_time": 1, "deadline_failures": 9, "deadlines_due": 10},
+            ]
+        }
+        candidate = {"workers": list(reversed(fixed["workers"]))}
+        result = compare_cohorts([(fixed, candidate)] * 8)
+        self.assertEqual(result["aggregate"]["on_time_goodput"]["status"], "pass")
+        self.assertEqual(
+            result["by_connection"][0]["on_time_goodput"]["status"], "fail"
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(
+            exit_status({"status": "PASS", "statistical_evaluation": result}), 1
+        )
+
+    def test_cli_exit_status_distinguishes_evaluation_and_execution(self):
+        for status, expected in (
+            ("PASS", 0),
+            ("FAIL", 1),
+            ("INCONCLUSIVE", 3),
+            ("NOT_RUN", 0),
+        ):
+            self.assertEqual(
+                exit_status(
+                    {"status": "PASS", "statistical_evaluation": {"status": status}}
+                ),
+                expected,
+            )
+        self.assertEqual(exit_status({"status": "INVALID"}), 2)
+
+    def test_paired_cli_retains_receipt_and_reports_statistical_failure(self):
+        def finish(_args, evidence):
+            evidence["statistical_evaluation"] = {"status": "FAIL"}
+            return "PASS"
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "evidence"
+            argv = [
+                "tcp_pair.py",
+                "design.json",
+                "fixture",
+                "--out",
+                str(output),
+                "--design-sha256",
+                "a" * 64,
+                "--mode",
+                "measurement",
+            ]
+            with patch("sys.argv", argv), patch("tcp_pair.execute", finish), patch(
+                "tcp_pair.signal.signal"
+            ):
+                self.assertEqual(paired_main(), 1)
+            receipt = json.loads((output / "evidence.json").read_bytes())
+            self.assertEqual(receipt["status"], "PASS")
+            self.assertEqual(receipt["statistical_evaluation"]["status"], "FAIL")
+
+
+@unittest.skipUnless(
+    os.environ.get("SCHED_FLOW_IO_WORKLOADS_BINARY"), "requires native I/O replay"
+)
+class NativeTcpResearchTest(unittest.TestCase):
+    def test_feature_probes_verify_data_and_report_capability(self):
+        binary = os.environ["SCHED_FLOW_IO_WORKLOADS_BINARY"]
+        cpu = str(min(os.sched_getaffinity(0)))
+        for arm in ("direct-accept-probe", "zero-copy-probe"):
+            with self.subTest(arm=arm):
+                capture = subprocess.run(
+                    [binary, "tcp", arm, cpu],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertIn(capture.returncode, (0, 77), capture.stderr)
+                result = json.loads(capture.stdout)
+                self.assertEqual(result["execution_mode"], "diagnostic")
+                if capture.returncode == 77:
+                    self.assertEqual(result["status"], "UNSUPPORTED")
+                elif arm == "direct-accept-probe":
+                    self.assertEqual(result["verified_sockets"], 2)
+                    self.assertEqual(result["registered_socket_payload_bytes"], 128)
+                else:
+                    self.assertEqual(result["verified_bytes"], 16384)
+                    self.assertEqual(result["copy_avoidance"]["status"], "unavailable")
+
+    def test_fragmented_stream_and_small_messages_validate_on_loopback(self):
+        binary = Path(os.environ["SCHED_FLOW_IO_WORKLOADS_BINARY"])
+        ledger = json.dumps(generate("tcp", count=4, spacing_ns=8_000_000)).encode()
+        cpu = min(os.sched_getaffinity(0))
+        for size in (64, 16384):
+            with self.subTest(size=size):
+                result = replay(
+                    ledger, binary, "one-shot", cpu, research_frame_bytes=size
+                )
+                self.assertEqual(result["network_scope"], "ipv4-loopback-research")
+                self.assertEqual(result["verified_frames"], 4)
+                self.assertEqual(result["received_bytes"], 4 * size)
+                with self.assertRaises(ValueError):
+                    tcp_delays(result)
+
+    def test_receive_stop_completes_and_stream_can_receive_again(self):
+        binary = Path(os.environ["SCHED_FLOW_IO_WORKLOADS_BINARY"])
+        ledger = json.dumps(generate("tcp", count=4, spacing_ns=8_000_000)).encode()
+        cpu = min(os.sched_getaffinity(0))
+        for arm in ("one-shot", "multishot"):
+            with self.subTest(arm=arm):
+                result = replay(
+                    ledger, binary, arm, cpu, research_frame_bytes=64, cancel_probe=True
+                )
+                self.assertEqual(result["receive_cancellation"]["status"], "stopped")
+                self.assertEqual(result["verified_frames"], 4)
+                self.assertEqual(result["received_bytes"], 256)
+                with self.assertRaisesRegex(ValueError, "cancellation diagnostic"):
+                    tcp_delays(result, frame_bytes=64)
+
+    def test_receive_pause_preserves_partial_frame_accounting_and_drain(self):
+        binary = Path(os.environ["SCHED_FLOW_IO_WORKLOADS_BINARY"])
+        ledger = json.dumps(
+            generate(
+                "tcp",
+                count=64,
+                spacing_ns=0,
+                window_ns=150_000_000,
+                deadline_ns=100_000_000,
+            )
+        ).encode()
+        pause = 50_000_000
+        result = replay(
+            ledger,
+            binary,
+            "one-shot",
+            min(os.sched_getaffinity(0)),
+            research_frame_bytes=16384,
+            receive_pause_ns=pause,
+        )
+        self.assertEqual(result["summary"]["offered"], 64)
+        self.assertGreater(result["verified_frames"], 0)
+        self.assertGreaterEqual(result["backpressure"]["receive_resumed_ns"], pause)
+        self.assertEqual(
+            result["backpressure"]["partial_sends_completed"],
+            sum("initial_partial_bytes" in row for row in result["offers"]),
+        )
+        with self.assertRaisesRegex(ValueError, "partial_sends_completed"):
+            tcp_delays(
+                result
+                | {
+                    "backpressure": result["backpressure"]
+                    | {"partial_sends_completed": 99}
+                },
+                frame_bytes=16384,
+                receive_pause_ns=pause,
+            )
 
 
 class IoWorkloadTests(unittest.TestCase):

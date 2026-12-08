@@ -117,3 +117,152 @@ qualifies a profile or supports a comparative latency claim.
   p99 below 10,000 observations. The wrapper records both ledger and binary
   SHA-256; keep the installed package's `features.json` and `toolchain.json`
   with development captures when retaining build provenance.
+
+## TCP loopback research frame profiles
+
+Use the existing TCP ledger and receiver paths with a 64-byte small message
+or a 16 KiB streaming frame. The latter spans multiple provider buffers.
+Run each requested backend separately and check the reported actual backend.
+
+```sh
+python3 -B benchmarks/io-workloads/replay.py generate tcp \
+  --count 4 --spacing-ns 8000000 > tcp-research.json
+flock /tmp/sched-flow-performance.lock python3 -B \
+  benchmarks/io-workloads/replay.py replay tcp-research.json "$binary" \
+  multishot --cpu "$cpu" --research-frame-bytes 16384
+```
+
+These captures have an explicit IPv4 loopback research scope and use the
+same byte, frame order, EOF, and lease checks as the default replay. The
+existing capture validator uses the default 257-byte frame size, so the
+research profile cannot enter it as a legacy capture. Each offer still
+makes a bounded nonblocking send attempt. A partial write invalidates the
+run because its committed prefix would otherwise corrupt frame boundaries.
+
+Add `--cancel-probe` to an explicit TCP research frame profile to attach
+a receive before the producer starts. The context drives the pending
+receive, requests stop, and records the consumer callback delay. The
+same stream must subsequently receive all expected frames and drain.
+This reports sender cancellation and stream recovery. It does not expose
+the native cancel CQE or claim kernel cancellation latency.
+
+### Concurrent loopback cohort
+
+The research cohort runner starts up to eight independent listener and
+connection processes with a shared scheduled monotonic origin. It checks
+each connection through the native replay validator, excludes unexpected
+backend fallbacks, and retains per-connection captures and digests.
+Choose allowed CPUs explicitly and use a distinct effective seed for each
+connection with a common ledger cutoff.
+
+```json
+{
+  "schema_version": 1,
+  "binary_sha256": "<replay binary digest>",
+  "backend": "multishot",
+  "frame_bytes": 16384,
+  "connections": [
+    {"cpu": 0, "ledger": "first.json", "sha256": "<first ledger digest>"},
+    {"cpu": 1, "ledger": "second.json", "sha256": "<second ledger digest>"}
+  ]
+}
+```
+
+```sh
+python3 -B benchmarks/io-workloads/tcp_cohort.py cohort.json "$binary" \
+  --design-sha256 "$cohort_sha256" --out /path/to/evidence
+```
+
+The runner holds the shared measurement lock across the cohort. Its
+activity envelope runs from first attempted frame to last verified
+in-window delivery per connection. It reports the intersection of those
+envelopes, which can include periods without traffic. Fairness uses Jain's
+index over on-time completions divided by offered frames per connection.
+The report describes loopback qualification with a separate listener per
+connection. It carries no shared-listener, physical-NIC, or statistical
+performance verdict.
+
+### Paused receive and burst drain
+
+A research run can pause receive attachment until a time inside the ledger
+window. The producer still follows the frozen arrival schedule with its
+bounded socket send buffer. A send that commits no bytes can be rejected.
+A send that commits a prefix must complete the remaining bytes before
+the producer advances to the next offer. The producer uses bounded poll
+retries, and the ledger retains scheduled arrivals even when the producer
+falls behind. The reader verifies each completed frame and the drain.
+
+```sh
+python3 -B benchmarks/io-workloads/replay.py generate tcp --count 64 \
+  --spacing-ns 0 --window-ns 150000000 --deadline-ns 100000000 > burst.json
+flock /tmp/sched-flow-performance.lock python3 -B \
+  benchmarks/io-workloads/replay.py replay burst.json "$binary" \
+  one-shot --cpu "$cpu" --research-frame-bytes 16384 \
+  --receive-pause-ns 50000000
+```
+
+The receipt records actual resume time, partial sends completed and blocked
+retries. The validator reconciles the aggregate retry counts with the
+per-offer partial prefixes and verifies that receives were attached only
+after the pause. The original profiles retain their single-attempt send
+contract. A paused run that never experiences a partial send or a blocked
+retry does not establish that the producer was backpressured.
+
+### Connection lifecycle and profiling
+
+A research ledger with `--count 1` opens a connection for one message and
+then drains it. Reported setup intervals end at accept, stream readiness,
+and close callback. Setup starts before listener creation. The close
+interval includes the scheduled workload lead-in.
+
+For a diagnostic cohort, add `profiler_sha256` to the frozen design and
+pass `--profiler /path/to/sched-flow-perf-counter` to `tcp_cohort.py`.
+The runner retains the raw counter artifacts and reports scaled counters
+per verified frame and per byte through drain. The interval covers the
+whole native subprocess and inherited tasks, including socket setup,
+producer work and teardown. It does not isolate send, receive or kernel
+completion costs. Diagnostic captures carry no statistical verdict.
+
+### Paired loopback comparison
+
+Use the concurrent cohort design with an even `repetitions` count from
+6 to 32. The paired command selects one-shot and multishot. It uses
+distinct effective frame seeds across slots and the same ledger in each
+arm of a pair. An optional `receive_pause_ns` applies the same bounded
+backpressure schedule to both arms.
+
+```sh
+python3 -B benchmarks/io-workloads/tcp_pair.py paired-design.json "$binary" \
+  --design-sha256 "$design_sha256" --mode measurement --out /path/to/evidence
+```
+
+Qualification uses the initial seed set. Fresh evaluation cohorts execute
+in alternating arm order under one host lock. The report uses the existing
+paired scorer's exact intervals for on-time goodput and deadline failure
+fractions, overall and for each connection. A failing connection gate
+fails the comparison even if the aggregate passes. The bounded
+per-process frame count is insufficient for extreme latency percentiles.
+
+### Registered direct accept and zero-copy-requested send
+
+These live-capability probes use a private loopback listener and are
+separate from the replay and paired scorer. The direct-accept probe
+prequeues two peers on one listener, collects a finite multishot batch
+into registered file slots, closes the listener, and verifies both
+registered sockets by payload before draining the context.
+
+```sh
+flock /tmp/sched-flow-performance.lock "$binary" tcp direct-accept-probe "$cpu"
+flock /tmp/sched-flow-performance.lock "$binary" tcp zero-copy-probe "$cpu"
+```
+
+The send probe requests the installed development SEND_ZC profile. It
+keeps borrowed bytes valid through terminal callback, overwrites the
+sender buffer after callback, and verifies the peer still receives the
+original payload. It reports callback latency and verification, not
+actual copy avoidance or native notification latency. Unsupported
+startup or profile selection produces a diagnostic `UNSUPPORTED`
+receipt and exits 77. The ordinary receiver profiles use the installed
+provider's buffer-ring and lease machinery. Network polling modes are
+unavailable through this public development fixture. Physical receive
+experiments require their own interface and device evidence.
