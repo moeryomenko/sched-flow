@@ -1,4 +1,5 @@
 #include "fixture.hpp"
+#include "producer_diag.hpp"
 
 #include <sched-flow/runtime.hpp>
 
@@ -101,6 +102,38 @@ struct ledger {
   std::size_t size{}, chains{}, hops{}, hold{};
   std::vector<offer> offers;
 };
+
+auto diagnostic_fixture_hash(ledger const &input) -> std::uint64_t {
+  std::uint64_t hash = 14695981039346656037ULL;
+
+  const auto append = [&hash](std::uint64_t value) {
+    for (unsigned byte = 0; byte != 8; ++byte) {
+      hash = (hash ^ (value & 0xffU)) * 1099511628211ULL;
+      value >>= 8U;
+    }
+  };
+  append(input.window);
+  append(input.pause);
+  append(input.seed);
+  append(input.size);
+  append(input.chains);
+  append(input.hops);
+  append(input.hold);
+
+  append(input.offers.size());
+  for (auto const &item : input.offers) {
+    append(item.planned);
+
+    append(item.kind.size());
+    for (unsigned char ch : item.kind)
+      append(ch);
+
+    for (auto position : std::span{item.positions}.first(input.chains))
+      append(position);
+  }
+
+  return hash;
+}
 
 auto read_ledger() -> ledger {
   ledger input;
@@ -411,12 +444,17 @@ struct registered_kernels {
 void submit_offers(ledger &input, configuration const &config, capture &result,
                    sf::runtime &runtime, registered_kernels const &kernels,
                    std::span<fl::binding const> bindings,
-                   std::span<task_input> tasks, clock::time_point origin) {
+                   std::span<task_input> tasks, clock::time_point origin,
+                   producer_diag::capture &diagnostic) {
   if (!result.producer.pin(config.producer))
     return;
 
+  diagnostic.begin_thread();
+
   for (std::size_t index = 0; index != input.hold; ++index) {
     auto &item = input.offers[index];
+    diagnostic.begin(index, item.planned);
+
     const auto stride = input.chains * sizeof(word);
     const auto offset = index * stride;
     const auto bytes = item.kind == "background" ? sizeof(word) : stride;
@@ -462,18 +500,29 @@ void submit_offers(ledger &input, configuration const &config, capture &result,
                         completed.nodes.front().outcome == fl::outcome::success;
         }};
 
-    std::this_thread::sleep_until(origin + ns{item.planned});
+    diagnostic.before_wait(origin + ns{item.planned});
+    diagnostic.wait_until(origin + ns{item.planned});
+    diagnostic.wait_return();
+    diagnostic.before_submit_stamp();
 
     const auto submitted = since(origin);
-    if (submitted >= input.window)
+
+    diagnostic.after_submit_stamp(submitted);
+    if (submitted >= input.window) {
+      diagnostic.end();
       break;
+    }
 
     item.submit = submitted;
     item.origin = origin;
 
+    diagnostic.entry();
+
     const auto answer = runtime.try_submit(
         {nodes, {}, affine ? bindings.subspan(3) : bindings.first(3), {}},
         stages, {}, completion);
+
+    diagnostic.returned();
 
     item.decision = since(origin);
 
@@ -484,14 +533,39 @@ void submit_offers(ledger &input, configuration const &config, capture &result,
 
     ++result.submitted;
     result.producer.sample();
+
+    diagnostic.end();
   }
 
   result.producer.sample();
   result.producer.verify(config.producer);
+
+  diagnostic.end_thread();
 }
 
 auto replay(ledger &input, configuration const &config) -> capture {
   capture result;
+
+  producer_diag::capture diagnostic(input.hold);
+  struct export_diagnostic {
+    ledger const &input;
+    configuration const &config;
+    producer_diag::capture const &data;
+    ~export_diagnostic() {
+      if (!data.enabled && !data.cpu_sample)
+        return;
+      try {
+        producer_diag::write(data, input.window, input.offers.size(),
+                             diagnostic_fixture_hash(input), config.producer);
+        for (std::size_t index = 0; index != input.offers.size(); ++index)
+          std::cerr << "producer_diag_offer," << index << ','
+                    << input.offers[index].planned << ','
+                    << input.offers[index].submit.has_value() << '\n';
+      } catch (...) {
+        std::cerr << "producer_diag_export_failed\n";
+      }
+    }
+  } export_after_join{input, config, diagnostic};
 
   cycle graph({.elements = input.size, .seed = input.seed});
 
@@ -623,7 +697,7 @@ auto replay(ledger &input, configuration const &config) -> capture {
     if (gate.runtime)
       submit_offers(input, config, result, *gate.runtime, *gate.kernels,
                     std::span{bindings}.first(binding_count), tasks,
-                    gate.origin);
+                    gate.origin, diagnostic);
   });
   if (config.sibling >= 0) {
     gate.sibling = std::jthread([&] {

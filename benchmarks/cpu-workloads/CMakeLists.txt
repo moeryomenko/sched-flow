@@ -14,6 +14,22 @@ set_target_properties(sched-flow-cpu-workloads PROPERTIES
 )
 target_compile_options(sched-flow-cpu-workloads PRIVATE -Wall -Wextra -Wpedantic)
 
+enable_testing()
+add_executable(sched-flow-producer-clock-test producer_clock_test.cpp)
+target_compile_features(sched-flow-producer-clock-test PRIVATE cxx_std_23)
+set_target_properties(sched-flow-producer-clock-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF)
+target_compile_options(sched-flow-producer-clock-test PRIVATE
+  -Wall -Wextra -Wpedantic -UNDEBUG)
+add_test(NAME producer-clock COMMAND sched-flow-producer-clock-test)
+
+add_executable(sched-flow-producer-probe producer_probe.cpp)
+target_link_libraries(sched-flow-producer-probe PRIVATE sched_flow::runtime Threads::Threads)
+target_compile_features(sched-flow-producer-probe PRIVATE cxx_std_23)
+set_target_properties(sched-flow-producer-probe PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(sched-flow-producer-probe PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(sched-flow-lifecycle lifecycle.cpp)
 target_link_libraries(sched-flow-lifecycle PRIVATE sched_flow::runtime)
 target_compile_features(sched-flow-lifecycle PRIVATE cxx_std_23)

@@ -56,6 +56,7 @@ def check(condition, message):
 
 def classes(workload):
     return {
+        "ts": ("ts",),
         "chase": ("ves",),
         "mixed": ("ts", "ves"),
         "affine-chase": ("affine", "ves", "background"),
@@ -322,6 +323,11 @@ def replay(args, trace):
         capture_output=True,
         timeout=25,
     )
+    if (
+        os.getenv("SCHED_FLOW_PRODUCER_DIAG") is not None
+        or os.getenv("SCHED_FLOW_PRODUCER_CPU_SAMPLE") is not None
+    ):
+        sys.stderr.write(capture.stderr)
     if capture.returncode == 2:
         raise Unsupported(capture.stderr.strip())
     check(capture.returncode == 0, f"native replay failed: {capture.stderr.strip()}")
@@ -1077,7 +1083,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     generate_parser = commands.add_parser("generate")
     generate_parser.add_argument(
-        "--workload", choices=("chase", "mixed", "affine-chase"), default="chase"
+        "--workload", choices=("ts", "chase", "mixed", "affine-chase"), default="chase"
     )
     for key, value in DEFAULTS.items():
         generate_parser.add_argument(

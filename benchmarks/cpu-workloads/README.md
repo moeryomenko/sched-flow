@@ -4,6 +4,110 @@ This standalone CMake consumer builds against the installed Linux x86-64
 `sched_flow::runtime` target. It has no install rules. Its ledgers use a
 separate development split and do not produce release comparisons.
 
+## Producer timing diagnostic (partial)
+
+Set `SCHED_FLOW_PRODUCER_DIAG=1` when running the existing replay driver and
+redirect stderr to retain the producer timing records. The native process
+exports them after its producer and runtime have joined. With the variable
+unset, the diagnostic emits nothing and the normal JSON schema is unchanged.
+The records include the complete planned-offer sequence, the cutoff row,
+clock brackets, process and thread identity, and a validity flag. A `-1`
+timestamp means unavailable; zero is a valid timestamp.
+
+Pacing arms are selected only by diagnostic environment variables. Leave them
+unset for the baseline. For example:
+
+```sh
+SCHED_FLOW_PRODUCER_DIAG=1 SCHED_FLOW_PRODUCER_PACING=clock-nanosleep \
+  python3 -B benchmarks/cpu-workloads/cpu_workloads.py replay \
+  "$ledger" "$bin" > "$out/run.json" 2> "$out/producer.csv"
+SCHED_FLOW_PRODUCER_DIAG=1 SCHED_FLOW_PRODUCER_PACING=hybrid \
+SCHED_FLOW_PRODUCER_SPIN_NS=25000 \
+  python3 -B benchmarks/cpu-workloads/cpu_workloads.py replay \
+  "$ledger" "$bin" > "$out/hybrid.json" 2> "$out/hybrid.csv"
+```
+
+Supported arms are `sleep-until`, `clock-nanosleep`, `hybrid`, and
+`spin-only`. Hybrid windows are 5000, 10000, 25000, 50000, 100000, or 200000
+ns. Absolute sleeps retry `EINTR` against the same monotonic target and fail
+explicitly on other timer errors. Hybrid records its spin interval, including
+when the deadline is already overdue.
+
+```sh
+SCHED_FLOW_PRODUCER_DIAG=1 python3 -B benchmarks/cpu-workloads/cpu_workloads.py \
+  replay "$ledger" "$bin" > "$out/run.json" 2> "$out/producer.csv"
+python3 -B benchmarks/cpu-workloads/producer_timing.py "$out/producer.csv" \
+  > "$out/producer-analysis.json"
+```
+
+For scheduler attribution, capture all CPUs with the monotonic perf clock while
+the replay runs, then pass the raw trace to the analyzer:
+
+```sh
+perf record -a --clockid mono \
+  -e sched:sched_wakeup -e sched:sched_switch \
+  -e sched:sched_waking -e sched:sched_process_exit \
+  -o "$out/perf.data" -- sh -c \
+  'SCHED_FLOW_PRODUCER_DIAG=1 python3 -B "$1" replay "$2" "$3" \
+    > "$4/run.json" 2> "$4/producer.csv"' sh \
+  benchmarks/cpu-workloads/cpu_workloads.py "$ledger" "$bin" "$out"
+python3 -B benchmarks/cpu-workloads/producer_timing.py \
+  "$out/producer.csv" --trace "$out/perf.data" \
+  > "$out/producer-analysis.json"
+```
+
+The analyzer rejects malformed records, arithmetic overflow and inconsistent
+clock brackets. Its deadline interval is an intersection of observed clock
+offset bounds; its API and bookkeeping intervals include timestamp overhead.
+Trace attribution requires a complete system-wide trace, no lost records,
+matching boot, PID namespace, process start and producer TID, and a unique
+blocked-switch, wakeup, and switch-in episode. Runnable preemption is reported
+without inventing a wakeup. Missing or ambiguous episodes remain unresolved.
+Waking and wakeup timestamps are attributed to the producer TID; their
+monotonic values come from perf's trace clock. Do not use this diagnostic as
+release evidence or as proof of a performance improvement. The original
+scorer and its gates remain authoritative.
+
+`producer_overhead.py` runs randomized, counterbalanced on/off pairs with
+independent fixture seeds and saves raw outputs to a new directory. Its
+development capture gate is not the research scorer. All attempts, including
+invalid pairs, remain in the receipts. An interval from one pair is not
+meaningful; sparse samples and measurements from a noisy host are descriptive.
+
+`producer_pacing.py` compares one pacing arm with baseline using randomized
+order within fresh process pairs. Use independent pilot seeds to choose a
+hybrid window, record that choice, then use a new seed for held-out pairs:
+
+```sh
+python3 -B benchmarks/cpu-workloads/producer_pacing.py "$bin" \
+  "$out/pilot-hybrid-25us" --arm hybrid --spin-ns 25000 \
+  --pairs 30 --seed 817294 --phase pilot
+python3 -B benchmarks/cpu-workloads/producer_pacing.py "$bin" \
+  "$out/held-out-hybrid-25us" --arm hybrid --spin-ns 25000 \
+  --pairs 30 --seed 912743 --phase held-out
+```
+
+The runner retains every process receipt and reports paired p99-lag and
+producer-thread CPU differences with process-level bootstrap intervals when
+at least 30 pairs complete. It also reports how many pairs passed both
+existing development capture gates. A pilot does not establish a performance
+claim; the held-out comparison must preserve the fixture, planned deadlines,
+order, one-attempt behavior, and original scorer gates.
+
+`producer_matrix.py` preserves frozen offers across counterbalanced pairs and
+records host context before and after each block. It supports sparse,
+periodic, bursty, and saturated arrivals; TS-only, VES-only, mixed, and
+affine-chase work; warm/cold cache preparation; sibling load and placement;
+timer slack; demand/next prefetch; pacing; instrumentation; and traced versus
+untraced runs. Use `--phase pilot` and `--phase held-out` to label independent
+seed blocks. `--comparison measurement` adds timer-only and descriptor-only
+probe arms beside full runtime. These probes are diagnostic and do not run
+the runtime scorer, so scorer gates and throughput are not applicable to
+those two arms. Keep every output directory, including failed attempts.
+`--placement busy-sibling` runs TS work on the foreground CPU's SMT sibling;
+`reserved-core` leaves that sibling unassigned to the replay; and
+`equal-capacity` pins a parked sibling thread for both arms.
+
 ## Reproduce
 
 From the repository root, build and install the product with the supported
