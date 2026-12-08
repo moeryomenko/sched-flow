@@ -26,6 +26,8 @@ constexpr auto max_offers = 256U;
 constexpr std::size_t affine_elements = 4096;
 constexpr auto fixed_profile = sf::runtime_fixed_cpu_profile{
     {1'000'000, 1'000'000, 1'000'000, 1'000'000}, {514, 257, 64, 64}};
+constexpr sf::runtime_prefetch_config adaptive_profile{10ms, 30ms,  70ms, 2us,
+                                                       2us,  100us, 3};
 
 auto number(std::string_view text) -> int {
   int value{};
@@ -53,7 +55,8 @@ struct configuration {
         sibling(number(args[3])), admission(args[4]), prefetch(args[5]),
         cache(args[6]), load(args[7]), line_bytes(number(args[8])) {
     if ((admission != "observe" && admission != "fixed") ||
-        (prefetch != "demand" && prefetch != "next") ||
+        (prefetch != "demand" && prefetch != "next" &&
+         prefetch != "adaptive-next") ||
         (cache != "cold" && cache != "warm") ||
         (load != "none" && load != "parked" && load != "sibling-ts"))
       throw unsupported("unknown or unimplemented profile");
@@ -246,6 +249,14 @@ void join_trace(ledger &input, sf::runtime_metrics const &metrics,
   using enum sf::runtime_transition;
 
   for (const auto &event : trace) {
+    if (event.transition == prefetch_changed) {
+      require(event.owner_generation == metrics.owner_generation &&
+                  metrics.prefetch && event.prefetch && event.offer == 0,
+              "unknown prefetch controller trace identity");
+
+      continue;
+    }
+
     require(event.owner_generation == metrics.owner_generation &&
                 event.offer != 0 && event.offer <= submitted,
             "unknown runtime trace identity");
@@ -374,6 +385,11 @@ auto execute_task(void *context, fl::node_id, fl::stage const &stage) noexcept
 }
 
 struct capture {
+  struct prefetch_observation {
+    tick time;
+    sf::runtime_prefetch_status status;
+  };
+  std::vector<prefetch_observation> prefetch_windows;
   sf::runtime_metrics metrics;
   std::array<std::uint64_t, 4> startup_credits{};
   observations foreground, producer;
@@ -555,6 +571,10 @@ auto replay(ledger &input, configuration const &config) -> capture {
       .authorized_threads = 0,
       .storage = {.account = &account, .reclamation = &cleanup.domain},
       .control = &control};
+
+  if (config.prefetch == "adaptive-next")
+    runtime_config.adaptive_prefetch = adaptive_profile;
+
   const bool fixed = config.admission == "fixed";
   const auto layout =
       fixed ? sf::runtime_requirements_fixed_cpu(runtime_config, fixed_profile)
@@ -654,7 +674,7 @@ auto replay(ledger &input, configuration const &config) -> capture {
        .probe_hops = static_cast<std::uint8_t>(input.hops),
        .probe_rounds_per_segment =
            static_cast<std::uint8_t>(std::min(input.hops, std::size_t{8})),
-       .prefetch_next = config.prefetch == "next"});
+       .prefetch_next = config.prefetch != "demand"});
   if (!kernel && kernel.error() == sf::cpu::kernel_error::unsupported)
     throw unsupported("runtime did not certify AVX2 with OS XMM/YMM support");
 
@@ -688,6 +708,9 @@ auto replay(ledger &input, configuration const &config) -> capture {
   std::vector<sf::runtime_trace_event> events;
   events.reserve(input.offers.size() * 48);
 
+  if (runtime_config.adaptive_prefetch)
+    result.prefetch_windows.reserve(32);
+
   result.warm_sum = prepare_cache(std::span{graph.next}, config.cache == "cold",
                                   config.line_bytes);
 
@@ -717,10 +740,24 @@ auto replay(ledger &input, configuration const &config) -> capture {
       progress |= runtime.drive(lane, 1) == sf::runtime_progress::progress;
     }
 
-    const auto metrics = runtime.metrics().cpu;
-    if (metrics)
+    const auto metrics = runtime.metrics();
+
+    if (metrics.cpu)
       result.peak_permits =
-          std::max(result.peak_permits, metrics->active_permits);
+          std::max(result.peak_permits, metrics.cpu->active_permits);
+
+    if (metrics.prefetch && metrics.prefetch->windows &&
+        (result.prefetch_windows.empty() ||
+         result.prefetch_windows.back().status.windows !=
+             metrics.prefetch->windows)) {
+      const auto observed = since(origin);
+      if (observed <= input.window) {
+        require(result.prefetch_windows.size() <
+                    result.prefetch_windows.capacity(),
+                "prefetch window observation capacity exceeded");
+        result.prefetch_windows.push_back({observed, *metrics.prefetch});
+      }
+    }
 
     collect(runtime, events);
 
@@ -944,6 +981,55 @@ void write_run(ledger const &input, configuration const &config,
   std::cout << ",\"final_root_credits\":";
 
   credits(result.metrics.cpu->root_token_credits);
+
+  if (config.prefetch == "adaptive-next") {
+    std::cout << "},\"adaptive_prefetch\":{\"schema_version\":1"
+              << ",\"window_ns\":" << adaptive_profile.window.count()
+              << ",\"dwell_ns\":" << adaptive_profile.dwell.count()
+              << ",\"trial_limit_ns\":" << adaptive_profile.trial_limit.count()
+              << ",\"service_regression_ns\":"
+              << adaptive_profile.service_regression.count()
+              << ",\"service_improvement_ns\":"
+              << adaptive_profile.service_improvement.count()
+              << ",\"queue_growth_ns\":"
+              << adaptive_profile.queue_growth.count()
+              << ",\"minimum_samples\":" << adaptive_profile.minimum_samples
+              << ",\"observations\":[";
+
+    bool first = true;
+    for (const auto &[time, window] : result.prefetch_windows) {
+      if (!first)
+        std::cout << ',';
+
+      first = false;
+
+      const auto print_median = [](std::optional<ns> value) {
+        if (value)
+          std::cout << value->count();
+        else
+          std::cout << "null";
+      };
+
+      std::cout << "{\"observed_ns\":" << time
+                << ",\"windows\":" << window.windows
+                << ",\"samples\":" << window.samples
+                << ",\"demand_only\":" << window.demand_only
+                << ",\"trial\":" << window.trial
+                << ",\"changes\":" << window.changes << ",\"last_decision\":"
+                << static_cast<unsigned>(window.last_decision)
+                << ",\"service_median_ns\":";
+      print_median(window.service_median);
+
+      std::cout << ",\"queue_median_ns\":";
+
+      print_median(window.queue_median);
+
+      std::cout << '}';
+    }
+
+    std::cout << ']';
+  }
+
   std::cout
       << "},\"permits\":{\"managed_limit\":1,\"managed_sampled_peak\":"
       << result.peak_permits << ",\"managed_after_drain\":"
@@ -1044,7 +1130,7 @@ int main(int argc, char **argv) {
 
     auto input = read_ledger();
 
-    if (config.prefetch == "next" && input.hops < 2)
+    if (config.prefetch != "demand" && input.hops < 2)
       throw unsupported("one-hop probes have no next hop to prefetch");
 
     const auto result = replay(input, config);

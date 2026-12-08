@@ -205,3 +205,64 @@ For example, after building with `SCHED_FLOW_BUILD_URING=ON` and
 The runner requires available sibling CPUs and a working native provider; it
 returns 77 when the provider or topology is unsupported. A smoke run does not
 establish sustained saturation or performance.
+
+## Adaptive prefetch investigation
+
+The `adaptive-next` replay profile uses the runtime's opt-in controller
+with the same registered next-address probe as `next`. The development
+profile observes 10 ms windows, needs at least three samples per usable
+window, and starts with registered next-address prefetch. It uses 30 ms
+dwell, a 70 ms trial limit, 2 µs service regression and improvement
+thresholds, and a 100 µs queue growth threshold. The capture retains
+closed-window observations, observed policy changes, and dispatch
+counts by probe variant. A capture without a usable window is
+inconclusive. Each probe must retain one variant across its segments.
+
+```sh
+driver=benchmarks/cpu-workloads/cpu_workloads.py
+python3 -B "$driver" generate --count 96 --spacing-ns 1500000 \
+  --window-ns 160000000 --seed 50501 > "$out/probe.json"
+for mode in next adaptive-next; do
+  flock /tmp/sched-flow-performance.lock python3 -B "$driver" replay \
+    "$out/probe.json" "$binary" --prefetch "$mode" > "$out/$mode.json"
+done
+python3 -B "$driver" compare "$out/probe.json" "$out/next.json" \
+  "$out/adaptive-next.json" --allow-adaptive-prefetch
+```
+
+This checks useful work and capture eligibility at one workload shape.
+An independent paired cohort is required for a performance decision.
+The default replay selection remains demand-only. The ordinary receipt
+validator and release scorer continue to use the fixed-policy modes.
+
+For a counterbalanced comparison, freeze a distinct seed block in the
+existing paired research driver. The adaptive design uses a denser
+mixed workload so the VES probes can supply multiple samples per
+controller window. Once the native binary is built, run:
+
+```sh
+lab=/path/to/new/adaptive-experiment
+mkdir "$lab"
+pin=$(python3 -B benchmarks/paired-score/research_baseline.py \
+  "$binary" "$lab/design" --compiler-record "$toolchain_record" \
+  --seed-base 50600 --adaptive-prefetch)
+python3 -B benchmarks/paired-score/research.py "$lab/design/config.json" \
+  --config-sha256 "$pin" --mode measurement --out "$lab/evidence"
+```
+
+Qualification and calibration use the first ledger. The other 16
+ledgers supply the paired evaluation in balanced order. Each adaptive
+arm must provide at least one usable controller window. The report
+retains observed probe variants and can distinguish policy observation
+from a switch to demand-only execution. Adaptive evidence remains a
+development result even when the comparison passes.
+
+Use `--table-elements` to choose another working set. The generator
+classifies it against the discovered cache. Add `--sibling-load` to
+apply the existing continuous TS interference fixture to both arms.
+The capture audit checks the sibling's effective placement, CPU use
+and overlap with useful probe execution. Keep uncontended and
+sibling-load comparisons in separate seed blocks and evidence
+directories. These profiles characterize SMT interference under
+controlled load. Use pressure and reclaim fixtures for physical
+memory pressure experiments.

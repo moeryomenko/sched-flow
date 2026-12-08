@@ -7,7 +7,51 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "cpu-workloads"))
-from saturated_audit import audit, audit_policy_observations, replay_permits
+from saturated_audit import (
+    audit,
+    audit_policy_observations,
+    final_controller_decision,
+    progress_gaps,
+    replay_permits,
+)
+
+
+class ProgressTest(unittest.TestCase):
+    def test_controller_convergence_requires_terminal_guard_or_valid_fallback(self):
+        windows = [
+            dict(start_ns=6, observed_ns=10, limit=2, usable=True, retained=True)
+        ]
+        explore = (1, 5, "limit", 2, "explore")
+        self.assertEqual(
+            final_controller_decision([explore], windows, 0, 20)["decision"],
+            "retained-dual",
+        )
+        fallback = (2, 15, "limit", 1, "guard_failed")
+        result = final_controller_decision([explore, fallback], windows, 0, 20)
+        self.assertEqual(result["decision"], "fallback")
+        self.assertEqual(result["time_from_final_phase_start_ns"], 15)
+        self.assertEqual(result["observed_after_decision_ns"], 5)
+        self.assertEqual(
+            final_controller_decision([explore, fallback], windows, 16, 20)["status"],
+            "unavailable",
+        )
+
+    def test_retirement_gap_clips_and_merges_confirmed_backlog(self):
+        self.assertEqual(
+            progress_gaps([(0, 7), (6, 12), (15, 20)], [5, 11, 16], 4, 18), 6
+        )
+        self.assertIsNone(progress_gaps([(0, 1)], [], 4, 18))
+        self.assertEqual(progress_gaps([(2, 20)], [], 4, 18), 14)
+
+    def test_progress_diagnostics_is_opt_in(self):
+        reference = audit(smoke())
+        detailed = audit(smoke(), progress_diagnostics=True)
+        core = detailed["cores"][0]
+        progress = core.pop("progress_diagnostics")
+        self.assertIsNone(progress["jain_on_time_demand_satisfaction"])
+        self.assertEqual(progress["permit_transitions_per_second"], 0)
+        core["classes"]["ts"].pop("progress_diagnostics")
+        self.assertEqual(reference, detailed)
 
 
 def smoke():
@@ -75,6 +119,43 @@ def smoke():
 
 
 class SaturatedAuditTest(unittest.TestCase):
+    def test_matrix_core_class_mapping_rejects_relabelled_ves(self):
+        trial = smoke()
+        trial[0].update(
+            workload="scalar-integer+avx2-fma",
+            placement_mode="matrix-separate",
+            ves_percent=50,
+        )
+        trial[1]["ves_percent"] = 0
+        trial[2]["measured_units"] = 1
+        vector_core = trial[1] | dict(primary=2, peer=10, ves_percent=100)
+        vector_task = trial[2] | {
+            "core": 2,
+            "class": "ves",
+            "entry_cpu": 10,
+            "exit_cpu": 10,
+        }
+        trial.extend([vector_core, vector_task])
+        report = audit(trial)
+        self.assertEqual(list(report["cores"][0]["classes"]), ["ts"])
+        self.assertEqual(list(report["cores"][1]["classes"]), ["ves"])
+        vector_core["ves_percent"] = 50
+        with self.assertRaisesRegex(ValueError, "wrong core class ratio"):
+            audit(trial)
+
+    def test_class_pair_counts_completions_instead_of_adding_kernel_units(self):
+        trial = smoke()
+        trial[0].update(workload="mixed+avx2-fma")
+        trial[2]["measured_units"] = 1
+        report = audit(trial)
+        self.assertEqual(
+            report["cores"][0]["classes"]["ts"]["completed_units_by_workload"],
+            {"scalar-integer": 1},
+        )
+        trial[2]["measured_units"] = 25
+        with self.assertRaisesRegex(ValueError, "useful units"):
+            audit(trial)
+
     def test_permit_replay_rejects_grants_during_reduction(self):
         events = [
             (1, 1, "grant", 1),

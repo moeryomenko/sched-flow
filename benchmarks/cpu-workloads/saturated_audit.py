@@ -342,9 +342,10 @@ def state_residency(intervals, transitions, initial, start, end):
 
 def check_environment(trial, pairs, helper_cpus, environment):
     argv = environment.get("argv")
+    placement = trial.get("placement_mode")
     require(
         type(argv) is list
-        and len(argv) in (7, 10, 11, 12)
+        and (len(argv) == 13 if placement else len(argv) in (7, 10, 11, 12))
         and all(type(arg) is str for arg in argv),
         "invalid captured arguments",
     )
@@ -369,7 +370,11 @@ def check_environment(trial, pairs, helper_cpus, environment):
         trial["background_mib_per_second"],
     ]
     defaults = ["scalar-integer", "0", "42", "0", "0"]
-    actual = argv[1:]
+    if placement:
+        require(
+            argv[-1] == placement, "runtime placement differs from captured arguments"
+        )
+    actual = argv[1:-1] if placement else argv[1:]
     actual += defaults[len(actual) - 6 :]
     for index in (0, 2, 3, 4, 5, 7, 8, 9, 10):
         require(
@@ -409,9 +414,91 @@ def check_environment(trial, pairs, helper_cpus, environment):
             all(siblings.get(str(cpu)) in valid for cpu in pair),
             "capture did not certify the sibling pair",
         )
+    if placement:
+        allowed_pairs = []
+        for first in sorted(set(cpus)):
+            siblings_text = siblings.get(str(first), "")
+            separator = "," if "," in siblings_text else "-"
+            fields = siblings_text.split(separator)
+            if len(fields) != 2 or not all(field.isdecimal() for field in fields):
+                continue
+            left, right = map(int, fields)
+            if (
+                left == first < right
+                and right in cpus
+                and (separator == "," or right == first + 1)
+            ):
+                if siblings.get(str(right)) == siblings_text:
+                    allowed_pairs.append((left, right))
+        require(len(allowed_pairs) >= 3, "missing matrix topology")
+        selected = (
+            allowed_pairs[:2]
+            if placement == "matrix-separate"
+            else [allowed_pairs[placement == "matrix-isolated-ves-peer"]]
+        )
+        require(pairs == selected, "incorrect matrix worker placement")
+        coordinator, helper = allowed_pairs[2]
+        require(
+            trial["coordinator"] == coordinator and helper_cpus == {helper},
+            "incorrect matrix coordinator placement",
+        )
 
 
-def audit(rows, environment=None):
+def final_controller_decision(changes, windows, phase_start, end):
+    """Describe the final phase's last decision backed by a controller guard."""
+    phase_changes = [
+        (stamp, reason) for _, stamp, _, _, reason in changes if stamp >= phase_start
+    ]
+    stamp, reason = phase_changes[-1] if phase_changes else (phase_start, None)
+    if reason in ("guard_failed", "insufficient"):
+        outcome = "fallback"
+    else:
+        retained = next(
+            (
+                window["observed_ns"]
+                for window in windows
+                if window["start_ns"] >= stamp
+                and window["limit"] == 2
+                and window["usable"]
+                and window["retained"]
+            ),
+            None,
+        )
+        if retained is None:
+            return {"status": "unavailable", "reason": "no-observed-final-decision"}
+        stamp, outcome = retained, "retained-dual"
+    return {
+        "status": "available",
+        "decision": outcome,
+        "time_from_final_phase_start_ns": stamp - phase_start,
+        "observed_after_decision_ns": end - stamp,
+    }
+
+
+def progress_gaps(queued, completions, start, end):
+    """Measure gaps in retirement while continuously confirmed backlog exists."""
+    backlog = []
+    for left, right in sorted((max(a, start), min(b, end)) for a, b in queued):
+        if left >= right:
+            continue
+        if backlog and left <= backlog[-1][1]:
+            backlog[-1][1] = max(backlog[-1][1], right)
+        else:
+            backlog.append([left, right])
+    index = longest = 0
+    for left, right in backlog:
+        while index < len(completions) and completions[index] <= left:
+            index += 1
+        previous = left
+        while index < len(completions) and completions[index] < right:
+            longest = max(longest, completions[index] - previous)
+            previous = completions[index]
+            index += 1
+        longest = max(longest, right - previous)
+    return longest if backlog else None
+
+
+def audit(rows, environment=None, *, progress_diagnostics=False):
     records = iter(rows)
     trial = next(records, None)
     require(
@@ -426,8 +513,22 @@ def audit(rows, environment=None):
     policy = trial.get("policy")
     require(policy in ("fixed1", "fixed2", "adaptive"), "unsupported policy")
     workload = trial.get("workload")
+    pair_workloads = workload.split("+") if isinstance(workload, str) else []
+    class_pair = len(pair_workloads) == 2 and all(
+        kind
+        in (
+            "scalar-integer",
+            "avx2-fma",
+            "avx512-fma",
+            "pointer-chase",
+            "vector-stream",
+            "mixed",
+        )
+        for kind in pair_workloads
+    )
     require(
-        workload
+        class_pair
+        or workload
         in (
             "scalar-integer",
             "branch",
@@ -486,12 +587,31 @@ def audit(rows, environment=None):
         trial.get("coordinator_verified") is True, "coordinator placement unverified"
     )
     steps = integer(trial, "steps", 1)
-    percent = integer(trial, "ves_percent")
-    require(percent in (0, 25, 50, 75, 100), "unsupported class ratio")
+    trial_percent = integer(trial, "ves_percent")
+    require(trial_percent in (0, 25, 50, 75, 100), "unsupported class ratio")
+    placement = trial.get("placement_mode")
+    matrix_percentages = {
+        "matrix-siblings": (50,),
+        "matrix-separate": (0, 100),
+        "matrix-isolated-ts": (0,),
+        "matrix-isolated-ves": (100,),
+        "matrix-isolated-ves-peer": (100,),
+    }
+    require(
+        placement is None
+        or (
+            class_pair
+            and isinstance(placement, str)
+            and placement in matrix_percentages
+            and trial_percent == 50
+            and background_rate == 0
+        ),
+        "invalid matrix placement",
+    )
     active = {"ts", "ves"}
-    if percent == 0:
+    if trial_percent == 0:
         active.remove("ves")
-    if percent == 100:
+    if trial_percent == 100:
         active.remove("ts")
 
     deadline_budget = integer(trial, "offer_deadline_ns", 1) if rate else 0
@@ -604,6 +724,16 @@ def audit(rows, environment=None):
 
     require(len(cores) in (1, 2, 4, 7, 8), "invalid core count")
     pairs = [(primary, integer(core, "peer")) for primary, core in cores.items()]
+    percentages = (
+        matrix_percentages[placement] if placement else (trial_percent,) * len(cores)
+    )
+    require(len(percentages) == len(cores), "wrong matrix core count")
+    for (primary, _), percent in zip(pairs, percentages):
+        if placement or "ves_percent" in cores[primary]:
+            require(
+                integer(cores[primary], "ves_percent") == percent,
+                "wrong core class ratio",
+            )
     cpus = {cpu for pair in pairs for cpu in pair}
     require(len(cpus) == len(pairs) * 2, "overlapping sibling pairs")
     coordinator = integer(trial, "coordinator")
@@ -633,13 +763,40 @@ def audit(rows, environment=None):
         expected_bytes = (
             requested * 1024 * (len(cores) if requested in (16, 512) else 1)
         )
+        if placement:
+            for (primary, _), percent in zip(pairs, percentages):
+                allocation_count = sum(
+                    kind in ("pointer-chase", "vector-stream", "mixed")
+                    for kind, enabled in zip(
+                        pair_workloads, (percent < 100, percent > 0)
+                    )
+                    if enabled
+                )
+                require(
+                    integer(cores[primary], "footprint_bytes")
+                    == requested * 1024 * allocation_count,
+                    "wrong matrix working set",
+                )
+            expected_bytes = footprint
+        elif class_pair:
+            expected_bytes *= sum(
+                enabled and kind in ("pointer-chase", "vector-stream", "mixed")
+                for kind, enabled in zip(
+                    pair_workloads, (trial_percent < 100, trial_percent > 0)
+                )
+            )
         require(
             footprint == expected_bytes,
             "per-core footprints do not match configuration",
         )
         check_environment(trial, pairs, helper_cpus, environment)
     report = []
-    for primary, peer in pairs:
+    for (primary, peer), percent in zip(pairs, percentages):
+        active = {
+            cls
+            for cls, enabled in (("ts", percent < 100), ("ves", percent > 0))
+            if enabled
+        }
         core = cores[primary]
         accepted = integer(core, "accepted", 0 if rate else 1)
         require(
@@ -689,6 +846,10 @@ def audit(rows, environment=None):
             for name in ("warmup", "measurement")
         }
         on_time = defaultdict(list)
+        if progress_diagnostics:
+            retirements = defaultdict(list)
+            timely_work = defaultdict(lambda: defaultdict(int))
+            timely_retirements = defaultdict(int)
 
         def register_offer(record):
             offer_id = integer(record, "offer", 1)
@@ -798,11 +959,27 @@ def audit(rows, environment=None):
                 "task does not match the scheduled phase",
             )
             task_workload = workload
-            if workload == "mixed":
+            if class_pair:
+                task_workload = pair_workloads[cls == "ves"]
+                if task_workload == "mixed":
+                    vector_offers = offer_id * percent // 100
+                    class_offer = (
+                        vector_offers if cls == "ves" else offer_id - vector_offers
+                    )
+                    task_workload = (
+                        "pointer-chase"
+                        if ((class_offer - 1) // 4) % 2
+                        else "scalar-integer"
+                    )
+            elif workload == "mixed":
                 task_workload = "pointer-chase" if cls == "ves" else "scalar-integer"
             if workload == "phase-switch":
                 task_workload = "pointer-chase" if phase % 2 else "scalar-integer"
-            units = steps * (64 if task_workload in ("avx2-fma", "avx512-fma") else 1)
+            units = (
+                1
+                if class_pair
+                else steps * (64 if task_workload in ("avx2-fma", "avx512-fma") else 1)
+            )
             if pooled:
                 index = integer(task, "policy_observation_index", last_policy_index)
                 require(
@@ -839,6 +1016,8 @@ def audit(rows, environment=None):
                 carry_in += submitted < start
                 latencies[cls].append(retired - submitted)
                 per_workload[cls][task_workload] += units
+                if progress_diagnostics:
+                    retirements[cls].append(retired)
             if rate:
                 require(
                     submitted < scheduled + deadline_budget,
@@ -853,6 +1032,9 @@ def audit(rows, environment=None):
                     scheduled_latencies[cls].append(latency)
                     if timely:
                         on_time[cls].append(latency)
+                        if progress_diagnostics and measured:
+                            timely_work[cls][task_workload] += units
+                            timely_retirements[cls] += 1
             carry_out += retired >= end
             permit_carry_in += dispatched < start <= settled
             permit_carry_out += dispatched < end <= settled
@@ -906,6 +1088,42 @@ def audit(rows, environment=None):
                     all_offer_p99_finite=finite,
                     all_offer_p99_ns=sorted(on_time[cls])[rank - 1] if finite else None,
                 )
+        if progress_diagnostics:
+            satisfaction = []
+            for cls, result in classes.items():
+                gap = progress_gaps(queue[cls], sorted(retirements[cls]), start, end)
+                result["progress_diagnostics"] = {
+                    "longest_backlogged_retirement_gap_ns": gap,
+                    "retirements_in_window": len(retirements[cls]),
+                    "on_time_completed_units_by_workload": (
+                        dict(timely_work[cls]) if rate else None
+                    ),
+                }
+                if rate:
+                    offered = sum(result["measurement_offers"].values())
+                    if offered:
+                        satisfaction.append(timely_retirements[cls] / offered)
+            denominator = len(satisfaction) * sum(
+                value * value for value in satisfaction
+            )
+            progress = {
+                "jain_on_time_demand_satisfaction": (
+                    sum(satisfaction) ** 2 / denominator if denominator else None
+                ),
+                "demand_satisfaction_classes": len(satisfaction),
+                "worker_busy_fraction": {
+                    str(cpu): coverage(residency[cpu], start, end)
+                    for cpu in (primary, peer)
+                },
+                "permit_transitions_per_second": len(changes) / elapsed,
+                "controller_final_decision": (
+                    final_controller_decision(
+                        changes, windows[primary], (boundaries or [start])[-1], end
+                    )
+                    if policy == "adaptive"
+                    else {"status": "unavailable", "reason": "fixed-policy"}
+                ),
+            }
         report.append(
             {
                 "primary": primary,
@@ -938,6 +1156,7 @@ def audit(rows, environment=None):
                 "rejected": rejected,
                 "overload": overload,
                 "missed": missed,
+                **({"progress_diagnostics": progress} if progress_diagnostics else {}),
             }
         )
     saturated = all(
@@ -949,6 +1168,7 @@ def audit(rows, environment=None):
         **SCOPE,
         "mode": trial["mode"],
         "policy": policy,
+        **({"placement_mode": placement} if placement else {}),
         "seconds": elapsed,
         "status": "smoke" if trial["mode"] == "smoke" else "unqualified",
         "queue_saturation_observed": saturated,
@@ -966,6 +1186,7 @@ def main():
     parser.add_argument("--environment", type=Path)
     parser.add_argument("--binary-sha256")
     parser.add_argument("--patch-sha256")
+    parser.add_argument("--progress-diagnostics", action="store_true")
     args = parser.parse_args()
     try:
         provenance = (args.environment, args.binary_sha256, args.patch_sha256)
@@ -1006,7 +1227,11 @@ def main():
                     summary.update(line)
                     yield line.decode("utf-8")
 
-            result = audit(read_rows(hashed_lines()), metadata)
+            result = audit(
+                read_rows(hashed_lines()),
+                metadata,
+                progress_diagnostics=args.progress_diagnostics,
+            )
         require(
             summary.hexdigest() == args.trace_sha256,
             "trace does not match the capture digest",

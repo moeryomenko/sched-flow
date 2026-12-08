@@ -278,3 +278,142 @@ outcomes from the recorded schedule and retirement timestamps. This block
 remains development-only; it does not establish whole-arm geometry, custody,
 or qualification population floors. The existing per-core trace limit
 remains one million offers.
+
+## Progress diagnostics
+
+Pass `--progress-diagnostics` to the existing audited trace reader for
+development-only per-core and per-class progress evidence. The report
+gives the longest retirement gap inside continuously confirmed backlog,
+worker body occupancy as a fraction of the window, and permit transitions
+per second. An absent confirmed backlog gives an unavailable gap.
+
+For open-loop runs the report counts on-time work retired inside the
+measurement window. Its Jain index uses on-time retirements divided by
+scheduled offers for each class with positive measured demand. The index
+is unavailable when there is no demand or no class satisfied any demand.
+Inspect individual rates and tails alongside the index. The diagnostic
+fields are opt-in and do not enter the existing scorer.
+
+## Different kernels for TS and VES
+
+The development runner accepts a `TS+VES` workload argument, for example
+`pointer-chase+avx2-fma`. Each side accepts `scalar-integer`, `avx2-fma`,
+`avx512-fma`, `pointer-chase`, `vector-stream` or `mixed`. The latter
+alternates four-offer blocks of scalar recurrence and dependent chase.
+Both active classes get offers in each block at the supported nonzero
+mixed ratios. Each memory class gets its own working set at the requested
+footprint, with a separate deterministic seed.
+
+```sh
+flock /tmp/sched-flow-performance.lock "$binary" \
+  1 fixed2 50 0 1 5000 pointer-chase+avx2-fma 512 9921
+```
+
+Pair profiles count one useful unit per verified completion. Reports retain
+the class and concrete kernel, so a scalar task and a vector lane never
+contribute mismatched units to a policy window. The native runtime still
+applies fixed or adaptive core permits. The auditor derives class, kernel
+and useful completion counts from the trial header and offer identifiers.
+Use `--progress-diagnostics` for worker residency, class progress and
+open-loop demand satisfaction. A one-second smoke can show observed
+backlog. Qualified comparisons require independent repetitions,
+placement checks and matched single-class baselines.
+
+### Matched placement blocks
+
+For a paired workload, the `matrix-siblings` variant runs both classes
+on the first allowed SMT core. `matrix-separate` places TS on that core
+and VES on the second allowed SMT core. The isolated arms run just TS,
+just VES on the first core, and just VES on the second core. Every arm
+uses the third eligible core for coordination and runtime helper work.
+The runtime's verified worker CPU pairs define placement, and task
+records identify which logical CPU executed each body.
+
+Use the same footprint and useful work across all five arms, for example:
+
+```json
+{
+  "schema_version": 1,
+  "binary_sha256": "<development runner digest>",
+  "cache_sha256": "<CMakeCache.txt digest>",
+  "patch_sha256": "<candidate patch digest>",
+  "workload": "mixed+avx2-fma",
+  "policy": "fixed2",
+  "steps": 120000,
+  "footprint_kib": 512,
+  "seconds": 30,
+  "seed_base": 9950,
+  "repetitions": 10,
+  "starvation_budget_ns": 10000000
+}
+```
+
+Record the design digest before running. `--mode qualification` runs
+only a one-second smoke for each arm. `--mode measurement` runs that
+qualification and then the independent blocks with a ten-second warmup
+in every arm. Select `fixed1`, `fixed2` or `adaptive` in the design for
+each policy-specific comparison.
+
+```sh
+python3 -B benchmarks/cpu-workloads/smt_matrix_run.py design.json "$binary" \
+  --cache "$cache" --patch "$patch" --design-sha256 "$design_sha256" \
+  --mode measurement --out "$evidence"
+```
+
+The runner holds the shared measurement lock, verifies hardware and
+capture provenance, and preserves each trace and audit. Each block
+compares per-class completion throughput and p99 with its same-core
+isolated reference. Fewer than 1,000 latency samples leave p99 unresolved.
+Aggregate throughput, per-class results, the prespecified retirement
+gap budget, and Jain fairness over the per-class isolation ratios are
+reported together. Policy scoring remains in the existing release tools.
+
+### Matched permit policy comparisons
+
+Use `smt_policy_run.py` to compare fixed-one, fixed-two, and adaptive
+permits on the same sibling or separate-core placement. Start with the
+placement design above, replace `policy` with
+`"placement": "siblings"` and `"beneficial": false`, and choose 24, 30,
+or 36 repetitions. Reserve a seed range separate from other experiments.
+The six arm permutations occur equally often, and each block uses
+the same input seed across all three policies.
+
+```sh
+python3 -B benchmarks/cpu-workloads/smt_policy_run.py design.json "$binary" \
+  --cache "$cache" --patch "$patch" --design-sha256 "$design_sha256" \
+  --mode measurement --out "$evidence"
+```
+
+Qualification runs short unscored captures. For measurement, the
+driver independently checks each saturated capture before retaining
+its row for the existing whole-block bootstrap evaluator. The latency
+guard uses per-class publication-to-retirement p99 from the saturated
+fixture. The prespecified backlog retirement-gap budget applies to
+adaptive runs even if their aggregate throughput improves. Audits retain
+controller decisions and usable window counts. Use the separate
+matched open-loop profiles for offered-load and deadline conclusions.
+
+For the open-loop sibling comparison, add
+`"offered_per_core_per_second"` and `"deadline_config"` to the policy
+design. The deadline configuration uses the two fields described in
+**Prospective deadline endpoints**. Select the rate before capture.
+Each arm uses the same fixed-rate TS/VES schedule and 10 ms deadline.
+The driver checks all-offer dispositions and verified provenance
+before calling the existing deadline evaluator. The report retains
+deadline misses and nonfinite p99 observations when failed offers
+occupy the percentile rank.
+
+### Reaudit retained placement evidence
+
+Keep the design pin from the original run and record the evidence digest
+when the runner finishes. The offline verifier checks the capture order,
+binary and build digests, archived topology and trace hashes. It audits
+each original trace again and reconstructs the statistical decision.
+
+```sh
+python3 -B benchmarks/cpu-workloads/smt_matrix_verify.py "$evidence" \
+  --design-sha256 "$design_sha256" --evidence-sha256 "$evidence_sha256"
+```
+
+A successful verification means the archive reproduces its decision.
+The statistical verdict may still be `FAIL` or `INCONCLUSIVE`.

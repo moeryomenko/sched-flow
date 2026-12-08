@@ -53,6 +53,49 @@ class CpuNativeTest(unittest.TestCase):
     def replay(self, trace, *args):
         return self.run_json("replay", trace, BINARY, *args)
 
+    def test_adaptive_prefetch_is_separately_audited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger, capture = root / "probe.json", root / "adaptive.json"
+            generated = command(
+                "generate",
+                "--count",
+                96,
+                "--spacing-ns",
+                1_500_000,
+                "--window-ns",
+                160_000_000,
+                "--seed",
+                50501,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            ledger.write_text(generated.stdout)
+            fixed = self.replay(ledger, "--prefetch", "next")
+            self.assertNotIn("adaptive_prefetch", fixed)
+            adaptive = self.replay(ledger, "--prefetch", "adaptive-next")
+            self.assertEqual(fixed["work"], adaptive["work"])
+            self.assertGreater(
+                adaptive["adaptive_prefetch_audit"]["observed_windows"], 0
+            )
+            variants = adaptive["adaptive_prefetch_audit"]["dispatch_probes_by_variant"]
+            self.assertGreater(sum(variants.values()), 0)
+            capture.write_text(json.dumps(adaptive))
+            self.assertNotEqual(command("check", ledger, capture).returncode, 0)
+            verified = self.run_json(
+                "check", ledger, capture, "--allow-adaptive-prefetch"
+            )
+            self.assertEqual(
+                verified["adaptive_prefetch_audit"], adaptive["adaptive_prefetch_audit"]
+            )
+            adaptive["adaptive_prefetch"]["observations"][0]["samples"] = 33
+            capture.write_text(json.dumps(adaptive))
+            self.assertNotEqual(
+                command(
+                    "check", ledger, capture, "--allow-adaptive-prefetch"
+                ).returncode,
+                0,
+            )
+
     def test_mixed_equal_work_and_delayed_or_missing_offers(self):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "mixed.json"

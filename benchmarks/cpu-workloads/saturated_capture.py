@@ -8,9 +8,24 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import signal
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "paired-score"))
+from hardware import parse_cpu_list
+from research import launch
+from profiling import (
+    native_command,
+    read_native_capture,
+    read_stat_capture,
+    record_command,
+    record_event_results,
+    recorded_events,
+    resource_snapshot,
+    stat_command,
+)
 
 SCOPE = {"scope": "development-only", "release_score": None}
 
@@ -62,17 +77,53 @@ def snapshot():
     }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--candidate-patch", type=Path, required=True)
     parser.add_argument("--cmake-cache", type=Path, required=True)
-    parser.add_argument(
+    profiling = parser.add_mutually_exclusive_group()
+    profiling.add_argument(
         "--perf", action="store_true", help="capture raw perf stat counters"
+    )
+    profiling.add_argument("--native-perf", type=Path, help="native counter collector")
+    profiling.add_argument(
+        "--structured-perf-stat",
+        action="store_true",
+        help="capture raw perf stat and parse counter availability",
+    )
+    profiling.add_argument(
+        "--perf-record",
+        action="append",
+        metavar="EVENT",
+        help="record an explicit diagnostic perf event, repeat for more events",
+    )
+    parser.add_argument(
+        "--perf-record-cpus",
+        help="explicit CPU list for diagnostic system-wide recording",
+    )
+    parser.add_argument(
+        "--ebpf-artifact",
+        type=Path,
+        help="retain an externally captured diagnostic artifact",
     )
     parser.add_argument("binary", type=Path)
     parser.add_argument("trial", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    record_cpus = []
+    if args.perf_record_cpus is not None:
+        try:
+            record_cpus = parse_cpu_list(args.perf_record_cpus)
+        except ValueError as error:
+            parser.error(str(error))
+        if (
+            not args.perf_record
+            or not record_cpus
+            or not set(record_cpus) <= os.sched_getaffinity(0)
+        ):
+            parser.error(
+                "system-wide recording requires --perf-record and CPUs in the current affinity"
+            )
     binary = args.binary.resolve(strict=True)
     patch = args.candidate_patch.resolve(strict=True)
     cache = args.cmake_cache.resolve(strict=True)
@@ -111,41 +162,114 @@ def main():
         "before": snapshot(),
         "pmu_capture": "requested" if args.perf else "not-requested",
     }
-    if args.perf:
-        argv = [
-            shutil.which("perf") or "perf",
-            "stat",
-            "-x",
-            ";",
-            "-o",
-            str((args.out / "perf.csv").resolve()),
-            "-e",
-            "cycles,instructions,cache-misses,branch-misses,context-switches,cpu-migrations",
-            "--",
-            *argv,
-        ]
+    if args.ebpf_artifact:
+        retained = args.out / "ebpf-artifact"
+        try:
+            shutil.copyfile(args.ebpf_artifact, retained)
+        except OSError as error:
+            receipt["ebpf"] = {
+                "status": "unavailable",
+                "reason": "external-artifact-read-failed",
+                "errno": error.errno,
+            }
+        else:
+            receipt["ebpf"] = {
+                "status": "available",
+                "execution_mode": "diagnostic",
+                "provenance": "external-unverified",
+                "sha256": digest(retained),
+            }
+    if args.perf or args.structured_perf_stat:
+        argv = stat_command(
+            args.out / "perf.csv",
+            (
+                "cycles",
+                "instructions",
+                "cache-misses",
+                "branch-misses",
+                "context-switches",
+                "cpu-migrations",
+            ),
+            argv,
+            raw=args.structured_perf_stat,
+        )
+        if args.structured_perf_stat:
+            receipt["pmu_capture"] = "structured-stat"
+            receipt["profiling_before"] = resource_snapshot()
+    elif args.native_perf:
+        argv = native_command(args.native_perf, args.out / "native-counters.json", argv)
+        receipt["pmu_capture"] = "native-counters"
+        receipt["profiling_before"] = resource_snapshot()
+    elif args.perf_record:
+        argv = record_command(
+            args.out / "perf.data", args.perf_record, argv, cpus=record_cpus
+        )
+        receipt["pmu_capture"] = "diagnostic-recording"
+        receipt["profiling_before"] = resource_snapshot()
 
     trace = args.out / "trace.jsonl"
-    with trace.open("wb") as stdout, (args.out / "stderr.log").open("wb") as stderr:
-        try:
-            with subprocess.Popen(
-                argv, stdout=stdout, stderr=stderr, start_new_session=True
-            ) as process:
-                try:
-                    receipt["exit_code"] = process.wait(timeout=360)
-                except subprocess.TimeoutExpired as error:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
-                    receipt.update(exit_code=None, execution_error=str(error))
-        except OSError as error:
-            receipt.update(exit_code=None, execution_error=str(error))
-    receipt.update(after=snapshot(), trace_sha256=digest(trace))
+    try:
+        receipt["exit_code"] = launch(
+            argv,
+            trace,
+            args.out / "stderr.log",
+            360,
+            env=(
+                (os.environ | {"LC_ALL": "C"})
+                if args.structured_perf_stat or args.perf_record
+                else None
+            ),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        receipt.update(exit_code=None, execution_error=str(error))
+        if isinstance(error, InterruptedError):
+            receipt["interrupted"] = True
+    receipt.update(
+        after=snapshot(), trace_sha256=digest(trace) if trace.exists() else None
+    )
     if args.perf:
         stats = args.out / "perf.csv"
         receipt["perf_sha256"] = digest(stats) if stats.exists() else None
+    elif args.structured_perf_stat:
+        stats = args.out / "perf.csv"
+        receipt["profiling"] = read_stat_capture(stats)
+        if receipt["exit_code"] != 0:
+            receipt["profiling"]["status"] = "invalid"
+            receipt["profiling"]["reason"] = "profiler-or-workload-failed"
+        receipt["profiling_sha256"] = digest(stats) if stats.exists() else None
+        receipt["profiling_after"] = resource_snapshot()
+    elif args.native_perf:
+        counters = args.out / "native-counters.json"
+        receipt["profiling"] = read_native_capture(counters)
+        receipt["profiling_sha256"] = digest(counters) if counters.exists() else None
+        receipt["profiling_after"] = resource_snapshot()
+    elif args.perf_record:
+        data = args.out / "perf.data"
+        recorded = (
+            data.exists() and data.stat().st_size > 0 and receipt["exit_code"] == 0
+        )
+        observed = recorded_events(data) if recorded else None
+        diagnostics = (args.out / "stderr.log").read_text(errors="replace")
+        outcomes = record_event_results(args.perf_record, observed, diagnostics)
+        retained = sum(event["status"] == "available" for event in outcomes)
+        receipt["profiling"] = {
+            "schema_version": 1,
+            "execution_mode": "diagnostic",
+            "requested_events": args.perf_record,
+            "scope": "system-wide-selected-cpus" if record_cpus else "workload",
+            "cpus": record_cpus,
+            "status": (
+                "available"
+                if retained == len(outcomes)
+                else "partial" if retained else "unavailable"
+            ),
+            "retained_event_names": sorted(observed) if observed is not None else None,
+            "event_outcomes": outcomes,
+        }
+        if recorded and observed is None:
+            receipt["profiling"]["reason"] = "recorded-event-list-unavailable"
+        receipt["profiling_sha256"] = digest(data) if data.exists() else None
+        receipt["profiling_after"] = resource_snapshot()
     (args.out / "environment.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt["exit_code"] if receipt["exit_code"] is not None else 1
 

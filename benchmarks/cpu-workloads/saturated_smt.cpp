@@ -15,15 +15,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
-#include <limits>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -482,9 +482,11 @@ struct run_core {
   core pair;
   int auxiliary_cpu;
   workload kind;
+  std::optional<workload> vector_kind;
   bool mixed_witness;
   bool thread_link;
   memory_work memory;
+  memory_work vector_memory;
   sf::memory::system_resource system_resource;
   std::unique_ptr<sf::memory::adaptive_cache> adaptive_cache;
   std::shared_ptr<sf::memory::scheduler_resource> fixed_resource;
@@ -518,10 +520,17 @@ struct run_core {
   run_core(core selected, int helper_cpu, unsigned permits,
            workload selected_kind, std::size_t bytes, unsigned steps,
            unsigned seed, bool use_adaptive, unsigned ves_percent,
-           bool witness_mixed, bool witness_thread)
+           bool witness_mixed, bool witness_thread,
+           std::optional<workload> selected_vector)
       : pair(selected), auxiliary_cpu(helper_cpu), kind(selected_kind),
-        mixed_witness(witness_mixed), thread_link(witness_thread),
-        memory(kind, bytes, steps, seed), vector_percent(ves_percent) {
+        vector_kind(selected_vector), mixed_witness(witness_mixed),
+        thread_link(witness_thread),
+        memory(vector_kind && ves_percent == 100 ? workload::scalar : kind,
+               bytes, steps, seed),
+        vector_memory(ves_percent ? vector_kind.value_or(workload::scalar)
+                                  : workload::scalar,
+                      bytes, steps, seed ^ 0x80000000U),
+        vector_percent(ves_percent) {
     if (kind == workload::allocate_fixed) {
       fixed_resource = sf::memory::make_scheduler_resource();
       if (!fixed_resource->fixed_available())
@@ -540,7 +549,8 @@ struct run_core {
 
     if (kind == workload::branch)
       branch_expected = branch_reference(step(seed), steps);
-    if (kind == workload::avx2 || kind == workload::avx512) {
+    if (kind == workload::avx2 || kind == workload::avx512 ||
+        vector_kind == workload::avx2 || vector_kind == workload::avx512) {
       for (unsigned lane = 0; lane != saturated::lanes; ++lane) {
         input_vector[lane] = static_cast<float>(lane + 1) / 64.0f;
 
@@ -630,7 +640,7 @@ struct run_core {
 
       return true;
     case workload::chase:
-      return task.output == memory.chase_expected;
+      return task.output == task.memory->chase_expected;
     case workload::stream:
       return task.output == stream_reference(task.offset, task.steps);
     case workload::mixed:
@@ -752,9 +762,19 @@ struct run_core {
                                                         5'000'000'000ULL)};
       task.thread_link = thread_link;
 
-      task.kind = kind;
-      if (kind == workload::mixed)
-        task.kind = task.item.vector ? workload::chase : workload::scalar;
+      const auto vector_offers = offer * vector_percent / 100;
+
+      const auto class_offer =
+          task.item.vector ? vector_offers : offer - vector_offers;
+
+      task.kind = task.item.vector ? vector_kind.value_or(kind) : kind;
+      if (task.kind == workload::mixed)
+        task.kind =
+            vector_kind
+                ? (((class_offer - 1) / 4) % 2 ? workload::chase
+                                               : workload::scalar)
+                : (task.item.vector ? workload::chase : workload::scalar);
+
       if (kind == workload::phase)
         task.kind = task.item.phase % 2 ? workload::chase : workload::scalar;
 
@@ -764,16 +784,21 @@ struct run_core {
       if (task.kind == workload::avx2 || task.kind == workload::avx512)
         task.item.units *= saturated::lanes;
 
-      task.input = step(task.kind == workload::branch ? seed : offer + seed);
+      if (vector_kind)
+        task.item.units = 1;
+
+      task.input = step(task.kind == workload::branch
+                            ? seed
+                            : (vector_kind ? class_offer : offer) + seed);
       task.input_vector = &input_vector;
       task.permit_sequence = &permit_sequence;
-      task.memory = &memory;
+      task.memory = vector_kind && task.item.vector ? &vector_memory : &memory;
       task.resource =
           fixed_resource
               ? static_cast<sf::memory::memory_resource *>(fixed_resource.get())
               : &system_resource;
       task.offset = task.kind == workload::stream
-                        ? task.input % (memory.elements - steps + 1)
+                        ? task.input % (task.memory->elements - steps + 1)
                         : 0;
       task.provenance_resource = fixed_resource.get();
       task.slab = task.extent = task.system = task.allocation_failures = 0;
@@ -910,12 +935,16 @@ void print(run_core const &runtime, tick origin, tick start, tick end,
             << ",\"overload\":" << runtime.overload
             << ",\"missed\":" << runtime.missed << ",\"busy\":" << runtime.busy
             << ",\"footprint_bytes\":"
-            << runtime.memory.elements * sizeof(std::uint32_t)
+            << (runtime.memory.elements + runtime.vector_memory.elements) *
+                   sizeof(std::uint32_t)
             << ",\"trace_loss\":" << runtime.trace_loss
             << ",\"permit_events\":" << runtime.permit_sequence
             << ",\"occupancy_checks\":" << runtime.occupancy_checks
             << ",\"occupancy_at_limit\":" << runtime.observed_limit
             << ",\"occupancy_violations\":" << runtime.occupancy_violations;
+  if (runtime.vector_kind)
+    std::cout << ",\"ves_percent\":" << runtime.vector_percent;
+
   if (runtime.kind == workload::allocate_system ||
       runtime.kind == workload::allocate_adaptive ||
       runtime.kind == workload::allocate_fixed)
@@ -1120,7 +1149,21 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
          unsigned warmup, unsigned seconds, unsigned steps, workload kind,
          unsigned footprint_kib, unsigned seed, unsigned offered_rate,
          unsigned contention_rate, bool use_adaptive, bool successor,
-         bool mixed_witness, bool thread_link) -> int {
+         bool mixed_witness, bool thread_link,
+         std::optional<workload> vector_kind, std::string_view placement_mode)
+    -> int {
+  const bool matrix = !placement_mode.empty();
+  const bool separate = placement_mode == "matrix-separate";
+  const bool isolated_ts = placement_mode == "matrix-isolated-ts";
+  const bool isolated_peer = placement_mode == "matrix-isolated-ves-peer";
+  const bool isolated_ves =
+      placement_mode == "matrix-isolated-ves" || isolated_peer;
+
+  require(!matrix || (vector_kind && count == (separate ? 2U : 1U) &&
+                      vector_percent == 50 && contention_rate == 0),
+          "invalid matrix workload, core count, class ratio, or background "
+          "traffic");
+
   require(!successor || offered_rate != 0,
           "successor-v1 requires open-loop offers");
   require(!mixed_witness || (successor && !use_adaptive &&
@@ -1144,12 +1187,12 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   require(offered_rate <= 100'000,
           "offered rate must be at most 100000 per core");
 
-  if (use_adaptive && kind == workload::mixed)
+  if (use_adaptive && kind == workload::mixed && !vector_kind)
     throw cpu_fixture::unsupported(
         "adaptive mixed-work normalization is unavailable");
 
   const bool per_core = footprint_kib == 16 || footprint_kib == 512;
-  require(!needs_memory(kind)
+  require(!(needs_memory(kind) || (vector_kind && needs_memory(*vector_kind)))
               ? footprint_kib == 0
               : per_core || footprint_kib == 32768 || footprint_kib == 98304 ||
                     footprint_kib == 196608 || footprint_kib == 524288 ||
@@ -1163,10 +1206,10 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   require(contention_rate <= 4096 && (!shared || contention_rate == 0),
           "background traffic requires a separate coordinator core and at most "
           "4096 MiB/s");
-  if (pairs.size() < count + !shared)
+  if (pairs.size() < (matrix ? 3U : count + !shared))
     throw cpu_fixture::unsupported("not enough effective physical-core pairs");
 
-  const auto control_pair = pairs[shared ? 0 : count];
+  const auto control_pair = pairs[matrix ? 2 : shared ? 0 : count];
 
   const int coordinator = control_pair.first;
   const int helper_cpu =
@@ -1181,18 +1224,31 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
           "cannot read affinity");
 
   for (unsigned index = 0; index != count; ++index) {
-    const auto pair = pairs[index];
-    const auto bytes =
-        (per_core ? lines : lines / count + (index < lines % count)) * 64;
+    const auto pair = pairs[isolated_peer ? 1 : index];
 
-    require(kind != workload::stream || steps <= bytes / sizeof(std::uint32_t),
+    unsigned core_percent = vector_percent;
+    if (isolated_ts || (separate && index == 0))
+      core_percent = 0;
+    if (isolated_ves || (separate && index == 1))
+      core_percent = 100;
+
+    const auto bytes =
+        (matrix || per_core ? lines : lines / count + (index < lines % count)) *
+        64;
+
+    require((kind != workload::stream && vector_kind != workload::stream) ||
+                steps <= bytes / sizeof(std::uint32_t),
             "stream work exceeds per-core footprint");
-    if (kind == workload::avx2 || kind == workload::avx512) {
+    for (auto selected : {kind, vector_kind.value_or(workload::scalar)}) {
+      if (selected != workload::avx2 && selected != workload::avx512)
+        continue;
+
       for (int cpu : {pair.first, pair.second}) {
         const auto capability = sf::cpu::kernels::pin_worker(cpu);
 
-        const auto isa = kind == workload::avx2 ? sf::cpu::vector_isa::avx2_fma
-                                                : sf::cpu::vector_isa::avx512f;
+        const auto isa = selected == workload::avx2
+                             ? sf::cpu::vector_isa::avx2_fma
+                             : sf::cpu::vector_isa::avx512f;
         if (!capability || !sf::cpu::kernels::supported(*capability, isa))
           throw cpu_fixture::unsupported(
               "requested FMA ISA or OS extended state unavailable");
@@ -1203,8 +1259,9 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
     }
 
     cores.push_back(std::make_unique<run_core>(
-        pair, helper_cpu, permits, kind, bytes, steps, seed + index,
-        use_adaptive, vector_percent, mixed_witness, thread_link));
+        pair, helper_cpu, permits, kind, bytes, steps,
+        matrix ? seed : seed + index, use_adaptive, core_percent, mixed_witness,
+        thread_link, vector_kind));
   }
 
   std::optional<contention> background;
@@ -1232,8 +1289,9 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   for (auto current = now(); current < end; current = now()) {
     for (unsigned index = 0; index != cores.size(); ++index) {
       auto &runtime = *cores[index];
-      runtime.refill(vector_percent, steps, origin, start, end, seed + index,
-                     offered_rate, offer_deadline);
+      runtime.refill(runtime.vector_percent, steps, origin, start, end,
+                     matrix ? seed : seed + index, offered_rate,
+                     offer_deadline);
 
       const auto sampled = now();
       if (sampled >= start && sampled < end) {
@@ -1294,7 +1352,7 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
   placement.verify(coordinator);
 
   const bool scalar_witness =
-      successor && !use_adaptive && kind == workload::scalar;
+      successor && !use_adaptive && kind == workload::scalar && !vector_kind;
 
   std::cout << "{\"type\":\"trial\",\"scope\":\"development-only\",\"release_"
                "score\":null"
@@ -1315,10 +1373,16 @@ auto run(unsigned count, unsigned permits, unsigned vector_percent,
             << (use_adaptive   ? "adaptive"
                 : permits == 1 ? "fixed1"
                                : "fixed2")
-            << "\",\"workload\":\"" << names[static_cast<std::size_t>(kind)]
-            << '"' << ",\"seed\":" << seed
-            << ",\"footprint_kib\":" << footprint_kib << ",\"steps\":" << steps
-            << ",\"ves_percent\":" << vector_percent
+            << "\",\"workload\":\"" << names[static_cast<std::size_t>(kind)];
+  if (vector_kind)
+    std::cout << '+' << names[static_cast<std::size_t>(*vector_kind)];
+
+  std::cout << '"';
+  if (matrix)
+    std::cout << ",\"placement_mode\":\"" << placement_mode << '"';
+
+  std::cout << ",\"seed\":" << seed << ",\"footprint_kib\":" << footprint_kib
+            << ",\"steps\":" << steps << ",\"ves_percent\":" << vector_percent
             << ",\"offered_per_core_per_second\":" << offered_rate
             << ",\"offer_deadline_ns\":" << (offered_rate ? offer_deadline : 0)
             << ",\"origin_ns\":" << origin << ",\"start_ns\":" << start
@@ -1360,7 +1424,14 @@ int main(int argc, char **argv) {
     require(adaptive || policy == "fixed1" || policy == "fixed2",
             "unknown policy");
 
-    const bool successor = argc == 13;
+    const std::string_view variant = argc == 13 ? argv[12] : "";
+
+    constexpr std::array matrix_modes{
+        "matrix-siblings", "matrix-separate", "matrix-isolated-ts",
+        "matrix-isolated-ves", "matrix-isolated-ves-peer"};
+    const bool matrix =
+        std::ranges::find(matrix_modes, variant) != matrix_modes.end();
+    const bool successor = argc == 13 && !matrix;
     const bool thread_link =
         successor && std::string_view{argv[12]} == "successor-mixed-tid-v1";
     const bool mixed_witness =
@@ -1372,13 +1443,27 @@ int main(int argc, char **argv) {
 
     monotonic_mode = thread_link;
 
-    return run(
-        integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
-        integer(argv[4]), integer(argv[5]), integer(argv[6]),
-        argc >= 10 ? parse_workload(argv[7]) : workload::scalar,
-        argc >= 10 ? integer(argv[8]) : 0, argc >= 10 ? integer(argv[9]) : 42,
-        argc >= 11 ? integer(argv[10]) : 0, argc >= 12 ? integer(argv[11]) : 0,
-        adaptive, successor, mixed_witness, thread_link);
+    const std::string_view name = argc >= 10 ? argv[7] : "scalar-integer";
+    const auto separator = name.find('+');
+    const auto kind = parse_workload(name.substr(0, separator));
+
+    std::optional<workload> vector_kind;
+    if (separator != std::string_view::npos) {
+      vector_kind = parse_workload(name.substr(separator + 1));
+      require(kind <= workload::mixed && *vector_kind <= workload::mixed &&
+                  !mixed_witness,
+              "unsupported workload pair or legacy payload witness");
+      require(kind != workload::branch && vector_kind != workload::branch,
+              "branch work is unavailable in workload pairs");
+    }
+
+    return run(integer(argv[1]), policy == "fixed2" ? 2U : 1U, integer(argv[3]),
+               integer(argv[4]), integer(argv[5]), integer(argv[6]), kind,
+               argc >= 10 ? integer(argv[8]) : 0,
+               argc >= 10 ? integer(argv[9]) : 42,
+               argc >= 11 ? integer(argv[10]) : 0,
+               argc >= 12 ? integer(argv[11]) : 0, adaptive, successor,
+               mixed_witness, thread_link, vector_kind, matrix ? variant : "");
   } catch (cpu_fixture::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;
