@@ -470,7 +470,7 @@ def _synthetic(trace, run):
     )
 
 
-def _cpu(trace, run, *, scan):
+def _cpu(trace, run, *, scan, research_adaptive=False):
     observations = {}
     contrast_observed = False
     if scan:
@@ -490,7 +490,9 @@ def _cpu(trace, run, *, scan):
         ]
     else:
         cpu = fixture_module("cpu-workloads/cpu_workloads.py")
-        native_summary = cpu.reconcile(trace, run)
+        native_summary = cpu.reconcile(
+            trace, run, allow_adaptive_prefetch=research_adaptive
+        )
         timing_keys = (
             "acceptance_ns",
             "queue_ns",
@@ -527,6 +529,9 @@ def _cpu(trace, run, *, scan):
             limitations.append("requested sibling condition not observed")
         elif native_summary.get("reason") and not run["lost_records"]:
             limitations.append(native_summary["reason"])
+        if adaptive := native_summary.get("adaptive_prefetch_audit"):
+            observations["adaptive_prefetch"] = adaptive
+            contrast_observed &= adaptive["usable_windows"] > 0
     stage_timings = {
         kind: {key: values[key] for key in timing_keys}
         for kind, values in native_summary["by_class"].items()
@@ -797,14 +802,19 @@ def _pressure(trace, run):
     )
 
 
-def adapt(adapter, trace, digest, run):
+def adapt(adapter, trace, digest, run, *, research_adaptive=False):
     """Revalidate raw receipts instead of consuming embedded summary objects."""
     pinned = "ledger_sha256" if adapter == "native-io" else "trace_sha256"
     require(run[pinned] == digest, "capture ledger digest does not match pinned bytes")
     if adapter == "synthetic":
         return _synthetic(trace, run)
     if adapter in ("native-scan", "native-cpu"):
-        return _cpu(trace, run, scan=adapter == "native-scan")
+        return _cpu(
+            trace,
+            run,
+            scan=adapter == "native-scan",
+            research_adaptive=research_adaptive,
+        )
     if adapter == "native-io":
         return _io(trace, run)
     if adapter == "native-pressure":

@@ -363,6 +363,50 @@ class NativeAdapters(unittest.TestCase):
         ):
             self.assertEqual((complete[key]["n"], complete[key]["max"]), (1, value))
         self.assertNotIn("service_ns", complete)
+
+        adaptive = deepcopy(run)
+        adaptive["modes"]["prefetch"] = "adaptive-next"
+        adaptive["events"][0]["segments"][0]["prefetch"] = 16
+        adaptive["adaptive_prefetch"] = {
+            "schema_version": 1,
+            "window_ns": 10_000_000,
+            "dwell_ns": 30_000_000,
+            "trial_limit_ns": 70_000_000,
+            "service_regression_ns": 2000,
+            "service_improvement_ns": 2000,
+            "queue_growth_ns": 100_000,
+            "minimum_samples": 3,
+            "observations": [],
+        }
+        with self.assertRaisesRegex(ValueError, "CPU mode"):
+            adapt("native-cpu", trace, "pin", adaptive)
+        ineligible = adapt("native-cpu", trace, "pin", adaptive, research_adaptive=True)
+        self.assertFalse(ineligible.contrast_observed)
+        self.assertIn(
+            "no observed usable controller window", " ".join(ineligible.limitations)
+        )
+        adaptive["adaptive_prefetch"]["observations"].append(
+            {
+                "observed_ns": 10_000_000,
+                "windows": 1,
+                "changes": 0,
+                "samples": 3,
+                "demand_only": False,
+                "trial": False,
+                "last_decision": 1,
+                "service_median_ns": 100,
+                "queue_median_ns": 100,
+            }
+        )
+        eligible = adapt("native-cpu", trace, "pin", adaptive, research_adaptive=True)
+        self.assertTrue(eligible.contrast_observed)
+        self.assertEqual(
+            eligible.native_observations["adaptive_prefetch"][
+                "dispatch_probes_by_variant"
+            ],
+            {"next": 1, "demand": 0},
+        )
+
         run["placement"]["foreground"]["observed_migrations"] = 1
         with self.assertRaisesRegex(ValueError, "migration"):
             adapt("native-cpu", trace, "pin", run)

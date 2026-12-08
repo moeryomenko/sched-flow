@@ -415,7 +415,18 @@ def validate_plan(plan):
     )
 
 
-def load_pair(slot, receipt, plan, directory):
+def validate_research_adaptive(plan):
+    require(
+        plan["adapter"] == "native-cpu"
+        and plan["contrast"]
+        == {"field": "prefetch", "fixed": "next", "candidate": "adaptive-next"},
+        "adaptive prefetch research requires next versus adaptive-next native arms",
+    )
+
+
+def load_pair(slot, receipt, plan, directory, *, research_adaptive=False):
+    if research_adaptive:
+        validate_research_adaptive(plan)
     report = {
         "id": slot["id"],
         "order": slot["order"],
@@ -472,7 +483,13 @@ def load_pair(slot, receipt, plan, directory):
                 actual == digest(source["sha256"], "capture"),
                 "capture byte hash differs from receipt",
             )
-            capture = adapt(plan["adapter"], ledger, ledger_hash, raw)
+            capture = adapt(
+                plan["adapter"],
+                ledger,
+                ledger_hash,
+                raw,
+                research_adaptive=research_adaptive,
+            )
             capture_report.update(arm_report(capture, plan))
             contrast = plan["contrast"]
             field = contrast.get("field")
@@ -535,15 +552,23 @@ def load_pair(slot, receipt, plan, directory):
     return report | {"status": "observed"}
 
 
-def score(plan, receipts, directory):
+def score(plan, receipts, directory, *, research_adaptive=False):
     validate_plan(plan)
+    if research_adaptive:
+        validate_research_adaptive(plan)
     require(receipts["format"] == "paired-score-receipts-v1", "unknown receipts format")
     received = receipts["pairs"]
     allowed = {slot["id"] for slot in plan["primary"] + plan["reserve"]}
     require(received.keys() <= allowed, "receipts contain an undeclared slot")
     primary, reserve = [
         [
-            load_pair(slot, received.get(slot["id"]), plan, directory)
+            load_pair(
+                slot,
+                received.get(slot["id"]),
+                plan,
+                directory,
+                research_adaptive=research_adaptive,
+            )
             for slot in plan[group]
         ]
         for group in ("primary", "reserve")
@@ -768,6 +793,11 @@ def score(plan, receipts, directory):
                 for pair in primary + reserve
             ],
         }
+    if research_adaptive:
+        result["research_profile"] = "adaptive-prefetch-v1"
+        result["release_reason"] = (
+            "adaptive prefetch comparisons are development evidence only"
+        )
     return result
 
 

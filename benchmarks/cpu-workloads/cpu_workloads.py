@@ -265,7 +265,7 @@ def replay(args, trace):
         raise Unsupported(
             "this fixture has no certified integrated SMT or adaptive mode"
         )
-    if args.prefetch == "next" and trace["hops"] < 2:
+    if args.prefetch != "demand" and trace["hops"] < 2:
         raise Unsupported("one-hop probes have no next hop to prefetch")
     placement = topology(
         args.cpu,
@@ -507,7 +507,78 @@ def validate_cache(trace, run):
     return endpoints
 
 
-def reconcile(trace, run):
+def adaptive_prefetch_evidence(run, enabled, cutoff):
+    profile = run.get("adaptive_prefetch")
+    if not enabled:
+        check("adaptive_prefetch" not in run, "unexpected adaptive prefetch evidence")
+        return None
+    expected = {
+        "schema_version": 1,
+        "window_ns": 10_000_000,
+        "dwell_ns": 30_000_000,
+        "trial_limit_ns": 70_000_000,
+        "service_regression_ns": 2000,
+        "service_improvement_ns": 2000,
+        "queue_growth_ns": 100_000,
+        "minimum_samples": 3,
+    }
+    check(
+        isinstance(profile, dict)
+        and profile.keys() == expected.keys() | {"observations"}
+        and all(
+            type(profile[key]) is int and profile[key] == value
+            for key, value in expected.items()
+        ),
+        "adaptive prefetch profile differs from the declared controller",
+    )
+    observations = profile["observations"]
+    check(
+        isinstance(observations, list) and len(observations) <= 32,
+        "invalid prefetch window count",
+    )
+    previous_windows, previous_time, previous_changes = 0, None, 0
+    usable = 0
+    for row in observations:
+        check(isinstance(row, dict), "expected prefetch window observation")
+        windows, when, samples, changes = (
+            row.get(key) for key in ("windows", "observed_ns", "samples", "changes")
+        )
+        decision = row.get("last_decision")
+        check(
+            all(
+                type(value) is int
+                for value in (windows, when, samples, changes, decision)
+            )
+            and windows > previous_windows
+            and when <= cutoff
+            and (previous_time is None or when > previous_time)
+            and previous_changes <= changes <= windows
+            and decision >= 0
+            and 0 <= samples <= 32
+            and type(row.get("demand_only")) is bool
+            and type(row.get("trial")) is bool,
+            "invalid adaptive prefetch window",
+        )
+        for key in ("service_median_ns", "queue_median_ns"):
+            median = row[key]
+            check(
+                (
+                    median is None
+                    if samples < expected["minimum_samples"]
+                    else type(median) is int and median >= 0
+                ),
+                "adaptive prefetch sample median does not match window sufficiency",
+            )
+        usable += samples >= expected["minimum_samples"]
+        previous_windows, previous_time, previous_changes = windows, when, changes
+    return {
+        "observed_windows": len(observations),
+        "usable_windows": usable,
+        "observed_policy_changes": previous_changes,
+    }
+
+
+def reconcile(trace, run, *, allow_adaptive_prefetch=False):
     validate_ledger(trace)
     check(run["accounting"] == "native-cpu-v1", "unknown CPU receipt format")
     offers = trace["offers"]
@@ -535,19 +606,28 @@ def reconcile(trace, run):
         "invalid runtime trace loss counters",
     )
     modes = run["modes"]
+    prefetch_modes = (
+        ("demand", "next", "adaptive-next")
+        if allow_adaptive_prefetch
+        else ("demand", "next")
+    )
     check(
         isinstance(modes, dict)
         and modes.keys()
         == {"admission", "prefetch", "cache", "load", "isa", "numerical"}
         and modes["admission"] in ("observe", "fixed")
-        and modes["prefetch"] in ("demand", "next")
-        and (modes["prefetch"] != "next" or trace["hops"] >= 2)
+        and modes["prefetch"] in prefetch_modes
+        and (modes["prefetch"] == "demand" or trace["hops"] >= 2)
         and modes["cache"] in ("cold", "warm")
         and modes["load"] in ("none", "parked", "sibling-ts")
         and modes["isa"] == "avx2"
         and modes["numerical"] == "split",
         "invalid or unexercised CPU mode",
     )
+    adaptive = adaptive_prefetch_evidence(
+        run, modes["prefetch"] == "adaptive-next", cutoff
+    )
+    adaptive_variants = {"next": 0, "demand": 0}
     timing = run["placement"]
     topology_info = run["topology"]
     endpoints = validate_cache(trace, run)
@@ -742,6 +822,7 @@ def reconcile(trace, run):
             offer["kind"]
         ]
         charge_fields = {"read_lines", "write_work"} if is_affine else set()
+        used_variants = set()
         for segment_index, segment in enumerate(segments):
             check(
                 isinstance(segment, dict)
@@ -765,24 +846,34 @@ def reconcile(trace, run):
             # Charges are zero if dispatch was lost; otherwise they describe
             # the modeled eight lanes, regardless of the actual chain count.
             charged = units if "dispatch_ns" in segment else 0
+            prefetch_values = (
+                (0, charged)
+                if adaptive is not None and offer["kind"] == "ves"
+                else (
+                    (charged,)
+                    if offer["kind"] == "ves" and modes["prefetch"] == "next"
+                    else (0,)
+                )
+            )
             check(
                 type(segment["irregular"]) is int
                 and segment["irregular"] == charged
                 and type(segment["prefetch"]) is int
-                and segment["prefetch"]
-                == (
-                    charged
-                    if offer["kind"] == "ves" and modes["prefetch"] == "next"
-                    else 0
-                ),
+                and segment["prefetch"] in prefetch_values,
                 f"dispatch did not exercise the requested probe mode for {index}",
             )
+            if adaptive is not None and offer["kind"] == "ves" and charged:
+                used_variants.add("next" if segment["prefetch"] else "demand")
             if is_affine:
                 check(
                     (segment["read_lines"], segment["write_work"])
                     == ((514, 257) if "dispatch_ns" in segment else (0, 0)),
                     f"invalid affine dispatch charge for {index}",
                 )
+        if adaptive is not None:
+            check(len(used_variants) <= 1, "prefetch variant changed inside a probe")
+            for variant in used_variants:
+                adaptive_variants[variant] += 1
         check(
             event.get("start_ns") == (segments[0].get("start_ns") if segments else None)
             and event.get("end_ns")
@@ -911,6 +1002,10 @@ def reconcile(trace, run):
         for kind in by_class
     ):
         reason = "at least one declared class did no work"
+    if adaptive is not None:
+        adaptive["dispatch_probes_by_variant"] = adaptive_variants
+        if not reason and not adaptive["usable_windows"]:
+            reason = "adaptive prefetch has no observed usable controller window"
     overall = summary(offers, epochs)
     lags = sum(
         by_id[offer["id"]]["submit_ns"] - offer["offer_ns"] > 250_000
@@ -927,11 +1022,15 @@ def reconcile(trace, run):
         "overall": overall,
         "by_class": by_class,
         "sibling_segments": sibling_segments,
+        **({"adaptive_prefetch_audit": adaptive} if adaptive is not None else {}),
     }
 
 
-def compare(trace, left, right):
-    left_summary, right_summary = (reconcile(trace, run) for run in (left, right))
+def compare(trace, left, right, *, allow_adaptive_prefetch=False):
+    left_summary, right_summary = (
+        reconcile(trace, run, allow_adaptive_prefetch=allow_adaptive_prefetch)
+        for run in (left, right)
+    )
     check(
         left_summary["status"] == right_summary["status"] == "development",
         "unexercised mode cannot be compared",
@@ -1000,7 +1099,7 @@ def main():
         "--admission", choices=("observe", "fixed", "adaptive"), default="observe"
     )
     replay_parser.add_argument(
-        "--prefetch", choices=("demand", "next"), default="demand"
+        "--prefetch", choices=("demand", "next", "adaptive-next"), default="demand"
     )
     replay_parser.add_argument("--cache", choices=("cold", "warm"), default="warm")
     replay_parser.add_argument(
@@ -1009,10 +1108,12 @@ def main():
     check_parser = commands.add_parser("check")
     check_parser.add_argument("trace", type=Path)
     check_parser.add_argument("run", type=Path)
+    check_parser.add_argument("--allow-adaptive-prefetch", action="store_true")
     compare_parser = commands.add_parser("compare")
     compare_parser.add_argument("trace", type=Path)
     compare_parser.add_argument("left", type=Path)
     compare_parser.add_argument("right", type=Path)
+    compare_parser.add_argument("--allow-adaptive-prefetch", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "generate":
@@ -1031,11 +1132,26 @@ def main():
             if args.command == "replay":
                 result = replay(args, trace)
                 result["trace_sha256"] = digest
-                result.update(reconcile(trace, result))
+                result.update(
+                    reconcile(
+                        trace,
+                        result,
+                        allow_adaptive_prefetch=args.prefetch == "adaptive-next",
+                    )
+                )
             elif args.command == "check":
-                result = reconcile(trace, read_run(args.run))
+                result = reconcile(
+                    trace,
+                    read_run(args.run),
+                    allow_adaptive_prefetch=args.allow_adaptive_prefetch,
+                )
             else:
-                result = compare(trace, read_run(args.left), read_run(args.right))
+                result = compare(
+                    trace,
+                    read_run(args.left),
+                    read_run(args.right),
+                    allow_adaptive_prefetch=args.allow_adaptive_prefetch,
+                )
     except Unsupported as error:
         print(json.dumps({"status": "unsupported", "reason": str(error)}))
         return 2
