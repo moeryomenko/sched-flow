@@ -1,5 +1,9 @@
 #include "fabric.hpp"
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+#include "../../memory/diagnostic/perf.hpp"
+#endif
+
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
@@ -9,6 +13,28 @@ namespace sched_flow::cpu::workers {
 namespace {
 using admission::status;
 using admission::tick;
+
+#if defined(SCHED_FLOW_PERF_OBS_02)
+void diagnostic_notify(void *context, work_transition transition,
+                       admission::traffic const &, std::size_t,
+                       admission::tick) noexcept {
+  using point = perf_obs02::phase_point;
+  constexpr std::array points{point::eligible, point::dispatched,
+                              point::started, point::ended};
+  perf_obs02::mark_first(static_cast<perf_obs02::phase_record *>(context),
+                         points[static_cast<std::size_t>(transition)]);
+}
+void diagnostic_settled(void *context) noexcept {
+  perf_obs02::mark_first(static_cast<perf_obs02::phase_record *>(context),
+                         perf_obs02::phase_point::settled);
+}
+auto diagnostic_phase(work_observer const &observer) noexcept
+    -> perf_obs02::phase_record * {
+  return observer.notify == &diagnostic_notify
+             ? static_cast<perf_obs02::phase_record *>(observer.context)
+             : nullptr;
+}
+#endif
 
 auto class_index(work const &item) noexcept -> std::size_t {
   return static_cast<std::size_t>(item.plan.service);
@@ -129,12 +155,19 @@ bool fabric::matches(work const &item, lane where) const noexcept {
 }
 
 publication fabric::publish(work const &item, bool realtime) noexcept {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::queue_attempts);
+#endif
   if (closed_.load(std::memory_order_acquire))
     return publication::closed;
 
   std::unique_lock lock(mutex_, std::try_to_lock);
-  if (!lock.owns_lock())
+  if (!lock.owns_lock()) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::queue_busy);
+#endif
     return publication::busy;
+  }
 
   if (closed_.load(std::memory_order_relaxed))
     return publication::closed;
@@ -142,8 +175,12 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   if (application_cancelled_ && !item.reserved)
     return publication::closed;
 
-  if (occupied_ == slots_.size())
+  if (occupied_ == slots_.size()) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::queue_full);
+#endif
     return publication::full;
+  }
 
   if (item.complete == nullptr || item.context == nullptr ||
       class_index(item) >= admission::class_count ||
@@ -190,15 +227,34 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   if (local != nullptr)
     available = local;
 
-  if (available == nullptr)
+  if (available == nullptr) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::queue_full);
+#endif
     return publication::full;
+  }
 
   publication_lane_ =
       (static_cast<std::size_t>(available - slots_.data()) + 1) % lanes_.size();
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  auto observed = item;
+  if (auto *phase = perf_obs02::current_phase();
+      phase && !observed.observer.notify && !observed.observer.on_settled) {
+    observed.observer = {phase, &diagnostic_notify, &diagnostic_settled};
+    perf_obs02::mark_first(phase, perf_obs02::phase_point::queue);
+  }
+  available->entry.emplace(*this, ledger_, observed, logical_now_, *fallback,
+                           publication_order_++);
+#else
   available->entry.emplace(*this, ledger_, item, logical_now_, *fallback,
                            publication_order_++);
+#endif
 
   ++occupied_;
+
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::queue_accepted);
+#endif
 
   signal_change();
 
@@ -818,12 +874,23 @@ bool fabric::dispatch(selection selected, std::size_t worker,
     } else if (decision.status != status::committed) {
       std::terminate();
     }
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    if (decision.status == status::committed)
+      perf_obs02::record(perf_obs02::event::segment_admissions);
+#endif
   }
   if (selected.execute) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::dispatches);
+#endif
     observe(work_transition::dispatched);
 
     publish_usage();
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    auto *previous_phase =
+        perf_obs02::set_phase(diagnostic_phase(entry.item.observer));
+#endif
     lock.unlock();
 
     bool more{};
@@ -834,14 +901,22 @@ bool fabric::dispatch(selection selected, std::size_t worker,
 
       if (entry.item.execute != nullptr)
         entry.item.execute(entry.item.context);
-      else if (entry.item.step != nullptr)
+      else if (entry.item.step != nullptr) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+        perf_obs02::record(perf_obs02::event::segments);
+#endif
         more = entry.item.step(entry.item.context);
+      }
 
       observe(work_transition::ended);
 
       if (!entry.item.bounded_stop)
         stopped = entry.item.stop.stopping();
     }
+
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::set_phase(previous_phase);
+#endif
 
     lock.lock();
 
@@ -857,6 +932,10 @@ bool fabric::dispatch(selection selected, std::size_t worker,
 
     if (ledger_.try_settle(entry.admitted_segment()) != status::settled)
       std::terminate();
+
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::segment_settlements);
+#endif
 
     if (observer.on_settled)
       observer.on_settled(observer.context);
@@ -921,6 +1000,9 @@ bool fabric::dispatch(selection selected, std::size_t worker,
 
   std::move(*finalizer).deliver();
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  auto *completion_phase = diagnostic_phase(entry.item.observer);
+#endif
   chosen.entry.reset();
 
   --occupied_;
@@ -930,7 +1012,19 @@ bool fabric::dispatch(selection selected, std::size_t worker,
 
   lock.unlock();
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::completions);
+  if (completion.result == outcome::expired ||
+      completion.result == outcome::rejected)
+    perf_obs02::record(perf_obs02::event::errors);
+#endif
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  auto *previous_phase = perf_obs02::set_phase(completion_phase);
+#endif
   completion.complete(completion.context, completion.result);
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::set_phase(previous_phase);
+#endif
 
   lock.lock();
 
@@ -968,8 +1062,12 @@ void fabric::signal_change(
 
   if (retired()) {
     for (auto &waiter : std::span(waiters_).first(lanes_.size())) {
-      if (waiter.parked)
+      if (waiter.parked) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+        perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
+#endif
         waiter.changed.notify_one();
+      }
     }
 
     return;
@@ -1012,6 +1110,9 @@ void fabric::signal_change(
           if (!waiting.signaled) {
             waiting.signaled = true;
             ++waiting.work_wakes;
+#if defined(SCHED_FLOW_PERF_OBS_02)
+            perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
+#endif
             waiting.changed.notify_one();
 
             wake_cursor_ = (worker + 1) % lanes_.size();
@@ -1063,10 +1164,18 @@ void fabric::update_timer(std::optional<tick> due) noexcept {
       }
     }
   }
-  if (previous && previous != timer_owner_)
+  if (previous && previous != timer_owner_) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
+#endif
     waiters_[*previous].changed.notify_one();
-  if (timer_owner_ && (previous != timer_owner_ || due != old_due))
+  }
+  if (timer_owner_ && (previous != timer_owner_ || due != old_due)) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
+#endif
     waiters_[*timer_owner_].changed.notify_one();
+  }
 }
 
 auto fabric::timer_for(std::size_t worker) const noexcept
@@ -1110,6 +1219,9 @@ void fabric::park(std::size_t worker, std::unique_lock<std::mutex> &lock,
     }
   }
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::park_returns);
+#endif
   waiting.parked = false;
   waiting.signaled = false;
 

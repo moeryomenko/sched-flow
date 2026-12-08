@@ -1,5 +1,9 @@
 #include <sched-flow/memory.hpp>
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+#include "diagnostic/perf.hpp"
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <functional>
@@ -296,6 +300,10 @@ auto root_account::try_import(unit_slot &destination,
   lease result;
 
   result.unit_ = &destination;
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::lease_acquisitions);
+  perf_obs02::mark_current_first(perf_obs02::phase_point::lease_acquire);
+#endif
   result.range_ = source.range_;
   result.mode_ = source.mode_;
 
@@ -305,6 +313,10 @@ auto root_account::try_import(unit_slot &destination,
 lease::lease(lease const &other) noexcept
     : unit_(other.unit_), range_(other.range_), mode_(other.mode_) {
   if (unit_ != nullptr) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::lease_acquisitions);
+    perf_obs02::mark_current_first(perf_obs02::phase_point::lease_acquire);
+#endif
     unit_->references_.fetch_add(1, std::memory_order_relaxed);
   }
 }
@@ -396,6 +408,13 @@ auto const_buffer_lease::slice(buffer_lease const &source, std::size_t offset,
 void lease::reset() noexcept {
   auto *unit = std::exchange(unit_, nullptr);
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  if (unit != nullptr) {
+    perf_obs02::record(perf_obs02::event::lease_releases);
+    perf_obs02::mark_current_last(perf_obs02::phase_point::lease_release);
+  }
+#endif
+
   range_ = {};
   mode_ = access_mode::read_only;
 
@@ -426,6 +445,10 @@ auto reservation::materialize() noexcept -> lease {
   lease result;
 
   if (auto *unit = std::exchange(unit_, nullptr); unit != nullptr) {
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::record(perf_obs02::event::lease_acquisitions);
+    perf_obs02::mark_current_first(perf_obs02::phase_point::lease_acquire);
+#endif
     // Subtract from the high half (R) and add the same charge to the low
     // half (U). Their sum fits in 32 bits, so U cannot carry into R.
     unit->root_.charges_.fetch_sub((promised - 1) * unit->charge_);

@@ -1,6 +1,16 @@
 find_package(Threads REQUIRED)
 
+option(SCHED_FLOW_PERF_OBS_02 "Build private PERF-OBS-02 counters" OFF)
+
 add_library(sched-flow-memory STATIC)
+if(SCHED_FLOW_PERF_OBS_02)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+     NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    message(FATAL_ERROR "PERF-OBS-02 counters require Linux x86-64")
+  endif()
+  target_sources(sched-flow-memory PRIVATE diagnostic/perf.cpp)
+  target_compile_definitions(sched-flow-memory PRIVATE SCHED_FLOW_PERF_OBS_02)
+endif()
 add_library(sched_flow::memory ALIAS sched-flow-memory)
 set_target_properties(sched-flow-memory PROPERTIES
   EXPORT_NAME memory

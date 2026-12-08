@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": @toolchain_schema_version@,
   "cmake_version": "@CMAKE_VERSION@",
   "compiler": {
     "id": "@CMAKE_CXX_COMPILER_ID@",
@@ -22,5 +22,5 @@
   "compiled_components": {
     "memory": {"exceptions": false, "rtti": true}
   },
-  "optimization": "selected by the producer build configuration"
+  "optimization": "selected by the producer build configuration"@toolchain_diagnostic_marker@
 }

@@ -1,5 +1,9 @@
 #include "kernels.hpp"
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+#include "../../memory/diagnostic/perf.hpp"
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -168,8 +172,16 @@ bool detail::kernel_access::step(void *context) noexcept {
   auto const input = work.bindings.input.bytes();
 
   if (manifest.kind == kernel_kind::affine_f32) {
+    auto segment_elements = kernels::affine_elements;
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    static_assert(kernels::affine_elements ==
+                  perf_obs02::max_affine_segment_elements);
+    // Streaming stores require every segment to retain cache-line alignment.
+    if (manifest.stores == store_mode::temporal)
+      segment_elements = perf_obs02::affine_segment_elements();
+#endif
     auto const size = std::min(work.output.size() - work.cursor,
-                               kernels::affine_elements * sizeof(float));
+                               segment_elements * sizeof(float));
     auto src = input.subspan(work.cursor, size);
     auto dst = work.output.subspan(work.cursor, size);
 
@@ -192,7 +204,13 @@ bool detail::kernel_access::step(void *context) noexcept {
     if (code == nullptr)
       std::terminate();
 
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    const bool first_kernel_sample = perf_obs02::kernel_begin();
+#endif
     code(src, dst, work.options, manifest.stores);
+#if defined(SCHED_FLOW_PERF_OBS_02)
+    perf_obs02::kernel_end(first_kernel_sample);
+#endif
     work.cursor += size;
   } else {
     auto &state = work.probe;

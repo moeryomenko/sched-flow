@@ -95,6 +95,12 @@ def context_for(path, known, recipe):
         Path("include/sched-flow/detail/scope-spawn.hpp"),
     }:
         return ["--tu", "/src/tests/consumer/scope.cpp"], flags[2:]
+    if path in {
+        Path("benchmarks/perf-obs-02/affine.cpp"),
+        Path("benchmarks/perf-obs-02/batch.hpp"),
+        Path("benchmarks/perf-obs-02/observer_test.cpp"),
+    }:
+        flags.append("-DPERF_OBS_02_RUNTIME_COUNTERS")
     if path.as_posix().startswith("tests/static/") or path in {
         Path("tests/consumer/static-child-operations.cpp"),
         Path("tests/consumer/static-queue.cpp"),

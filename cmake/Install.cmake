@@ -224,6 +224,16 @@ if(SCHED_FLOW_ENABLE_TRY_SCHEDULE)
 else()
   configure_file("${CMAKE_CURRENT_LIST_DIR}/features.json.in" "${feature_manifest}" @ONLY)
 endif()
+set(toolchain_schema_version 1)
+set(toolchain_diagnostic_marker "")
+if(SCHED_FLOW_PERF_OBS_02)
+  # The release artifact validator requires schema 1. Instrumented builds
+  # have a distinct, explicitly non-release identity without changing it.
+  set(toolchain_schema_version 0)
+  set(toolchain_diagnostic_marker [=[,
+  "diagnostic_only": "PERF-OBS-02",
+  "release_eligible": false]=])
+endif()
 configure_file("${CMAKE_CURRENT_LIST_DIR}/toolchain.json.in" "${package_build_dir}/toolchain.json" @ONLY)
 
 install(

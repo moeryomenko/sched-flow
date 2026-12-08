@@ -1,4 +1,7 @@
 add_library(sched-flow-hosted STATIC fabric.cpp hosted.cpp)
+if(SCHED_FLOW_PERF_OBS_02)
+  target_compile_definitions(sched-flow-hosted PRIVATE SCHED_FLOW_PERF_OBS_02)
+endif()
 add_library(sched_flow::hosted ALIAS sched-flow-hosted)
 set_target_properties(sched-flow-hosted PROPERTIES
   EXPORT_NAME hosted
