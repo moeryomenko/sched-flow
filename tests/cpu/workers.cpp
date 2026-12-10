@@ -477,6 +477,276 @@ void local_selection_and_steal() {
   check((order == std::array<unsigned, 3>{1, 0, 2}));
 }
 
+void partitioned_queue_reuse() {
+  using enum admission::service_class;
+
+  using enum workers::placement;
+
+  using enum workers::publication;
+
+  std::array cores{admission::core_state{1}, admission::core_state{0}};
+
+  const std::array lanes{workers::lane{0, false}, workers::lane{0, true},
+                         workers::lane{1, false}};
+
+  std::array<workers::slot, 5> slots{};
+  workers::fabric fabric(slots, cores, lanes, {}, {}, 1, {}, {}, {}, 2);
+
+  std::array<unsigned, 6> order{};
+
+  unsigned count{};
+  std::array jobs{event{0, order, &count}, event{1, order, &count},
+                  event{2, order, &count}, event{3, order, &count},
+                  event{4, order, &count}, event{5, order, &count}};
+  auto first = jobs[0].work(normal, vector);
+
+  first.reserved = true;
+
+  auto second = jobs[1].work(normal, vector);
+
+  second.reserved = true;
+
+  auto blocked = jobs[2].work(normal, vector);
+
+  blocked.ready = false;
+
+  check(fabric.publish(first) == accepted &&
+        fabric.publish(second) == accepted);
+
+  check(slots[1].occupied().item.context == &jobs[0] &&
+        slots[0].occupied().item.context == &jobs[1]);
+
+  check(fabric.publish(blocked) == accepted);
+  check(fabric.publish(blocked) == invalid);
+  check(fabric.publish(jobs[3].work(normal)) == accepted);
+  check(fabric.publish(jobs[4].work(normal, vector)) == accepted);
+  check(slots[4].occupied().item.context == &jobs[2] &&
+        slots[3].occupied().item.context == &jobs[3] &&
+        slots[2].occupied().item.context == &jobs[4]);
+
+  check(fabric.drive(0, 0ns).progressed);
+  check(fabric.publish(first) == invalid);
+
+  auto reserved = jobs[5].work(normal);
+
+  reserved.reserved = true;
+
+  check(fabric.publish(reserved) == full); // The only free slot is ordinary.
+  check(fabric.publish(jobs[5].work(normal)) == accepted);
+  check(fabric.drive(1, 0ns).progressed);
+  check(fabric.drive(1, 0ns).progressed);
+  check(fabric.drive(1, 0ns).progressed);
+  check(fabric.drive(1, 0ns).progressed);
+  check(!fabric.drive(1, 0ns).progressed);
+  check(fabric.ready(&jobs[2]));
+  check(fabric.drive(1, 0ns).progressed);
+
+  check((order == std::array<unsigned, 6>{3, 0, 4, 5, 1, 2}));
+}
+
+void sparse_membership_wraparound() {
+  using enum admission::service_class;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 130> slots{};
+  workers::fabric fabric(slots, cores, lanes, {}, {}, 1, {}, {});
+
+  std::array<unsigned, 131> order{};
+
+  unsigned count{};
+
+  std::array<event, 130> jobs{};
+  for (std::size_t i = 0; i != jobs.size(); ++i) {
+    jobs[i] = {static_cast<unsigned>(i), order, &count};
+    auto work = jobs[i].work(normal, i % 2 == 0 ? workers::placement::task
+                                                : workers::placement::vector);
+
+    work.ready = false;
+
+    check(fabric.publish(work) == workers::publication::accepted);
+  }
+
+  check(fabric.ready(&jobs[129]));
+  check(fabric.drive(0, 0ns).progressed);
+
+  auto reused = jobs[129].work(normal);
+  check(fabric.publish(reused) == workers::publication::accepted);
+  check(fabric.ready(&jobs[63]) && fabric.stop(&jobs[64]));
+  check(fabric.drive(0, 0ns).progressed);
+  check(fabric.drive(0, 0ns).progressed);
+  check(fabric.drive(0, 0ns).progressed);
+
+  check(count == 4 && order[0] == 129 && order[1] == 64 && order[2] == 129 &&
+        order[3] == 63);
+
+  fabric.cancel_application();
+
+  fabric.finish();
+  while (count != order.size())
+    check(fabric.drive(0, 0ns).progressed);
+
+  check(fabric.drive(0, 0ns).retired);
+}
+
+void refreshed_control_and_claim() {
+  using enum admission::service_class;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 3> slots{};
+
+  admission::configuration_policy policy{};
+
+  policy.root = {{1, 0, 0, 0}, {1, 0, 0, 0}};
+  policy.classes[static_cast<std::size_t>(normal)] = policy.root;
+
+  workers::fabric fabric(slots, cores, lanes, policy, {2, 0, 0, 0}, 1, {}, {});
+
+  std::array<unsigned, 3> order{};
+
+  unsigned count{};
+  event old{0, order, &count};
+  auto expired = old.work(normal);
+
+  expired.plan.deadline = 0ns;
+
+  unsigned executions{};
+  struct request {
+    unsigned &executions;
+    event done;
+  } changed{executions, {1, order, &count}};
+  workers::work work{
+      {normal, {2, 0, 0, 0}, {}},
+      workers::placement::vector,
+      &changed,
+      +[](void *data) noexcept { ++static_cast<request *>(data)->executions; },
+      +[](void *data, workers::outcome result) noexcept {
+        auto &done = static_cast<request *>(data)->done;
+
+        done.work(normal).complete(&done, result);
+      }};
+
+  check(fabric.publish(expired) == workers::publication::accepted);
+  check(fabric.publish(work) == workers::publication::accepted);
+  check(fabric.drive(0, 0ns).progressed &&
+        old.result == workers::outcome::expired);
+
+  policy.root.burst[0] = 2;
+  policy.classes[static_cast<std::size_t>(normal)] = policy.root;
+
+  check(fabric.reconfigure(policy, 0ns).has_value());
+  check(!fabric.drive(0, 0ns).progressed);
+  check(fabric.drive(0, 1s).progressed);
+
+  check(executions == 1 && changed.done.result == workers::outcome::rejected);
+
+  event revalidated{2, order, &count};
+  auto claim = revalidated.work(normal);
+
+  claim.plan.charge[0] = 1;
+
+  struct change_on_check {
+    workers::fabric &fabric;
+    workers::work &work;
+  } state{fabric, claim};
+  claim.stop = {&state, +[](void const *data) noexcept {
+                  const auto &state =
+                      *static_cast<change_on_check const *>(data);
+
+                  check(state.fabric.publish(state.work) ==
+                        workers::publication::invalid);
+                  check(!state.fabric.ready(state.work.context));
+                  check(state.fabric.reconfigure({}, 2s).has_value());
+
+                  return false;
+                }};
+
+  check(fabric.publish(claim) == workers::publication::accepted);
+  check(!fabric.drive(0, 2s).progressed);
+  check(fabric.stop(&revalidated));
+  check(fabric.drive(0, 2s).progressed);
+
+  check(revalidated.result == workers::outcome::stopped);
+
+  check(count == 3 && !fabric.drive(0, 2s).progressed);
+}
+
+void retirement_queue_handshake(bool early) {
+  using enum admission::service_class;
+
+  using sched_flow::control::operation_control;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, false}, workers::lane{0, true},
+                   workers::lane{0, true}};
+
+  std::array<workers::slot, 2> slots{};
+
+  workers::fabric fabric(slots, cores, lanes, {}, {}, 1, {}, {});
+  struct operation {
+    workers::fabric &fabric;
+    bool early;
+    unsigned completed{};
+    std::optional<operation_control::drain_ref> delayed;
+    auto work() noexcept -> workers::work {
+      return {{normal, {}, {}},
+              workers::placement::vector,
+              this,
+              nullptr,
+              +[](void *data, workers::outcome result) noexcept {
+                auto &self = *static_cast<operation *>(data);
+
+                check(result == workers::outcome::value);
+
+                if (++self.completed == 1) {
+                  auto reuse = self.work();
+
+                  reuse.view = workers::placement::task;
+                  reuse.retire = nullptr;
+
+                  check(self.fabric.publish(reuse) ==
+                        workers::publication::accepted);
+                }
+              },
+              {},
+              0,
+              true,
+              +[](void *data, operation_control::drain_ref &&ack) noexcept {
+                auto &self = *static_cast<operation *>(data);
+
+                if (self.early)
+                  std::move(ack).complete();
+                else
+                  self.delayed.emplace(std::move(ack));
+
+                check(!self.fabric.drive(2, 0ns).progressed);
+                check(self.fabric.publish(self.work()) ==
+                      workers::publication::invalid);
+              }};
+    }
+  } job{fabric, early, 0, {}};
+  check(fabric.publish(job.work()) == workers::publication::accepted);
+
+  check(fabric.drive(1, 0ns).progressed && job.completed == 0);
+  if (!early) {
+    check(!fabric.drive(1, 0ns).progressed);
+    check(fabric.publish(job.work()) == workers::publication::invalid);
+    std::move(*job.delayed).complete();
+  }
+
+  check(!fabric.drive(0, 0ns).progressed);
+  check(fabric.drive(1, 0ns).progressed && job.completed == 1);
+  check(fabric.drive(0, 0ns).progressed && job.completed == 2);
+  fabric.finish();
+  check(fabric.drive(2, 0ns).retired);
+}
+
 void placement_skips_disabled_core() {
   using enum admission::service_class;
 
@@ -1821,6 +2091,16 @@ int main(int argc, char **argv) {
   accumulation();
 
   local_selection_and_steal();
+
+  partitioned_queue_reuse();
+
+  sparse_membership_wraparound();
+
+  refreshed_control_and_claim();
+
+  retirement_queue_handshake(true);
+
+  retirement_queue_handshake(false);
 
   placement_skips_disabled_core();
 

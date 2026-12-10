@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -74,9 +75,20 @@ struct delivery {
 class fabric;
 
 struct slot {
+  using index = std::uint16_t;
+  static constexpr index absent = std::numeric_limits<index>::max();
+  enum class queue : std::uint8_t {
+    task,
+    vector,
+    control,
+    claimed,
+    retirement,
+    none
+  };
+
   struct record {
-    record(fabric &owner, admission::ledger &ledger, work descriptor,
-           admission::tick entered, lane fallback,
+    record(fabric &owner, slot &storage, admission::ledger &ledger,
+           work descriptor, admission::tick entered, lane fallback,
            std::uint64_t order) noexcept;
 
     static void transfer(void *self) noexcept;
@@ -84,12 +96,13 @@ struct slot {
     [[nodiscard]] auto admitted_segment() noexcept -> admission::segment &;
 
     fabric &owner;
+    slot &storage;
     work item;
     lane fallback;
     admission::tick entered;
     std::uint64_t order;
     unsigned bypassed{};
-    bool active{};
+    queue membership{queue::none};
     bool stopped{};
     bool retiring{};
     bool retirement_submitted{};
@@ -103,6 +116,14 @@ struct slot {
   };
   [[nodiscard]] auto occupied() noexcept -> record &;
   std::optional<record> entry;
+
+private:
+  friend class fabric;
+  index previous{absent};
+  index next{absent};
+  // Slots with indices equal to an owner number hold that owner's metadata.
+  std::array<index, 3> heads{absent, absent, absent};
+  std::array<index, 2> first_free{absent, absent};
 };
 
 struct drive_result {
@@ -202,6 +223,22 @@ public:
 private:
   friend struct slot::record;
   using record = slot::record;
+  using index = slot::index;
+  using queue = slot::queue;
+  static constexpr auto absent = slot::absent;
+  struct index_set {
+    void insert(index slot) noexcept;
+    void erase(index slot) noexcept;
+    [[nodiscard]] bool contains(index slot) const noexcept;
+    [[nodiscard]] auto next(std::size_t first = 0) const noexcept -> index;
+    void clear() noexcept { used_words = 0; }
+
+    static constexpr unsigned word_bits = 64;
+    static constexpr auto word_count = (max_slots + word_bits - 1) / word_bits;
+    static_assert(word_count <= word_bits);
+    std::array<std::uint64_t, word_count> words;
+    std::uint64_t used_words{};
+  };
   struct selection {
     slot *chosen{};
     bool execute{};
@@ -215,9 +252,13 @@ private:
     std::optional<admission::tick> wake{};
     slot *turn{};
     std::size_t turn_core{};
+    // A provisional dispatch can temporarily change the classification
+    // used for wake routing without moving the underlying queue entry.
+    index_set extra_control;
+    index_set extra_payload;
   };
   struct pending_dispatch {
-    std::size_t core;
+    std::size_t worker;
     admission::plan const &plan;
     std::optional<grants::token> grant;
   };
@@ -235,9 +276,25 @@ private:
   };
 
   [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
+  [[nodiscard]] auto index_of(slot const &item) const noexcept -> index;
+  [[nodiscard]] auto owner_of(index item) const noexcept -> std::size_t;
+  [[nodiscard]] auto find_identity(void const *identity) noexcept -> record *;
+  [[nodiscard]] auto choose_free(work const &item) const noexcept -> index;
+  void take_free(index item, bool reserved) noexcept;
+  void return_free(index item, bool reserved) noexcept;
+  void set_queue(slot &item, queue destination) noexcept;
+  void mark_stopped(record &entry) noexcept;
+  void queue_retirement(slot &item) noexcept;
+  static auto pending_queue(record const &entry) noexcept -> queue;
+  [[nodiscard]] auto queued(queue kind) const noexcept -> index_set const &;
+  [[nodiscard]] auto next_pending(std::size_t first,
+                                  bool vector = true) const noexcept -> index;
+  [[nodiscard]] auto next_assessment(std::size_t first) const noexcept -> index;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
+  void prepare_readiness(readiness &state,
+                         std::optional<pending_dispatch> committing) noexcept;
   void inspect(readiness &state,
                std::optional<pending_dispatch> committing = {},
                bool allow_recall = true) noexcept;
@@ -255,7 +312,10 @@ private:
                      wake_batch *wakes = nullptr) noexcept;
   static void notify_waiter(waiter &waiting, wake_batch *wakes) noexcept;
   void publish_usage() noexcept;
-  void spend_permit(readiness &current, std::size_t core) const noexcept;
+  [[nodiscard]] auto core_permits(readiness const &current,
+                                  std::size_t worker) const noexcept
+      -> std::uint32_t;
+  void spend_permit(readiness &current, std::size_t worker) const noexcept;
   void release_wake(std::size_t worker) noexcept;
   void update_timer(std::optional<admission::tick> due,
                     wake_batch *wakes) noexcept;
@@ -277,6 +337,9 @@ private:
   std::size_t reserved_slots_;
   std::span<admission::core_state const> cores_;
   std::span<lane const> lanes_;
+  std::array<index_set, 3> scheduled_;
+  std::array<index_set, 2> free_;
+  index_set identities_;
   std::array<std::size_t, max_lanes> core_representative_{};
   service_policy service_;
   std::array<unsigned, admission::class_count> remaining_;

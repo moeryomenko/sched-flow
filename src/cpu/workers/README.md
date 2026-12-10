@@ -18,11 +18,17 @@ validation and storage-account integration for managed-flow stages are
 separate integration work.
 
 Publication attempts the queue gate once and either reserves a slot or rejects
-the operation. The bounded slot array divides into interleaved owner queues.
-Remote publication rotates across compatible owners, using other free slots
-when their queues are full. A lane with a zero core permit limit can process
-control, but is never a placement fallback. Each drive has a bounded rotating
-scan of the shared index and can take compatible work from another owner.
+the operation. The stable slot arena has separate indexes for ordinary and
+reserved free slots and one identity index for all occupied slots. Each
+storage owner has intrusive task-pending, vector-pending and control queues.
+Each queue family has an ordered slot index for traversal across owners.
+Publication rotates across compatible owners, using other free slots when
+their storage is full. A lane with a zero core permit limit can process
+control. Payload placement requires a compatible lane with a usable limit.
+Assessment merges pending entries with unfrozen control entries in ascending
+slot order. Selection and wake routing traverse the relevant queues in cyclic
+slot order and can take compatible work from another owner. A task-only
+lane skips vector-pending entries during selection.
 Locality wins only a tie between unaged requests. The scan considers control
 between useful work, then deadline/priority within eligible classes with
 positive weighted quotas. Age or a bounded count of bypasses takes precedence
@@ -41,6 +47,10 @@ the current class and root balances and core and global permit counts.
 An in-flight payload wake is counted in later plans until the worker
 rechecks or the item loses eligibility. No wake spends real ledger credits
 or acquires an active permit; only commit does that.
+All sibling lanes look up the same projected counter through their validated
+core group representative. Reserving a wake subtracts one global permit and
+one permit from that group. The imminent dispatch is charged to that same
+projection before accounting for routed wakes.
 Stop and RET acknowledgement can wake a control lane independently of
 payload permits. One parked lane owns the earliest actionable refill or
 deadline timeout; on expiry, an incompatible timer owner routes progress
@@ -48,9 +58,10 @@ to a compatible parked lane. Assigning work to the timer owner transfers
 the timer to another parked lane if needed. The gate and recheck close the
 publish-to-park race. Full retirement notifies every parked worker to exit.
 
-The queue gate serializes ledger probes, commits and settlements
-from this fabric, so these attempts cannot contend on a separately owned ledger
-gate. No receiver, payload or retirement transfer runs under either gate.
+The queue gate serializes ledger sessions, commits and settlements from this
+fabric. Each inspection prepares the ledger once. Any recall that changes
+state requires a fresh inspection. No receiver, payload or retirement
+transfer runs under either gate.
 
 Each queue slot owns one SAFE publication/work reference through its ledger
 segment. Dispatch commits the entire plan on the actual lane immediately
@@ -63,8 +74,13 @@ cleanup with the publisher. `stop()` and `ready()` are provider control calls
 and may take the short queue gate; they are not a protected generic stop
 callback thunk. The hosted schedule sender observes stop without registration.
 
-The fabric freezes the segment's outcome before handing off callback
-retirement. It moves the detached delivery action out of the slot via the SAFE
+Queued control outcomes can refresh before a lane claims them. A provisional
+wake inspection can temporarily route a different classification while the
+original queue entry remains in place. The fabric freezes the segment's
+outcome before handing off callback retirement. The record stays occupied
+outside the scheduling queues until both retirement submission and
+acknowledgement have occurred, in either order. The fabric moves the detached
+delivery action out of the slot via the SAFE
 finalizer and releases the slot before calling a receiver. Successful data
 delivery after asynchronous retirement uses a compatible lane. The pool's
 close path never needs an ordinary slot: `finish()` rejects new work and
