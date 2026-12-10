@@ -1,5 +1,6 @@
 #include "../cpu-workloads/contention_fixture.hpp"
 
+#include <sched-flow/memory/adaptive.hpp>
 #include <sched-flow/memory/worker.hpp>
 
 #include <atomic>
@@ -49,15 +50,31 @@ unsigned drain(mem::worker_resource &resource, unsigned expected) {
 }
 
 void run(std::string_view route, std::string_view traffic, unsigned rounds,
-         std::span<const int> cpus, bool retire_pending) {
+         std::span<const int> cpus, bool retire_pending, bool adaptive) {
   const auto workers = static_cast<unsigned>(cpus.size());
 
   const unsigned width = traffic == "bursty" ? 64 : 8;
   const auto objects_per_round = traffic == "bursty" ? width / 8 : width;
 
-  std::vector<std::unique_ptr<mem::worker_resource>> resources;
-  for (unsigned i = 0; i < workers; ++i)
-    resources.push_back(std::make_unique<mem::worker_resource>());
+  std::unique_ptr<mem::adaptive_cache> cache;
+
+  std::vector<std::shared_ptr<mem::worker_resource>> resources;
+
+  if (adaptive) {
+    constexpr std::size_t per_owner = 64 * 1024;
+
+    mem::adaptive_cache_options options;
+
+    options.workers = workers;
+    options.budget = (workers + 1) * per_owner;
+    options.minimum = per_owner / 2;
+    cache = std::make_unique<mem::adaptive_cache>(options);
+    auto const handles = cache->workers();
+    resources.assign(handles.begin(), handles.end());
+  } else {
+    for (unsigned i = 0; i < workers; ++i)
+      resources.push_back(std::make_shared<mem::worker_resource>());
+  }
 
   std::vector<item> objects(workers * width);
   std::vector<worker_stats> stats(workers);
@@ -274,6 +291,9 @@ void run(std::string_view route, std::string_view traffic, unsigned rounds,
   std::cout << "{\"schema_version\":1,\"route\":\"" << route
             << "\",\"traffic\":\"" << traffic << "\",\"rounds\":" << rounds
             << ",\"wall_ns\":" << elapsed.wall.count();
+  if (adaptive)
+    std::cout << ",\"adaptive\":true";
+
   if (retire_pending) {
     std::cout << ",\"retirement\":{\"owner\":0,\"deferred\":" << deferred
               << ",\"successor_collected\":" << successor_collected
@@ -315,15 +335,17 @@ int main(int argc, char **argv) {
   try {
     if (argc != 6 && argc != 7)
       throw std::invalid_argument("usage: remote-free ROUTE TRAFFIC ROUNDS "
-                                  "WORKERS CPU_LIST [retire-pending]");
+                                  "WORKERS CPU_LIST [retire-pending|adaptive]");
 
     const std::string_view route{argv[1]}, traffic{argv[2]};
     const auto rounds = cf::number(argv[3], 4096);
     const auto workers = cf::number(argv[4], 32);
+    const std::string_view mode = argc == 7 ? argv[6] : "";
+    const bool retire_pending = mode == "retire-pending";
 
-    const bool retire_pending = argc == 7;
-    if ((retire_pending &&
-         (std::string_view{argv[6]} != "retire-pending" || route != "ring")) ||
+    const bool adaptive = mode == "adaptive";
+    if ((argc == 7 && !retire_pending && !adaptive) ||
+        (retire_pending && route != "ring") ||
         (route != "local" && route != "ring" && route != "many-to-one" &&
          route != "one-to-many") ||
         (route != "local" && workers < 2) ||
@@ -331,7 +353,7 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("invalid remote-free configuration");
 
     run(route, traffic, rounds, cf::worker_cpus(argv[5], workers),
-        retire_pending);
+        retire_pending, adaptive);
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

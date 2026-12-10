@@ -28,6 +28,10 @@ from before the earliest free call to the end of the drain. The
 fixture rejects any batch with incomplete remote return
 accounting.
 
+Append `adaptive` to use the adaptive worker cache with the same remote
+traffic and exact collection check. This mode reports owner collection time
+for adaptive slab draining and credit accounting.
+
 Append `retire-pending` to a ring command to leave owner zero's last
 active batch pending at retirement. A separate successor binds the
 same resource, drains the exact batch, and checks for extra pending
