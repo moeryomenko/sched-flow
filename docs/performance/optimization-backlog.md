@@ -20,7 +20,7 @@
 | Evidence status | `INCONCLUSIVE` |
 
 This investigation has priority because producer-lag failures reduce the
-usable evidence for subsequent CPU comparisons. See [the local results](research-results.md).
+usable evidence for subsequent CPU comparisons. See [the archived local results](archive/research-results.md).
 
 ## PERF-OBS-02 · Attribute registered VES affine cost
 

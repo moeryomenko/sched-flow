@@ -1,34 +1,26 @@
 # PERF-OBS-02 diagnostic (in progress)
 
-See [REPORT.md](REPORT.md) for the evidence inventory, base call graph,
-disassembly notes, and separation of historical results, new checks, model
-status, and hypotheses.
+See the [archived report](../archive/perf-obs-02-report.md) for the evidence
+inventory, base call graph, disassembly notes, and separation of historical
+results, new checks, model status, and hypotheses.
 
 This separate development fixture does not feed the release scorer. It calls
 the private AVX2 function linked from the same hosted archive as registered
 dispatch. The historical `cpu-workloads/lifecycle.cpp` stays unchanged.
 
-The historical comparison in `research-results.md` reported 12 corrected
+The [historical comparison](../../docs/performance/archive/research-results.md)
+reported 12 corrected
 pairs, 1,310,720 elements per operation, and 128 operations per arm on a
 fixed logical CPU. VES/TS throughput was 0.197 (95% interval 0.194–0.202)
 and process CPU per completion was 5.076 (4.949–5.188); both gates failed.
 The standalone cycle recording has 387 VES and 107 TS samples, including
 setup and verification, and cannot attribute those differences to a cause.
 No new qualified performance measurements, empirical regression fit, or
-parity conclusion exist for this diagnostic. `model.py` is an additive
-analysis tool for raw exploratory and held-out JSONL receipts. It reports
-excluded rows, feature correlations, QR rank diagnostics, fitted coefficients,
-and held-out errors when adequate identifiable input exists. It labels the
-fit descriptive rather than causal. Its synthetic unit tests do not count as
-measured performance evidence. Each row must include distinct `cohort_id` and
-`sample_id` fields and an `analysis_stratum` with the arm, cache protocol,
-runtime hook state, binary and compiler flag hashes, CPU mask, topology,
-governor, cgroup limits, workload seed, and placement. The analyzer checks
-that caller-provided metadata is complete and consistent across the fit, but
-does not authenticate those assertions. Current fixture receipts do not carry
-that envelope, so they are excluded until an evidence pipeline records and
-verifies it. A fitted status from manually relabeled receipts cannot establish
-an independent held-out cohort.
+parity conclusion exist for this diagnostic. The former cost-model analyzer
+and its synthetic tests were removed: no fixture receipt supplied its required
+cohort and environment envelope, and no build, release, or benchmark runner
+consumed the analysis output. The live diagnostic fixture and its correctness,
+placement, timing, counter, and build-evidence tests remain active.
 
 At base `b85c813c99dbea19683d7404c73eb74452b619c3`, the historical driver is
 `benchmarks/cpu-workloads/lifecycle.cpp:146-175,192-210,256-361`. Registration

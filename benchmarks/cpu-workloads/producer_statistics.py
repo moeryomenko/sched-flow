@@ -14,24 +14,6 @@ def nearest_rank_sorted(values, proportion):
     return values[index]
 
 
-def nearest_rank(values, proportion):
-    return nearest_rank_sorted(sorted(values), proportion)
-
-
-def valid_producer_metadata(diagnostic):
-    metadata = next(
-        (
-            line.split(",")
-            for line in diagnostic.splitlines()
-            if line.startswith("producer_diag_meta,")
-        ),
-        None,
-    )
-    if metadata is None or len(metadata) != 19 or metadata[16] != "1":
-        return None
-    return metadata
-
-
 def bootstrap_mean_interval(values, rng):
     if len(values) < MINIMUM_PAIRS:
         return None

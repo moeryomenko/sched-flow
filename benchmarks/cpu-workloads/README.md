@@ -68,22 +68,19 @@ monotonic values come from perf's trace clock. Do not use this diagnostic as
 release evidence or as proof of a performance improvement. The original
 scorer and its gates remain authoritative.
 
-`producer_overhead.py` runs randomized, counterbalanced on/off pairs with
-independent fixture seeds and saves raw outputs to a new directory. Its
-development capture gate is not the research scorer. All attempts, including
-invalid pairs, remain in the receipts. An interval from one pair is not
-meaningful; sparse samples and measurements from a noisy host are descriptive.
-
-`producer_pacing.py` compares one pacing arm with baseline using randomized
-order within fresh process pairs. Use independent pilot seeds to choose a
-hybrid window, record that choice, then use a new seed for held-out pairs:
+Use `producer_matrix.py` for diagnostic on/off and pacing comparisons.
+It runs fresh process pairs in a counterbalanced order and saves every
+attempt. Use independent pilot seeds to choose a hybrid window, record that
+choice, and use a new seed for held-out pairs.
 
 ```sh
-python3 -B benchmarks/cpu-workloads/producer_pacing.py "$bin" \
-  "$out/pilot-hybrid-25us" --arm hybrid --spin-ns 25000 \
+python3 -B benchmarks/cpu-workloads/producer_matrix.py "$bin" \
+  "$out/diagnostic-overhead" --comparison instrumentation --phase pilot
+python3 -B benchmarks/cpu-workloads/producer_matrix.py "$bin" \
+  "$out/pilot-hybrid-25us" --comparison pacing --arm hybrid --spin-ns 25000 \
   --pairs 30 --seed 817294 --phase pilot
-python3 -B benchmarks/cpu-workloads/producer_pacing.py "$bin" \
-  "$out/held-out-hybrid-25us" --arm hybrid --spin-ns 25000 \
+python3 -B benchmarks/cpu-workloads/producer_matrix.py "$bin" \
+  "$out/held-out-hybrid-25us" --comparison pacing --arm hybrid --spin-ns 25000 \
   --pairs 30 --seed 912743 --phase held-out
 ```
 
@@ -96,7 +93,9 @@ order, one-attempt behavior, and original scorer gates.
 
 `producer_matrix.py` preserves frozen offers across counterbalanced pairs and
 records host context before and after each block. It supports sparse,
-periodic, bursty, and saturated arrivals; TS-only, VES-only, mixed, and
+periodic, bursty, and saturated arrivals. `--schedule fixed-spacing`
+retains the generated arrivals from `--spacing-ns`. It supports TS-only,
+VES-only, mixed, and
 affine-chase work; warm/cold cache preparation; sibling load and placement;
 timer slack; demand/next prefetch; pacing; instrumentation; and traced versus
 untraced runs. Use `--phase pilot` and `--phase held-out` to label independent

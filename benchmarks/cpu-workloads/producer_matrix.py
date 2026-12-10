@@ -23,7 +23,7 @@ TRACE_EVENTS = (
     "sched:sched_waking",
     "sched:sched_process_exit",
 )
-SCHEDULES = ("sparse", "periodic", "bursty", "saturated")
+SCHEDULES = ("sparse", "periodic", "bursty", "saturated", "fixed-spacing")
 
 
 def apply_schedule(fixture, schedule):
@@ -42,6 +42,8 @@ def apply_schedule(fixture, schedule):
             (index // 4) * 8_000_000 + (index % 4) * 100_000
             for index in range(len(result["offers"]))
         ]
+    elif schedule == "fixed-spacing":
+        offsets = [offer["offer_ns"] for offer in result["offers"]]
     else:
         offsets = [0] * len(result["offers"])
 
@@ -511,6 +513,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2:
         parser.error("pairs must be an even number of at least two")
+    if not 0 <= args.throughput_margin_percent < float("inf"):
+        parser.error("throughput regression margin must be finite and nonnegative")
     if (
         args.comparison == "pacing"
         and args.arm == "hybrid"

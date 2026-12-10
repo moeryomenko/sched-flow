@@ -22,7 +22,7 @@ were `INCONCLUSIVE`. The frozen configuration and all attempted captures
 are stored locally in
 `.agent/tasks/sched-flow-9kt.4/local-baseline-final/`. The initial
 qualification failure and earlier stopped attempt have separate retained
-directories. See [the reproduction commands](experiment-protocol.md).
+directories. See [the reproduction commands](../experiment-protocol.md).
 
 A repeat of the same frozen inputs verified the final evidence writer.
 It retained 16 receipts and a hardware capability manifest with its own

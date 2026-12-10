@@ -17,8 +17,7 @@ from producer_matrix import (
 from cpu_workloads import classes
 from producer_statistics import (
     bootstrap_mean_interval,
-    nearest_rank,
-    valid_producer_metadata,
+    nearest_rank_sorted,
 )
 
 
@@ -92,26 +91,25 @@ class ProducerMatrixTest(unittest.TestCase):
                 )
         self.assertEqual(self.fixture, original)
 
+    def test_fixed_spacing_preserves_supplied_arrivals_and_deadlines(self):
+        for index, offer in enumerate(self.fixture["offers"]):
+            offer["offer_ns"] = index * 3_000_000
+            offer["deadline_ns"] = offer["offer_ns"] + 2_000_000
+
+        result = apply_schedule(self.fixture, "fixed-spacing")
+
+        self.assertEqual(result["offers"], self.fixture["offers"])
+        self.assertEqual(result["window_ns"], self.fixture["window_ns"])
+
     def test_nearest_rank_matches_producer_p99_definition(self):
-        self.assertEqual(nearest_rank([8, 1, 2, 3], 0.50), 2)
-        self.assertEqual(nearest_rank([8, 1, 2, 3], 0.99), 8)
-        self.assertIsNone(nearest_rank([], 0.99))
+        self.assertEqual(nearest_rank_sorted([1, 2, 3, 8], 0.50), 2)
+        self.assertEqual(nearest_rank_sorted([1, 2, 3, 8], 0.99), 8)
+        self.assertIsNone(nearest_rank_sorted([], 0.99))
 
     def test_bootstrap_interval_keeps_minimum_pair_count(self):
         values = [5] * 30
         self.assertEqual(bootstrap_mean_interval(values, random.Random(7)), [5, 5])
         self.assertIsNone(bootstrap_mean_interval(values[:-1], random.Random(7)))
-
-    def test_metadata_validity_uses_validity_field_not_spin_window(self):
-        fields = ["producer_diag_meta"] + ["0"] * 18
-        fields[16] = "1"
-        fields[17] = "sleep-until"
-        fields[18] = "0"
-        valid = ",".join(fields)
-        self.assertEqual(valid_producer_metadata(valid), fields)
-
-        fields[16] = "0"
-        self.assertIsNone(valid_producer_metadata(",".join(fields)))
 
     def test_tail_summary_keeps_small_sample_count_and_gate_fraction(self):
         result = summarize_samples([1, 2, 3, 251_000, 300_000])

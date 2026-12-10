@@ -37,9 +37,6 @@ if(BUILD_TESTING)
   add_test(NAME perf-obs-02.build-evidence
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_build_evidence.py")
   set_tests_properties(perf-obs-02.build-evidence PROPERTIES LABELS unit TIMEOUT 20)
-  add_test(NAME perf-obs-02.cost-model
-    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_model.py")
-  set_tests_properties(perf-obs-02.cost-model PROPERTIES LABELS unit TIMEOUT 20)
   add_executable(perf-obs-02-notify-test notify_test.cpp)
   target_link_libraries(perf-obs-02-notify-test PRIVATE sched_flow::runtime)
   target_compile_features(perf-obs-02-notify-test PRIVATE cxx_std_23)

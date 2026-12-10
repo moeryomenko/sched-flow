@@ -30,7 +30,7 @@ for review.
 - [Hardware capability manifest](hardware-capabilities.md)
 - [Profiling scope and commands](profiling.md)
 - [Experiment reproduction and evidence](experiment-protocol.md)
-- [Local research results](research-results.md)
+- [Archived local research results](archive/research-results.md)
 - [Prioritized performance investigations](optimization-backlog.md)
 - [Independent review](independent-review.md)
 - [Comparative fixture protocol](comparative.md)

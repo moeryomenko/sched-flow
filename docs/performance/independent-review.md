@@ -27,7 +27,7 @@ Lead verification ran the Clang native build's CTest suite (119 passed),
 the GCC preset's suite (45 passed), and the benchmark Python suite
 (195 collected, 28 fixture-dependent skips). The corrected runner also
 passed its nine focused tests after the full lead Python run. The local
-performance verdict is `INCONCLUSIVE`. See [the recorded results](research-results.md).
+performance verdict is `INCONCLUSIVE`. See [the archived results](archive/research-results.md).
 
 ## Runtime, memory, I/O, and comparative fixtures
 

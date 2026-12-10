@@ -4,65 +4,117 @@ Inputs: [lab inventory](../docs/platforms/lab-inventory.md) and
 `specs/sched_flow.spec.md` §§33 and 35.6 (SHA-256
 `54ce8208cb7962ccc5edaa41596fb5bd7d3df36cf0053091bd9ec9449ba56669`).
 
-## Local calibration
+## Maintained benchmark families
 
-Run on the authorized Arch Linux x86-64 host with CPython 3.10+ and the
-standard library. From the repository root, no project build is needed:
+| Family | Active entry points | Disposition and consumers |
+|---|---|---|
+| Task scheduler | `cpu-workloads/cpu_workloads.py`, `memory/` scheduler fixtures | Keep: open-loop CPU replay feeds producer diagnostics and release evidence; memory fixtures cover resource scheduling and allocation behavior. |
+| Vector scheduler | `perf-obs-02/`, `scan.py`, matched VES fixtures | Keep: matched-kernel and release workloads exercise registered vector dispatch. |
+| Allocator | `memory/allocator_reference.cpp` and its Python comparison runner | Keep: matched external allocator comparisons and memory regression fixtures. |
+| Mixed TS/VES and SMT | `cpu-workloads/producer_matrix.py`, `saturated_smt.cpp` and matrix utilities | Keep: open-loop class accounting and the existing permit-controller workload are distinct coverage. Producer result validation/statistics are merged in `cpu-workloads/producer_statistics.py`. |
+| I/O scheduler | `io-workloads/replay.py` and native FILE/TCP adapters | Keep: release and development consumers exercise existing I/O behavior; this task adds no missing I/O functionality. |
 
-```sh
-out=$(mktemp -d)
-for split in calibration evaluation; do
-  for repeat in 0 1 2; do
-    python3 -B benchmarks/load.py "$split" "$repeat" > "$out/$split-$repeat.trace.json"
-    timeout 15s python3 -B benchmarks/calibrate.py "$out/$split-$repeat.trace.json" \
-      > "$out/$split-$repeat.run.json"
-    python3 -B benchmarks/evaluate.py "$out/$split-$repeat.trace.json" \
-      "$out/$split-$repeat.run.json" > "$out/$split-$repeat.summary.json"
-  done
-done
-```
+Release preflight, its manifest, frozen methodology checks, and their test
+fixtures remain active. Historical reports are archived under `archive/`;
+their former links are redirected. The unused PERF-OBS-02 cost-model analyzer
+and Python FIFO simulator were removed after confirming they had no benchmark
+or release consumers. All native workload scenarios, benchmark executable
+targets, and release consumers remain. Producer statistics are centralized in
+one shared helper.
 
-Use fresh processes and keep all runs and trace hashes. A replay uses an
-absolute monotonic offer schedule independent of completions. A late producer
-does not shift arrivals: the runner records actual submission time and the
-evaluator counts every scheduled offer, including offers never submitted
-before the cutoff. The evaluator is a separate process and checks that every
-run matches the exact input bytes. Summary quantiles use nearest rank.
+## Cross-cutting asset disposition
 
-The reference has one worker, FIFO for all jobs, 32 waiting slots plus one
-running slot, immediate rejection when full, and expiration at dispatch
-when the deadline has passed. Running work finishes without preemption.
-The observation cutoff is fixed; work still queued at cutoff is not drained,
-and results from the last running job after cutoff are censored. Before the
-clock starts, build an 8 MiB sequential byte array and a 1 MiB randomized
-single-cycle index array (seed from the trace) and warm each kernel 32 times.
-Jobs use a byte sum across a 16 KiB sequential window or 8,192 dependent
-index loads. These are interpreter-level workload proxies on one worker.
-The producer thread and worker contend for the GIL on ordinary CPython;
-their lateness and CPU totals include harness overhead. Process peak RSS
-also includes setup, trace and observation storage. The payload-byte field
-is explicit array capacity; it excludes scheduler objects and allocator
-overhead. CPU time and fault deltas cover producer start through worker and
-producer exit, including a possible final in-flight job beyond the cutoff;
-they exclude setup and serialization.
+| Disposition | Assets | Consumers and decision |
+|---|---|---|
+| Keep | All remaining scripts, native fixtures, tests, and runners under `cpu-workloads/`, `io-workloads/`, `memory/`, `pressure-workloads/`, `scan/`, `perf-obs-02/`, `sample-workloads/`, `paired-score/`, `cohort-handoff/`, and `release_successor/`; also top-level `test_*.py`, `scan*.py`, `scan_ledger.py`, `scan_prime.py`, `release_preflight.py`, `release_artifacts.py`, `evaluate.py`, `hardware.py`, and `profiling.py`. | The five family entries above cover workload roles. Release preflight and its tests consume the CPU workload adapter, manifest, shared evaluator, and artifact validation. `tests/runtime/CMakeLists.txt` also builds SMT and saturated-workload fixtures. The existing paired-score, cohort-handoff, and successor tools remain separate; this task does not integrate them into release scoring. |
+| Keep | All seven benchmark CMake projects: root tools, CPU workloads, I/O workloads, memory, pressure workloads, scan, and PERF-OBS-02. Their 38 `add_executable` declarations remain. | CMake options preserve optional allocator and scheduler reference targets. Fourteen PERF-OBS-02 CTests remain after removal of its synthetic cost-model test. |
+| Merge | Producer pacing and diagnostic on/off replay from `producer_pacing.py` and `producer_overhead.py`. | Both use the matching modes in `producer_matrix.py`, including fixed spacing for custom arrivals. The old scripts had only developer documentation consumers. Native parity checks matched offers, pair order, CPU placement and capture validity. |
+| Archive | `calibration-results.md`, `perf-obs-02/REPORT.md`, and `docs/performance/archive/research-results.md` (formerly `research-results.md`). | Archived copies are under `archive/` or `docs/performance/archive/`; documentation links were updated. No executable consumer used the report paths. |
+| Remove | `perf-obs-02/model.py`, `perf-obs-02/test_model.py`, `load.py`, and `calibrate.py`; remove the calibration-only method from `test_evaluate.py`. | The PERF-OBS-02 analyzer was consumed only by its README and CTest entry; fixture receipts lacked its cohort/environment envelope. The Python FIFO simulator was consumed only by its calibration command and one synthetic trace-generator test. Neither pipeline used Sched-Flow or had release, CI, CMake-target, or native benchmark consumers. `evaluate.py` remains because native CPU, scan, I/O, memory, and release paths use it. |
 
-Inputs and rules below are fixed before executing the recorded calibration:
+The only workflow under `.github/workflows/` is `format.yml`; it runs source
+formatting and no benchmark. Documented runnable commands remain in this file,
+the family READMEs and runbooks (`cpu-workloads/README.md`,
+`io-workloads/README.md`, `memory/README.md`, `pressure-workloads/README.md`,
+`perf-obs-02/README.md`, `release-preflight.md`, and `release-successor.md`).
+No release manifest, threshold, preflight behavior, CI invocation, or native
+workload scenario was removed. The local FIFO simulation was not a sched-flow
+workload. The two verified duplicate producer scenarios now have one runner
+definition each. The release and development runners use different validation
+contracts and remain separate.
 
-| Split | Repeats | Seeds | Offer pattern, each 0.5 s phase |
-|---|---:|---|---|
-| Calibration | 3 | 101, 102, 103 | 250/s, 4,000/s, 4,000/s |
-| Independent evaluation | 3 | 701, 702, 703 | 500/s, 6,000/s, 6,000/s |
+## Executable and consumer inventory
 
-Each phase uses evenly spaced offers; the seeded workload mix selects one
-scan per four offers in expectation, with independent window positions or
-chase starting indices. Relative deadlines are 3 ms for scans and 8 ms for
-chases. Load points are exploratory engineering inputs, not service targets.
-The evaluation inputs are reserved for an independent replay of the fixed
-rules; no input, policy, or threshold is selected from their results.
-Only one reference policy runs in this calibration.
+The seven benchmark CMake projects contain 38 `add_executable` declarations.
+This is a declaration count, not the number of targets in a specific
+configuration: loops and explicit options expand conditional reference and
+regression targets. The count also includes focused test executables; it does
+not mean there are 38 standalone workload scenarios. The declarations and
+their consumers are:
 
-See the [recorded local calibration](calibration-results.md) for all six
-run summaries and capture limitations.
+| CMake project | Declared targets | Classification and consumer |
+|---|---|---|
+| `benchmarks/CMakeLists.txt` | `sched-flow-host-probe`, `sched-flow-perf-counter` | Keep: Linux host/counter diagnostics used by developer profiling. |
+| `benchmarks/cpu-workloads/CMakeLists.txt` | `sched-flow-cpu-workloads`, `sched-flow-producer-clock-test`, `sched-flow-producer-probe`, `sched-flow-lifecycle`, `sched-flow-memory-hierarchy`, `sched-flow-queue-contention`, `sched-flow-scheduler-contention`, `sched-flow-smt-replay`, `sched-flow-integrated-dag`, `sched-flow-scheduler-${reference}`, `sched-flow-vector-${reference}` | Keep: native CPU replay, producer clock regression, producer/SMT probes and distinct lifecycle, scheduler, contention and vector comparisons. The reference targets are conditional on explicitly selected installed dependencies. `sched-flow-smt-replay` is enabled only for the bound development fixture. |
+| `benchmarks/io-workloads/CMakeLists.txt` | `sched-flow-io-workloads`, `sched-flow-storage-reference` | Keep: FILE/TCP replay and installed liburing storage comparison. |
+| `benchmarks/memory/CMakeLists.txt` | `sched-flow-memory`, `sched-flow-memory-scheduler`, `sched-flow-memory-capacity`, `sched-flow-memory-remote-free`, `sched-flow-memory-pressure`, `sched-flow-memory-credit-diagnostic`, `sched-flow-allocator-${name}` | Keep: baseline, installed scheduler, capacity/remote-free/pressure/credit diagnostics and optional allocator comparisons. Scheduler, Linux-only and external allocator variants depend on explicit CMake options. |
+| `benchmarks/perf-obs-02/CMakeLists.txt` | `perf-obs-02`, `perf-obs-02-notify-test`, `perf-obs-02-actual-work-test`, `perf-obs-02-verification-test`, `perf-obs-02-placement-test`, `perf-obs-02-overlap-test`, `perf-obs-02-validity-test`, `perf-obs-02-measurement-test`, `perf-obs-02-retry-test`, `perf-obs-02-zero-test`, `perf-obs-02-overflow-test`, `perf-obs-02-streaming-test`, `perf-obs-02-observer-test`, `perf-obs-02-wakeup-counter-test` | Keep: matched direct/TS/VES workload plus correctness/diagnostic regression executables. The last three counter-specific targets are conditional on `PERF_OBS_02_RUNTIME_COUNTERS`. `matched-routes` and counter integration tests invoke Python fixture runners rather than additional executables. |
+| `benchmarks/pressure-workloads/CMakeLists.txt` | `sched-flow-pressure` | Keep: cancellation, memory-pressure and shutdown workloads. |
+| `benchmarks/scan/CMakeLists.txt` | `sched-flow-scan` | Keep: installed sequential-scan fixture. |
+
+Python entry points and tests remain in the directories named above; shared
+validation/scoring is `benchmarks/evaluate.py`. The root `benchmarks/` Python
+tests exercise cross-family helpers and release checks. No Python benchmark
+is invoked by `.github/workflows/format.yml`; CI currently has no benchmark
+invocation. The benchmark test suite is a documented developer command, not a
+release qualification command.
+
+The unchanged release preflight directly loads
+`benchmarks/cpu-workloads/cpu_workloads.py`,
+`benchmarks/sample-workloads/native_blocks.py`,
+`benchmarks/cpu-workloads/smt_trials.py`, and
+`benchmarks/paired-score/whole_arm_descriptor.py`; it also imports
+`benchmarks/evaluate.py` and `benchmarks/release_artifacts.py`. Its manifest is
+`benchmarks/release-manifest.json`, and the CLI entry point is
+`benchmarks/release_preflight.py`. Regression coverage lives in
+`benchmarks/test_release_preflight.py` and
+`benchmarks/test_release_artifacts.py`. Preserve all of these paths and their
+fail-closed behavior. The remaining files under benchmark-family directories
+are classified KEEP unless listed above as MERGE, ARCHIVE or REMOVE: native
+fixture sources and headers implement the named workloads; Python `test_*`
+files protect their adapters, ledgers, scorers and invariants; Markdown files
+document their invocation and interpretation. Archived reports are excluded
+from active inventory and footprint counts.
+
+The documented runnable command sets are the commands in this README and the
+family documents listed above, plus `benchmarks/memory/PAIRED.md`,
+`benchmarks/memory/allocator-reference.md`,
+`benchmarks/memory/pressure.md`,
+`benchmarks/memory/remote-free.md`,
+`benchmarks/cohort-handoff/README.md`,
+`benchmarks/io-workloads/storage-reference.md`,
+`benchmarks/paired-score/README.md`,
+`benchmarks/cpu-workloads/SATURATED-SMT.md`,
+`benchmarks/cpu-workloads/lifecycle.md`,
+`benchmarks/cpu-workloads/memory-hierarchy.md`,
+`benchmarks/cpu-workloads/queue-contention.md`,
+`benchmarks/cpu-workloads/scheduler-latency.md`,
+`benchmarks/cpu-workloads/scheduler-reference.md`,
+`benchmarks/cpu-workloads/vector-reference.md`,
+`benchmarks/sample-workloads/integrated.md`,
+`benchmarks/paired-score/whole-arms.md`,
+`benchmarks/release_successor/authority.md`,
+`benchmarks/release_successor/claims.md`, and
+`benchmarks/release_successor/extensions.md`. Additional runnable performance
+commands are documented in `docs/performance/architecture.md`,
+`docs/performance/compiler-experiments.md`,
+`docs/performance/experiment-protocol.md`,
+`docs/performance/hardware-capabilities.md`, and
+`docs/performance/profiling.md`. Related audit and release-procedure documents
+are `docs/performance/benchmark-inventory.md` and
+`benchmarks/release-successor.md`. Those commands remain separate where they
+exercise distinct fixtures or release compatibility; this task did not replace
+them with wrappers that conceal their arguments or workload semantics.
 
 ## Native sequential scan smoke
 

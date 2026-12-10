@@ -1,7 +1,6 @@
 import unittest
 
 from evaluate import describe, summarize, validate_events
-from load import generate
 
 
 class MeasurementTests(unittest.TestCase):
@@ -50,24 +49,6 @@ class MeasurementTests(unittest.TestCase):
             validate_events(offers, [event | {"reject_ns": 12}], 100)
         with self.assertRaisesRegex(ValueError, "invalid"):
             validate_events(offers, [event | {"start_ns": 30}], 100)
-
-    def test_calibration_and_evaluation_use_distinct_fixed_inputs(self):
-        traces = [
-            generate(split, repeat)
-            for split in ("calibration", "evaluation")
-            for repeat in range(3)
-        ]
-        self.assertEqual(
-            {trace["seed"] for trace in traces}, {101, 102, 103, 701, 702, 703}
-        )
-        for trace in traces:
-            self.assertEqual(trace, generate(trace["split"], trace["repeat"]))
-            times = [offer["offer_ns"] for offer in trace["offers"]]
-            self.assertEqual(
-                len(times), 4125 if trace["split"] == "calibration" else 6250
-            )
-            self.assertEqual(times, sorted(set(times)))
-            self.assertLess(times[-1], trace["window_ns"])
 
 
 if __name__ == "__main__":

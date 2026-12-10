@@ -1,6 +1,6 @@
 # Local FIFO calibration — 2026-12-01 UTC
 
-The [procedure and gates](README.md) were frozen in Git before the runs.
+The [procedure and gates](../README.md) were frozen in Git before the runs.
 Six fresh processes ran the 1.5 s replay on the authorized AMD Ryzen 7
 7800X3D host (Arch Linux, `7.3.6-arch1-2`, x86-64, CPython 3.14.10).
 `SCHED_OTHER`, CPUs 0–15 allowed, default 5 ms GIL switch interval.
@@ -57,7 +57,7 @@ its own offered load; no candidate policy was measured.
 
 ## Reproduce the input ledgers
 
-Use the [commands](README.md#local-calibration) and compare trace SHA-256
+Use the [commands](../README.md#local-calibration) and compare trace SHA-256
 values. Measured event and summary values can vary with the host and load.
 The evaluator emits per-class data and separates producer, queue and
 service time for each replay. The recorded raw files are local evidence.
