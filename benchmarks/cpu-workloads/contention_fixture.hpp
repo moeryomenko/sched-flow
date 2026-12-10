@@ -21,6 +21,7 @@
 namespace contention_fixture {
 using clock_type = std::chrono::steady_clock;
 using ns = std::chrono::nanoseconds;
+inline constexpr auto worker_timeout = std::chrono::seconds{10};
 
 inline auto number(std::string_view text, unsigned limit) -> unsigned {
   unsigned value{};
@@ -170,7 +171,7 @@ auto run_workers(unsigned count, std::span<const int> cpus, Execute execute)
   const auto cpu_start = process_cpu_time();
 
   const auto start = clock_type::now();
-  deadline = start + std::chrono::seconds{10};
+  deadline = start + worker_timeout;
 
   started.store(true, std::memory_order_release);
   started.notify_all();

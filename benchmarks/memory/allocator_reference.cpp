@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <cstddef>
@@ -109,10 +110,28 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
 
   allocator resource;
 
-  std::vector<worker_result> workers(placement.size());
-  std::barrier handoff{static_cast<std::ptrdiff_t>(placement.size())};
+  const auto worker_count = static_cast<unsigned>(placement.size());
+  std::vector<worker_result> workers(worker_count);
 
-  std::atomic_bool handoff_failed{};
+  std::atomic_bool invalid_batch{};
+
+  cf::clock_type::time_point batch_deadline;
+
+  enum class batch_status { valid, invalid, timed_out };
+
+  auto status = batch_status::valid;
+
+  const auto participants = static_cast<std::ptrdiff_t>(worker_count);
+  std::barrier handoff{participants};
+  // All payload and cleanup checks precede arrival. Completion publishes the
+  // stop decision before any worker returns from the batch-end barrier.
+  std::barrier batch_end{
+      participants, [&]() noexcept {
+        if (cf::clock_type::now() >= batch_deadline)
+          status = batch_status::timed_out;
+        else if (invalid_batch.load(std::memory_order_relaxed))
+          status = batch_status::invalid;
+      }};
 
   auto const operations_per_worker = static_cast<std::uint64_t>(rounds) * width;
 
@@ -125,24 +144,22 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
   }
 
   const auto elapsed = cf::run_workers(
-      static_cast<unsigned>(placement.size()), placement,
-      [&](unsigned id, const std::atomic_bool &failed,
+      worker_count, placement,
+      [&](unsigned id, const std::atomic_bool &,
           cf::clock_type::time_point deadline) {
+        // Worker 0 publishes the fixture's deadline before its first arrival.
+        if (id == 0)
+          batch_deadline = deadline;
+
         auto &result = workers[id];
+        const auto owner =
+            ring_frees ? (id + worker_count - 1) % worker_count : id;
+        auto &owner_state = workers[owner];
 
         auto &pointers = result.pointers;
         auto &requests = result.requests;
 
         for (unsigned round = 0; round < rounds; ++round) {
-          auto const deadline_reached = cf::clock_type::now() >= deadline;
-          if (ring_frees &&
-              (failed.load(std::memory_order_relaxed) || deadline_reached))
-            handoff_failed.store(true, std::memory_order_relaxed);
-          if (!ring_frees &&
-              (failed.load(std::memory_order_relaxed) || deadline_reached))
-            throw std::runtime_error(
-                "allocator reference exceeded fixture deadline");
-
           bool valid = true;
 
           for (unsigned index = 0; index < width; ++index) {
@@ -173,7 +190,7 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
             pointers[index] = pointer;
             if (!pointer) {
               valid = false;
-              continue;
+              break;
             }
 
             valid &= reinterpret_cast<std::uintptr_t>(pointer) %
@@ -184,85 +201,23 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
             volatile_bytes[size - 1] = tag ^ std::byte{0xa5};
           }
 
-          if (ring_frees) {
-            if (!valid)
-              handoff_failed.store(true, std::memory_order_relaxed);
-
-            handoff.arrive_and_wait();
-
-            auto const owner =
-                (id + static_cast<unsigned>(workers.size()) - 1) %
-                static_cast<unsigned>(workers.size());
-            auto &owner_state = workers[owner];
-
-            bool remote_valid = true;
-
-            for (unsigned offset = 0; offset < width; ++offset) {
-              auto const index = (offset * 13 + seed + round) % width;
-              auto const operation =
-                  static_cast<std::uint64_t>(round) * width + index;
-
-              auto *pointer = owner_state.pointers[index];
-              if (!pointer)
-                continue;
-
-              auto const size = owner_state.requests[index];
-
-              auto const tag = std::byte(
-                  (operation + std::uint64_t{owner} * 17 + seed) % 251);
-
-              auto const *volatile_bytes =
-                  static_cast<const volatile std::byte *>(pointer);
-              auto const first = volatile_bytes[0];
-              auto const last = volatile_bytes[size - 1];
-              remote_valid &= first == tag && last == (tag ^ std::byte{0xa5});
-              result.operations += 1;
-              result.bytes += size;
-              result.witness += std::to_integer<unsigned>(first) +
-                                std::to_integer<unsigned>(last);
-
-              auto const sample_latency =
-                  operation % latency_sample_interval == 0;
-              auto const deallocation_start =
-                  sample_latency ? cf::clock_type::now()
-                                 : cf::clock_type::time_point{};
-
-              resource.release(pointer, size);
-
-              owner_state.pointers[index] = nullptr;
-
-              if (sample_latency)
-                result.deallocation_latency_ns.push_back(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        cf::clock_type::now() - deallocation_start)
-                        .count());
-            }
-
-            if (!remote_valid)
-              handoff_failed.store(true, std::memory_order_relaxed);
-
-            handoff.arrive_and_wait();
-
-            if (handoff_failed.load(std::memory_order_relaxed))
-              throw std::runtime_error(
-                  "ring-free allocation, payload, or deadline failure");
-
-            continue;
-          }
+          // Both phases run even if an allocation failed, so every live slot
+          // still reaches the worker responsible for freeing it.
+          handoff.arrive_and_wait();
 
           for (unsigned offset = 0; offset < width; ++offset) {
             const auto index = (offset * 13 + seed + round) % width;
             const auto operation =
                 static_cast<std::uint64_t>(round) * width + index;
 
-            auto *pointer = pointers[index];
+            auto *pointer = owner_state.pointers[index];
             if (!pointer)
               continue;
 
-            const auto size = requests[index];
+            const auto size = owner_state.requests[index];
 
             const auto tag =
-                std::byte((operation + std::uint64_t{id} * 17 + seed) % 251);
+                std::byte((operation + std::uint64_t{owner} * 17 + seed) % 251);
 
             const auto *volatile_bytes =
                 static_cast<const volatile std::byte *>(pointer);
@@ -282,6 +237,8 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
 
             resource.release(pointer, size);
 
+            owner_state.pointers[index] = nullptr;
+
             if (sample_latency)
               result.deallocation_latency_ns.push_back(
                   std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -290,12 +247,30 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
           }
 
           if (!valid)
-            throw std::runtime_error("allocation failure or payload mismatch");
+            invalid_batch.store(true, std::memory_order_relaxed);
+
+          batch_end.arrive_and_wait();
+
+          if (status != batch_status::valid)
+            throw std::runtime_error(
+                status == batch_status::timed_out
+                    ? "allocator reference exceeded fixture deadline"
+                    : "allocation failure or payload mismatch");
         }
       });
 
   if (elapsed.failed)
     throw std::runtime_error("allocator reference qualification failed");
+
+  if (elapsed.wall >= cf::worker_timeout)
+    throw std::runtime_error("allocator reference exceeded fixture deadline");
+
+  rusage usage{};
+  auto const peak_rss_kb =
+      ::getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss >= 0
+          ? std::optional{static_cast<std::uint64_t>(usage.ru_maxrss)}
+          : std::nullopt;
+  auto const resident_kb = current_resident_kb();
 
   std::vector<std::uint64_t> allocation_latency_ns;
 
@@ -317,12 +292,6 @@ void run(unsigned rounds, unsigned seed, std::span<const int> placement,
 
   auto const deallocation_p99_ns = nearest_rank_99(deallocation_latency_ns);
 
-  rusage usage{};
-  auto const peak_rss_kb =
-      ::getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss >= 0
-          ? std::optional{static_cast<std::uint64_t>(usage.ru_maxrss)}
-          : std::nullopt;
-  auto const resident_kb = current_resident_kb();
   std::cout << "{\"schema_version\":1,\"allocator\":\"" << allocator::name
             << "\",\"allocator_version\":\"" << SCHED_FLOW_REFERENCE_VERSION
             << "\",\"rounds\":" << rounds << ",\"seed\":" << seed

@@ -5,6 +5,7 @@ Supply the exact pkg-config version of each optional reference.
 
 ```sh
 cmake -S benchmarks/memory -B /tmp/sched-flow-comparative -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$prefix" -DSCHED_FLOW_MEMORY_ALLOCATOR_REFERENCE=ON \
   -DSCHED_FLOW_JEMALLOC_REFERENCE_VERSION="$(pkg-config --modversion jemalloc)" \
   -DSCHED_FLOW_TCMALLOC_REFERENCE_VERSION="$(pkg-config --modversion libtcmalloc)"
@@ -14,19 +15,27 @@ cmake --build /tmp/sched-flow-comparative --parallel 2
 Omit either version to omit its standalone executable. Each binary
 runs the same deterministic allocate, touch, verify and free sequence
 on the same CPUs, with at most 32 live objects per worker. The optional
-`free_mode` design field accepts `local` (the default) or `ring`; ring mode
-frees each worker's live batch on the next worker, with barriers keeping the
-allocation lifetime and payload verification identical. A one-worker ring
-case is invalid because it cannot exercise a cross-worker free. `ROUNDS` is
-bounded to 2,000,000 to stay within the fixture's
-10-second fail-closed deadline. Shared scheduler resource, jemalloc,
-and TCMalloc use their own cache layouts, lock behavior, and fallback rules.
-The output reports total worker-process CPU time, peak RSS, resident RSS after
-all frees, and nearest-rank p99 allocation/deallocation latency from every
-1,024th call, with the sample count and interval. RSS includes the fixture's
-equal-sized sample buffers; resident RSS is an after-free process snapshot,
-not an allocator-only accounting counter. The payload bound applies equally;
-allocator-retained memory may differ.
+`free_mode` design field accepts `local` (the default) or `ring`. Both
+modes synchronize after allocating and initializing each batch and again
+after validating and freeing it. In ring mode the next worker frees the
+batch. Ring mode requires at least two workers. `ROUNDS` is capped at
+2,000,000. The fixture checks its cooperative 10-second deadline after each
+batch and after joining the workers. Use the runner's process
+timeout or GNU `timeout` to contain allocator calls that never return.
+
+The output reports process CPU time and nearest-rank p99 allocation and
+deallocation latency from every 1,024th call, with the sample count and
+interval. It reads peak and current RSS after the workers finish and before
+allocating or sorting the aggregate latency arrays. Both RSS fields describe
+the whole process, including worker stacks, sample buffers, allocator metadata,
+and other benchmark allocations.
+
+Keep earlier results in a separate historical series. Earlier local runs
+omitted both barriers, and earlier RSS readings included latency aggregation.
+Changes in throughput and RSS across this boundary reflect the changed
+workload and measurement point. Within the corrected workload, ring/local
+differences include remote ownership, cache coherence, synchronization, and
+allocator behavior.
 
 The native adapter accepts an optional final `local` or `ring` argument
 after `CPU_LIST`; omitting it preserves the local-free workload. For example,
@@ -50,6 +59,6 @@ python3 -B benchmarks/memory/reference_run.py design.json \
 
 The runner checks independently recomputed operation counts, bytes
 and payload witnesses and uses different seeds for qualification and
-measurement. Results apply to worker-local batch churn through the
+measurement. Results apply to this batch-churn workload through the
 one shared Sched-Flow resource. Other allocator entry points and
 cross-thread ownership patterns need their own equivalent workloads.
