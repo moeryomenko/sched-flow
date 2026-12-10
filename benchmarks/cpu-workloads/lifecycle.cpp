@@ -13,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <sched.h>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -124,6 +125,11 @@ struct sample {
   ns cpu;
   std::uint64_t checksum;
   std::uint64_t busy_retries{};
+  std::uint64_t full_retries{};
+  ns shutdown{};
+  ns idle_wall{};
+  ns idle_cpu{};
+  std::vector<std::array<std::int64_t, 2>> flow_trace{};
 };
 
 struct unsupported : std::runtime_error {
@@ -189,13 +195,14 @@ struct reclamation_session {
   }
 };
 
-template <typename Execute> auto with_runtime(Execute execute) -> sample {
+template <typename Execute>
+auto with_runtime(Execute execute, std::size_t extra_bytes = 0) -> sample {
   const auto cpu = ::sched_getcpu();
   if (cpu < 0)
     throw unsupported("no effective CPU for managed scheduler");
 
   sf::memory::root_account account;
-  if (!account.configure(4096, 1, 1))
+  if (!account.configure(4096 + extra_bytes, 1, extra_bytes ? 3 : 1))
     throw std::runtime_error("managed lifecycle storage setup failed");
 
   reclamation_session reclamation;
@@ -235,7 +242,7 @@ template <typename Execute> auto with_runtime(Execute execute) -> sample {
 
   sample result;
   try {
-    result = execute(runtime);
+    result = execute(runtime, account);
   } catch (...) {
     runtime.request_shutdown(sf::shutdown_mode::cancel);
 
@@ -245,16 +252,147 @@ template <typename Execute> auto with_runtime(Execute execute) -> sample {
     throw;
   }
 
+  const auto shutdown_begin = clock_type::now();
+
   runtime.request_shutdown(sf::shutdown_mode::drain);
 
   if (runtime.join() != sf::runtime_join::joined)
     std::terminate();
 
+  result.shutdown = clock_type::now() - shutdown_begin;
+
+  return result;
+}
+
+constexpr sf::flow::route flow_cpu{sf::flow::domain::cpu, 0, 0};
+
+template <typename Submit, typename Result>
+auto measure_flow(sf::runtime &runtime, std::uint32_t count, bool trace,
+                  Submit submit, Result result_value) -> sample {
+  using namespace std::chrono_literals;
+
+  using enum sf::runtime_transition;
+
+  using enum sf::runtime_trace_lane;
+
+  std::binary_semaphore complete{0};
+  const sf::runtime_flow_completion completion{
+      &complete, +[](void *context, sf::runtime_flow_result result) noexcept {
+        if (result.nodes.size() != 1 ||
+            result.nodes.front().outcome != sf::flow::outcome::success)
+          std::abort();
+
+        static_cast<std::binary_semaphore *>(context)->release();
+      }};
+  std::vector<std::array<std::int64_t, 2>> samples;
+
+  ns idle_wall{}, idle_cpu{};
+
+  if (trace) {
+    samples.reserve(count);
+
+    const auto before_wall = clock_type::now();
+
+    const auto before_cpu = cpu_time();
+
+    std::this_thread::sleep_for(250ms);
+
+    idle_cpu = cpu_time() - before_cpu;
+    idle_wall = clock_type::now() - before_wall;
+  }
+
+  const auto record = [&](sf::flow::flow_handle accepted,
+                          clock_type::time_point offered_at) {
+    std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> events{};
+    const auto drain = [&](sf::runtime_trace_lane lane, auto receive) {
+      for (auto const &event :
+           std::span{events}.first(runtime.drain_trace(lane, events)))
+        if (event.flow == accepted)
+          receive(event);
+    };
+    std::optional<clock_type::time_point> ended, terminal, delivered;
+    drain(submission, [](const auto &) {});
+    drain(cpu, [&](const auto &event) {
+      if (event.transition == execution_ended)
+        ended = event.time;
+    });
+    drain(io, [&](const auto &event) {
+      if (event.transition == node_terminal)
+        terminal = event.time;
+      if (event.transition == receiver_delivered)
+        delivered = event.time;
+    });
+    if (!ended || !terminal || !delivered || *terminal < *ended ||
+        *delivered < offered_at)
+      std::abort();
+
+    samples.push_back(
+        {(*terminal - *ended).count(), (*delivered - offered_at).count()});
+  };
+  std::uint64_t busy{}, full{};
+  auto result = measure(count, [&](std::uint64_t turn) {
+    const auto offered_at = clock_type::now();
+    const auto deadline = offered_at + 5s;
+
+    sf::flow::flow_handle identity;
+
+    for (;;) {
+      auto accepted = submit(turn, completion);
+      if (accepted) {
+        identity = *accepted;
+        break;
+      }
+      if (accepted.error() == sf::flow::flow_error::contended)
+        ++busy;
+      else if (accepted.error() == sf::flow::flow_error::frontier_exhausted)
+        ++full;
+      else
+        throw std::runtime_error("managed graph rejected valid work");
+      if (clock_type::now() >= deadline)
+        throw std::runtime_error("managed graph admission did not progress");
+
+      std::this_thread::yield();
+    }
+
+    if (!complete.try_acquire_until(deadline))
+      std::abort();
+
+    if (trace)
+      record(identity, offered_at);
+
+    return result_value(turn);
+  });
+  // The graph releases its borrowed storage after the completion returns.
+  const auto deadline = clock_type::now() + 5s;
+  while (runtime.metrics().managed_slot_occupied) {
+    if (clock_type::now() >= deadline)
+      std::abort();
+
+    std::this_thread::yield();
+  }
+
+  result.busy_retries = busy;
+  result.full_retries = full;
+  const auto metrics = runtime.metrics();
+
+  if (metrics.offers.accepted != count || metrics.offers.delivered != count ||
+      metrics.offers.rejected != busy + full)
+    throw std::runtime_error("managed graph counts differ from the offers");
+
+  if (trace && (metrics.trace_losses[static_cast<std::size_t>(cpu)] != 0 ||
+                metrics.trace_losses[static_cast<std::size_t>(io)] != 0))
+    throw std::runtime_error("managed graph diagnostic trace lost events");
+
+  result.idle_wall = idle_wall;
+  result.idle_cpu = idle_cpu;
+  result.flow_trace = std::move(samples);
+
   return result;
 }
 
 auto measure_affine(std::string_view path, std::uint32_t count,
-                    std::uint32_t elements, std::uint32_t seed = 0) -> sample {
+                    std::uint32_t elements, std::uint32_t seed = 0,
+                    bool trace = false) -> sample {
   if (!elements || elements > affine_max_elements)
     throw std::invalid_argument(
         "affine geometry exceeds the bounded element count");
@@ -271,7 +409,8 @@ auto measure_affine(std::string_view path, std::uint32_t count,
 
     return turn;
   };
-  const auto execute = [&](sf::runtime &runtime) {
+  const auto execute = [&](sf::runtime &runtime,
+                           sf::memory::root_account &runtime_account) {
     if (path == "affine-ts")
       return measure_scheduler(runtime.task_scheduler(), count, transform);
 
@@ -283,10 +422,13 @@ auto measure_affine(std::string_view path, std::uint32_t count,
 
     namespace memory = sf::memory;
 
-    memory::root_account root;
+    memory::root_account separate;
+
+    const bool managed_flow = path == "flow-ves";
+    auto &root = managed_flow ? runtime_account : separate;
 
     const auto length = elements * sizeof(float);
-    if (!root.configure(2 * length, 1, 2))
+    if (!managed_flow && !root.configure(2 * length, 1, 2))
       throw std::runtime_error("cannot configure affine buffers");
 
     memory::unit_slot first(root), second(root);
@@ -304,6 +446,34 @@ auto measure_affine(std::string_view path, std::uint32_t count,
 
     const std::array leases{reservations[0].materialize(),
                             reservations[1].materialize()};
+
+    if (managed_flow) {
+      using namespace sf::flow;
+
+      using enum memory::access_mode;
+
+      const std::array accesses{access{0, 0, length, read_only},
+                                access{1, 0, length, read_write}};
+      const std::array nodes{node{flow_cpu, accesses}};
+
+      const std::array<sf::runtime_stage, 1> stages{sf::runtime_vector_stage{
+          *handle, 0, 1, {}, {.scale = 1.0F, .bias = 1.0F}}};
+
+      return measure_flow(
+          runtime, count, trace,
+          [&](std::uint64_t turn, sf::runtime_flow_completion completion) {
+            const auto &in = leases[(turn - 1) % 2];
+            const auto &out = leases[turn % 2];
+
+            const std::array bound{binding{&in, in.identity()},
+                                   binding{&out, out.identity()}};
+
+            return runtime.try_submit({nodes, {}, bound, {}}, stages, {},
+                                      completion);
+          },
+          [](std::uint64_t turn) { return turn; });
+    }
+
     const std::array bindings{
         sf::cpu::kernel_bindings{
             memory::const_buffer_lease::slice(leases[0], 0, length).value(),
@@ -342,8 +512,11 @@ auto measure_affine(std::string_view path, std::uint32_t count,
 
     return result;
   };
-  auto result = path == "affine-direct" ? measure(count, transform)
-                                        : with_runtime(execute);
+  auto result =
+      path == "affine-direct"
+          ? measure(count, transform)
+          : with_runtime(execute,
+                         path == "flow-ves" ? 2 * elements * sizeof(float) : 0);
   // Both outputs reflect consecutive iterations. Validate the entire buffers
   // outside timing, including the AVX2 tail.
   std::uint64_t checksum{};
@@ -364,8 +537,8 @@ auto measure_affine(std::string_view path, std::uint32_t count,
 }
 
 auto measure_path(std::string_view path, std::uint32_t count,
-                  std::uint32_t steps, std::uint32_t seed_offset = 0)
-    -> sample {
+                  std::uint32_t steps, std::uint32_t seed_offset = 0,
+                  bool trace = false) -> sample {
   const auto direct = [steps, seed_offset](std::uint64_t seed) noexcept {
     return kernel(seed + seed_offset, steps);
   };
@@ -378,11 +551,38 @@ auto measure_path(std::string_view path, std::uint32_t count,
   if (path == "direct")
     return measure(count, direct);
   if (path == "managed-ts" || path == "managed-ves")
-    return with_runtime([&](sf::runtime &runtime) {
+    return with_runtime([&](sf::runtime &runtime, auto &) {
       return path == "managed-ves"
                  ? measure_scheduler(runtime.vector_scheduler(), count, direct)
                  : measure_scheduler(runtime.task_scheduler(), count, direct);
     });
+  if (path == "flow-ts") {
+    return with_runtime([&](sf::runtime &runtime, auto &) {
+      struct task {
+        std::uint64_t value{};
+        std::uint32_t steps;
+      } context{0, steps};
+
+      const std::array nodes{sf::flow::node{flow_cpu, {}}};
+      const std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+          &context, +[](void *argument, sf::flow::node_id,
+                        sf::flow::stage const &) noexcept {
+            auto &work = *static_cast<task *>(argument);
+            work.value = kernel(work.value, work.steps);
+            return sf::flow::outcome::success;
+          }}};
+
+      return measure_flow(
+          runtime, count, trace,
+          [&](std::uint64_t seed, sf::runtime_flow_completion completion) {
+            context.value = seed + seed_offset;
+
+            return runtime.try_submit({nodes, {}, {}, {}}, stages, {},
+                                      completion);
+          },
+          [&](std::uint64_t) { return context.value; });
+    });
+  }
   if (path == "inline") {
     return measure(count, [&](std::uint64_t seed) {
       return complete_value(ex::then(ex::just(seed), direct), no_drive);
@@ -556,24 +756,32 @@ int main(int argc, char **argv) {
         return 0;
       }
     }
-    if (argc != 4 && !(argc == 6 && std::string_view(argv[4]) == "--seed"))
+
+    const bool trace = argc == 5 && std::string_view(argv[4]) == "--trace";
+    if (argc != 4 && !trace &&
+        !(argc == 6 && std::string_view(argv[4]) == "--seed"))
       throw std::invalid_argument("usage: lifecycle calibrate TARGET_NS or "
-                                  "lifecycle PATH COUNT ITERATIONS [--seed N]");
+                                  "lifecycle PATH COUNT ITERATIONS [--seed N "
+                                  "| --trace]");
 
     const auto path = std::string_view(argv[1]);
     const auto count = number(argv[2]);
     const auto steps = number(argv[3]);
     const auto seed = argc == 6 ? number(argv[5]) : 0U;
 
+    const bool flow = path == "flow-ts" || path == "flow-ves";
+    if (trace && (!flow || count > 1024))
+      throw std::invalid_argument(
+          "trace needs a flow path and at most 1024 offers");
     if (count == 0 || count > 10'000'000 || steps > (1U << 24) ||
         std::uint64_t{count} * steps > (1ULL << 32))
       throw std::invalid_argument("workload exceeds execution bounds");
 
-    const bool affine =
-        path == "affine-direct" || path == "affine-ts" || path == "affine-ves";
+    const bool affine = path == "affine-direct" || path == "affine-ts" ||
+                        path == "affine-ves" || path == "flow-ves";
 
-    const auto result = affine ? measure_affine(path, count, steps, seed)
-                               : measure_path(path, count, steps, seed);
+    const auto result = affine ? measure_affine(path, count, steps, seed, trace)
+                               : measure_path(path, count, steps, seed, trace);
     if (!affine) {
       const auto expected = batch(count, [=](std::uint64_t index) {
         return kernel(index + seed, steps);
@@ -593,8 +801,28 @@ int main(int argc, char **argv) {
               << ",\"process_cpu_ns\":" << result.cpu.count()
               << ",\"logical_cpu\":" << logical_cpu
               << ",\"final_logical_cpu\":" << ::sched_getcpu()
-              << ",\"busy_retries\":" << result.busy_retries
-              << ",\"checksum\":" << result.checksum << "}\n";
+              << ",\"busy_retries\":" << result.busy_retries;
+    if (flow)
+      std::cout << ",\"full_retries\":" << result.full_retries
+                << ",\"shutdown_ns\":" << result.shutdown.count();
+
+    if (trace) {
+      std::cout << ",\"idle_wall_ns\":" << result.idle_wall.count()
+                << ",\"idle_cpu_ns\":" << result.idle_cpu.count()
+                << ",\"flow_trace_ns\":[";
+
+      for (std::size_t i = 0; i != result.flow_trace.size(); ++i) {
+        if (i != 0)
+          std::cout << ',';
+
+        const auto &[handoff, delivery] = result.flow_trace[i];
+        std::cout << '[' << handoff << ',' << delivery << ']';
+      }
+
+      std::cout << ']';
+    }
+
+    std::cout << ",\"checksum\":" << result.checksum << "}\n";
   } catch (unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;
