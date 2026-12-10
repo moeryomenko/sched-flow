@@ -61,7 +61,10 @@ int owner_results() {
 
   std::atomic<unsigned> vector_result{};
   dev::turn work{cpu_done, vector_result};
-  require(work.pending()); // Caller-driven turns have no wait deadline.
+  require(work.pending()); // Caller-driven turns never wait.
+  work.may_wait = true;
+
+  require(!work.pending() && !work.deadline()); // Notification-only wait.
   work.wait_until = native::clock::now();
 
   require(!work.pending());

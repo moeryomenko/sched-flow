@@ -37,13 +37,14 @@ struct turn final : native::owner_work {
       : cpu_done(cpu_done), vector_result(vector_result) {}
   bool service_one(native::phase) noexcept override { return false; }
   bool pending() noexcept override {
-    return !wait_until || cpu_done.load(std::memory_order_acquire) ||
+    return !may_wait || cpu_done.load(std::memory_order_acquire) ||
            vector_result.load(std::memory_order_acquire) != 0;
   }
   auto deadline() noexcept
       -> std::optional<native::clock::time_point> override {
     return wait_until;
   }
+  bool may_wait{};
   std::optional<native::clock::time_point> wait_until;
 
 private:
@@ -342,7 +343,9 @@ struct state {
   auto io_turn() noexcept -> runtime_progress;
   auto cpu_turn() noexcept -> runtime_progress;
   auto retirement_turn() noexcept -> runtime_progress;
-  bool service_io_queue(unsigned mode) noexcept;
+  bool
+  service_io_queue(unsigned mode,
+                   std::optional<native::clock::time_point> &next) noexcept;
   void service_prefetch(metrics_time now,
                         std::optional<bool> deadline_missed = {}) noexcept;
 

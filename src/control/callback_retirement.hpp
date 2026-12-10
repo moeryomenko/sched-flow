@@ -183,6 +183,12 @@ public:
     return false;
   }
 
+  // The externally owned lane calls this only after an idle drive. A
+  // publication or shutdown signal before the wait is retained in wake_.
+  void wait_for_work() noexcept { static_cast<void>(await_wake()); }
+
+  void wake_driver() noexcept { post(pending); }
+
 private:
   void post(unsigned event) noexcept {
     // RMWs coalesce wakes while preserving publication from multiple posters.
@@ -190,10 +196,14 @@ private:
     wake_.notify_one();
   }
 
+  unsigned await_wake() noexcept {
+    wake_.wait(0, std::memory_order_relaxed);
+    return wake_.exchange(0, std::memory_order_acquire);
+  }
+
   void run() noexcept {
     for (;;) {
-      wake_.wait(0, std::memory_order_relaxed);
-      if ((wake_.exchange(0, std::memory_order_acquire) & stopping) != 0)
+      if ((await_wake() & stopping) != 0)
         return;
       while (drive_one()) {
       }

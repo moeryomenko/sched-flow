@@ -48,14 +48,19 @@ and domain alive through independent reclamation.
 
 Managed task, vector and file-transform CPU completions publish their
 results before notifying the I/O owner. The ring checks the persistent
-results before parking, so consuming a notification does not consume the
-result. The live ring owns the bounded wait. A native wake or a transient
-`EINTR`, `EAGAIN` or `EBUSY` retry returns to bounded service phases
-without a separate sleep. The retirement lane still backs off when idle,
-and I/O teardown can back off after execution is sealed. Each producer's
-notification tail uses runtime state that lives through worker join.
-Shutdown seals and drains the notifier gate before closing the provider.
-The I/O owner can release a completed kernel during the notification tail.
+results before parking and returns to the runtime to rescan after draining
+a notification. The live ring owns the wait and uses the earliest queued
+scheduler deadline, native deadline, or external progress check. With no pending
+deadline or external progress obligation, it waits for a notification or
+completion. Managed work, adaptive prefetch, configured arenas, and shutdown
+keep a bounded recheck for transitions that can occur without a notification.
+A native wake or a transient `EINTR`, `EAGAIN` or `EBUSY` retry returns to
+bounded service phases. The retirement lane waits for callback destruction
+requests or shutdown through its persistent atomic wake. I/O teardown can
+back off after execution is sealed. Each producer's notification tail uses
+runtime state that lives through worker join. Shutdown seals and drains the
+notifier gate before closing the provider. The I/O owner can release a
+completed kernel during the notification tail.
 
 ### CPU placement
 

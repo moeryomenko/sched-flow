@@ -781,9 +781,12 @@ void *state::entry(void *argument) noexcept {
       }
       // The live ring owns the I/O wait. Sleeping here would lose the
       // eventfd's ability to interrupt a completion racing with this turn.
-      if (result == runtime_progress::idle &&
-          (thread.role != runtime_lane::io || self.execution_sealed))
-        idle_pause();
+      if (result == runtime_progress::idle) {
+        if (thread.role == runtime_lane::retirement)
+          self.callback_lane.wait_for_work();
+        else if (self.execution_sealed)
+          idle_pause();
+      }
     }
   }
 
@@ -901,15 +904,24 @@ auto state::retirement_turn() noexcept -> runtime_progress {
                                    : runtime_progress::idle;
 }
 
-bool state::service_io_queue(unsigned mode) noexcept {
+bool state::service_io_queue(
+    unsigned mode, std::optional<native::clock::time_point> &next) noexcept {
   io_work selected{};
   {
     const std::lock_guard lock(io_mutex);
 
     const auto now = io::scheduler::clock::now();
+
     for (auto &entry : io_queue) {
-      if (!entry.complete || (!(mode & cancel_bit) && entry.deadline > now))
+      if (!entry.complete)
         continue;
+
+      if (!(mode & cancel_bit) && entry.deadline > now) {
+        if (!next || entry.deadline < *next)
+          next = entry.deadline;
+
+        continue;
+      }
 
       if (!selected.complete || entry.deadline < selected.deadline)
         selected = entry;
@@ -988,13 +1000,23 @@ auto state::io_turn() noexcept -> runtime_progress {
 
     const bool managed_work = flow_turn(mode) || managed_turn(mode);
 
-    const bool scheduled_work = service_io_queue(mode);
-    if (config.agent_mode == runtime_agent_mode::runtime_owned &&
-        !managed_work && !scheduled_work)
-      provider.work.wait_until =
+    auto &work = provider.work;
+
+    work.wait_until.reset();
+    const bool scheduled_work = service_io_queue(mode, work.wait_until);
+    work.may_wait = config.agent_mode == runtime_agent_mode::runtime_owned &&
+                    !managed_work && !scheduled_work;
+
+    if (work.may_wait &&
+        (mode || prefetch || managed_occupied.load(std::memory_order_acquire) ||
+         config.storage.input || config.storage.output)) {
+      // These obligations can depend on external stop, returns, policy
+      // sampling, or a shutdown publisher leaving the root gate.
+      const auto fallback =
           native::clock::now() + std::chrono::microseconds(250);
-    else
-      provider.work.wait_until.reset();
+      if (!work.wait_until || fallback < *work.wait_until)
+        work.wait_until = fallback;
+    }
 
     bool native_work = false;
     auto const native_turn = provider.ring.run_one(provider.work, &native_work);
@@ -1070,6 +1092,7 @@ auto state::io_turn() noexcept -> runtime_progress {
 
     io.reset();
     no_more_callbacks.store(true, std::memory_order_release);
+    callback_lane.wake_driver();
 
     progress = true;
   }

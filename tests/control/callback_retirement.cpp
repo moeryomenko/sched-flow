@@ -236,12 +236,44 @@ void concurrent_retirement_of_pending_callbacks() {
   }
 }
 
+void external_driver_notifications() {
+  operation f;
+  service_type::static_backing backing;
+  service_type service{backing};
+  auto retirement = service.try_reserve();
+  const stop_notification notify{nullptr,
+                                 +[](void *) noexcept { check(false); }};
+  require(retirement).register_callback(f.source->get_token(), notify);
+
+  f.control.seal();
+  auto drain = f.control.try_take_drain();
+  std::move(require(retirement)).retire(std::move(require(drain)));
+
+  std::latch idle{1};
+  std::jthread driver([&] {
+    service.wait_for_work();
+    check(service.drive_one());
+    check(!service.drive_one());
+    idle.count_down();
+    service.wait_for_work();
+  });
+  idle.wait();
+  service.wake_driver();
+  driver.join();
+
+  check(f.finalizer_wakes == 1 && f.source->request_stop());
+  auto terminal = f.control.try_take_finalizer();
+  std::move(require(terminal)).deliver();
+  check(f.deliveries == 1);
+}
+
 } // namespace
 
 int main() {
   paused_callback(false);
   paused_callback(true);
   immediate_stop_and_unused_capacity();
+  external_driver_notifications();
   for (unsigned round = 0; round < 32; ++round)
     concurrent_retirement_of_pending_callbacks();
 }
