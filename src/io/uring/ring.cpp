@@ -872,6 +872,8 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
 
   in_turn_ = true;
 
+  const auto wakes_before = wake_events_;
+
   if (batch_)
     batch_->begin_turn();
 
@@ -949,9 +951,12 @@ turn_result ring_owner::run_one(owner_work &work, bool *did_work) noexcept {
       deadline = client_deadline;
   }
 
-  if (delivered || commands_sealed_ || !progressed || !poll_live_ ||
-      storage_outstanding_ || io_uring_sq_ready(&ring_) ||
-      io_uring_cq_ready(&ring_) || io_uring_cq_has_overflow(&ring_)) {
+  // The notifier can be drained after the caller scanned its own work.
+  // Return to that caller for a fresh scan before another park.
+  if (delivered || wake_events_ != wakes_before || commands_sealed_ ||
+      !progressed || !poll_live_ || storage_outstanding_ ||
+      io_uring_sq_ready(&ring_) || io_uring_cq_ready(&ring_) ||
+      io_uring_cq_has_overflow(&ring_)) {
     in_turn_ = false;
     return turn_result::active;
   }

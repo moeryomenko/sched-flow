@@ -631,6 +631,38 @@ int native(std::optional<baseline_pin> pin, bool fixed = false) {
 
   check(result == turn_result::deadline, "one-completion wait missed timeout");
 
+  // An external publication can arrive after the caller's scan. The turn
+  // which drains its CQE must return for a rescan even when pending() is false.
+  std::latch notify_at_park{1};
+
+  std::latch notification_posted{1};
+
+  work_state rescan;
+
+  rescan.enter_park = &notify_at_park;
+  rescan.posted = &notification_posted;
+  rescan.end = sched_flow::io::uring::clock::now() + 1s;
+
+  std::jthread late_notifier{[&] {
+    notify_at_park.wait();
+
+    check(ring.notify(), "park-racing notification rejected");
+
+    notification_posted.count_down();
+  }};
+  check(ring.run_one(rescan) == turn_result::wake,
+        "park-racing notification did not reach the poll");
+
+  late_notifier.join();
+
+  const auto wakes_before_rescan = ring.wake_events();
+
+  rescan.end = sched_flow::io::uring::clock::now();
+
+  check(ring.run_one(rescan) == turn_result::active &&
+            ring.wake_events() > wakes_before_rescan,
+        "consumed notification did not request a rescan");
+
   live_transfers(ring, service);
   if (fixed) {
     live_fixed(ring, service);
