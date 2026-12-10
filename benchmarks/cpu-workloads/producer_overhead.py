@@ -2,13 +2,13 @@
 
 import argparse
 import json
-import math
 import os
 import random
 import statistics
 import subprocess
 import sys
 from pathlib import Path
+from producer_statistics import nearest_rank, valid_producer_metadata
 
 DRIVER = Path(__file__).with_name("cpu_workloads.py")
 
@@ -41,11 +41,11 @@ def p99(receipt, fixture):
     offers = fixture["offers"]
     if len(events) != len(offers) or any("submit_ns" not in event for event in events):
         return None
-    values = sorted(
+    values = [
         event["submit_ns"] - offer["offer_ns"]
         for event, offer in zip(events, offers, strict=True)
-    )
-    return values[math.ceil(0.99 * len(values)) - 1]
+    ]
+    return nearest_rank(values, 0.99)
 
 
 def main():
@@ -117,10 +117,7 @@ def main():
                 receipt = json.loads(result["stdout"])
                 metrics[arm] = p99(receipt, fixture)
                 eligible[arm] = receipt.get("capture_gate_pass") is True
-                if enabled and not any(
-                    line.startswith("producer_diag_meta,") and line.endswith(",1")
-                    for line in result["stderr"].splitlines()
-                ):
+                if enabled and valid_producer_metadata(result["stderr"]) is None:
                     metrics[arm] = None
         pair["p99_ns"] = metrics
         pair["development_capture_gate_pass"] = eligible

@@ -4,7 +4,6 @@ import argparse
 import copy
 import hashlib
 import json
-import math
 import os
 import platform
 import random
@@ -14,6 +13,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from producer_statistics import bootstrap_mean_interval, nearest_rank_sorted
 
 DRIVER = Path(__file__).with_name("cpu_workloads.py")
 ANALYZER = Path(__file__).with_name("producer_timing.py")
@@ -70,15 +70,12 @@ def summarize_samples(values):
             "above_250us": None,
         }
 
-    def percentile(percent):
-        return ordered[max(0, math.ceil(percent * len(ordered)) - 1)]
-
     return {
         "n": len(ordered),
-        "p50": percentile(0.50),
-        "p95": percentile(0.95),
-        "p99": percentile(0.99),
-        "p99_9": percentile(0.999),
+        "p50": nearest_rank_sorted(ordered, 0.50),
+        "p95": nearest_rank_sorted(ordered, 0.95),
+        "p99": nearest_rank_sorted(ordered, 0.99),
+        "p99_9": nearest_rank_sorted(ordered, 0.999),
         "max": ordered[-1],
         "above_250us": sum(value > 250_000 for value in ordered) / len(ordered),
     }
@@ -360,20 +357,6 @@ def _metric(receipt, fixture, diagnostic):
         ),
         "capture_gate_pass": receipt.get("capture_gate_pass") is True,
     }
-
-
-def _percentile(samples, index):
-    values = sorted(samples)
-    return values[max(0, math.ceil(index * len(values)) - 1)] if values else None
-
-
-def _paired_interval(values, rng):
-    if len(values) < 30:
-        return None
-    samples = sorted(
-        statistics.mean(rng.choices(values, k=len(values))) for _ in range(10_000)
-    )
-    return [samples[249], samples[9749]]
 
 
 def runtime_outcome_audit(attempts):
@@ -990,11 +973,13 @@ def main():
         "paired_p99_difference_mean_ns": (
             statistics.mean(complete_lag) if complete_lag else None
         ),
-        "paired_p99_difference_bootstrap_95pct_ns": _paired_interval(complete_lag, rng),
+        "paired_p99_difference_bootstrap_95pct_ns": bootstrap_mean_interval(
+            complete_lag, rng
+        ),
         "paired_producer_cpu_difference_mean_ns": (
             statistics.mean(complete_cpu) if complete_cpu else None
         ),
-        "paired_producer_cpu_difference_bootstrap_95pct_ns": _paired_interval(
+        "paired_producer_cpu_difference_bootstrap_95pct_ns": bootstrap_mean_interval(
             complete_cpu, rng
         ),
         "paired_throughput_difference_percent_mean": (

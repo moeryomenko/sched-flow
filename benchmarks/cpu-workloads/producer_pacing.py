@@ -2,13 +2,17 @@
 
 import argparse
 import json
-import math
 import os
 import random
 import statistics
 import subprocess
 import sys
 from pathlib import Path
+from producer_statistics import (
+    bootstrap_mean_interval,
+    nearest_rank,
+    valid_producer_metadata,
+)
 
 DRIVER = Path(__file__).with_name("cpu_workloads.py")
 
@@ -40,37 +44,21 @@ def metric(receipt, fixture, diagnostic):
     events, offers = receipt["events"], fixture["offers"]
     if len(events) != len(offers) or any("submit_ns" not in event for event in events):
         return None
-    lags = sorted(
+    lags = [
         event["submit_ns"] - offer["offer_ns"]
         for event, offer in zip(events, offers, strict=True)
-    )
-    meta = next(
-        (
-            line.split(",")
-            for line in diagnostic.splitlines()
-            if line.startswith("producer_diag_meta,")
-        ),
-        None,
-    )
-    if meta is None or len(meta) != 19 or meta[16] != "1":
+    ]
+    meta = valid_producer_metadata(diagnostic)
+    if meta is None:
         return None
     return {
-        "producer_lag_p99_ns": lags[math.ceil(0.99 * len(lags)) - 1],
+        "producer_lag_p99_ns": nearest_rank(lags, 0.99),
         "producer_thread_cpu_ns": int(meta[15]) - int(meta[14]),
         "capture_gate_pass": receipt.get("capture_gate_pass") is True,
         "worker_cpu_ns": receipt["resources"]["pre_serialization_cpu_ns"],
         "completed": receipt["runtime_counts"]["delivered"],
         "submitted": receipt["runtime_counts"]["offered"],
     }
-
-
-def bootstrap(values, rng):
-    if len(values) < 30:
-        return None
-    samples = sorted(
-        statistics.mean(rng.choices(values, k=len(values))) for _ in range(10_000)
-    )
-    return [samples[249], samples[9749]]
 
 
 def main():
@@ -201,7 +189,9 @@ def main():
         "spin_ns": args.spin_ns,
         "seed": args.seed,
         "requested_pairs": args.pairs,
-        "predeclared_throughput_regression_margin_percent": args.throughput_margin_percent,
+        "predeclared_throughput_regression_margin_percent": (
+            args.throughput_margin_percent
+        ),
         "complete_pairs": len(lag_differences),
         "gate_passing_pairs": gate_pairs,
         "equal_offered_work_pairs": equal_work_pairs,
@@ -215,11 +205,15 @@ def main():
         "p99_lag_difference_ns": (
             statistics.mean(lag_differences) if lag_differences else None
         ),
-        "p99_lag_difference_bootstrap_95pct_ns": bootstrap(lag_differences, rng),
+        "p99_lag_difference_bootstrap_95pct_ns": bootstrap_mean_interval(
+            lag_differences, rng
+        ),
         "producer_cpu_difference_ns": (
             statistics.mean(cpu_differences) if cpu_differences else None
         ),
-        "producer_cpu_difference_bootstrap_95pct_ns": bootstrap(cpu_differences, rng),
+        "producer_cpu_difference_bootstrap_95pct_ns": bootstrap_mean_interval(
+            cpu_differences, rng
+        ),
         "attempts": attempts,
     }
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2))

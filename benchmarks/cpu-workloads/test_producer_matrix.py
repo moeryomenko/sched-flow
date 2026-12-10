@@ -1,6 +1,7 @@
 """Tests for the PERF-OBS-01 paired experiment matrix."""
 
 import copy
+import random
 import unittest
 from argparse import Namespace
 from unittest.mock import patch
@@ -14,6 +15,11 @@ from producer_matrix import (
     summarize_samples,
 )
 from cpu_workloads import classes
+from producer_statistics import (
+    bootstrap_mean_interval,
+    nearest_rank,
+    valid_producer_metadata,
+)
 
 
 class ProducerMatrixTest(unittest.TestCase):
@@ -85,6 +91,27 @@ class ProducerMatrixTest(unittest.TestCase):
                     [4_000_000] * 8,
                 )
         self.assertEqual(self.fixture, original)
+
+    def test_nearest_rank_matches_producer_p99_definition(self):
+        self.assertEqual(nearest_rank([8, 1, 2, 3], 0.50), 2)
+        self.assertEqual(nearest_rank([8, 1, 2, 3], 0.99), 8)
+        self.assertIsNone(nearest_rank([], 0.99))
+
+    def test_bootstrap_interval_keeps_minimum_pair_count(self):
+        values = [5] * 30
+        self.assertEqual(bootstrap_mean_interval(values, random.Random(7)), [5, 5])
+        self.assertIsNone(bootstrap_mean_interval(values[:-1], random.Random(7)))
+
+    def test_metadata_validity_uses_validity_field_not_spin_window(self):
+        fields = ["producer_diag_meta"] + ["0"] * 18
+        fields[16] = "1"
+        fields[17] = "sleep-until"
+        fields[18] = "0"
+        valid = ",".join(fields)
+        self.assertEqual(valid_producer_metadata(valid), fields)
+
+        fields[16] = "0"
+        self.assertIsNone(valid_producer_metadata(",".join(fields)))
 
     def test_tail_summary_keeps_small_sample_count_and_gate_fraction(self):
         result = summarize_samples([1, 2, 3, 251_000, 300_000])
