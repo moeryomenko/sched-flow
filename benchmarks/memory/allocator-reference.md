@@ -12,11 +12,27 @@ cmake --build /tmp/sched-flow-comparative --parallel 2
 ```
 
 Omit either version to omit its standalone executable. Each binary
-runs the same deterministic, worker-local allocate, touch, verify
-and free sequence on the same CPUs, with at most 32 live objects per
-worker. Shared scheduler resource, jemalloc, and TCMalloc use their
-own cache layouts, lock behavior, and fallback rules. The payload
-bound applies equally; retained memory and RSS may differ.
+runs the same deterministic allocate, touch, verify and free sequence
+on the same CPUs, with at most 32 live objects per worker. The optional
+`free_mode` design field accepts `local` (the default) or `ring`; ring mode
+frees each worker's live batch on the next worker, with barriers keeping the
+allocation lifetime and payload verification identical. A one-worker ring
+case is invalid because it cannot exercise a cross-worker free. `ROUNDS` is
+bounded to 2,000,000 to stay within the fixture's
+10-second fail-closed deadline. Shared scheduler resource, jemalloc,
+and TCMalloc use their own cache layouts, lock behavior, and fallback rules.
+The output reports total worker-process CPU time, peak RSS, resident RSS after
+all frees, and nearest-rank p99 allocation/deallocation latency from every
+1,024th call, with the sample count and interval. RSS includes the fixture's
+equal-sized sample buffers; resident RSS is an after-free process snapshot,
+not an allocator-only accounting counter. The payload bound applies equally;
+allocator-retained memory may differ.
+
+The native adapter accepts an optional final `local` or `ring` argument
+after `CPU_LIST`; omitting it preserves the local-free workload. For example,
+`allocator-reference 100000 12 4 2,3,4,5 ring` selects four-worker ring
+frees. The comparison runner freezes `free_mode` into its design and validates
+the freeing worker's owner-derived payload witness for every receipt.
 
 Pin the binaries and reference library in a design JSON with
 `schema_version`, `rounds`, `workers`, `seed`, `repetitions` and

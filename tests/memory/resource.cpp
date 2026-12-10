@@ -1,10 +1,13 @@
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <new>
 #include <sched-flow/memory/resource.hpp>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace mem = sched_flow::memory;
@@ -38,6 +41,78 @@ private:
   bool &destroyed_;
   mem::system_resource system_;
 };
+
+int test_concurrent_shared_slab_resource() {
+  constexpr std::size_t thread_count = 4;
+
+  constexpr std::size_t allocations_per_thread = 512;
+
+  constexpr std::array<std::size_t, 9> sizes{16,  32,   64,   128, 256,
+                                             512, 1024, 2048, 4096};
+
+  struct allocation_record {
+    std::byte *pointer{};
+    std::size_t size{};
+    std::byte witness{};
+  };
+
+  auto resource = mem::make_scheduler_resource(std::size_t{4} * 1024 * 1024);
+
+  std::array<std::vector<allocation_record>, thread_count> allocations;
+
+  std::barrier phase{static_cast<std::ptrdiff_t>(thread_count)};
+
+  std::atomic_bool valid{true};
+
+  std::array<std::thread, thread_count> threads;
+  for (std::size_t id = 0; id < thread_count; ++id) {
+    threads[id] = std::thread([&, id] {
+      auto &local = allocations[id];
+
+      local.reserve(allocations_per_thread);
+      for (std::size_t index = 0; index < allocations_per_thread; ++index) {
+        auto const size = sizes[(index * 5 + id) % sizes.size()];
+        auto *pointer =
+            static_cast<std::byte *>(resource->try_allocate(size, 16));
+
+        auto const witness = std::byte((index + id * 31) % 251);
+
+        if (!pointer || reinterpret_cast<std::uintptr_t>(pointer) % 16 != 0) {
+          valid.store(false, std::memory_order_relaxed);
+        } else {
+          pointer[0] = witness;
+          pointer[size - 1] = witness ^ std::byte{0xa5};
+        }
+
+        local.push_back({pointer, size, witness});
+      }
+
+      phase.arrive_and_wait();
+
+      auto const &remote = allocations[(id + 1) % thread_count];
+
+      for (auto const &record : remote) {
+        if (!record.pointer)
+          continue;
+
+        if (record.pointer[0] != record.witness ||
+            record.pointer[record.size - 1] !=
+                (record.witness ^ std::byte{0xa5}))
+          valid.store(false, std::memory_order_relaxed);
+
+        resource->deallocate(record.pointer, record.size, 16);
+      }
+
+      phase.arrive_and_wait();
+    });
+  }
+
+  for (auto &thread : threads)
+    thread.join();
+
+  return valid.load(std::memory_order_relaxed) ? 0 : 41;
+}
+
 #ifdef SCHED_FLOW_TEST_LINUX_VM
 int test_fragmented_extent_fallback() {
   constexpr auto block = std::size_t{256} * 1024;
@@ -122,6 +197,8 @@ int test_fragmented_extent_fallback() {
 #endif
 
 int main() {
+  if (auto const status = test_concurrent_shared_slab_resource())
+    return status;
 #ifdef SCHED_FLOW_TEST_LINUX_VM
   if (auto const status = test_fragmented_extent_fallback())
     return status;

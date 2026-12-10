@@ -60,7 +60,7 @@ def expected_tasks(worker, operations, seed):
     return {"operations": operations, "witness": witness}
 
 
-def verify(row, arm, cpus, rounds, seed):
+def verify(row, arm, cpus, rounds, seed, free_mode="local"):
     (component,) = set(arm) & {"allocator", "scheduler", "vector"}
     quantity = "operations_per_worker" if component == "scheduler" else "rounds"
     expected = {
@@ -75,6 +75,8 @@ def verify(row, arm, cpus, rounds, seed):
         for key, value in expected.items()
     ):
         raise ValueError("allocator identity or workload differs from frozen arm")
+    if row.get("free_mode", "local") != free_mode:
+        raise ValueError("allocator free mode differs from frozen workload")
     if len(row["thread_placement"]) != len(cpus) or len(row["workers"]) != len(cpus):
         raise ValueError("allocator worker count does not match frozen arm")
     for worker, cpu in enumerate(cpus):
@@ -102,7 +104,8 @@ def verify(row, arm, cpus, rounds, seed):
             ):
                 raise ValueError("unexpected affine vector lane count")
             receipt = {key: value for key, value in receipt.items() if key != "lanes"}
-        if receipt != reference(worker, rounds, seed):
+        owner = (worker - 1) % len(cpus) if free_mode == "ring" else worker
+        if receipt != reference(owner, rounds, seed):
             raise ValueError("allocator work or payload witness did not verify")
     if "library" in arm:
         pin = arm["library"]
@@ -114,6 +117,20 @@ def verify(row, arm, cpus, rounds, seed):
         raise ValueError("unexpected external library in reference arm")
     if type(row["wall_ns"]) is not int or row["wall_ns"] <= 0:
         raise ValueError("missing allocator completion time")
+    if component == "allocator" and (
+        type(row.get("process_cpu_ns")) is not int
+        or row["process_cpu_ns"] <= 0
+        or type(row.get("peak_rss_kb")) is not int
+        or row["peak_rss_kb"] <= 0
+        or type(row.get("resident_kb")) is not int
+        or row["resident_kb"] <= 0
+        or row.get("latency_sample_interval") != 1024
+        or type(row.get("latency_sample_count")) is not int
+        or row["latency_sample_count"] <= 0
+        or type(row.get("allocation_p99_ns")) is not int
+        or type(row.get("deallocation_p99_ns")) is not int
+    ):
+        raise ValueError("allocator receipt lacks CPU, memory, or p99 measurements")
     operations = rounds * {"scheduler": 1, "allocator": 32, "vector": 4096}[component]
     return Fraction(len(cpus) * operations, row["wall_ns"])
 
@@ -130,6 +147,8 @@ def capture(args, design, arm, seed, stem, report):
         str(len(cpus)),
         ",".join(map(str, cpus)),
     ]
+    if design["free_mode"] == "ring":
+        argv.append("ring")
     stdout, stderr = (args.out / (stem + suffix) for suffix in (".json", ".stderr"))
     entry = {"capture": stdout.name, "stderr": stderr.name, "argv": argv}
     report["captures"].append(entry)
@@ -146,7 +165,14 @@ def capture(args, design, arm, seed, stem, report):
     if stable_environment() != report["environment"]:
         raise ValueError("environment changed during allocator reference capture")
     bind(binary, arm["sha256"])
-    result = verify(decode_json(stdout.read_bytes()), arm, cpus, design["rounds"], seed)
+    result = verify(
+        decode_json(stdout.read_bytes()),
+        arm,
+        cpus,
+        design["rounds"],
+        seed,
+        design["free_mode"],
+    )
     entry["operations_per_ns"] = str(result)
     return result
 
@@ -175,21 +201,28 @@ def setup(raw, hardware):
     rounds, workers, seed, repetitions = (
         config[key] for key in ("rounds", "workers", "seed", "repetitions")
     )
+    free_mode = config.get("free_mode", "local")
+    max_rounds = 2_000_000 if component == "allocator" else 10_000
     if (
         any(type(value) is not int for value in (rounds, workers, seed, repetitions))
-        or not 1 <= rounds <= 10000
+        or not 1 <= rounds <= max_rounds
         or not 1 <= workers <= 8
         or not 1 <= seed <= 10**9 - repetitions
         or not 6 <= repetitions <= 32
         or repetitions % 2
     ):
         raise ValueError("invalid bounded allocator workload")
+    if free_mode not in ("local", "ring") or (
+        free_mode == "ring" and (component != "allocator" or workers < 2)
+    ):
+        raise ValueError("invalid allocator free mode")
     cpus, _, placement = effective_placement(hardware)
     if len(cpus) < workers:
         raise ValueError("allocator comparison would oversubscribe permitted CPUs")
     return config | {
         "cpus": cpus[:workers],
         "placement": placement,
+        "free_mode": free_mode,
         "primary_metric": {
             "allocator": "allocation-deallocation-pairs-per-ns",
             "scheduler": "task-completions-per-ns",
