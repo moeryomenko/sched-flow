@@ -57,6 +57,7 @@ int test_concurrent_shared_slab_resource() {
   };
 
   auto resource = mem::make_scheduler_resource(std::size_t{4} * 1024 * 1024);
+  const bool slab_available = resource->fixed_available();
 
   std::array<std::vector<allocation_record>, thread_count> allocations;
 
@@ -90,8 +91,32 @@ int test_concurrent_shared_slab_resource() {
       phase.arrive_and_wait();
 
       auto const &remote = allocations[(id + 1) % thread_count];
+      // Refill a new class while other threads return objects from old slabs.
+      constexpr std::size_t refill_size = 1536;
 
-      for (auto const &record : remote) {
+      constexpr std::size_t refill_count = 64;
+
+      std::array<std::byte *, refill_count> refills{};
+
+      const auto refill_tag = [id](std::size_t index) {
+        return std::byte((id * refill_count + index) % 251);
+      };
+
+      for (std::size_t index = 0; index < remote.size(); ++index) {
+        if (index < refills.size()) {
+          auto *pointer =
+              static_cast<std::byte *>(resource->try_allocate(refill_size, 16));
+
+          refills[index] = pointer;
+          if (!pointer || (slab_available && resource->origin(pointer) !=
+                                                 mem::allocation_origin::slab))
+            valid.store(false, std::memory_order_relaxed);
+          if (pointer)
+            pointer[0] = refill_tag(index);
+        }
+
+        auto const &record = remote[index];
+
         if (!record.pointer)
           continue;
 
@@ -101,6 +126,15 @@ int test_concurrent_shared_slab_resource() {
           valid.store(false, std::memory_order_relaxed);
 
         resource->deallocate(record.pointer, record.size, 16);
+      }
+
+      for (std::size_t index = 0; index < refills.size(); ++index) {
+        if (auto *pointer = refills[index]) {
+          if (pointer[0] != refill_tag(index))
+            valid.store(false, std::memory_order_relaxed);
+
+          resource->deallocate(pointer, refill_size, 16);
+        }
       }
 
       phase.arrive_and_wait();

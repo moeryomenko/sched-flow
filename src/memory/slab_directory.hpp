@@ -9,6 +9,10 @@
 #include <span>
 #include <utility>
 
+namespace sched_flow::memory {
+class scheduler_resource;
+}
+
 namespace sched_flow::memory::detail {
 
 inline constexpr std::size_t slab_class_count = 28;
@@ -169,18 +173,26 @@ public:
   reference lookup(void const *address) noexcept {
     std::shared_lock lock(mutex_);
 
-    auto const value = reinterpret_cast<std::uintptr_t>(address);
-    if (value < base_)
-      return reference(std::move(lock), nullptr);
+    auto *metadata = lookup_locked(address);
 
-    auto const index = (value - base_) / segment_size;
-
-    return reference(std::move(lock), index < entries_.size()
-                                          ? entries_[index].metadata
-                                          : nullptr);
+    return reference(std::move(lock), metadata);
   }
 
 private:
+  friend class ::sched_flow::memory::scheduler_resource;
+
+  // Hold a directory lock or serialize all access with the owning resource's
+  // mutex. Keep that protection while using the returned metadata.
+  void *lookup_locked(void const *address) const noexcept {
+    auto const value = reinterpret_cast<std::uintptr_t>(address);
+    if (value < base_)
+      return nullptr;
+
+    auto const index = (value - base_) / segment_size;
+
+    return index < entries_.size() ? entries_[index].metadata : nullptr;
+  }
+
   bool erase_locked(std::size_t first, std::size_t count,
                     void *metadata) noexcept {
     for (std::size_t i = first; i < first + count; ++i)

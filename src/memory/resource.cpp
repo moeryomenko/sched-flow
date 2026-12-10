@@ -359,7 +359,11 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
   }
   if (allocation == allocation_origin::slab) {
     std::lock_guard lock(state_->mutex);
-    state_->heap->deallocate(p, bytes);
+    // The directory is private to this resource. The same mutex protects
+    // slab refill, reclamation and use of the entry during a return.
+    auto *slab =
+        static_cast<detail::worker_slab *>(state_->directory->lookup_locked(p));
+    state_->control->deallocate_slab(slab, p, bytes);
 
     return;
   }

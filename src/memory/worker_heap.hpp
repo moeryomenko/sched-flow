@@ -333,7 +333,12 @@ private:
     if (!p)
       return;
     auto guard = directory_.lookup(p);
-    auto *slab = static_cast<worker_slab *>(guard.get());
+    deallocate_slab(static_cast<worker_slab *>(guard.get()), p, requested);
+  }
+
+  // The caller protects the identified slab through the return.
+  void deallocate_slab(worker_slab *slab, void *p,
+                       std::size_t requested) noexcept {
     assert(slab && slab->owner == owner_ && slab->outstanding);
     account_deallocation(requested, slab->block_size, false);
     auto *node = std::construct_at(static_cast<worker_slab::free_node *>(p),
@@ -571,6 +576,7 @@ private:
     return slab;
   }
   friend class worker_heap;
+  friend class ::sched_flow::memory::scheduler_resource;
   std::mutex ownership_mutex_;
   bool reclaiming_{};
   void *owner_{};
