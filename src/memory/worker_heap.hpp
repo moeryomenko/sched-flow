@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 namespace sched_flow::memory::detail {
 
 struct remote_backlog {
@@ -291,39 +292,71 @@ private:
       if (!slab.base)
         continue;
       std::unique_lock lock(slab.remote_mutex);
-      while (slab.remote_pending && collected < max_blocks) {
-        auto *node = slab.remote_pending;
-        slab.remote_pending = node->next;
-        if (!slab.remote_pending)
-          slab.remote_tail = nullptr;
-        if (credit_)
-          lock.unlock();
-        assert(slab.outstanding);
-        --slab.outstanding;
-        ++collected;
-        if (credit_) {
-          ++counters_.frees;
-          account_deallocation(node->requested, slab.block_size, true);
-          if (allow_admission && (credit_->recycle(slab.block_size) ||
-                                  credit_->admit(slab.block_size, 1))) {
-            add_cached(slab, node);
-            backlog_.collect(slab.block_size);
-          } else {
-            ++counters_.overflows;
-            if (statistics_ != adaptive_statistics::disabled)
-              ++metrics_.overflows;
-            node->next = slab.withheld;
-            slab.withheld = node;
-            ++slab.withheld_blocks;
-            backlog_.withheld.fetch_add(slab.block_size,
-                                        std::memory_order_relaxed);
-          }
-        } else {
+      if (!credit_) {
+        while (slab.remote_pending && collected < max_blocks) {
+          auto *node = slab.remote_pending;
+          slab.remote_pending = node->next;
+          assert(slab.outstanding);
+          --slab.outstanding;
+          ++collected;
           add_cached(slab, node);
         }
-        if (credit_)
-          lock.lock();
+        if (!slab.remote_pending)
+          slab.remote_tail = nullptr;
+        continue;
       }
+
+      auto *head = slab.remote_pending;
+      if (!head)
+        continue;
+      auto *last = head;
+      std::size_t count = 1;
+      while (count < max_blocks - collected && last->next) {
+        last = last->next;
+        ++count;
+      }
+      slab.remote_pending = std::exchange(last->next, nullptr);
+      if (!slab.remote_pending)
+        slab.remote_tail = nullptr;
+      lock.unlock();
+
+      // Detachment preserves outstanding ownership and backlog accounting
+      // until the exclusive owner moves the batch into its local lists.
+      const auto bytes = slab.block_size;
+      std::size_t cached = 0;
+      if (allow_admission) {
+        cached = credit_->recycle(bytes, count);
+        if (cached < count)
+          cached += credit_->admit(bytes, count - cached);
+      }
+
+      auto remaining_credit = cached;
+      while (head) {
+        auto *node = head;
+        head = node->next;
+        account_deallocation(node->requested, bytes, true);
+        if (remaining_credit != 0) {
+          --remaining_credit;
+          add_cached(slab, node);
+        } else {
+          node->next = slab.withheld;
+          slab.withheld = node;
+        }
+      }
+
+      const auto excess = count - cached;
+      slab.withheld_blocks += excess;
+      counters_.frees += count;
+      counters_.overflows += excess;
+      if (statistics_ != adaptive_statistics::disabled)
+        metrics_.overflows += excess;
+      if (excess != 0)
+        backlog_.withheld.fetch_add(excess * bytes, std::memory_order_relaxed);
+      if (cached != 0)
+        backlog_.collect(cached * bytes);
+      assert(slab.outstanding >= count);
+      slab.outstanding -= count;
+      collected += count;
     }
     return collected;
   }

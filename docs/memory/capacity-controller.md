@@ -111,3 +111,13 @@ the control across retirement and reclamation; no live address is changed.
 A failed directory insertion releases the charge only if restoring protection
 succeeds; otherwise the heap is poisoned and retains the charge. The default
 grant is unbounded, and no global domain currently provisions these grants.
+
+Adaptive workers collect a bounded prefix of each slab's remote-return list
+under its mutex. The exclusive owner processes the detached blocks after
+releasing the mutex. They stay outstanding and count toward remote backlog
+until the owner transfers them. The owner recycles existing credits and
+reserves any additional credits in one transaction for the slab's block size.
+A partial grant caches the admitted prefix and leaves the remainder on the
+slab's withheld list. Withheld blocks remain subject to the existing reuse
+and backing reclamation rules. Retirement and successor maintenance serialize
+with collection, so no detached batch outlives its owner.

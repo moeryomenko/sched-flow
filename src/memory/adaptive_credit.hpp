@@ -133,13 +133,22 @@ public:
   // them or acknowledge a shrink, so a racing cut cannot reuse this charge
   // before the owner processes the cut.
   bool recycle(std::size_t bytes) noexcept {
-    if (bytes > consumed_ || domain_->frozen_.load(std::memory_order_acquire) ||
-        domain_->shrinking_[owner_.slot].load(std::memory_order_acquire))
+    if (bytes > consumed_ || !can_recycle())
       return false;
 
     consumed_ -= bytes;
 
     return true;
+  }
+
+  std::size_t recycle(std::size_t block_size, std::size_t count) noexcept {
+    count = std::min(count, consumed_ / block_size);
+    if (count == 0 || !can_recycle())
+      return 0;
+
+    consumed_ -= count * block_size;
+
+    return count;
   }
 
   // Charge before the owner can publish any list entries. The transaction
@@ -192,6 +201,11 @@ public:
   }
 
 private:
+  bool can_recycle() const noexcept {
+    return !domain_->frozen_.load(std::memory_order_acquire) &&
+           !domain_->shrinking_[owner_.slot].load(std::memory_order_acquire);
+  }
+
   void sync() noexcept {
     if (consumed_ && domain_->ledger_.release_cached(owner_, consumed_))
       consumed_ = 0;

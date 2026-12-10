@@ -79,8 +79,86 @@ void check_adaptive_reclaim() {
   check(reused == original);
   heap.deallocate(reused);
 }
+void check_partial_remote_credit_and_retirement() {
+  auto region = vm::reservation::reserve(65536, 65536);
+  check(region.has_value());
+
+  std::array<m::slab_directory::entry, 4> directory_entries{};
+
+  std::array<m::worker_slab, 1> records{};
+
+  m::slab_directory directory(region->range().data(), directory_entries);
+
+  auto domain = std::make_shared<m::adaptive_credit_domain>(1, 0);
+
+  m::worker_heap_control control(*region, directory, records);
+
+  auto const owner = domain->attach(0).value();
+  control.enable_adaptive(domain, owner);
+  m::worker_heap heap(control, &control);
+
+  std::array<void *, 4> blocks{};
+  for (auto &block : blocks) {
+    block = heap.allocate(32, 16);
+
+    check(block);
+  }
+  for (auto block : blocks)
+    m::worker_heap::deallocate_remote(directory, block);
+
+  domain->set_budget(64);
+  check(domain->grow(owner, 64));
+
+  check(heap.collect_remote(4, 1) == 4);
+
+  auto const pending = control.pending();
+
+  check(pending.pending_bytes == 0 && pending.withheld_bytes == 64);
+
+  check(control.owner_counters().frees == 4);
+  check(control.owner_counters().overflows == 2);
+
+  check(domain->snapshot(owner)->cached == 64);
+
+  // The admitted prefix uses valid credits. A second collection takes only
+  // one recycled block and leaves the suffix outstanding across retirement.
+  check(heap.allocate(32, 16) == blocks[1]);
+  check(heap.allocate(32, 16) == blocks[0]);
+  m::worker_heap::deallocate_remote(directory, blocks[0]);
+  m::worker_heap::deallocate_remote(directory, blocks[1]);
+
+  check(heap.collect_remote(1, 1) == 1);
+
+  check(control.pending().pending_bytes == 32);
+
+  heap.retire();
+
+  check(!control.try_reclaim());
+
+  int next_owner = 0;
+  m::worker_heap successor(control, &next_owner);
+  check(static_cast<bool>(successor));
+  check(successor.collect_remote(2, 1, false) == 1);
+  check(successor.collect_remote(2, 1, false) == 0);
+
+  check(control.pending().pending_bytes == 0);
+  check(control.pending().withheld_bytes == 96);
+  check(control.owner_counters().frees == 6);
+  check(control.owner_counters().overflows == 3);
+
+  domain->set_budget(0);
+  check(domain->request_shrink(owner, 0).has_value());
+
+  successor.drain_credit(4);
+  check(successor.reclaim_backing(1) == 16384);
+
+  check(control.pending().withheld_bytes == 0);
+}
+
 int main() {
   check_adaptive_reclaim();
+
+  check_partial_remote_credit_and_retirement();
 
   constexpr std::size_t window_size = std::size_t{16} * 1024 * 1024;
   auto reservation = vm::reservation::reserve(window_size, 65536);
