@@ -46,6 +46,17 @@ and domain alive through independent reclamation.
 | `caller_driven` | Declare `authorized_threads = 0`. Bind all three lanes to the startup thread, whose affinity must already consist of exactly `cpu`. Startup initializes the ring on that thread and does not invoke external progress or create any thread. | The starter calls `drive(io, limit)`, `drive(cpu, limit)`, and `drive(retirement, limit)` regularly, including during shutdown. Drives are exclusive and may not reenter. `retired` permanently detaches the lane; stop driving it. `idle` means no eligible work in the sampled turn; call again because of external submissions, time, or native completions. A zero limit does no work. All lanes must stay eligible to progress. An external coordinator can wait concurrently; the starter may join only after all lanes retire. |
 | `runtime_owned` | Declare `authorized_threads = 3` and an allowed CPU. The runtime starts exactly one pinned CPU worker, one independent callback-retirement agent, and one I/O owner. The retirement and I/O threads inherit the starter's affinity mask. No agent starts useful work before the startup gate opens. | The CPU agent parks via the fabric. The I/O owner uses the ring notifier and periodic steady-clock progress; the retirement agent polls its reserved lane. `drive` rejects external calls. External `join` joins those three handles only. |
 
+Managed task, vector and file-transform CPU completions publish their
+results before notifying the I/O owner. The ring checks the persistent
+results before parking, so consuming a notification does not consume the
+result. The live ring owns the bounded wait. A native wake or a transient
+`EINTR`, `EAGAIN` or `EBUSY` retry returns to bounded service phases
+without a separate sleep. The retirement lane still backs off when idle,
+and I/O teardown can back off after execution is sealed. Each producer's
+notification tail uses runtime state that lives through worker join.
+Shutdown seals and drains the notifier gate before closing the provider.
+The I/O owner can release a completed kernel during the notification tail.
+
 ### CPU placement
 
 `runtime_config::cpu_policy` selects worker placement at startup. The default,

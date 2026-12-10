@@ -25,11 +25,18 @@ target_link_options(sched-flow-runtime-flight-test PRIVATE
   "LINKER:--wrap=_ZnwmSt11align_val_t" "LINKER:--wrap=_ZnamSt11align_val_t"
   "LINKER:--wrap=pthread_create" "LINKER:--wrap=pthread_join"
   "LINKER:--wrap=pthread_mutex_trylock"
+  "LINKER:--wrap=nanosleep"
+  "LINKER:--wrap=io_uring_get_events"
+  "LINKER:--wrap=io_uring_wait_cqe_timeout"
+  "LINKER:--wrap=_ZN10sched_flow14runtime_detail5state7wake_ioEv"
+  "LINKER:--wrap=_ZN10sched_flow3cpu7kernels11affine_avx2ESt4spanIKSt4byteLm18446744073709551615EES2_IS3_Lm18446744073709551615EENS0_16dispatch_optionsENS0_10store_modeE"
   "LINKER:--wrap=_ZNSt6chrono3_V212steady_clock3nowEv"
   "LINKER:--wrap=_ZNK10sched_flow14runtime_detail16flow_observation7deliverEv"
   "LINKER:--wrap=_ZN10sched_flow3cpu7kernels10probe_avx2ESt4spanIKSt4byteLm18446744073709551615EERNS0_6detail11kernel_work11probe_stateEhb"
 )
 foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
+                          completion-wake-owned completion-timeout-owned
+                          completion-vector-owned
                           lease-return-after-join lease-return-during-detach
                           shutdown-deadline-caller shutdown-deadline-owned scope-drain
                           seal-after-task seal-after-read seal-after-vector seal-after-write

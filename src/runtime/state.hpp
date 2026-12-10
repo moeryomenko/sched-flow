@@ -32,18 +32,28 @@ inline constexpr flow::frontier_limits managed_limits{1, 16, 64, 64, 16};
 extern thread_local runtime_control *active_runtime;
 
 struct turn final : native::owner_work {
+  turn(std::atomic<bool> const &cpu_done,
+       std::atomic<unsigned> const &vector_result) noexcept
+      : cpu_done(cpu_done), vector_result(vector_result) {}
   bool service_one(native::phase) noexcept override { return false; }
-  bool pending() noexcept override { return !wait_until; }
+  bool pending() noexcept override {
+    return !wait_until || cpu_done.load(std::memory_order_acquire) ||
+           vector_result.load(std::memory_order_acquire) != 0;
+  }
   auto deadline() noexcept
       -> std::optional<native::clock::time_point> override {
     return wait_until;
   }
   std::optional<native::clock::time_point> wait_until;
+
+private:
+  std::atomic<bool> const &cpu_done;
+  std::atomic<unsigned> const &vector_result;
 };
 
 struct provider {
   provider(native::native_callback_retirement &, std::uint64_t generation,
-           native::device_group::account &) noexcept;
+           native::device_group::account &, state const &) noexcept;
 
   native::ring_owner ring{
       {.entries = ring_entries, .commands = 8, .budgets = {}}};
@@ -108,8 +118,9 @@ private:
 };
 
 struct pipeline {
-  explicit pipeline(flow::root_gate &gate) noexcept
-      : slot(gate, {nodes, accesses, edges, leases, promises}) {}
+  pipeline(flow::root_gate &gate, state &runtime) noexcept
+      : runtime(runtime),
+        slot(gate, {nodes, accesses, edges, leases, promises}) {}
 
   struct vector_work : cpu::detail::kernel_work {
     vector_work(pipeline &owner, cpu::kernel_handle kernel,
@@ -134,6 +145,7 @@ struct pipeline {
     return *file;
   }
 
+  state &runtime;
   std::array<flow::node_slot, 4> nodes{};
   std::array<flow::access_slot, 4> accesses{};
   std::array<flow::edge, 3> edges{};
@@ -204,8 +216,10 @@ struct topology_backing {
 
 struct managed_flow {
   managed_flow(flow::root_gate &gate,
-               std::atomic<unsigned> const &shutdown_gate) noexcept
-      : slot(gate, {nodes, accesses, edges, leases, promises}),
+               std::atomic<unsigned> const &shutdown_gate,
+               state &runtime) noexcept
+      : runtime(runtime),
+        slot(gate, {nodes, accesses, edges, leases, promises}),
         shutdown_gate(shutdown_gate) {}
 
   struct vector_work : cpu::detail::kernel_work {
@@ -214,6 +228,7 @@ struct managed_flow {
     managed_flow &owner;
   };
 
+  state &runtime;
   std::array<flow::node_slot, managed_limits.nodes> nodes{};
   std::array<flow::access_slot, managed_limits.accesses> accesses{};
   std::array<flow::edge, managed_limits.edges> edges{};
@@ -378,8 +393,8 @@ struct state {
   flow::root_gate roots{*config.storage.account, routes, managed_limits};
   ext::scope_detail::scope_state scope;
   std::atomic<bool> managed_occupied{};
-  pipeline work{roots};
-  managed_flow graph{roots, control.gate_};
+  pipeline work{roots, *this};
+  managed_flow graph{roots, control.gate_, *this};
 
   native::native_callback_retirement::static_backing callback_backing;
   native::native_callback_retirement callback_lane{callback_backing};

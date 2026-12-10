@@ -65,8 +65,11 @@ pipeline::vector_work::vector_work(pipeline &pipeline,
                   +[](kernel_work &item, bool stopped) noexcept {
                     auto &self = static_cast<vector_work &>(item).owner;
 
+                    auto &runtime = self.runtime;
                     self.vector_result.store(stopped ? 2U : 1U,
                                              std::memory_order_release);
+
+                    runtime.wake_io();
                   }},
       owner(pipeline), gate(gate) {}
 

@@ -340,7 +340,8 @@ thread_local runtime_control *active_runtime{};
 
 provider::provider(native::native_callback_retirement &callbacks,
                    std::uint64_t generation,
-                   native::device_group::account &account) noexcept
+                   native::device_group::account &account,
+                   state const &runtime) noexcept
     : device({1, std::uint64_t{64} * 1024}, ring, account),
       service(ring, device,
               {.operations = 1,
@@ -352,7 +353,8 @@ provider::provider(native::native_callback_retirement &callbacks,
                .close_waiters = 2,
                .stop_callbacks = 1,
                .context_generation = generation},
-              records, callbacks) {}
+              records, callbacks),
+      work(runtime.graph.cpu_done, runtime.work.vector_result) {}
 
 topology_backing::topology_backing(cpu_placement const &plan) noexcept
     : placement(plan), development_limit(plan.permits_per_core) {
@@ -514,7 +516,7 @@ auto state::check_storage(runtime_config const &config,
 }
 
 auto state::init_provider() noexcept -> std::optional<initialization_error> {
-  io.emplace(callback_lane, generation, device_account);
+  io.emplace(callback_lane, generation, device_account, *this);
 
   auto const result =
       config.development_probe ? io->ring.start_development_probe()
@@ -777,7 +779,10 @@ void *state::entry(void *argument) noexcept {
 
         break;
       }
-      if (result == runtime_progress::idle)
+      // The live ring owns the I/O wait. Sleeping here would lose the
+      // eventfd's ability to interrupt a completion racing with this turn.
+      if (result == runtime_progress::idle &&
+          (thread.role != runtime_lane::io || self.execution_sealed))
         idle_pause();
     }
   }
@@ -992,9 +997,12 @@ auto state::io_turn() noexcept -> runtime_progress {
       provider.work.wait_until.reset();
 
     bool native_work = false;
-    static_cast<void>(provider.ring.run_one(provider.work, &native_work));
+    auto const native_turn = provider.ring.run_one(provider.work, &native_work);
 
-    progress = progress || native_work || managed_work || scheduled_work;
+    // A successful wait has not consumed its CQE yet. A retry or an active
+    // turn with no serviced work still gets another bounded service cycle.
+    progress = progress || native_work || managed_work || scheduled_work ||
+               native_turn == native::turn_result::wake;
     if (!sealed || managed_occupied.load(std::memory_order_acquire))
       return progress ? runtime_progress::progress : runtime_progress::idle;
 

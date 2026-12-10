@@ -54,6 +54,66 @@ void require(bool condition) {
     std::abort();
 }
 
+int owner_results() {
+  namespace native = sf::io::uring;
+
+  std::atomic<bool> cpu_done{};
+
+  std::atomic<unsigned> vector_result{};
+  dev::turn work{cpu_done, vector_result};
+  require(work.pending()); // Caller-driven turns have no wait deadline.
+  work.wait_until = native::clock::now();
+
+  require(!work.pending());
+
+  native::ring_owner ring{{.entries = 8, .commands = 1, .budgets = {}}};
+  const auto started = ring.start_development_probe();
+  if (!started) {
+    const auto error = started.error().native_error;
+    require(error == EPERM || error == EACCES || error == ENOSYS ||
+            error == EOPNOTSUPP);
+    return 77;
+  }
+  for (bool task : {true, false}) {
+    // The managed scan happened before the producer published its result.
+    // An expired wait makes an unintended park decision observable.
+    const auto wakes = ring.wake_events();
+
+    require(!work.pending());
+
+    std::jthread producer{[&] {
+      if (task)
+        cpu_done.store(true, std::memory_order_release);
+      else
+        vector_result.store(2, std::memory_order_release);
+
+      require(ring.notify());
+    }};
+    producer.join();
+
+    for (unsigned i = 0; i != 256 && ring.wake_events() == wakes; ++i)
+      require(ring.run_one(work) == native::turn_result::active);
+
+    require(ring.wake_events() > wakes);
+    require(ring.run_one(work) == native::turn_result::active);
+
+    cpu_done.store(false, std::memory_order_relaxed);
+    vector_result.store(0, std::memory_order_relaxed);
+
+    require(!work.pending());
+    require(ring.run_one(work) == native::turn_result::deadline);
+  }
+
+  auto closing = ring.try_close();
+  for (unsigned i = 0;
+       i != 256 && closing == native::close_result::native_pending; ++i)
+    closing = ring.try_close();
+
+  require(closing == native::close_result::closed && !ring.notify());
+
+  return 0;
+}
+
 void wait_for(auto predicate) {
   const auto deadline = std::chrono::steady_clock::now() + 5s;
   while (!predicate()) {
@@ -318,6 +378,9 @@ auto run_sibling_trial(sf::runtime_config config,
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view{argv[1]} == "owner-results")
+    return owner_results();
+
   cpu_set_t allowed{};
   require(::sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
 

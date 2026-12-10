@@ -128,9 +128,13 @@ managed_flow::vector_work::vector_work(managed_flow &flow,
                   +[](kernel_work &work, bool stopped) noexcept {
                     auto &item = static_cast<vector_work &>(work).owner;
 
+                    auto &runtime = item.runtime;
                     item.cpu_outcome = stopped ? flow::outcome::stopped
                                                : flow::outcome::success;
                     item.cpu_done.store(true, std::memory_order_release);
+                    // The owner can destroy this kernel as soon as it
+                    // acquires cpu_done. Runtime state lives through join.
+                    runtime.wake_io();
                   }},
       owner(flow) {}
 
@@ -535,8 +539,12 @@ bool state::dispatch_managed_node() noexcept {
              if (outcome != workers::outcome::value)
                std::terminate();
 
-             static_cast<managed_flow *>(context)->cpu_done.store(
-                 true, std::memory_order_release);
+             auto &item = *static_cast<managed_flow *>(context);
+
+             auto &runtime = item.runtime;
+             item.cpu_done.store(true, std::memory_order_release);
+
+             runtime.wake_io();
            },
        .reserved = true,
        .observer = observed.cpu_observer()},

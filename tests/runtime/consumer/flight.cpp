@@ -21,6 +21,7 @@
 #include <semaphore>
 #include <source_location>
 #include <thread>
+#include <utility>
 
 namespace sf = sched_flow;
 namespace ex = sf::execution;
@@ -41,7 +42,119 @@ std::atomic<bool> inject_probe_service{};
 std::atomic<bool> cross_handoff_boundary{};
 std::atomic<unsigned> prefetch_calls{};
 std::atomic<unsigned> demand_calls{};
+constexpr std::array retry_status{-EINTR, -EAGAIN, -EBUSY,
+                                  -EINTR, -EAGAIN, -EBUSY};
+struct handoff_boundary {
+  bool timeout;
+  std::byte const *vector_end{};
+  std::atomic<bool> entered{};
+  std::atomic<bool> delivered{};
+  std::binary_semaphore run_task{0};
+  std::binary_semaphore published{0};
+  std::binary_semaphore release_tail{0};
+  std::binary_semaphore terminal{0};
+  unsigned progress_retries{}, wait_retries{};
+  bool crossed{};
+};
+std::atomic<handoff_boundary *> handoff{};
+thread_local handoff_boundary *handoff_producer{};
 } // namespace
+
+struct io_uring;
+struct io_uring_cqe;
+struct __kernel_timespec;
+thread_local handoff_boundary *handoff_owner{};
+
+extern "C" {
+int __real_io_uring_get_events(io_uring *);
+int __real_io_uring_wait_cqe_timeout(io_uring *, io_uring_cqe **,
+                                     __kernel_timespec *);
+int __real_nanosleep(timespec const *, timespec *);
+
+int __wrap_io_uring_get_events(io_uring *ring) {
+  if (auto *probe = handoff.load();
+      probe && probe->entered.load() &&
+      probe->progress_retries < retry_status.size()) {
+    handoff_owner = probe;
+    return retry_status[probe->progress_retries++];
+  }
+  return __real_io_uring_get_events(ring);
+}
+
+int __wrap_io_uring_wait_cqe_timeout(io_uring *ring, io_uring_cqe **cqe,
+                                     __kernel_timespec *timeout) {
+  if (auto *probe = handoff.load();
+      probe && probe->entered.load() && !probe->crossed) {
+    handoff_owner = probe;
+    if (probe->wait_retries < retry_status.size())
+      return retry_status[probe->wait_retries++];
+
+    // The ring has completed its last park check. Publish while the worker
+    // and owner are on opposite sides of the actual native wait.
+    probe->crossed = true;
+    probe->run_task.release();
+    if (!probe->published.try_acquire_for(5s))
+      std::abort();
+    if (probe->timeout)
+      return -ETIME;
+    const auto result = __real_io_uring_wait_cqe_timeout(ring, cqe, timeout);
+    if (result != 0)
+      std::abort();
+    return result;
+  }
+  return __real_io_uring_wait_cqe_timeout(ring, cqe, timeout);
+}
+
+int __wrap_nanosleep(timespec const *time, timespec *rest) {
+  // Only the owner selected by the native wait fixture is observed here.
+  if (handoff_owner && !handoff_owner->delivered.load())
+    std::abort();
+  return __real_nanosleep(time, rest);
+}
+}
+
+#define WAKE_IO "_ZN10sched_flow14runtime_detail5state7wake_ioEv"
+void actual_wake_io(void *) noexcept asm("__real_" WAKE_IO);
+void wrapped_wake_io(void *) noexcept asm("__wrap_" WAKE_IO);
+#undef WAKE_IO
+void wrapped_wake_io(void *state) noexcept {
+  actual_wake_io(state);
+  if (auto *probe = std::exchange(handoff_producer, nullptr)) {
+    probe->published.release();
+    if (!probe->release_tail.try_acquire_for(5s))
+      std::abort();
+  }
+}
+
+void cross_completion_boundary(handoff_boundary &probe) noexcept {
+  if (!probe.entered.exchange(true)) {
+    if (!probe.run_task.try_acquire_for(5s))
+      std::abort();
+    handoff_producer = &probe;
+  }
+}
+
+#define AFFINE_AVX2_SYMBOL                                                     \
+  "_ZN10sched_flow3cpu7kernels11affine_avx2ESt4spanIKSt4byteLm184467440737095" \
+  "51615EES2_IS3_Lm18446744073709551615EENS0_16dispatch_optionsENS0_10store_"  \
+  "modeE"
+using affine_input = std::span<std::byte const>;
+using affine_output = std::span<std::byte>;
+void actual_affine(affine_input, affine_output, sf::cpu::dispatch_options,
+                   sf::cpu::store_mode) noexcept
+    asm("__real_" AFFINE_AVX2_SYMBOL);
+void wrapped_affine(affine_input, affine_output, sf::cpu::dispatch_options,
+                    sf::cpu::store_mode) noexcept
+    asm("__wrap_" AFFINE_AVX2_SYMBOL);
+#undef AFFINE_AVX2_SYMBOL
+void wrapped_affine(affine_input input, affine_output output,
+                    sf::cpu::dispatch_options options,
+                    sf::cpu::store_mode stores) noexcept {
+  if (auto *probe = handoff.load();
+      probe && probe->vector_end == output.data() + output.size())
+    cross_completion_boundary(*probe);
+  actual_affine(input, output, options, stores);
+}
 
 auto actual_steady_now() noexcept -> std::chrono::steady_clock::time_point
     asm("__real__ZNSt6chrono3_V212steady_clock3nowEv");
@@ -172,6 +285,7 @@ struct observations {
   std::optional<sf::runtime_error> rejection{};
   unsigned deliveries{};
   sf::runtime_join self_join{};
+  handoff_boundary *handoff{};
 };
 
 struct file_receiver {
@@ -182,6 +296,10 @@ struct file_receiver {
     state->self_join = state->runtime->join();
     state->result = std::move(result);
     ++state->deliveries;
+    if (auto *probe = state->handoff) {
+      probe->delivered.store(true);
+      probe->terminal.release();
+    }
   }
   void set_error(sf::file_transform_error error) && noexcept {
     state->self_join = state->runtime->join();
@@ -416,6 +534,94 @@ auto verify_startup(sf::runtime_config &config)
   return runtime;
 }
 
+int completion_flight(int cpu, std::string_view scenario) {
+  arenas memory;
+  sf::runtime_control control;
+  sf::runtime_config config{.agent_mode = sf::runtime_agent_mode::runtime_owned,
+                            .cpu = cpu,
+                            .authorized_threads = 3,
+                            .development_probe = true,
+                            .storage = memory.binding(),
+                            .control = &control};
+  const auto layout = sf::runtime_requirements(config);
+  check(layout.has_value());
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment,
+                         std::max(layout->bytes, layout->control_bytes) + 1) ==
+        0);
+  const std::unique_ptr<void, decltype(&std::free)> backing{allocation,
+                                                            &std::free};
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes + 1};
+  auto runtime = verify_startup(config);
+  if (!runtime)
+    return 77;
+
+  namespace fl = sf::flow;
+  const bool vector = scenario == "completion-vector-owned";
+  auto input = memory.read.try_reserve(memory.read_generation);
+  auto output = memory.write.try_reserve(memory.write_generation);
+  check(input && output);
+  const std::array leases{input->materialize(), output->materialize()};
+  const std::array bindings{fl::binding{&leases[0], leases[0].identity()},
+                            fl::binding{&leases[1], leases[1].identity()}};
+  using enum sf::memory::access_mode;
+  const std::array accesses{fl::access{0, 0, 64, read_only},
+                            fl::access{1, 0, 64, read_write}};
+  handoff_boundary probe{.timeout = scenario == "completion-timeout-owned",
+                         .vector_end =
+                             vector ? leases[1].bytes().data() + 64 : nullptr};
+  std::array nodes{fl::node{{fl::domain::cpu, 0, 0}, {}}};
+  std::array<sf::runtime_stage, 1> stages{sf::runtime_task_stage{
+      &probe, +[](void *context, fl::node_id, fl::stage const &) noexcept {
+        cross_completion_boundary(*static_cast<handoff_boundary *>(context));
+        return fl::outcome::success;
+      }}};
+  if (vector) {
+    const auto kernel =
+        sf::cpu::register_kernel((*runtime)->vector_scheduler(), {});
+    check(kernel.has_value());
+    stages[0] = sf::runtime_vector_stage{*kernel, 0, 1, {}, {1.0F, 1.0F}};
+    nodes[0].accesses = accesses;
+  }
+  const auto resources =
+      vector ? std::span{bindings}.subspan(0) : std::span<fl::binding const>{};
+  handoff.store(&probe);
+  const sf::runtime_flow_completion completion{
+      &probe, +[](void *context, sf::runtime_flow_result result) noexcept {
+        auto &probe = *static_cast<handoff_boundary *>(context);
+        check(result.nodes.size() == 1 &&
+              result.nodes.front().outcome == fl::outcome::success);
+        probe.delivered.store(true);
+        probe.terminal.release();
+      }};
+  const auto submit = [&] {
+    const auto limit = actual_steady_now() + 5s;
+    for (;;) {
+      auto accepted = (*runtime)->try_submit({nodes, {}, resources, {}}, stages,
+                                             {}, completion);
+      if (accepted)
+        return;
+      check(accepted.error() == fl::flow_error::contended ||
+            accepted.error() == fl::flow_error::frontier_exhausted);
+      check(actual_steady_now() < limit);
+      std::this_thread::yield();
+    }
+  };
+  submit();
+  check(probe.terminal.try_acquire_for(5s));
+  if (vector)
+    check(memory.output[0] == 1.0F);
+  check(probe.crossed && probe.progress_retries == retry_status.size() &&
+        probe.wait_retries == retry_status.size());
+  submit(); // The CPU's notifier tail still owns the worker.
+  probe.release_tail.release();
+  check(probe.terminal.try_acquire_for(5s));
+  (*runtime)->request_shutdown(sf::shutdown_mode::drain);
+  check((*runtime)->join() == sf::runtime_join::joined);
+  handoff.store(nullptr);
+  return 0;
+}
+
 int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   arenas memory;
   sf::runtime_control identity;
@@ -519,7 +725,15 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   check(invalid.deliveries == 1 &&
         invalid.rejection == sf::runtime_error::invalid_request);
 
-  observations work{.runtime = &**runtime};
+  const auto output_bytes = std::as_bytes(std::span{memory.output});
+  handoff_boundary file_probe{.timeout = false,
+                              .vector_end =
+                                  output_bytes.data() + output_bytes.size()};
+  const bool owned = mode == sf::runtime_agent_mode::runtime_owned;
+  observations work{.runtime = &**runtime,
+                    .handoff = owned ? &file_probe : nullptr};
+  if (owned)
+    handoff.store(&file_probe);
   auto operation = ex::connect(
       (*runtime)->transform_file({*input_file,
                                   *output_file,
@@ -577,8 +791,14 @@ int flight(sf::runtime_agent_mode mode, int cpu, bool cancel) {
   if (mode == sf::runtime_agent_mode::caller_driven) {
     drive_to_retirement(**runtime);
     check(cpu_result == 1);
+  } else {
+    check(file_probe.terminal.try_acquire_for(5s));
+    check(file_probe.crossed && file_probe.entered.load());
+    file_probe.release_tail.release();
   }
   check((*runtime)->join() == sf::runtime_join::joined);
+  if (owned)
+    handoff.store(nullptr);
   check(starts.load() == joins.load());
   check(observed == 1 && timer_result == (cancel ? -1 : 1));
   if (cancel) {
@@ -2606,6 +2826,8 @@ int main(int argc, char **argv) {
     return lease_return_flight(cpu, false);
   if (scenario.starts_with("shutdown-deadline-"))
     return shutdown_deadline_flight(mode, cpu);
+  if (scenario.starts_with("completion-"))
+    return completion_flight(cpu, scenario);
   if (scenario == "scope-drain")
     return scope_drain_flight(cpu);
   if (scenario.starts_with("prefetch-"))
