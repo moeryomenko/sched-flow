@@ -210,7 +210,8 @@ private:
   struct readiness {
     std::array<std::uint32_t, max_lanes> core{};
     std::uint32_t global{};
-    admission::traffic_projection traffic{};
+    // inspect fills the projection before selection or dispatch uses it.
+    std::optional<admission::traffic_projection> traffic{};
     std::optional<admission::tick> wake{};
     slot *turn{};
     std::size_t turn_core{};
@@ -232,9 +233,9 @@ private:
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
-  [[nodiscard]] readiness
-  inspect(std::optional<pending_dispatch> committing = {},
-          bool allow_recall = true) noexcept;
+  void inspect(readiness &state,
+               std::optional<pending_dispatch> committing = {},
+               bool allow_recall = true) noexcept;
   [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
   [[nodiscard]] bool funded(record const &entry) const noexcept;
   [[nodiscard]] bool control_ready(record const &entry,

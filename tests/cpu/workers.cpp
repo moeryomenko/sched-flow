@@ -82,6 +82,7 @@ void yielded_segments_reacquire_admission() {
 
   struct observation {
     unsigned steps{};
+    unsigned completions{};
     workers::outcome result{workers::outcome::rejected};
   } state;
   workers::work item{
@@ -91,7 +92,10 @@ void yielded_segments_reacquire_admission() {
       .execute = nullptr,
       .complete =
           +[](void *context, workers::outcome result) noexcept {
-            static_cast<observation *>(context)->result = result;
+            auto &state = *static_cast<observation *>(context);
+
+            ++state.completions;
+            state.result = result;
           },
       .step =
           +[](void *context) noexcept {
@@ -100,7 +104,7 @@ void yielded_segments_reacquire_admission() {
   check(fabric.publish(item) == workers::publication::accepted);
   check(fabric.drive(0, {}).progressed);
 
-  check(state.steps == 1 && state.result == workers::outcome::rejected);
+  check(state.steps == 1 && state.completions == 0);
 
   check(fabric.publish(item) == workers::publication::full);
   auto deferred = fabric.drive(0, admission::tick{99ms});
@@ -109,7 +113,8 @@ void yielded_segments_reacquire_admission() {
 
   check(fabric.drive(0, admission::tick{100ms}).progressed);
 
-  check(state.steps == 2 && state.result == workers::outcome::value);
+  check(state.steps == 2 && state.completions == 1 &&
+        state.result == workers::outcome::value);
 
   state = {};
 
@@ -118,7 +123,17 @@ void yielded_segments_reacquire_admission() {
   check(fabric.stop(&state));
   check(fabric.drive(0, admission::tick{200ms}).progressed);
 
-  check(state.steps == 1 && state.result == workers::outcome::stopped);
+  check(state.steps == 1 && state.completions == 1 &&
+        state.result == workers::outcome::stopped);
+
+  // The next refill must leave the cancelled segment retired.
+  auto const next_refill = admission::tick{300ms};
+  check(!fabric.drive(0, next_refill).progressed);
+  fabric.finish();
+  check(fabric.publish(item) == workers::publication::closed);
+  check(fabric.drive(0, next_refill).retired);
+
+  check(state.steps == 1 && state.completions == 1);
 }
 
 void native_refill() {
