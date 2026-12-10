@@ -260,6 +260,7 @@ private:
                                           admission::tick now,
                                           std::unique_lock<std::mutex> &lock,
                                           bool realtime) noexcept;
+  [[nodiscard]] selection select_steady(std::size_t worker) noexcept;
   [[nodiscard]] admission::tick steady_now() const noexcept;
   [[nodiscard]] admission::accounting_time
   control_time(std::optional<admission::tick> now) noexcept;
@@ -268,6 +269,7 @@ private:
   std::size_t reserved_slots_;
   std::span<admission::core_state const> cores_;
   std::span<lane const> lanes_;
+  std::array<std::size_t, max_lanes> core_representative_{};
   service_policy service_;
   std::array<unsigned, admission::class_count> remaining_;
   std::array<record *, admission::class_count> accumulation_{};

@@ -663,13 +663,8 @@ auto ledger::try_available(std::size_t core) noexcept
                                             : 0U};
 }
 
-auto ledger::try_project_traffic(accounting_time time) noexcept
-    -> std::expected<traffic_projection, error> {
-  gate_attempt const attempt{gate_};
-
-  if (!attempt.acquired)
-    return std::unexpected(error::contended);
-
+auto ledger::advance_locked(accounting_time time) noexcept
+    -> std::expected<tick, error> {
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
 
@@ -679,6 +674,30 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
 
   advance(now);
 
+  return now;
+}
+
+auto ledger::try_advance(accounting_time time) noexcept
+    -> std::expected<tick, error> {
+  gate_attempt const attempt{gate_};
+
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+
+  return advance_locked(time);
+}
+
+auto ledger::try_project_traffic(accounting_time time) noexcept
+    -> std::expected<traffic_projection, error> {
+  gate_attempt const attempt{gate_};
+
+  if (!attempt.acquired)
+    return std::unexpected(error::contended);
+
+  auto const now = advance_locked(time);
+  if (!now)
+    return std::unexpected(now.error());
+
   traffic_projection result;
 
   result.policy_ = policy_;
@@ -686,7 +705,7 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
   if (pending_)
     result.pending_envelope_ = pending_->envelope;
 
-  result.now_ = now;
+  result.now_ = *now;
   result.root_ = root_.balance;
 
   for (std::size_t cls = 0; cls != class_count; ++cls)

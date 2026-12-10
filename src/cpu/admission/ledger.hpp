@@ -245,6 +245,9 @@ public:
       -> std::expected<account_usage, error>;
   [[nodiscard]] auto try_available(std::size_t core) noexcept
       -> std::expected<availability, error>;
+  // Refill through this time without materializing a traffic projection.
+  [[nodiscard]] auto try_advance(accounting_time time) noexcept
+      -> std::expected<tick, error>;
   [[nodiscard]] auto try_project_traffic(accounting_time time) noexcept
       -> std::expected<traffic_projection, error>;
 
@@ -285,6 +288,8 @@ private:
   void recall_all() noexcept;
   [[nodiscard]] auto grant_slot(grants::token grant) noexcept -> grants::slot *;
   void advance(tick now) noexcept;
+  [[nodiscard]] auto advance_locked(accounting_time time) noexcept
+      -> std::expected<tick, error>;
   [[nodiscard]] auto assess(segment const &item, std::size_t core,
                             accounting_time time, eligibility eligible,
                             bool prefer_core,
