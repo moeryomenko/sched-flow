@@ -82,6 +82,56 @@ void core_permit_reduction() {
   check(account.try_settle(third.item) == status::settled);
 }
 
+void prepared_grant_projection() {
+  const auto initial = policy(10, 1);
+  const auto reduced = policy(6, 1);
+  const plan charge{normal, amount(4), {}};
+  struct fixture {
+    std::array<core_state, 1> cores{core_state{1}};
+    std::array<grants::slot, 1> holders{};
+    ledger account;
+    explicit fixture(configuration_policy const &policy) {
+      const grants::profile grants{holders, amount(1), amount(8)};
+      check(account.configure(policy, amount(10), 1, cores, {}, grants)
+                .has_value());
+    }
+  };
+  fixture scalar{initial}, batch{initial};
+  auto const first =
+      scalar.account.try_issue_grant(0, normal, amount(7), at()).value();
+  auto const second =
+      batch.account.try_issue_grant(0, normal, amount(7), at()).value();
+  operation left{scalar.account, charge}, right{batch.account, charge};
+  const auto compare = [&](bool grant_funds) {
+    const auto now = at(scale);
+    auto projection = scalar.account.try_project_traffic(now).value();
+    ledger::assessment_session session{batch.account, now};
+    traffic_projection prepared;
+    check(session.project_traffic(prepared).has_value());
+    check(prepared.grant_funds(charge, second) == grant_funds);
+    check(prepared.assess(charge, second) == projection.assess(charge, first));
+    check(prepared.try_spend(charge, second) ==
+          projection.try_spend(charge, first));
+    check(session.assess(right.item, 0, ready) ==
+          scalar.account.try_assess(left.item, 0, now, ready));
+  };
+  compare(true);
+  for (auto *account : {&scalar.account, &batch.account})
+    check(account->try_reconfigure(reduced, at(scale)) ==
+          std::unexpected(error::drain_required));
+  compare(false);
+  const auto release = [](ledger &account, grants::token grant) {
+    auto const report = account.try_prepare_grant_report(grant, true).value();
+    check(account.try_settle_grant(report, at(scale)) ==
+          grants::settlement::applied);
+  };
+  release(scalar.account, first);
+  release(batch.account, second);
+  compare(false);
+  check(batch.account.try_snapshot(at(scale), 0) ==
+        scalar.account.try_snapshot(at(scale), 0));
+}
+
 void no_retroactive_refill() {
   std::array cores{core_state{1}, core_state{1}};
   std::array<grants::slot, 2> backing{};
@@ -590,6 +640,7 @@ int main(int argc, char **argv) {
   check(argc == 2);
   if (std::string_view{argv[1]} == "model") {
     core_permit_reduction();
+    prepared_grant_projection();
     no_retroactive_refill();
     pending_shrink();
     paired_refill_window_during_recall();

@@ -441,39 +441,60 @@ auto ledger::check_budget(std::size_t cls, traffic const &charge,
       class_balance, charge, now);
 }
 
-auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
-                    eligibility eligible, bool prefer_core,
-                    std::optional<grants::token> grant) noexcept -> decision {
+auto ledger::validate_assessment(segment const &item, std::size_t core,
+                                 eligibility eligible) const noexcept
+    -> status {
   auto const cls = static_cast<std::size_t>(item.plan_.service);
   if (&item.owner_ != this || core >= cores_.size() || cls >= class_count)
-    return {status::invalid_request};
+    return status::invalid_request;
 
   if (item.phase_ != segment::phase::queued)
-    return {status::inactive};
+    return status::inactive;
 
   if (!eligible.dependencies_ready)
-    return {status::dependency};
+    return status::dependency;
 
   if (!eligible.lifetime_reserved)
-    return {status::lifetime};
+    return status::lifetime;
 
   if (!eligible.authorized_placement || cores_[core].limit_ == 0)
-    return {status::ineligible};
+    return status::ineligible;
 
   auto const &charge = item.plan_.charge;
 
   for (std::size_t dim = 0; dim < charge.size(); ++dim) {
     if (charge[dim] > max_segment_[dim])
-      return {status::oversized};
+      return status::oversized;
   }
+
+  return status::committed;
+}
+
+auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
+                    eligibility eligible, bool prefer_core,
+                    std::optional<grants::token> grant) noexcept -> decision {
+  auto const checked = validate_assessment(item, core, eligible);
+  if (checked != status::committed)
+    return {checked};
 
   auto const now = time.read();
   if (now < last_)
     return {status::stale_time};
+
+  return assess_at(item, core, now, prefer_core, true, grant);
+}
+
+auto ledger::assess_at(segment const &item, std::size_t core, tick now,
+                       bool prefer_core, bool prepare,
+                       std::optional<grants::token> grant) noexcept
+    -> decision {
   if (item.plan_.deadline && now >= *item.plan_.deadline)
     return {status::expired};
+  if (prepare)
+    advance(now);
 
-  advance(now);
+  auto const &charge = item.plan_.charge;
+  auto const cls = static_cast<std::size_t>(item.plan_.service);
 
   auto result = decision{status::committed};
 
@@ -498,6 +519,48 @@ auto ledger::assess(segment const &item, std::size_t core, accounting_time time,
   }
 
   return result;
+}
+
+ledger::assessment_session::assessment_session(ledger &owner,
+                                               accounting_time time) noexcept
+    : owner_(owner), gate_{owner.gate_},
+      now_(gate_.acquired ? owner.advance_locked(time)
+                          : std::unexpected(error::contended)) {}
+
+auto ledger::assessment_session::available(std::size_t core) const noexcept
+    -> std::expected<availability, error> {
+  if (!now_)
+    return std::unexpected(now_.error());
+
+  return owner_.available_locked(core);
+}
+
+auto ledger::assessment_session::project_traffic(
+    traffic_projection &result) const noexcept -> std::expected<void, error> {
+  if (!now_)
+    return std::unexpected(now_.error());
+
+  owner_.project_traffic_locked(result, *now_);
+
+  return {};
+}
+
+auto ledger::assessment_session::assess(segment const &item, std::size_t core,
+                                        eligibility eligible) const noexcept
+    -> decision {
+  if (!now_) {
+    if (now_.error() == error::contended)
+      return {status::contended};
+
+    return {now_.error() == error::stale_time ? status::stale_time
+                                              : status::invalid_request};
+  }
+
+  auto const checked = owner_.validate_assessment(item, core, eligible);
+  if (checked != status::committed)
+    return {checked};
+
+  return owner_.assess_at(item, core, *now_, true, false, {});
 }
 
 auto ledger::try_assess(segment const &item, std::size_t core,
@@ -650,6 +713,11 @@ auto ledger::try_available(std::size_t core) noexcept
   if (!attempt.acquired)
     return std::unexpected(error::contended);
 
+  return available_locked(core);
+}
+
+auto ledger::available_locked(std::size_t core) const noexcept
+    -> std::expected<availability, error> {
   if (limit_ == 0)
     return std::unexpected(error::unconfigured);
 
@@ -698,20 +766,26 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
   if (!now)
     return std::unexpected(now.error());
 
-  traffic_projection result;
+  std::expected<traffic_projection, error> result{std::in_place};
+  project_traffic_locked(*result, *now);
 
+  return result;
+}
+
+void ledger::project_traffic_locked(traffic_projection &result,
+                                    tick now) const noexcept {
   result.policy_ = policy_;
-
-  if (pending_)
-    result.pending_envelope_ = pending_->envelope;
-
-  result.now_ = *now;
+  result.pending_envelope_ =
+      pending_ ? std::optional{pending_->envelope} : std::nullopt;
+  result.now_ = now;
   result.root_ = root_.balance;
 
   for (std::size_t cls = 0; cls != class_count; ++cls)
     result.classes_[cls] = classes_[cls].balance;
 
-  if (live_grants_ != 0) {
+  if (live_grants_ == 0) {
+    result.allowances_.reset();
+  } else {
     auto &view = result.allowances_.emplace();
 
     view.root_outstanding = root_.outstanding;
@@ -728,8 +802,6 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
             holder.service_, holder.usable_};
     }
   }
-
-  return result;
 }
 
 } // namespace sched_flow::cpu::admission

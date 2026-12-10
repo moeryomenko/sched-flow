@@ -97,6 +97,99 @@ void speculative_traffic() {
   check(shadow && shadow->try_spend(first) && shadow->try_spend(first));
 }
 
+void prepared_assessment(mode accounting) {
+  auto config = policy();
+  config.mode = accounting;
+  fixture scalar{config};
+  fixture batched{config};
+  const plan charge{normal, {8, 0, 0, 0}, {}};
+  const plan empty{normal, {}, {}};
+  const plan dated{normal, {}, tick{125'000'000}};
+  const plan excessive{normal, {11, 0, 0, 0}, {}};
+  const std::array plans{charge, empty, dated, excessive};
+  struct records {
+    segment running, request, probe, expired, oversized;
+    records(fixture &setup, std::array<plan, 4> const &plans)
+        : running(setup.account, reserve_work(setup.control), plans[0]),
+          request(setup.account, reserve_work(setup.control), plans[0]),
+          probe(setup.account, reserve_work(setup.control), plans[1]),
+          expired(setup.account, reserve_work(setup.control), plans[2]),
+          oversized(setup.account, reserve_work(setup.control), plans[3]) {}
+  };
+  records left{scalar, plans};
+  records right{batched, plans};
+  for (auto *setup : {&scalar, &batched}) {
+    auto &running = setup == &scalar ? left.running : right.running;
+    check(setup->account.try_commit(running, 0, at(), ready).status ==
+          status::committed);
+  }
+  struct clock_sample {
+    tick now{125'000'000};
+    mutable unsigned reads{};
+  } sampled;
+  const accounting_time clock{&sampled, *+[](void const *context) noexcept {
+                                const auto &clock =
+                                    *static_cast<clock_sample const *>(context);
+                                ++clock.reads;
+                                return clock.now;
+                              }};
+  check(scalar.account.try_assess(left.probe, 2, clock, ready).status ==
+        status::invalid_request);
+  check(scalar.account.try_assess(left.probe, 0, clock, {}).status ==
+        status::dependency);
+  check(sampled.reads == 0);
+
+  const auto compare = [&](records &left, records &right) {
+    const auto now = at(sampled.now);
+    ledger::assessment_session session{batched.account, clock};
+    const auto candidate = [&](segment &first, segment &second,
+                               std::size_t core, eligibility eligible) {
+      check(session.assess(second, core, eligible) ==
+            scalar.account.try_assess(first, core, now, eligible));
+    };
+    candidate(left.request, right.request, 1, ready);
+    candidate(left.running, right.running, 0, ready);
+    candidate(left.probe, right.probe, 0, ready);
+    candidate(left.probe, right.probe, 1, ready);
+    candidate(left.probe, right.probe, 2, ready);
+    candidate(left.probe, right.probe, 0, {false, true, true});
+    candidate(left.probe, right.probe, 0, {true, false, true});
+    candidate(left.probe, right.probe, 0, {true, true, false});
+    candidate(left.expired, right.expired, 0, ready);
+    candidate(left.oversized, right.oversized, 0, ready);
+    check(session.available(0)->core == scalar.account.try_available(0)->core);
+    check(session.available(1)->global ==
+          scalar.account.try_available(1)->global);
+    traffic_projection projection;
+    check(session.project_traffic(projection).has_value());
+    auto scalar_projection = scalar.account.try_project_traffic(now);
+    check(scalar_projection &&
+          projection.assess(charge) == scalar_projection->assess(charge));
+    check(projection.try_spend(empty));
+    check(batched.account.try_assess(right.probe, 1, clock, ready).status ==
+          status::contended);
+  };
+
+  compare(left, right);
+  check(sampled.reads == 1);
+  check(scalar.account.try_snapshot(at(sampled.now), 0) ==
+        batched.account.try_snapshot(at(sampled.now), 0));
+  check(scalar.account.try_settle(left.running) == status::settled);
+  check(batched.account.try_settle(right.running) == status::settled);
+  compare(left, right);
+  check(sampled.reads == 2);
+
+  config.classes[normal_index].burst = {1, 1, 1, 1};
+  check(scalar.account.try_reconfigure(config, at(sampled.now)).has_value());
+  check(batched.account.try_reconfigure(config, at(sampled.now)).has_value());
+  compare(left, right);
+  check(sampled.reads == 3);
+  check(batched.account.try_commit(right.probe, 0, clock, ready).status ==
+        status::committed);
+  check(sampled.reads == 4);
+  check(batched.account.try_settle(right.probe) == status::settled);
+}
+
 void boundaries() {
   constexpr auto max = std::numeric_limits<std::uint64_t>::max();
   check(round_charge(129, 64) == 3);
@@ -498,6 +591,8 @@ int main(int argc, char **argv) {
   if (std::string_view{argv[1]} == "model") {
     boundaries();
     speculative_traffic();
+    prepared_assessment(mode::fixed);
+    prepared_assessment(mode::observe);
     transactions();
     reconfiguration();
     full_bucket_discards_fraction();

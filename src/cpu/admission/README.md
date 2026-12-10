@@ -101,6 +101,18 @@ one lock-free stop-authorization RMW. These are operation bounds rather
 than platform latency guarantees. Setup's validation of the typed core span
 is not a protected path.
 
+The fabric also uses a scoped assessment session while holding its mutex.
+One gate acquisition samples or validates accounting time and prepares
+refill and pending-policy clamps once. The session produces a speculative
+traffic projection, reads permit availability for each validated core group,
+and assesses the queued candidates without acquiring permits, charging
+traffic, or recording Observe charges. Its bounds are proportional to the
+candidates and core groups inspected, plus the configured holder snapshot
+when grants are live. It ends before recall or any other guarded ledger
+operation. The fabric prepares a fresh session after a recall changes state.
+The eventual commit still checks fresh time and authorizes the operation
+independently.
+
 ## Deferral
 
 Use the decision's reason to register progress before parking. `refill`

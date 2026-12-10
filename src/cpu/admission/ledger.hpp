@@ -202,10 +202,41 @@ private:
 };
 
 class ledger {
+  struct gate_attempt {
+    std::atomic_flag &gate;
+    bool acquired{!gate.test_and_set(std::memory_order_acquire)};
+    ~gate_attempt() {
+      if (acquired)
+        gate.clear(std::memory_order_release);
+    }
+  };
+
 public:
   struct availability {
     std::uint32_t global;
     std::uint32_t core;
+  };
+
+  // Fabric-only inspection. The fabric holds its exclusion gate throughout
+  // the session. All returned state is advisory and independent of the gate.
+  class assessment_session {
+  public:
+    assessment_session(ledger &owner, accounting_time time) noexcept;
+    assessment_session(assessment_session const &) = delete;
+    auto operator=(assessment_session const &) -> assessment_session & = delete;
+
+    [[nodiscard]] auto available(std::size_t core) const noexcept
+        -> std::expected<availability, error>;
+    [[nodiscard]] auto
+    project_traffic(traffic_projection &result) const noexcept
+        -> std::expected<void, error>;
+    [[nodiscard]] auto assess(segment const &item, std::size_t core,
+                              eligibility eligible) const noexcept -> decision;
+
+  private:
+    ledger &owner_;
+    gate_attempt gate_;
+    std::expected<tick, error> now_;
   };
 
   ledger() = default;
@@ -268,15 +299,6 @@ public:
       -> grants::settlement;
 
 private:
-  struct gate_attempt {
-    std::atomic_flag &gate;
-    bool acquired{!gate.test_and_set(std::memory_order_acquire)};
-    ~gate_attempt() {
-      if (acquired)
-        gate.clear(std::memory_order_release);
-    }
-  };
-
   struct transition {
     configuration_policy target;
     configuration_policy envelope;
@@ -290,6 +312,17 @@ private:
   void advance(tick now) noexcept;
   [[nodiscard]] auto advance_locked(accounting_time time) noexcept
       -> std::expected<tick, error>;
+  [[nodiscard]] auto available_locked(std::size_t core) const noexcept
+      -> std::expected<availability, error>;
+  void project_traffic_locked(traffic_projection &result,
+                              tick now) const noexcept;
+  [[nodiscard]] auto validate_assessment(segment const &item, std::size_t core,
+                                         eligibility eligible) const noexcept
+      -> status;
+  [[nodiscard]] auto assess_at(segment const &item, std::size_t core, tick now,
+                               bool prefer_core, bool prepare,
+                               std::optional<grants::token> grant) noexcept
+      -> decision;
   [[nodiscard]] auto assess(segment const &item, std::size_t core,
                             accounting_time time, eligibility eligible,
                             bool prefer_core,
