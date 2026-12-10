@@ -25,10 +25,12 @@ Each queue family has an ordered slot index for traversal across owners.
 Publication rotates across compatible owners, using other free slots when
 their storage is full. A lane with a zero core permit limit can process
 control. Payload placement requires a compatible lane with a usable limit.
-Assessment merges pending entries with unfrozen control entries in ascending
-slot order. Selection and wake routing traverse the relevant queues in cyclic
-slot order and can take compatible work from another owner. A task-only
-lane skips vector-pending entries during selection.
+Dependency-blocked entries move to a payload queue when readiness is
+published. Dependencies with a deadline or bounded stop observation remain
+visible to control checks. Assessment merges eligible payloads and control
+checks in ascending slot order. Selection and wake routing traverse the
+relevant queues in cyclic slot order and can take compatible work from
+another owner. A task-only lane skips vector-pending entries during selection.
 Locality wins only a tie between unaged requests. The scan considers control
 between useful work, then deadline/priority within eligible classes with
 positive weighted quotas. Age or a bounded count of bypasses takes precedence
@@ -39,9 +41,12 @@ compatible core. Surplus permits remain available. A request with every
 compatible core saturated retries on settlement without blocking unrelated
 global capacity. Dependency work retries on `ready()`.
 
-The queue gate protects park registration, wake flags, and timer ownership.
-Publication and resource transitions assign wakes only to parked lanes that
-can service queued work. The plan accounts for both traffic and permits:
+The queue gate protects the parked, signaled, and reserved-lane indexes
+and timer ownership. Wake routing uses fixed vector and core-group indexes
+to find compatible parked lanes and tries signaled lanes first. Publication,
+readiness, cancellation, and close capture stable condition variable targets
+under the gate and notify after releasing it. Each waiter rechecks its flags
+and timer against current state. The wake plan accounts for traffic and permits:
 it subtracts the imminent dispatch and each routed payload from a copy of
 the current class and root balances and core and global permit counts.
 An in-flight payload wake is counted in later plans until the worker
@@ -59,9 +64,14 @@ the timer to another parked lane if needed. The gate and recheck close the
 publish-to-park race. Full retirement notifies every parked worker to exit.
 
 The queue gate serializes ledger sessions, commits and settlements from this
-fabric. Each inspection prepares the ledger once. Any recall that changes
-state requires a fresh inspection. No receiver, payload or retirement
-transfer runs under either gate.
+fabric. Each inspection samples accounting time and prepares the ledger once.
+A lane with no selection can reuse that projection when registering its park
+under the same gate, provided the next known accounting wake is still in the
+future. A lane that could serve the projected turn would have selected it
+before parking. Preparing a new transaction after the wait incorporates all
+changes made while the gate was released. A recall that changes state requires
+a fresh inspection. No receiver, payload or retirement transfer runs under
+either gate.
 
 Each queue slot owns one SAFE publication/work reference through its ledger
 segment. Dispatch commits the entire plan on the actual lane immediately
@@ -98,3 +108,16 @@ A finite vector step that yields releases its permits. The next segment
 keeps the operation's placement and grant hint but acquires permits and
 pays the full charge again. It can use the central ledger if the grant
 was recalled or has insufficient usable credit.
+
+The worker-owned loop can commit up to four consecutive segments of a sole
+vector operation. It reacquires the queue gate after each segment, settles
+the current segment, and creates a fresh SAFE work reference. When the slot
+is still alone, no delivery or grant is outstanding, and shutdown has not
+started, it can commit the next segment on the same permitted lane. The
+ledger checks the new plan, deadline, permits, and bounded stop observation
+before charging the segment. Every kernel step runs with the queue gate
+released. New publications can enter during a step and force arbitration
+at the next boundary. A declined commit or exhausted budget puts the next
+segment back in its owner's queue. Consecutive commits each count toward
+weighted service and toward the worker's maintenance interval. Caller-driven
+turns continue to dispatch at most one segment.

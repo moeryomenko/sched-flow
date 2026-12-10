@@ -81,6 +81,8 @@ struct slot {
     task,
     vector,
     control,
+    dependency_check,
+    dependency,
     claimed,
     retirement,
     none
@@ -88,7 +90,7 @@ struct slot {
 
   struct record {
     record(fabric &owner, slot &storage, admission::ledger &ledger,
-           work descriptor, admission::tick entered, lane fallback,
+           work descriptor, admission::tick entered, index fallback,
            std::uint64_t order) noexcept;
 
     static void transfer(void *self) noexcept;
@@ -98,7 +100,7 @@ struct slot {
     fabric &owner;
     slot &storage;
     work item;
-    lane fallback;
+    index fallback;
     admission::tick entered;
     std::uint64_t order;
     unsigned bypassed{};
@@ -122,7 +124,7 @@ private:
   index previous{absent};
   index next{absent};
   // Slots with indices equal to an owner number hold that owner's metadata.
-  std::array<index, 3> heads{absent, absent, absent};
+  std::array<index, static_cast<std::size_t>(queue::claimed)> heads{};
   std::array<index, 2> first_free{absent, absent};
 };
 
@@ -226,19 +228,25 @@ private:
   using index = slot::index;
   using queue = slot::queue;
   static constexpr auto absent = slot::absent;
-  struct index_set {
-    void insert(index slot) noexcept;
-    void erase(index slot) noexcept;
-    [[nodiscard]] bool contains(index slot) const noexcept;
+  static constexpr unsigned continuation_turns = 4;
+  template <std::size_t Capacity> struct bitmap {
+    void insert(std::size_t item) noexcept;
+    void erase(std::size_t item) noexcept;
+    [[nodiscard]] bool contains(std::size_t item) const noexcept;
     [[nodiscard]] auto next(std::size_t first = 0) const noexcept -> index;
+    [[nodiscard]] bool empty() const noexcept { return used_words == 0; }
     void clear() noexcept { used_words = 0; }
+    void retain(bitmap const &other) noexcept;
+    void exclude(bitmap const &other) noexcept;
 
     static constexpr unsigned word_bits = 64;
-    static constexpr auto word_count = (max_slots + word_bits - 1) / word_bits;
+    static constexpr auto word_count = (Capacity + word_bits - 1) / word_bits;
     static_assert(word_count <= word_bits);
     std::array<std::uint64_t, word_count> words;
     std::uint64_t used_words{};
   };
+  using index_set = bitmap<max_slots>;
+  using lane_set = bitmap<max_lanes>;
   struct selection {
     slot *chosen{};
     bool execute{};
@@ -264,8 +272,6 @@ private:
   };
   struct waiter {
     std::condition_variable changed;
-    bool parked{};
-    bool signaled{};
     slot *payload{};
     std::uint64_t work_wakes{};
   };
@@ -276,6 +282,7 @@ private:
   };
 
   [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
+  void match_lanes(lane_set &workers, record const &entry) const noexcept;
   [[nodiscard]] auto index_of(slot const &item) const noexcept -> index;
   [[nodiscard]] auto owner_of(index item) const noexcept -> std::size_t;
   [[nodiscard]] auto find_identity(void const *identity) noexcept -> record *;
@@ -289,7 +296,6 @@ private:
   [[nodiscard]] auto queued(queue kind) const noexcept -> index_set const &;
   [[nodiscard]] auto next_pending(std::size_t first,
                                   bool vector = true) const noexcept -> index;
-  [[nodiscard]] auto next_assessment(std::size_t first) const noexcept -> index;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
@@ -302,14 +308,25 @@ private:
   [[nodiscard]] bool funded(record const &entry) const noexcept;
   [[nodiscard]] bool control_ready(record const &entry,
                                    lane where) const noexcept;
+  [[nodiscard]] bool payload_ready(record const &entry,
+                                   readiness const &current) const noexcept;
+  [[nodiscard]] bool permit_available(record const &entry, std::size_t worker,
+                                      readiness const &current) const noexcept;
   [[nodiscard]] bool runnable(record const &entry, std::size_t worker,
                               readiness const &current) const noexcept;
   [[nodiscard]] selection select(std::size_t worker,
                                  readiness const &current) noexcept;
-  bool dispatch(selection selected, std::size_t worker,
-                std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
+  void charge_service_turn(std::size_t service) noexcept;
+  [[nodiscard]] bool try_continue_segment(record &entry,
+                                          std::size_t worker) noexcept;
+  unsigned dispatch(selection selected, std::size_t worker,
+                    std::unique_lock<std::mutex> &lock, bool realtime,
+                    unsigned turn_budget = 1) noexcept;
   void signal_change(std::optional<pending_dispatch> committing = {},
-                     wake_batch *wakes = nullptr) noexcept;
+                     wake_batch *wakes = nullptr,
+                     readiness *prepared = nullptr) noexcept;
+  void signal_change_and_unlock(std::unique_lock<std::mutex> &lock) noexcept;
+  void route_wakes(readiness &spare, wake_batch *wakes) noexcept;
   static void notify_waiter(waiter &waiting, wake_batch *wakes) noexcept;
   void publish_usage() noexcept;
   [[nodiscard]] auto core_permits(readiness const &current,
@@ -320,7 +337,7 @@ private:
   void update_timer(std::optional<admission::tick> due,
                     wake_batch *wakes) noexcept;
   void park(std::size_t worker, std::unique_lock<std::mutex> &lock,
-            bool maintenance = false) noexcept;
+            readiness &current, bool maintenance = false) noexcept;
   [[nodiscard]] auto timer_for(std::size_t worker) const noexcept
       -> std::optional<admission::tick>;
   [[nodiscard]] bool retired() const noexcept;
@@ -328,7 +345,8 @@ private:
                                           admission::tick now,
                                           std::unique_lock<std::mutex> &lock,
                                           bool realtime) noexcept;
-  [[nodiscard]] selection select_steady(std::size_t worker) noexcept;
+  [[nodiscard]] selection select_steady(std::size_t worker,
+                                        readiness &current) noexcept;
   [[nodiscard]] admission::tick steady_now() const noexcept;
   [[nodiscard]] admission::accounting_time
   control_time(std::optional<admission::tick> now) noexcept;
@@ -337,17 +355,24 @@ private:
   std::size_t reserved_slots_;
   std::span<admission::core_state const> cores_;
   std::span<lane const> lanes_;
-  std::array<index_set, 3> scheduled_;
+  std::array<index_set, static_cast<std::size_t>(queue::claimed)> scheduled_;
+  index_set assessable_;
   std::array<index_set, 2> free_;
   index_set identities_;
   std::array<std::size_t, max_lanes> core_representative_{};
+  std::array<lane_set, max_lanes> core_lanes_{};
+  lane_set core_groups_{};
+  lane_set useful_lanes_{};
+  lane_set vector_lanes_{};
   service_policy service_;
   std::array<unsigned, admission::class_count> remaining_;
   std::array<record *, admission::class_count> accumulation_{};
   admission::ledger ledger_;
   std::mutex mutex_;
   std::array<waiter, max_lanes> waiters_;
-  std::size_t parked_{};
+  lane_set parked_lanes_{};
+  lane_set signaled_lanes_{};
+  lane_set reserved_lanes_{};
   std::size_t wake_cursor_{};
   std::optional<std::size_t> timer_owner_;
   std::optional<admission::tick> timer_due_;
