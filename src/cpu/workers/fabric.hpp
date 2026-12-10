@@ -228,6 +228,11 @@ private:
     slot *payload{};
     std::uint64_t work_wakes{};
   };
+  struct wake_batch {
+    // At most one work wake per lane and two timer notifications.
+    std::array<waiter *, max_lanes + 2> targets;
+    std::size_t count{};
+  };
 
   [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
@@ -246,11 +251,14 @@ private:
                                  readiness const &current) noexcept;
   bool dispatch(selection selected, std::size_t worker,
                 std::unique_lock<std::mutex> &lock, bool realtime) noexcept;
-  void signal_change(std::optional<pending_dispatch> committing = {}) noexcept;
+  void signal_change(std::optional<pending_dispatch> committing = {},
+                     wake_batch *wakes = nullptr) noexcept;
+  static void notify_waiter(waiter &waiting, wake_batch *wakes) noexcept;
   void publish_usage() noexcept;
   void spend_permit(readiness &current, std::size_t core) const noexcept;
   void release_wake(std::size_t worker) noexcept;
-  void update_timer(std::optional<admission::tick> due) noexcept;
+  void update_timer(std::optional<admission::tick> due,
+                    wake_batch *wakes) noexcept;
   void park(std::size_t worker, std::unique_lock<std::mutex> &lock,
             bool maintenance = false) noexcept;
   [[nodiscard]] auto timer_for(std::size_t worker) const noexcept

@@ -266,7 +266,15 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   perf_obs02::record(perf_obs02::event::queue_accepted);
 #endif
 
-  signal_change();
+  wake_batch wakes;
+  signal_change({}, &wakes);
+
+  if (wakes.count != 0) {
+    lock.unlock();
+
+    for (auto *waiting : std::span(wakes.targets).first(wakes.count))
+      notify_waiter(*waiting, nullptr);
+  }
 
   return publication::accepted;
 }
@@ -1074,8 +1082,8 @@ void fabric::release_wake(std::size_t worker) noexcept {
     payload->occupied().wake_worker.reset();
 }
 
-void fabric::signal_change(
-    std::optional<pending_dispatch> committing) noexcept {
+void fabric::signal_change(std::optional<pending_dispatch> committing,
+                           wake_batch *wakes) noexcept {
   publish_usage();
 
   if (parked_ == 0)
@@ -1083,12 +1091,8 @@ void fabric::signal_change(
 
   if (retired()) {
     for (auto &waiter : std::span(waiters_).first(lanes_.size())) {
-      if (waiter.parked) {
-#if defined(SCHED_FLOW_PERF_OBS_02)
-        perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
-#endif
-        waiter.changed.notify_one();
-      }
+      if (waiter.parked)
+        notify_waiter(waiter, wakes);
     }
 
     return;
@@ -1099,7 +1103,7 @@ void fabric::signal_change(
     if (!ledger_.try_advance(admission::accounting_time{logical_now_}))
       std::terminate();
 
-    update_timer({});
+    update_timer({}, wakes);
 
     return;
   }
@@ -1168,10 +1172,8 @@ void fabric::signal_change(
           if (!waiting.signaled) {
             waiting.signaled = true;
             ++waiting.work_wakes;
-#if defined(SCHED_FLOW_PERF_OBS_02)
-            perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
-#endif
-            waiting.changed.notify_one();
+
+            notify_waiter(waiting, wakes);
 
             wake_cursor_ = (worker + 1) % lanes_.size();
           }
@@ -1207,10 +1209,21 @@ void fabric::signal_change(
   if (remaining != 0 && spare.global != 0)
     assign(false);
 
-  update_timer(spare.wake);
+  update_timer(spare.wake, wakes);
 }
 
-void fabric::update_timer(std::optional<tick> due) noexcept {
+void fabric::notify_waiter(waiter &waiting, wake_batch *wakes) noexcept {
+  if (wakes) {
+    wakes->targets[wakes->count++] = &waiting;
+    return;
+  }
+#if defined(SCHED_FLOW_PERF_OBS_02)
+  perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
+#endif
+  waiting.changed.notify_one();
+}
+
+void fabric::update_timer(std::optional<tick> due, wake_batch *wakes) noexcept {
   auto const previous = timer_owner_;
 
   auto const old_due = timer_due_;
@@ -1227,18 +1240,10 @@ void fabric::update_timer(std::optional<tick> due) noexcept {
       }
     }
   }
-  if (previous && previous != timer_owner_) {
-#if defined(SCHED_FLOW_PERF_OBS_02)
-    perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
-#endif
-    waiters_[*previous].changed.notify_one();
-  }
-  if (timer_owner_ && (previous != timer_owner_ || due != old_due)) {
-#if defined(SCHED_FLOW_PERF_OBS_02)
-    perf_obs02::record(perf_obs02::event::fabric_notify_one_calls);
-#endif
-    waiters_[*timer_owner_].changed.notify_one();
-  }
+  if (previous && previous != timer_owner_)
+    notify_waiter(waiters_[*previous], wakes);
+  if (timer_owner_ && (previous != timer_owner_ || due != old_due))
+    notify_waiter(waiters_[*timer_owner_], wakes);
 }
 
 auto fabric::timer_for(std::size_t worker) const noexcept
