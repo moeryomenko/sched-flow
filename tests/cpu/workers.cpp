@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <semaphore>
@@ -461,6 +462,7 @@ struct event {
   std::span<unsigned> order;
   unsigned *count;
   workers::outcome result{workers::outcome::rejected};
+  std::binary_semaphore *done{};
 
   auto work(admission::service_class cls,
             workers::placement placement = workers::placement::task) noexcept
@@ -474,6 +476,9 @@ struct event {
 
               entry.result = result;
               entry.order[(*entry.count)++] = entry.id;
+
+              if (entry.done != nullptr)
+                entry.done->release();
             }};
   }
 };
@@ -888,6 +893,352 @@ void ingress_shutdown_race() {
   check(second.deliveries == 1 && second.result == workers::outcome::value);
 
   check(staged.deliveries == 1 && staged.result == workers::outcome::value);
+}
+
+auto ingress_deadline_order(bool staged) -> std::array<unsigned, 2> {
+  using enum admission::service_class;
+
+  std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 3> queue{};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {});
+
+  std::array<unsigned, 3> order{};
+
+  unsigned count{};
+
+  std::binary_semaphore ordinary_done{0}, expired_done{0};
+
+  event blocked{0, order, &count}, ordinary{1, order, &count},
+      expired{2, order, &count};
+
+  ordinary.done = &ordinary_done;
+  expired.done = &expired_done;
+
+  struct pause {
+    mutable std::atomic<bool> armed{};
+    mutable std::binary_semaphore entered{0}, resume{0};
+
+    static bool stop(void const *context) noexcept {
+      auto const &gate = *static_cast<pause const *>(context);
+
+      if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+        gate.entered.release();
+        gate.resume.acquire();
+      }
+
+      return false;
+    }
+  } assessment;
+
+  auto dependency = blocked.work(normal);
+
+  dependency.ready = false;
+  dependency.bounded_stop = true;
+  dependency.stop = {&assessment, &pause::stop};
+
+  check(fabric.publish(dependency) == workers::publication::accepted);
+  check(fabric.publish(ordinary.work(normal)) ==
+        workers::publication::accepted);
+
+  auto expired_work = expired.work(normal);
+
+  expired_work.plan.deadline = admission::tick{};
+
+  if (!staged)
+    check(fabric.publish(expired_work) == workers::publication::accepted);
+
+  std::thread driver([&] {
+    assessment.armed.store(true, std::memory_order_release);
+
+    fabric.run(0);
+  });
+
+  check(assessment.entered.try_acquire_for(3s));
+
+  if (staged)
+    check(fabric.publish(expired_work, true) == workers::publication::accepted);
+
+  assessment.resume.release();
+
+  check(ordinary_done.try_acquire_for(3s));
+
+  check(expired_done.try_acquire_for(3s));
+
+  check(count == 2);
+
+  check(fabric.stop(&blocked));
+  fabric.finish();
+
+  driver.join();
+
+  check(count == 3);
+
+  check(blocked.result == workers::outcome::stopped);
+
+  check(expired.result == workers::outcome::expired);
+
+  check(ordinary.result == workers::outcome::value);
+
+  return {order[0], order[1]};
+}
+
+void incremental_ingress_deadline_order() {
+  check(ingress_deadline_order(false) == ingress_deadline_order(true));
+
+  const auto compare = [](admission::tick age, std::uint32_t bypass) {
+    const auto run = [age, bypass](bool staged) {
+      using enum admission::service_class;
+
+      std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
+      std::array lanes{workers::lane{0, true}};
+
+      std::array<workers::slot, 7> queue{};
+
+      workers::service_policy service{{2, 1, 1, 1, 1, 1}, age, bypass};
+      workers::fabric fabric(queue, cores, lanes, {}, {}, 1, service, {});
+
+      std::array<unsigned, 7> order{};
+
+      unsigned count{};
+
+      std::binary_semaphore done0{0}, done1{0}, done2{0}, done3{0}, done4{0},
+          done5{0};
+
+      std::array<event, 6> events{
+          event{0, order, &count}, event{1, order, &count},
+          event{2, order, &count}, event{3, order, &count},
+          event{4, order, &count}, event{5, order, &count}};
+
+      std::array<std::binary_semaphore *, 6> completions{
+          &done0, &done1, &done2, &done3, &done4, &done5};
+      for (std::size_t i = 0; i != events.size(); ++i)
+        events[i].done = completions[i];
+
+      struct pause {
+        mutable std::atomic<bool> armed{true};
+        mutable std::binary_semaphore entered{0}, resume{0};
+        static bool stop(void const *context) noexcept {
+          auto const &gate = *static_cast<pause const *>(context);
+
+          if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+            gate.entered.release();
+            gate.resume.acquire();
+          }
+
+          return false;
+        }
+      } assessment;
+
+      struct blocked_state {
+        std::array<unsigned, 7> *order;
+        unsigned *count;
+      } blocked{&order, &count};
+      auto dependency =
+          workers::work{{normal, {}, {}},
+                        workers::placement::task,
+                        &blocked,
+                        nullptr,
+                        +[](void *context, workers::outcome) noexcept {
+                          auto &seen = *static_cast<blocked_state *>(context);
+
+                          (*seen.order)[(*seen.count)++] = 99;
+                        }};
+
+      dependency.ready = false;
+      dependency.bounded_stop = true;
+      dependency.stop = {&assessment, &pause::stop};
+
+      check(fabric.publish(dependency) == workers::publication::accepted);
+
+      const std::array classes{critical,   normal,   interactive,
+                               background, critical, normal};
+
+      const std::array priorities{1, 0, 0, 0, 0, 1};
+
+      const auto publish = [&](std::size_t i, bool realtime) {
+        auto item = events[i].work(classes[i]);
+        item.priority = priorities[i];
+
+        check(fabric.publish(item, realtime) == workers::publication::accepted);
+      };
+      for (std::size_t i = 0; i != (staged ? 3 : events.size()); ++i)
+        publish(i, false);
+
+      std::thread driver([&] { fabric.run(0); });
+
+      check(assessment.entered.try_acquire_for(3s));
+
+      if (staged) {
+        for (std::size_t i = 3; i != events.size(); ++i)
+          publish(i, true);
+      }
+
+      assessment.resume.release();
+
+      for (auto *completion : completions)
+        check(completion->try_acquire_for(3s));
+
+      check(count == 6);
+
+      check(fabric.stop(&blocked));
+      fabric.finish();
+
+      driver.join();
+
+      check(count == 7);
+
+      return std::array{order[0], order[1], order[2],
+                        order[3], order[4], order[5]};
+    };
+    auto const direct = run(false);
+    auto const incremental = run(true);
+    if (direct != incremental) {
+      std::fprintf(stderr, "readiness equivalence failed age=%lld bypass=%u: ",
+                   static_cast<long long>(age.count()), bypass);
+      for (auto value : direct)
+        std::fprintf(stderr, "%u ", value);
+      std::fprintf(stderr, "vs ");
+      for (auto value : incremental)
+        std::fprintf(stderr, "%u ", value);
+      std::fprintf(stderr, "\n");
+      check(false);
+    }
+  };
+
+  compare(admission::tick{1ns}, 100);
+  compare(admission::tick{std::chrono::hours{1}}, 100);
+  compare(admission::tick{std::chrono::hours{1}}, 1);
+}
+
+auto ingress_grant_recall_order(bool staged) -> std::array<unsigned, 2> {
+  using enum admission::service_class;
+
+  admission::configuration_policy policy{};
+
+  policy.root.burst[0] = 4;
+  policy.classes[2] = policy.root;
+
+  std::array cores{admission::core_state{1}, admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 4> queue{};
+
+  std::array<grants::slot, 2> backing{};
+
+  workers::service_policy service;
+
+  service.age = 10ns;
+
+  workers::fabric fabric(queue, cores, lanes, policy, {4, 0, 0, 0}, 1, service,
+                         {}, {backing, {1, 0, 0, 0}, {3, 0, 0, 0}});
+  auto const issued = fabric.issue_grant(1, normal, {3, 0, 0, 0}, 0ns);
+  check(issued.has_value());
+  auto const grant = *issued;
+
+  std::array<unsigned, 2> order{};
+
+  unsigned count{};
+
+  std::binary_semaphore waiting_done{0}, incoming_done{0};
+
+  event waiting{0, order, &count}, incoming{1, order, &count};
+
+  waiting.done = &waiting_done;
+  incoming.done = &incoming_done;
+
+  struct pause {
+    mutable std::atomic<bool> armed{true};
+    mutable std::binary_semaphore entered{0}, resume{0};
+    static bool stop(void const *context) noexcept {
+      auto const &gate = *static_cast<pause const *>(context);
+
+      if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+        gate.entered.release();
+        gate.resume.acquire();
+      }
+
+      return false;
+    }
+  } assessment;
+
+  struct blocker_state {
+    std::binary_semaphore done{0};
+  } blocker;
+  workers::work dependency{
+      {normal, {}, {}},
+      workers::placement::task,
+      &blocker,
+      nullptr,
+      +[](void *context, workers::outcome result) noexcept {
+        check(result == workers::outcome::stopped);
+
+        static_cast<blocker_state *>(context)->done.release();
+      }};
+
+  dependency.ready = false;
+  dependency.bounded_stop = true;
+  dependency.stop = {&assessment, &pause::stop};
+
+  check(fabric.publish(dependency) == workers::publication::accepted);
+
+  auto first = waiting.work(normal);
+
+  first.plan.charge[0] = 2;
+
+  check(fabric.publish(first) == workers::publication::accepted);
+
+  auto second = incoming.work(normal);
+
+  second.plan.charge[0] = 1;
+
+  if (!staged)
+    check(fabric.publish(second) == workers::publication::accepted);
+
+  std::thread driver([&] { fabric.run(0); });
+
+  check(assessment.entered.try_acquire_for(3s));
+
+  if (staged)
+    check(fabric.publish(second, true) == workers::publication::accepted);
+
+  assessment.resume.release();
+
+  auto const park_deadline = workers::fabric::clock::now() + 3s;
+  while (!fabric.inspect_parking(0).parked) {
+    check(workers::fabric::clock::now() < park_deadline);
+
+    std::this_thread::yield();
+  }
+
+  auto const recalled = fabric.recalled_grant(1);
+  check(recalled && *recalled == grant);
+  auto const report = fabric.prepare_grant_report(grant, true);
+  check(report.has_value());
+  check(fabric.settle_grant(*report) == grants::settlement::applied);
+
+  check(waiting_done.try_acquire_for(3s));
+
+  check(incoming_done.try_acquire_for(3s));
+
+  check(count == 2);
+
+  check(fabric.stop(&blocker));
+  fabric.finish();
+
+  check(blocker.done.try_acquire_for(3s));
+
+  driver.join();
+
+  return order;
+}
+
+void incremental_ingress_recall_order() {
+  check(ingress_grant_recall_order(false) == ingress_grant_recall_order(true));
 }
 
 void weighted_deadline_and_control() {
@@ -1822,7 +2173,8 @@ void shared_wake_traffic_and_cancellation() {
         if (phase == workers::work_transition::dispatched &&
             seen.first == context) {
           // The cancelled route's lane handles control using its existing wake.
-          // The remaining useful task gets a different lane and the spare credit.
+          // The remaining useful task gets a different lane and the spare
+          // credit.
           unsigned reservations{};
 
           for (auto &slot : seen.queue) {
@@ -2798,6 +3150,10 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::string_view{argv[1]} == "ingress") {
     publication_during_assessment();
 
+    incremental_ingress_deadline_order();
+
+    incremental_ingress_recall_order();
+
     ingress_topologies();
 
     ingress_empty_after_rejection();
@@ -2812,6 +3168,13 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::string_view{argv[1]} == "ingress-empty") {
     ingress_empty_after_rejection();
+    return 0;
+  }
+  if (argc == 2 && std::string_view{argv[1]} == "ingress-incremental") {
+    incremental_ingress_deadline_order();
+
+    incremental_ingress_recall_order();
+
     return 0;
   }
   if (argc == 2 && std::string_view{argv[1]} == "grants") {
@@ -2859,6 +3222,10 @@ int main(int argc, char **argv) {
   partitioned_queue_reuse();
 
   publication_during_assessment();
+
+  incremental_ingress_deadline_order();
+
+  incremental_ingress_recall_order();
 
   ingress_topologies();
 
