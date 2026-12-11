@@ -223,7 +223,7 @@ private:
   void *allocate(std::size_t bytes, std::size_t alignment) noexcept {
     auto const request = credit_ ? std::max(bytes, std::size_t{1}) : bytes;
     auto const cls = slab_class_for(request, alignment);
-    if (!owner_ || !cls || poisoned_) {
+    if (!owner_ || !cls || poisoned_.load(std::memory_order_relaxed)) {
       if (statistics_ != adaptive_statistics::disabled)
         ++metrics_.failures;
       return nullptr;
@@ -245,15 +245,25 @@ private:
       slab = refill(*cls);
     if (!slab)
       return nullptr;
-    auto *node = slab->free;
-    slab->free = node->next;
     if (credit_) {
       credit_->consume(cls->size);
       account_allocation(bytes, cls->size, true);
     }
-    ++slab->outstanding;
-    if (!slab->free)
-      available_[cls->index] = slab->next;
+    return take_cached(*slab);
+  }
+
+  // Used by the fixed shared resource under its size-class gate.
+  void *allocate_cached(slab_class cls) noexcept {
+    auto *slab = available_[cls.index];
+    return slab ? take_cached(*slab) : nullptr;
+  }
+
+  void *take_cached(worker_slab &slab) noexcept {
+    auto *node = slab.free;
+    slab.free = node->next;
+    ++slab.outstanding;
+    if (!slab.free)
+      available_[slab.class_index] = slab.next;
     return node;
   }
 
@@ -510,7 +520,7 @@ private:
       auto const start =
           static_cast<std::size_t>(slab.base - reservation_.range().data());
       if (!reservation_.protect(start, slab.size, false))
-        poisoned_ = true;
+        poisoned_.store(true, std::memory_order_relaxed);
       charged_ -= slab.size;
       reclaimed += slab.size;
       if (statistics_ != adaptive_statistics::disabled)
@@ -589,7 +599,7 @@ private:
       // If permission restoration fails, the unused range remains reserved
       // and potentially accessible. Do not reuse it or refill again.
       if (!reservation_.protect(*start, cls.slab_size, false))
-        poisoned_ = true;
+        poisoned_.store(true, std::memory_order_relaxed);
       else
         charged_ -= cls.slab_size;
       return nullptr;
@@ -622,7 +632,7 @@ private:
   std::size_t offset_{};
   std::size_t collect_cursor_{};
   std::size_t reclaim_cursor_{};
-  bool poisoned_{};
+  std::atomic<bool> poisoned_{};
   remote_backlog backlog_;
   adaptive_counters counters_;
   counter_publication publication_;

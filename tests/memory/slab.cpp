@@ -1,4 +1,5 @@
 #include "../../src/memory/slab_directory.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -39,10 +40,18 @@ int main() {
 
   check(!m::slab_class_for(std::numeric_limits<std::size_t>::max(), 16));
 
+  constexpr std::array<std::size_t, m::slab_class_count> sizes{
+      16,   32,   48,   64,   80,   96,   112,  128, 160, 192,
+      224,  256,  320,  384,  448,  512,  640,  768, 896, 1024,
+      1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096};
+
   for (std::size_t a = 1; a <= 4096; a *= 2) {
     for (std::size_t n = 1; n <= 4096; ++n) {
-      auto c = m::slab_class_for(n, a);
-      check(c && c->size >= n && c->size % a == 0);
+      auto const expected = std::ranges::find_if(
+          sizes, [=](auto size) { return size >= n && size % a == 0; });
+      auto const c = m::slab_class_for(n, a);
+      check(c && expected != sizes.end() && c->size == *expected &&
+            c->index == static_cast<std::size_t>(expected - sizes.begin()));
     }
   }
 

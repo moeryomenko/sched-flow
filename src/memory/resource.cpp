@@ -1,5 +1,7 @@
 #include "adaptive_resource.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/resource.hpp>
 
@@ -77,6 +79,8 @@ struct scheduler_resource::state {
   std::unique_ptr<detail::slab_directory> directory;
   std::unique_ptr<detail::worker_heap_control> control;
   std::unique_ptr<detail::worker_heap> heap;
+  std::array<std::mutex, detail::slab_class_count> classes;
+  std::atomic<bool> striped{};
 #endif
   std::mutex mutex;
   system_resource system;
@@ -177,6 +181,7 @@ std::optional<detail::credit_owner_id> detail::adaptive_resource_access::enable(
   auto &state = *resource.state_;
 
   if (domain && !state.budget && state.control &&
+      !state.striped.load(std::memory_order_acquire) &&
       state.control->can_enable_adaptive()) {
     auto const owner = domain->attach(slot);
     if (owner) {
@@ -333,11 +338,42 @@ scheduler_resource::try_allocate(std::size_t bytes, std::size_t alignment,
       state_->record_external_allocation(p, bytes, true);
       return p;
     }
-  {
-    std::lock_guard lock(state_->mutex);
-    if (state_->heap)
-      if (auto *p = state_->heap->allocate(bytes, alignment))
-        return p;
+  if (state_->heap) {
+    if (!state_->striped.load(std::memory_order_acquire)) {
+      std::unique_lock lock(state_->mutex, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        lock.lock();
+
+        if (!state_->control->adaptive())
+          state_->striped.store(true, std::memory_order_release);
+      }
+
+      if (!state_->striped.load(std::memory_order_relaxed)) {
+        if (auto *p = state_->heap->allocate(bytes, alignment))
+          return p;
+      }
+    }
+    if (state_->striped.load(std::memory_order_acquire)) {
+      if (const auto cls = detail::slab_class_for(bytes, alignment)) {
+        auto &control = *state_->control;
+        auto &gate = state_->classes[cls->index];
+        {
+          std::lock_guard lock(gate);
+
+          if (!control.poisoned_.load(std::memory_order_relaxed))
+            if (auto *p = control.allocate_cached(*cls))
+              return p;
+        }
+
+        // Refills still serialize over the same backing and byte grant.
+        std::lock_guard lock(state_->mutex);
+
+        std::lock_guard class_lock(gate);
+
+        if (auto *p = state_->heap->allocate(bytes, alignment))
+          return p;
+      }
+    }
   }
 #endif
   auto *p = state_->system.try_allocate(bytes, alignment, properties);
@@ -358,11 +394,22 @@ void scheduler_resource::deallocate(void *p, std::size_t bytes,
     return;
   }
   if (allocation == allocation_origin::slab) {
-    std::lock_guard lock(state_->mutex);
-    // The directory is private to this resource. The same mutex protects
-    // slab refill, reclamation and use of the entry during a return.
+    if (!state_->striped.load(std::memory_order_acquire)) {
+      std::lock_guard lock(state_->mutex);
+      if (!state_->striped.load(std::memory_order_relaxed)) {
+        auto *slab = static_cast<detail::worker_slab *>(
+            state_->directory->lookup_locked(p));
+        state_->control->deallocate_slab(slab, p, bytes);
+
+        return;
+      }
+    }
+
+    // Fixed slabs keep their published directory entries and class through
+    // resource destruction. A live block protects its published entry.
     auto *slab =
         static_cast<detail::worker_slab *>(state_->directory->lookup_locked(p));
+    std::lock_guard lock(state_->classes[slab->class_index]);
     state_->control->deallocate_slab(slab, p, bytes);
 
     return;

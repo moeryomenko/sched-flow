@@ -31,6 +31,17 @@ The opting-in resource's claim is released after its backing is destroyed.
 The configured budget does not cap total virtual address space or RSS.
 Adaptive resizing and comparisons are separate from fixed budget admission.
 
+On the Linux shared fixed resource, an allocation that encounters the
+resource gate held can switch the slab fast paths to size-class gates
+once it owns the resource gate. The switch is one-way. Refill takes the
+resource gate before the class gate and charges the same byte grant
+across all classes. Cached allocations and returns need only the class
+gate after the switch. Release a class gate before requesting a refill.
+A live allocation identifies a published fixed slab whose class and
+directory entry stay stable through the return, regardless of which
+thread frees it. Adaptive maintenance continues to own the shared heap
+under its resource gate.
+
 ## Adaptive credit reconciliation
 
 The private adaptive ledger tracks each owner's committed grant, cached

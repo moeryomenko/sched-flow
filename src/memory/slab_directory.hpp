@@ -32,35 +32,16 @@ slab_class_for(std::size_t bytes, std::size_t alignment) noexcept {
     return std::nullopt;
   }
 
-  struct range_class {
-    std::size_t size;
-    std::size_t slab_size;
-  };
+  const auto aligned = (bytes + alignment - 1) & ~(alignment - 1);
+  const auto band = std::bit_width((aligned - 1) / 128);
+  const auto quantum = std::size_t{16} << band;
+  const auto size = (aligned + quantum - 1) & ~(quantum - 1);
 
-  constexpr range_class ranges[] = {{128, 16384},  {256, 16384},
-                                    {512, 32768},  {1024, 32768},
-                                    {2048, 65536}, {4096, 65536}};
+  // The first band has eight classes. Later bands double the quantum
+  // and use its fifth through eighth multiples.
+  const auto index = 4 * band + size / quantum - 1;
 
-  std::size_t lower = 0;
-
-  std::size_t quantum = 16;
-
-  std::size_t index = 0;
-
-  for (auto const range : ranges) {
-    for (auto size = lower + quantum; size <= range.size; size += quantum) {
-      if (size >= bytes && size % alignment == 0) {
-        return slab_class{index, size, range.slab_size};
-      }
-
-      ++index;
-    }
-
-    lower = range.size;
-    quantum *= 2;
-  }
-
-  return std::nullopt;
+  return slab_class{index, size, std::size_t{16384} << (band / 2)};
 }
 
 // A fixed address window indexed by 16 KiB segments. The caller supplies one
@@ -182,7 +163,8 @@ private:
   friend class ::sched_flow::memory::scheduler_resource;
 
   // Hold a directory lock or serialize all access with the owning resource's
-  // mutex. Keep that protection while using the returned metadata.
+  // mutex. An immutable entry for a live allocation in a fixed resource is
+  // also stable for this lookup.
   void *lookup_locked(void const *address) const noexcept {
     auto const value = reinterpret_cast<std::uintptr_t>(address);
     if (value < base_)

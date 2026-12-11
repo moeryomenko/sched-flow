@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <sched-flow/memory/cache_budget.hpp>
 #include <sched-flow/memory/resource.hpp>
 #include <thread>
 #include <utility>
@@ -148,6 +149,53 @@ int test_concurrent_shared_slab_resource() {
 }
 
 #ifdef SCHED_FLOW_TEST_LINUX_VM
+int test_shared_slab_grant() {
+  constexpr std::size_t slab = 16 * 1024;
+  constexpr std::array grants{mem::cache_budget_slot{slab, slab, slab}};
+  mem::cache_budget_domain budget{slab, grants};
+
+  mem::scheduler_resource resource{{}, budget, 0};
+  if (!resource.fixed_available())
+    return 0;
+
+  constexpr std::array<std::size_t, 2> sizes{16, 32};
+
+  std::array<std::byte *, sizes.size()> blocks{};
+
+  std::barrier start{static_cast<std::ptrdiff_t>(sizes.size())};
+
+  std::array<std::thread, sizes.size()> producers;
+  for (std::size_t i = 0; i != sizes.size(); ++i) {
+    producers[i] = std::thread([&, i] {
+      start.arrive_and_wait();
+
+      blocks[i] = static_cast<std::byte *>(resource.try_allocate(sizes[i], 16));
+      if (blocks[i])
+        blocks[i][0] = std::byte{static_cast<unsigned char>(i)};
+    });
+  }
+
+  for (auto &producer : producers)
+    producer.join();
+
+  unsigned slab_blocks{};
+
+  bool valid = true;
+
+  for (std::size_t i = 0; i != sizes.size(); ++i) {
+    if (!blocks[i]) {
+      valid = false;
+      continue;
+    }
+
+    slab_blocks += resource.origin(blocks[i]) == mem::allocation_origin::slab;
+    valid &= blocks[i][0] == std::byte{static_cast<unsigned char>(i)};
+    resource.deallocate(blocks[i], sizes[i], 16);
+  }
+
+  return valid && slab_blocks == 1 ? 0 : 42;
+}
+
 int test_fragmented_extent_fallback() {
   constexpr auto block = std::size_t{256} * 1024;
   constexpr std::size_t capacity = 8 * block;
@@ -234,6 +282,9 @@ int main() {
   if (auto const status = test_concurrent_shared_slab_resource())
     return status;
 #ifdef SCHED_FLOW_TEST_LINUX_VM
+  if (auto const status = test_shared_slab_grant())
+    return status;
+
   if (auto const status = test_fragmented_extent_fallback())
     return status;
 #endif
