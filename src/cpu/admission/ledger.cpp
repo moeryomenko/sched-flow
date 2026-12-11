@@ -367,52 +367,56 @@ auto evaluate_budget(configuration_policy const &active,
 }
 } // namespace
 
-bool traffic_projection::grant_funds(plan const &item,
-                                     grants::token grant) const noexcept {
-  if (!allowances_ || grant.core() >= allowances_->holders.size())
+bool projected_balances::grant_funds(
+    plan const &item, grants::token grant,
+    projected_grants const *allowances) noexcept {
+  if (!allowances || grant.core() >= allowances->holders.size())
     return false;
 
-  auto const &holder = allowances_->holders[grant.core()];
+  auto const &holder = allowances->holders[grant.core()];
 
   return holder.grant == grant && holder.service == item.service &&
          covers(holder.usable, item.charge);
 }
 
-auto traffic_projection::assess(
-    plan const &item, std::optional<grants::token> grant) const noexcept
-    -> decision {
+auto projected_balances::assess(
+    plan const &item, std::optional<grants::token> grant,
+    projected_grants const *allowances) const noexcept -> decision {
   auto const cls = static_cast<std::size_t>(item.service);
   if (cls >= class_count)
     return {status::invalid_request};
 
-  if (grant && grant_funds(item, *grant))
+  if (grant && grant_funds(item, *grant, allowances))
+    return {status::committed};
+
+  if (policy_.mode == mode::observe && !pending_envelope_)
     return {status::committed};
 
   constexpr traffic empty{};
   auto const class_balance = [&](std::size_t index) -> balance_view {
     return {.available = classes_[index],
-            .outstanding =
-                allowances_ ? allowances_->outstanding[index] : empty};
+            .outstanding = allowances ? allowances->outstanding[index] : empty};
   };
 
   return evaluate_budget(
       policy_, pending_envelope_ ? &*pending_envelope_ : nullptr, cls,
       {.available = root_,
-       .outstanding = allowances_ ? allowances_->root_outstanding : empty},
+       .outstanding = allowances ? allowances->root_outstanding : empty},
       class_balance, item.charge, now_);
 }
 
-bool traffic_projection::try_spend(
-    plan const &item, std::optional<grants::token> grant) noexcept {
-  if (grant && allowances_ && grant_funds(item, *grant)) {
-    auto &usable = allowances_->holders[grant->core()].usable;
+bool projected_balances::try_spend(plan const &item,
+                                   std::optional<grants::token> grant,
+                                   projected_grants *allowances) noexcept {
+  if (grant && grant_funds(item, *grant, allowances)) {
+    auto &usable = allowances->holders[grant->core()].usable;
 
     for (std::size_t dim = 0; dim != usable.size(); ++dim)
       usable[dim] -= item.charge[dim] * credit_per_unit;
 
     return true;
   }
-  if (assess(item).status != status::committed)
+  if (assess(item, {}, allowances).status != status::committed)
     return false;
 
   if (policy_.mode == mode::fixed) {
@@ -540,7 +544,39 @@ auto ledger::assessment_session::project_traffic(
   if (!now_)
     return std::unexpected(now_.error());
 
-  owner_.project_traffic_locked(result, *now_);
+  owner_.project_traffic_locked(result.balances_, *now_);
+  if (owner_.live_grants_ == 0)
+    result.allowances_.reset();
+  else
+    owner_.project_grants_locked(result.allowances_.emplace());
+
+  return {};
+}
+
+auto ledger::assessment_session::project_traffic(
+    traffic_projection_view &result,
+    std::optional<projected_grants> *scratch) const noexcept
+    -> std::expected<void, error> {
+  result.release_grants();
+
+  if (!now_)
+    return std::unexpected(now_.error());
+
+  if (!scratch && owner_.live_grants_ != 0)
+    return std::unexpected(error::invalid_request);
+
+  owner_.project_traffic_locked(result.balances_, *now_);
+  if (scratch) {
+    if (owner_.live_grants_ == 0) {
+      scratch->reset();
+    } else {
+      auto &grants = scratch->emplace();
+
+      owner_.project_grants_locked(grants);
+
+      result.allowances_ = &grants;
+    }
+  }
 
   return {};
 }
@@ -767,13 +803,23 @@ auto ledger::try_project_traffic(accounting_time time) noexcept
     return std::unexpected(now.error());
 
   std::expected<traffic_projection, error> result{std::in_place};
-  project_traffic_locked(*result, *now);
+
+  project_traffic_locked(result->balances_, *now);
+  if (live_grants_ != 0)
+    project_grants_locked(result->allowances_.emplace());
 
   return result;
 }
 
-void ledger::project_traffic_locked(traffic_projection &result,
+void ledger::project_traffic_locked(projected_balances &result,
                                     tick now) const noexcept {
+  if (policy_.mode == mode::observe && !pending_) {
+    result.policy_.mode = mode::observe;
+    result.pending_envelope_.reset();
+
+    return;
+  }
+
   result.policy_ = policy_;
   result.pending_envelope_ =
       pending_ ? std::optional{pending_->envelope} : std::nullopt;
@@ -782,25 +828,20 @@ void ledger::project_traffic_locked(traffic_projection &result,
 
   for (std::size_t cls = 0; cls != class_count; ++cls)
     result.classes_[cls] = classes_[cls].balance;
+}
 
-  if (live_grants_ == 0) {
-    result.allowances_.reset();
-  } else {
-    auto &view = result.allowances_.emplace();
+void ledger::project_grants_locked(projected_grants &view) const noexcept {
+  view.root_outstanding = root_.outstanding;
 
-    view.root_outstanding = root_.outstanding;
+  for (std::size_t cls = 0; cls != class_count; ++cls)
+    view.outstanding[cls] = classes_[cls].outstanding;
 
-    for (std::size_t cls = 0; cls != class_count; ++cls)
-      view.outstanding[cls] = classes_[cls].outstanding;
-
-    for (std::size_t core = 0; core != grants_.holders.size(); ++core) {
-      auto const &holder = grants_.holders[core];
-      if (holder.live_ && !holder.recalled_)
-        view.holders[core] = {
-            grants::token{this,
-                          {.core = core, .generation = holder.generation_}},
-            holder.service_, holder.usable_};
-    }
+  for (std::size_t core = 0; core != grants_.holders.size(); ++core) {
+    auto const &holder = grants_.holders[core];
+    if (holder.live_ && !holder.recalled_)
+      view.holders[core] = {
+          grants::token{this, {.core = core, .generation = holder.generation_}},
+          holder.service_, holder.usable_};
   }
 }
 

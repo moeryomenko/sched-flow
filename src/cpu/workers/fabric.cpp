@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <exception>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -154,6 +155,14 @@ fabric::fabric(checked, std::span<slot> slots,
           [cores](lane worker) { return worker.core >= cores.size(); }) ||
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
     return;
+
+  if (!grants.holders.empty()) {
+    try {
+      grant_storage_ = std::make_unique<std::array<grant_scratch, 2>>();
+    } catch (std::bad_alloc const &) {
+      return;
+    }
+  }
 
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const prior = lanes_.first(worker);
@@ -816,12 +825,23 @@ bool fabric::ranks_before(record const &left,
 
 void fabric::prepare_readiness(
     readiness &state, std::optional<pending_dispatch> committing) noexcept {
+  if (live_grants_ != 0 && !state.scratch) {
+    auto scratch =
+        std::ranges::find(*grant_storage_, false, &grant_scratch::borrowed);
+    if (scratch == grant_storage_->end())
+      std::terminate();
+
+    scratch->borrowed = true;
+    state.scratch.reset(&*scratch);
+  }
+
   admission::ledger::assessment_session session{
       ledger_, admission::accounting_time{logical_now_}};
 
   auto &projected_traffic = state.traffic;
 
-  if (!session.project_traffic(projected_traffic))
+  if (!session.project_traffic(projected_traffic,
+                               state.scratch ? &state.scratch->data : nullptr))
     std::terminate();
 
   state.projected = true;
@@ -1842,6 +1862,9 @@ void fabric::park(std::size_t worker, std::unique_lock<std::mutex> &lock,
   // intact. This lane cannot serve the projected turn, so parking it does
   // not change the turn's placement. The projection ends at the first wait.
   signal_change({}, nullptr, &current);
+
+  current.release_projection();
+
   while (!signaled_lanes_.contains(worker) && !retired()) {
     auto const due = timer_for(worker);
 
@@ -1921,12 +1944,14 @@ auto fabric::drive_locked(std::size_t worker, tick now,
   }
 
   readiness current;
-
   inspect(current);
 
   auto const action = select(worker, current);
   if (action.chosen != nullptr) {
+    current.release_projection();
+
     const bool progressed = dispatch(action, worker, lock, realtime) != 0;
+
     return {progressed, retired(), {}};
   }
 
@@ -1987,6 +2012,8 @@ void fabric::run(std::size_t worker) noexcept {
 
     auto const action = select_steady(worker, current);
     if (action.chosen != nullptr) {
+      current.release_projection();
+
       dispatch(action, worker, lock, true, continuation_turns);
     } else {
       park(worker, lock, current);
@@ -2011,9 +2038,11 @@ void fabric::run(std::size_t worker, maintenance_hook hook) noexcept {
 
   while (!retired()) {
     readiness current;
-    auto const action = select_steady(worker, current);
 
+    auto const action = select_steady(worker, current);
     if (action.chosen != nullptr) {
+      current.release_projection();
+
       const auto turn_budget =
           std::min(continuation_turns, maintenance_interval - batch);
 

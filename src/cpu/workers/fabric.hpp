@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -224,6 +225,7 @@ public:
 
 private:
   friend struct slot::record;
+  friend struct fabric_test_access;
   using record = slot::record;
   using index = slot::index;
   using queue = slot::queue;
@@ -253,11 +255,22 @@ private:
     bool adopted_ingress{};
     std::optional<grants::token> grant{};
   };
+  struct grant_scratch {
+    std::optional<admission::projected_grants> data;
+    bool borrowed{};
+  };
+  struct release_scratch {
+    void operator()(grant_scratch *scratch) const noexcept {
+      scratch->data.reset();
+      scratch->borrowed = false;
+    }
+  };
   struct readiness {
     std::array<std::uint32_t, max_lanes> core{};
     std::uint32_t global{};
     // inspect fills the projection before selection or dispatch uses it.
-    admission::traffic_projection traffic;
+    admission::traffic_projection_view traffic;
+    std::unique_ptr<grant_scratch, release_scratch> scratch;
     bool projected{};
     std::optional<admission::tick> wake{};
     slot *turn{};
@@ -266,6 +279,13 @@ private:
     // used for wake routing without moving the underlying queue entry.
     index_set extra_control;
     index_set extra_payload;
+
+    void release_projection() noexcept {
+      projected = false;
+
+      traffic.release_grants();
+      scratch.reset();
+    }
   };
   struct pending_dispatch {
     std::size_t worker;
@@ -408,6 +428,8 @@ private:
   bool application_cancelled_{};
   bool const track_usage_;
   sched_flow::detail::observation<11> usage_;
+  // A prepared selection and its nested wake fallback can coexist.
+  std::unique_ptr<std::array<grant_scratch, 2>> grant_storage_;
 };
 
 } // namespace sched_flow::cpu::workers

@@ -97,29 +97,42 @@ void prepared_grant_projection() {
     }
   };
   fixture scalar{initial}, batch{initial};
+  traffic_projection_view prepared, nested;
+  std::optional<projected_grants> scratch, nested_scratch;
+  {
+    ledger::assessment_session session{batch.account, at()};
+    check(session.project_traffic(prepared, &scratch).has_value());
+    check(!scratch);
+  }
   auto const first =
       scalar.account.try_issue_grant(0, normal, amount(7), at()).value();
   auto const second =
       batch.account.try_issue_grant(0, normal, amount(7), at()).value();
   operation left{scalar.account, charge}, right{batch.account, charge};
-  const auto compare = [&](bool grant_funds) {
+  const auto compare = [&](bool grant_funds, bool live) {
     const auto now = at(scale);
     auto projection = scalar.account.try_project_traffic(now).value();
+    auto copy = projection;
     ledger::assessment_session session{batch.account, now};
-    traffic_projection prepared;
-    check(session.project_traffic(prepared).has_value());
+    check(session.project_traffic(prepared, &scratch).has_value());
+    check(session.project_traffic(nested, &nested_scratch).has_value());
+    check(scratch.has_value() == live && nested_scratch.has_value() == live);
     check(prepared.grant_funds(charge, second) == grant_funds);
     check(prepared.assess(charge, second) == projection.assess(charge, first));
     check(prepared.try_spend(charge, second) ==
           projection.try_spend(charge, first));
+    check(prepared.assess(charge, second) == projection.assess(charge, first));
+    check(nested.assess(charge, second) == copy.assess(charge, first));
+    check(nested.grant_funds(charge, second) == grant_funds);
+    check(copy.grant_funds(charge, first) == grant_funds);
     check(session.assess(right.item, 0, ready) ==
           scalar.account.try_assess(left.item, 0, now, ready));
   };
-  compare(true);
+  compare(true, true);
   for (auto *account : {&scalar.account, &batch.account})
     check(account->try_reconfigure(reduced, at(scale)) ==
           std::unexpected(error::drain_required));
-  compare(false);
+  compare(false, true);
   const auto release = [](ledger &account, grants::token grant) {
     auto const report = account.try_prepare_grant_report(grant, true).value();
     check(account.try_settle_grant(report, at(scale)) ==
@@ -127,7 +140,7 @@ void prepared_grant_projection() {
   };
   release(scalar.account, first);
   release(batch.account, second);
-  compare(false);
+  compare(false, false);
   check(batch.account.try_snapshot(at(scale), 0) ==
         scalar.account.try_snapshot(at(scale), 0));
 }

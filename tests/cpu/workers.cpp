@@ -14,6 +14,34 @@
 #include <thread>
 #include <utility>
 
+namespace sched_flow::cpu::workers {
+struct fabric_test_access {
+  static bool nested_grant_projections(fabric &owner, admission::plan plan,
+                                       grants::token grant) noexcept {
+    std::lock_guard lock(owner.mutex_);
+
+    fabric::readiness outer, inner;
+    owner.prepare_readiness(outer, {});
+
+    if (!outer.traffic.grant_funds(plan, grant) ||
+        !outer.traffic.try_spend(plan, grant))
+      return false;
+
+    owner.prepare_readiness(inner, {});
+
+    if (outer.traffic.grant_funds(plan, grant) ||
+        !inner.traffic.grant_funds(plan, grant))
+      return false;
+
+    outer.release_projection();
+    owner.prepare_readiness(outer, {});
+
+    return outer.traffic.grant_funds(plan, grant) &&
+           inner.traffic.grant_funds(plan, grant);
+  }
+};
+} // namespace sched_flow::cpu::workers
+
 namespace {
 using namespace sched_flow::cpu;
 using namespace std::chrono_literals;
@@ -2779,6 +2807,8 @@ void grant_funded_vector_yield_reacquires_admission() {
                          {}, {backing, {1, 0, 0, 0}, {2, 0, 0, 0}});
   auto const grant = fabric.issue_grant(0, normal, {2, 0, 0, 0}, 0ns);
   check(grant.has_value());
+  check(workers::fabric_test_access::nested_grant_projections(
+      fabric, {normal, {2, 0, 0, 0}, {}}, *grant));
 
   struct observation {
     unsigned steps{};

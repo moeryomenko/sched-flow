@@ -65,8 +65,13 @@ publish-to-park race. Full retirement notifies every parked worker to exit.
 
 The queue gate serializes ledger sessions, commits and settlements from this
 fabric. Each inspection samples accounting time and prepares the ledger once.
-Readiness holds one bounded traffic projection. The ledger initializes its
-grant view only when grants are live and clears its validity when none remain.
+Readiness holds projected traffic balances. A grant-enabled fabric provisions
+two bounded scratch slots at construction for optional grant projections.
+Each live projection owns its scratch slot under the queue gate. This lets a
+prepared selection coexist with a nested wake fallback. A projection releases
+its scratch before waiting or calling dispatch. The ledger initializes the
+grant view only when grants are live and clears the view when none remain.
+Standalone ledger projections own their grant storage and copy by value.
 A lane with no selection can reuse that projection when registering its park
 under the same gate, provided the next known accounting wake is still in the
 future. A lane that could serve the projected turn would have selected it

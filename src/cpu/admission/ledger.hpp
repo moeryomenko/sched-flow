@@ -112,41 +112,100 @@ struct decision {
   bool operator==(decision const &) const noexcept = default;
 };
 
-// A copy at one accounting timestamp. Spending here never changes the ledger.
-class traffic_projection {
-public:
-  // Keep the backing storage for inactive grants untouched until projected.
-  traffic_projection() noexcept : allowances_(std::nullopt) {}
-
-  [[nodiscard]] auto
-  assess(plan const &item,
-         std::optional<grants::token> grant = {}) const noexcept -> decision;
-  [[nodiscard]] bool
-  try_spend(plan const &item, std::optional<grants::token> grant = {}) noexcept;
-  [[nodiscard]] bool grant_funds(plan const &item,
-                                 grants::token grant) const noexcept;
-
-private:
-  friend class ledger;
+struct projected_grants {
   struct grant_view {
     std::optional<grants::token> grant;
     service_class service{};
     traffic usable{};
   };
-  struct allowances {
-    allowances() noexcept : holders{}, root_outstanding{}, outstanding{} {}
 
-    std::array<grant_view, grants::max_holders> holders;
-    traffic root_outstanding;
-    std::array<traffic, class_count> outstanding;
-  };
+  std::array<grant_view, grants::max_holders> holders{};
+  traffic root_outstanding{};
+  std::array<traffic, class_count> outstanding{};
+};
+
+class projected_balances {
+public:
+  [[nodiscard]] auto assess(plan const &item,
+                            std::optional<grants::token> grant,
+                            projected_grants const *allowances) const noexcept
+      -> decision;
+  [[nodiscard]] bool try_spend(plan const &item,
+                               std::optional<grants::token> grant,
+                               projected_grants *allowances) noexcept;
+  [[nodiscard]] static bool
+  grant_funds(plan const &item, grants::token grant,
+              projected_grants const *allowances) noexcept;
+
+private:
+  friend class ledger;
 
   configuration_policy policy_{};
   std::optional<configuration_policy> pending_envelope_;
   traffic root_{};
   std::array<traffic, class_count> classes_{};
-  std::optional<allowances> allowances_;
   tick now_{};
+};
+
+// An owning copy at one accounting timestamp.
+class traffic_projection {
+public:
+  traffic_projection() noexcept : allowances_(std::nullopt) {}
+
+  [[nodiscard]] auto
+  assess(plan const &item,
+         std::optional<grants::token> grant = {}) const noexcept -> decision {
+    return balances_.assess(item, grant, allowances());
+  }
+  [[nodiscard]] bool
+  try_spend(plan const &item,
+            std::optional<grants::token> grant = {}) noexcept {
+    return balances_.try_spend(item, grant,
+                               allowances_ ? &*allowances_ : nullptr);
+  }
+  [[nodiscard]] bool grant_funds(plan const &item,
+                                 grants::token grant) const noexcept {
+    return balances_.grant_funds(item, grant, allowances());
+  }
+
+private:
+  friend class ledger;
+  [[nodiscard]] auto allowances() const noexcept -> projected_grants const * {
+    return allowances_ ? &*allowances_ : nullptr;
+  }
+
+  projected_balances balances_;
+  std::optional<projected_grants> allowances_;
+};
+
+// The fabric lends exclusive scratch for grants until routing finishes.
+class traffic_projection_view {
+public:
+  traffic_projection_view() = default;
+  traffic_projection_view(traffic_projection_view const &) = delete;
+  auto operator=(traffic_projection_view const &)
+      -> traffic_projection_view & = delete;
+
+  [[nodiscard]] auto
+  assess(plan const &item,
+         std::optional<grants::token> grant = {}) const noexcept -> decision {
+    return balances_.assess(item, grant, allowances_);
+  }
+  [[nodiscard]] bool
+  try_spend(plan const &item,
+            std::optional<grants::token> grant = {}) noexcept {
+    return balances_.try_spend(item, grant, allowances_);
+  }
+  [[nodiscard]] bool grant_funds(plan const &item,
+                                 grants::token grant) const noexcept {
+    return balances_.grant_funds(item, grant, allowances_);
+  }
+  void release_grants() noexcept { allowances_ = nullptr; }
+
+private:
+  friend class ledger;
+  projected_balances balances_;
+  projected_grants *allowances_{};
 };
 
 struct bucket_snapshot {
@@ -233,6 +292,10 @@ public:
     [[nodiscard]] auto
     project_traffic(traffic_projection &result) const noexcept
         -> std::expected<void, error>;
+    [[nodiscard]] auto
+    project_traffic(traffic_projection_view &result,
+                    std::optional<projected_grants> *scratch) const noexcept
+        -> std::expected<void, error>;
     [[nodiscard]] auto assess(segment const &item, std::size_t core,
                               eligibility eligible) const noexcept -> decision;
 
@@ -317,8 +380,9 @@ private:
       -> std::expected<tick, error>;
   [[nodiscard]] auto available_locked(std::size_t core) const noexcept
       -> std::expected<availability, error>;
-  void project_traffic_locked(traffic_projection &result,
+  void project_traffic_locked(projected_balances &result,
                               tick now) const noexcept;
+  void project_grants_locked(projected_grants &result) const noexcept;
   [[nodiscard]] auto validate_assessment(segment const &item, std::size_t core,
                                          eligibility eligible) const noexcept
       -> status;
