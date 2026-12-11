@@ -98,14 +98,23 @@ gate is held and commit that order prefix during adoption.
 
 The worker closes the window before selection and, if a producer entered it,
 takes the ingress gate while still holding the queue gate. This is the only
-two-gate acquisition order. It adopts staged slots in publication order and
-rebuilds the advisory projection when it adopts new work. It never waits on
-a notification for staged work. If it claims a slot to query an external stop
-token, it routes staged wakes before releasing the gate. Cancellation,
-readiness, finish and retirement still take the queue gate and therefore see
-every accepted slot once they can access it. A producer outside this window
-can still receive busy. Injected-clock publication uses the queue gate
-throughout.
+two-gate acquisition order. It adopts staged slots in publication order. The
+first readiness pass establishes a scoped advisory projection under the queue
+gate; adoption classifies only the new slots against that same logical time,
+then updates deadline wake and aged-turn state for those slots. Existing
+records are reassessed on the next loop. A publication timestamp later than
+the sampled logical time cannot make a new record aged in this pass; the next
+full pass advances time and checks aging. If incremental classification finds
+a new grant-conflicting accumulation turn, recall runs under the fabric gate
+and forces a fresh full pass before selection. The projection never authorizes
+execution: commit checks current accounting immediately before the callback.
+No assessment session crosses a gate release or callback. The worker never
+waits on a notification for staged work. If it claims a slot to query an
+external stop token, it routes staged wakes before releasing the gate.
+Cancellation, readiness, finish and retirement still take the queue gate and
+therefore see every accepted slot once they can access it. A producer outside
+this window can still receive busy. Injected-clock publication uses the queue
+gate throughout.
 
 Each queue slot owns one SAFE publication/work reference through its ledger
 segment. Dispatch commits the entire plan on the actual lane immediately

@@ -566,7 +566,7 @@ publication fabric::reserve_publication(work const &item, bool realtime,
   return publication::accepted;
 }
 
-bool fabric::adopt_ingress() noexcept {
+bool fabric::adopt_ingress(index_set &adopted) noexcept {
   if (ingress_window_.exchange(ingress_window::shut,
                                std::memory_order_acq_rel) !=
       ingress_window::pending)
@@ -584,6 +584,7 @@ bool fabric::adopt_ingress() noexcept {
     auto &storage = slots_[i];
     i = std::exchange(storage.next, absent);
     set_queue(storage, pending_queue(storage.occupied()));
+    adopted.insert(index_of(storage));
   }
 
   occupied_ += count;
@@ -790,7 +791,8 @@ auto fabric::set_core_limit(std::size_t core, std::uint32_t limit,
 
 bool fabric::aged(record const &entry) const noexcept {
   return entry.bypassed >= service_.bypass ||
-         logical_now_ - entry.entered >= service_.age;
+         (logical_now_ >= entry.entered &&
+          logical_now_ - entry.entered >= service_.age);
 }
 
 bool fabric::ranks_before(record const &left,
@@ -933,6 +935,149 @@ void fabric::prepare_readiness(
     if (new_turns[cls] != nullptr)
       accumulation_[cls] = new_turns[cls];
   }
+}
+
+bool fabric::prepare_incremental_readiness(readiness &state,
+                                           index_set const &adopted) noexcept {
+  if (!state.traffic.has_value())
+    std::terminate();
+
+  auto const *projected_traffic = state.traffic.operator->();
+  if (projected_traffic == nullptr)
+    std::terminate();
+
+  admission::ledger::assessment_session session{
+      ledger_, admission::accounting_time{logical_now_}};
+
+  std::array<record *, admission::class_count> new_turns{};
+
+  for (auto i = adopted.next(); i != absent; i = adopted.next(i + 1)) {
+    auto &candidate = slots_[i];
+
+    auto &entry = candidate.occupied();
+
+    const auto deadline = entry.item.plan.deadline;
+
+    const bool stopped = entry.stopped || (entry.item.bounded_stop &&
+                                           entry.item.stop.stopping());
+    if (stopped || (deadline && *deadline <= logical_now_)) {
+      entry.result = stopped ? outcome::stopped : outcome::expired;
+      entry.assessed = {status::sealed};
+
+      set_queue(candidate, queue::control);
+
+      continue;
+    }
+    if (deadline)
+      earlier(state.wake, *deadline);
+
+    if (!entry.item.ready) {
+      entry.assessed = {status::dependency};
+      continue;
+    }
+
+    entry.assessed =
+        session.assess(entry.admitted_segment(), lanes_[entry.fallback].core,
+                       {true, true, true});
+
+    auto const reason = entry.assessed.status;
+    if (entry.item.grant &&
+        (reason == status::refill || reason == status::grant_return ||
+         reason == status::core_permits || reason == status::global_permits ||
+         reason == status::committed || reason == status::zero_rate ||
+         reason == status::clock_range))
+      entry.assessed =
+          projected_traffic->assess(entry.item.plan, entry.item.grant);
+
+    const bool terminal = terminal_assessment(entry.assessed.status);
+    set_queue(candidate, terminal ? queue::control : pending_queue(entry));
+
+    switch (entry.assessed.status) {
+    case status::dependency:
+      continue;
+    case status::refill:
+    case status::grant_return:
+    case status::core_permits:
+    case status::global_permits:
+    case status::committed: {
+      auto const cls = class_index(entry.item);
+      auto *&turn = new_turns[cls];
+
+      if (live_grants_ != 0 && !aged(entry) &&
+          (entry.assessed.status == status::grant_return ||
+           entry.assessed.status == status::refill) &&
+          service_.age <= tick::max() - entry.entered)
+        earlier(state.wake, entry.entered + service_.age);
+      if (accumulation_[cls] == nullptr && aged(entry) &&
+          std::ranges::any_of(entry.item.plan.charge,
+                              [](auto charge) { return charge != 0; }) &&
+          (turn == nullptr || ranks_before(entry, *turn)))
+        turn = &entry;
+
+      break;
+    }
+    default:
+      if (entry.assessed.status == status::contended)
+        std::terminate();
+
+      entry.result = outcome::rejected;
+
+      break;
+    }
+  }
+
+  for (std::size_t cls = 0; cls != new_turns.size(); ++cls) {
+    if (new_turns[cls] != nullptr)
+      accumulation_[cls] = new_turns[cls];
+  }
+
+  if (live_grants_ != 0) {
+    bool recalled{};
+
+    for (auto *turn : new_turns) {
+      if (turn == nullptr || (turn->assessed.status != status::grant_return &&
+                              turn->assessed.status != status::refill))
+        continue;
+
+      auto const result = ledger_.try_recall_conflicting(turn->item.plan);
+      if (!result)
+        std::terminate();
+
+      recalled |= *result;
+    }
+
+    if (recalled)
+      return true;
+  }
+
+  for (auto i = adopted.next(); i != absent; i = adopted.next(i + 1)) {
+    auto &candidate = slots_[i];
+
+    auto &entry = candidate.occupied();
+
+    if (entry.wake_worker || !funded(entry) || !aged(entry) ||
+        projected_traffic->assess(entry.item.plan, entry.item.grant).status !=
+            status::committed ||
+        (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
+      continue;
+
+    auto matching = useful_lanes_;
+
+    match_lanes(matching, entry);
+    for (auto worker = matching.next(); worker != absent;
+         worker = matching.next(worker + 1)) {
+      if (core_permits(state, worker) == 0)
+        continue;
+
+      state.turn = &candidate;
+
+      state.turn_core = lanes_[worker].core;
+      if (parked_lanes_.contains(worker))
+        break;
+    }
+  }
+
+  return false;
 }
 
 void fabric::inspect(readiness &state,
@@ -1276,7 +1421,9 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
     if (realtime)
       logical_now_ = steady_now();
 
-    observe(work_transition::eligible, logical_now_ - entry.entered);
+    observe(work_transition::eligible, logical_now_ >= entry.entered
+                                           ? logical_now_ - entry.entered
+                                           : tick{});
     // Hide the chosen item and account for its whole budget in wake routing
     // before commit. No scheduler scan runs after the ledger commits.
     set_queue(chosen, queue::claimed);
@@ -1810,10 +1957,15 @@ auto fabric::select_steady(std::size_t worker, readiness &current) noexcept
 
   inspect(current);
 
-  const bool adopted = allow_ingress && adopt_ingress();
+  index_set adopted_records;
+
+  const bool adopted = allow_ingress && adopt_ingress(adopted_records);
   if (adopted) {
-    logical_now_ = steady_now();
-    inspect(current);
+    // The fabric gate excludes all other readiness mutations and this
+    // iteration keeps the same logical time, so only these slots need
+    // classification before selection. Commit remains authoritative.
+    if (prepare_incremental_readiness(current, adopted_records))
+      inspect(current);
   }
 
   auto selected = select(worker, current);

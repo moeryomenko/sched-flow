@@ -286,7 +286,7 @@ private:
   publication reserve_publication(work const &item, bool realtime,
                                   bool staged) noexcept;
   publication try_ingress(work const &item) noexcept;
-  [[nodiscard]] bool adopt_ingress() noexcept;
+  [[nodiscard]] bool adopt_ingress(index_set &adopted) noexcept;
   [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
   void match_lanes(lane_set &workers, record const &entry) const noexcept;
   [[nodiscard]] auto index_of(slot const &item) const noexcept -> index;
@@ -307,6 +307,9 @@ private:
                                   record const &right) const noexcept;
   void prepare_readiness(readiness &state,
                          std::optional<pending_dispatch> committing) noexcept;
+  [[nodiscard]] bool
+  prepare_incremental_readiness(readiness &state,
+                                index_set const &adopted) noexcept;
   void inspect(readiness &state,
                std::optional<pending_dispatch> committing = {},
                bool allow_recall = true) noexcept;
