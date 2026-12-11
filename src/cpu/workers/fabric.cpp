@@ -155,7 +155,6 @@ fabric::fabric(checked, std::span<slot> slots,
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
     return;
 
-  ingress_enabled_ = lanes_.size() >= ingress_min_lanes;
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const prior = lanes_.first(worker);
     auto const same_core =
@@ -165,7 +164,6 @@ fabric::fabric(checked, std::span<slot> slots,
             ? worker
             : static_cast<std::size_t>(same_core - prior.begin());
     const auto representative = core_representative_[worker];
-    ingress_enabled_ &= representative == worker;
     core_groups_.insert(representative);
 
     core_lanes_[representative].insert(worker);
@@ -448,7 +446,7 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
 
   std::unique_lock lock(mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
-    if (realtime && ingress_enabled_) {
+    if (realtime) {
       auto const result = try_ingress(item);
       if (result != publication::busy)
         return result;
@@ -1803,9 +1801,10 @@ auto fabric::select_steady(std::size_t worker, readiness &current) noexcept
     return {};
   }
 
-  // While assessing a backlog, the coordinator touches scheduled records
-  // only. Producers may reserve unused slots until the projection is ready.
-  const bool allow_ingress = ingress_enabled_ && occupied_ > 1;
+  // Producers reach this bounded reservation path only after observing
+  // contention on mutex_. The coordinator keeps scheduled queues private
+  // while producers reserve slots and append to the ingress FIFO.
+  const bool allow_ingress = occupied_ > 1;
   if (allow_ingress)
     ingress_window_.store(ingress_window::open, std::memory_order_release);
 

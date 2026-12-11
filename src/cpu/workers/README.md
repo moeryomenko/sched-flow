@@ -73,14 +73,28 @@ changes made while the gate was released. A recall that changes state requires
 a fresh inspection. No receiver, payload or retirement transfer runs under
 either gate.
 
-While a steady-clock worker from a fabric with at least eight distinct
-core groups and one lane per group inspects a backlog, a producer that
-misses the queue gate can try the ingress gate. The open window hands the
-ingress producer ownership of free-slot selection and identity insertion.
-The producer initializes the SAFE reference and links the slot into the bounded
-ingress FIFO before reporting acceptance. Scheduled queue membership, the
-ledger, and wake reservations remain coordinator-owned. The reserved and
-application free pools cover both paths.
+While a steady-clock worker inspects a backlog, a producer that misses the
+queue gate can try the ingress gate. This applies to any lane count and core
+grouping, including SMT siblings. Ingress activation is contention-driven:
+uncontended publication still takes the direct queue-gate path and does not
+touch the ingress gate. The open window hands the ingress producer ownership
+of free-slot selection and identity insertion. The producer initializes the
+SAFE reference and links the slot into the bounded ingress FIFO before
+reporting acceptance. Scheduled queue membership, the ledger, and wake
+reservations remain coordinator-owned. The reserved and application free
+pools cover both paths.
+
+For a staged publication, the ingress gate owns slot reservation, identity
+insertion, and FIFO linkage. Acceptance linearizes when the staged record is
+linked and `ingress_count_` advances; invalid, full, closed, or busy results do
+not publish an identity. The coordinator closes the window before taking the
+ingress gate, then adopts every record accepted before closure in FIFO order.
+The queue gate serializes adoption with `stop()`, application cancellation,
+and `finish()`, so those operations see each accepted identity after adoption
+and before they can release storage. Slot capacity returns only when
+retirement removes the identity and returns the stable slot to its free pool.
+Staged records reserve contiguous global publication order while the queue
+gate is held and commit that order prefix during adoption.
 
 The worker closes the window before selection and, if a producer entered it,
 takes the ingress gate while still holding the queue gate. This is the only

@@ -229,7 +229,6 @@ private:
   using queue = slot::queue;
   static constexpr auto absent = slot::absent;
   static constexpr unsigned continuation_turns = 4;
-  static constexpr std::size_t ingress_min_lanes = 8;
   template <std::size_t Capacity> struct bitmap {
     void insert(std::size_t item) noexcept;
     void erase(std::size_t item) noexcept;
@@ -402,7 +401,6 @@ private:
   std::atomic<bool> closed_{};
   bool prefer_control_{true};
   bool valid_{};
-  bool ingress_enabled_{};
   bool application_cancelled_{};
   bool const track_usage_;
   sched_flow::detail::observation<11> usage_;
