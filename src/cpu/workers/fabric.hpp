@@ -257,7 +257,8 @@ private:
     std::array<std::uint32_t, max_lanes> core{};
     std::uint32_t global{};
     // inspect fills the projection before selection or dispatch uses it.
-    std::optional<admission::traffic_projection> traffic{};
+    admission::traffic_projection traffic;
+    bool projected{};
     std::optional<admission::tick> wake{};
     slot *turn{};
     std::size_t turn_core{};

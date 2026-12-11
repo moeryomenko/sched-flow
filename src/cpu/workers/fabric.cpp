@@ -819,10 +819,13 @@ void fabric::prepare_readiness(
   admission::ledger::assessment_session session{
       ledger_, admission::accounting_time{logical_now_}};
 
-  auto &projected_traffic = state.traffic.emplace();
+  auto &projected_traffic = state.traffic;
 
   if (!session.project_traffic(projected_traffic))
     std::terminate();
+
+  state.projected = true;
+
   for (auto worker = core_groups_.next(); worker != absent;
        worker = core_groups_.next(worker + 1)) {
     auto const capacity = session.available(lanes_[worker].core);
@@ -939,12 +942,10 @@ void fabric::prepare_readiness(
 
 bool fabric::prepare_incremental_readiness(readiness &state,
                                            index_set const &adopted) noexcept {
-  if (!state.traffic.has_value())
+  if (!state.projected)
     std::terminate();
 
-  auto const *projected_traffic = state.traffic.operator->();
-  if (projected_traffic == nullptr)
-    std::terminate();
+  auto const &projected_traffic = state.traffic;
 
   admission::ledger::assessment_session session{
       ledger_, admission::accounting_time{logical_now_}};
@@ -987,7 +988,7 @@ bool fabric::prepare_incremental_readiness(readiness &state,
          reason == status::committed || reason == status::zero_rate ||
          reason == status::clock_range))
       entry.assessed =
-          projected_traffic->assess(entry.item.plan, entry.item.grant);
+          projected_traffic.assess(entry.item.plan, entry.item.grant);
 
     const bool terminal = terminal_assessment(entry.assessed.status);
     set_queue(candidate, terminal ? queue::control : pending_queue(entry));
@@ -1056,7 +1057,7 @@ bool fabric::prepare_incremental_readiness(readiness &state,
     auto &entry = candidate.occupied();
 
     if (entry.wake_worker || !funded(entry) || !aged(entry) ||
-        projected_traffic->assess(entry.item.plan, entry.item.grant).status !=
+        projected_traffic.assess(entry.item.plan, entry.item.grant).status !=
             status::committed ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
       continue;
@@ -1114,7 +1115,7 @@ void fabric::inspect(readiness &state,
   // Keep work already routed to a parked lane covered across subsequent
   // scans. A stopped/expired or otherwise displaced item releases the route
   // and its worker can reuse the already-issued wake.
-  auto &projected_traffic = *state.traffic;
+  auto &projected_traffic = state.traffic;
 
   for (auto worker = reserved_lanes_.next(); worker != absent;
        worker = reserved_lanes_.next(worker + 1)) {
@@ -1195,7 +1196,7 @@ bool fabric::control_ready(record const &entry, lane where) const noexcept {
 bool fabric::payload_ready(record const &entry,
                            readiness const &current) const noexcept {
   return !entry.wake_worker && funded(entry) &&
-         current.traffic->assess(entry.item.plan, entry.item.grant).status ==
+         current.traffic.assess(entry.item.plan, entry.item.grant).status ==
              status::committed;
 }
 
@@ -1223,7 +1224,7 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
     auto const &item = chosen->occupied().item;
 
     auto const use_grant =
-        item.grant && current.traffic->grant_funds(item.plan, *item.grant);
+        item.grant && current.traffic.grant_funds(item.plan, *item.grant);
 
     return selection{.chosen = chosen,
                      .execute = true,
@@ -1379,8 +1380,8 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
       }
 
       selected.grant =
-          entry.item.grant && current.traffic->grant_funds(entry.item.plan,
-                                                           *entry.item.grant)
+          entry.item.grant && current.traffic.grant_funds(entry.item.plan,
+                                                          *entry.item.grant)
               ? entry.item.grant
               : std::nullopt;
     }
@@ -1664,7 +1665,7 @@ void fabric::signal_change(std::optional<pending_dispatch> committing,
 
     return;
   }
-  if (prepared && prepared->traffic &&
+  if (prepared && prepared->projected &&
       (!prepared->wake || steady_now() < *prepared->wake)) {
     route_wakes(*prepared, wakes);
     return;
@@ -1768,7 +1769,7 @@ void fabric::route_wakes(readiness &spare, wake_batch *wakes) noexcept {
         }
 
         if (!control_only) {
-          if (!spare.traffic->try_spend(entry.item.plan, entry.item.grant))
+          if (!spare.traffic.try_spend(entry.item.plan, entry.item.grant))
             std::terminate();
 
           spend_permit(spare, worker);

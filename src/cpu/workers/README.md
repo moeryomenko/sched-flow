@@ -65,6 +65,8 @@ publish-to-park race. Full retirement notifies every parked worker to exit.
 
 The queue gate serializes ledger sessions, commits and settlements from this
 fabric. Each inspection samples accounting time and prepares the ledger once.
+Readiness holds one bounded traffic projection. The ledger initializes its
+grant view only when grants are live and clears its validity when none remain.
 A lane with no selection can reuse that projection when registering its park
 under the same gate, provided the next known accounting wake is still in the
 future. A lane that could serve the projected turn would have selected it
