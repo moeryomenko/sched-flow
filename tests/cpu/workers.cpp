@@ -11,6 +11,7 @@
 #include <semaphore>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace sched_flow::cpu;
@@ -476,6 +477,139 @@ struct event {
             }};
   }
 };
+
+void publication_during_assessment() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  std::array cores{admission::core_state{1}, admission::core_state{1},
+                   admission::core_state{1}, admission::core_state{1},
+                   admission::core_state{1}, admission::core_state{1},
+                   admission::core_state{1}, admission::core_state{1}};
+
+  std::array<workers::lane, 8> lanes;
+  for (std::size_t i = 0; i != lanes.size(); ++i)
+    lanes[i] = {i, true};
+
+  std::array<workers::slot, 4> queue{};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {}, {}, 1);
+
+  struct pause {
+    std::atomic<bool> armed{};
+    mutable std::binary_semaphore entered{0}, resume{0};
+    mutable std::atomic<bool> blocked{};
+
+    static bool stop(void const *context) noexcept {
+      auto const &gate = *static_cast<pause const *>(context);
+
+      if (gate.armed.load(std::memory_order_acquire) &&
+          !gate.blocked.exchange(true, std::memory_order_relaxed)) {
+        gate.entered.release();
+        check(gate.resume.try_acquire_for(3s));
+      }
+
+      return false;
+    }
+  } assessment, stop_query;
+
+  struct completion {
+    std::binary_semaphore done{0};
+    workers::outcome result{workers::outcome::rejected};
+    unsigned deliveries{};
+
+    auto work(std::size_t core) noexcept -> workers::work {
+      return {{normal, {}, {}},
+              workers::placement::task,
+              this,
+              nullptr,
+              +[](void *context, workers::outcome result) noexcept {
+                auto &seen = *static_cast<completion *>(context);
+
+                check(++seen.deliveries == 1);
+                seen.result = result;
+                seen.done.release();
+              },
+              core};
+    }
+  } blocker, queued, dependency, reserved, excess;
+
+  std::thread parked([&] { fabric.run(1); });
+
+  const auto deadline = workers::fabric::clock::now() + 3s;
+  while (!fabric.inspect_parking(1).parked) {
+    check(workers::fabric::clock::now() < deadline);
+
+    std::this_thread::yield();
+  }
+
+  auto probe = blocker.work(0);
+
+  probe.ready = false;
+  probe.stop = {&assessment, &pause::stop};
+  probe.bounded_stop = true;
+
+  check(fabric.publish(probe, true) == accepted);
+
+  auto ordinary = queued.work(0);
+
+  ordinary.stop = {&stop_query, &pause::stop};
+
+  stop_query.armed.store(true, std::memory_order_relaxed);
+
+  check(fabric.publish(ordinary, true) == accepted);
+  std::thread driver([&] {
+    assessment.armed.store(true, std::memory_order_release);
+
+    fabric.run(0);
+  });
+
+  check(assessment.entered.try_acquire_for(3s));
+
+  auto deferred = dependency.work(0);
+
+  deferred.ready = false;
+
+  check(fabric.publish(deferred) == busy);
+  check(fabric.publish(deferred, true) == accepted);
+  check(fabric.publish(deferred, true) == invalid);
+  check(fabric.publish(excess.work(0), true) == full);
+
+  auto control = reserved.work(1);
+
+  control.reserved = true;
+
+  check(fabric.publish(control, true) == accepted);
+  check(fabric.publish(control, true) == full);
+
+  assessment.resume.release();
+
+  // The staged slot must wake its core while the other worker queries a
+  // stop token outside the fabric gate.
+  check(stop_query.entered.try_acquire_for(3s));
+
+  check(reserved.done.try_acquire_for(3s));
+
+  stop_query.resume.release();
+
+  check(fabric.stop(&blocker));
+  check(fabric.stop(&dependency));
+  fabric.finish();
+  check(fabric.publish(excess.work(0), true) == closed);
+
+  driver.join();
+
+  parked.join();
+
+  check(blocker.deliveries == 1 && queued.deliveries == 1 &&
+        dependency.deliveries == 1 && reserved.deliveries == 1 &&
+        excess.deliveries == 0);
+  check(blocker.result == workers::outcome::stopped &&
+        queued.result == workers::outcome::value &&
+        dependency.result == workers::outcome::stopped &&
+        reserved.result == workers::outcome::value &&
+        excess.result == workers::outcome::rejected);
+}
 
 void weighted_deadline_and_control() {
   using enum admission::service_class;
@@ -2382,6 +2516,10 @@ void idle_maintenance_reenters_fabric() {
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 2 && std::string_view{argv[1]} == "ingress") {
+    publication_during_assessment();
+    return 0;
+  }
   if (argc == 2 && std::string_view{argv[1]} == "grants") {
     grant_dispatch_and_age_recall();
 
@@ -2425,6 +2563,8 @@ int main(int argc, char **argv) {
   local_selection_and_steal();
 
   partitioned_queue_reuse();
+
+  publication_during_assessment();
 
   sparse_membership_wraparound();
 

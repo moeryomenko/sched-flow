@@ -155,6 +155,7 @@ fabric::fabric(checked, std::span<slot> slots,
       !ledger_.configure(policy, maximum, permits, cores, now, grants))
     return;
 
+  ingress_enabled_ = lanes_.size() >= ingress_min_lanes;
   for (std::size_t worker = 0; worker != lanes_.size(); ++worker) {
     auto const prior = lanes_.first(worker);
     auto const same_core =
@@ -164,6 +165,7 @@ fabric::fabric(checked, std::span<slot> slots,
             ? worker
             : static_cast<std::size_t>(same_core - prior.begin());
     const auto representative = core_representative_[worker];
+    ingress_enabled_ &= representative == worker;
     core_groups_.insert(representative);
 
     core_lanes_[representative].insert(worker);
@@ -446,19 +448,50 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
 
   std::unique_lock lock(mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
+    if (realtime && ingress_enabled_) {
+      auto const result = try_ingress(item);
+      if (result != publication::busy)
+        return result;
+    }
 #if defined(SCHED_FLOW_PERF_OBS_02)
     perf_obs02::record(perf_obs02::event::queue_busy);
 #endif
     return publication::busy;
   }
 
+  auto const result = reserve_publication(item, realtime, false);
+  if (result == publication::accepted)
+    signal_change_and_unlock(lock);
+
+  return result;
+}
+
+publication fabric::try_ingress(work const &item) noexcept {
+  if (ingress_window_.load(std::memory_order_relaxed) == ingress_window::shut)
+    return publication::busy;
+
+  std::unique_lock lock(ingress_mutex_, std::try_to_lock);
+  if (!lock.owns_lock())
+    return publication::busy;
+
+  auto expected = ingress_window::open;
+  if (!ingress_window_.compare_exchange_strong(
+          expected, ingress_window::pending, std::memory_order_acq_rel) &&
+      expected != ingress_window::pending)
+    return publication::busy;
+
+  return reserve_publication(item, true, true);
+}
+
+publication fabric::reserve_publication(work const &item, bool realtime,
+                                        bool staged) noexcept {
   if (closed_.load(std::memory_order_relaxed))
     return publication::closed;
 
   if (application_cancelled_ && !item.reserved)
     return publication::closed;
 
-  if (occupied_ == slots_.size()) {
+  if (occupied_ + ingress_count_ == slots_.size()) {
 #if defined(SCHED_FLOW_PERF_OBS_02)
     perf_obs02::record(perf_obs02::event::queue_full);
 #endif
@@ -478,8 +511,9 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
 
   const auto fallback_index = static_cast<index>(fallback - lanes_.begin());
 
-  if (realtime)
-    logical_now_ = steady_now();
+  const auto entered = realtime ? steady_now() : logical_now_;
+  if (!staged)
+    logical_now_ = entered;
 
   if (find_identity(item.context))
     return publication::invalid;
@@ -495,6 +529,7 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
   publication_lane_ = (owner_of(available) + 1) % lanes_.size();
   auto &storage = slots_[available];
   take_free(available, item.reserved);
+  const auto order = publication_order_ + ingress_count_;
 #if defined(SCHED_FLOW_PERF_OBS_02)
   auto observed = item;
   if (auto *phase = perf_obs02::current_phase();
@@ -502,25 +537,61 @@ publication fabric::publish(work const &item, bool realtime) noexcept {
     observed.observer = {phase, &diagnostic_notify, &diagnostic_settled};
     perf_obs02::mark_first(phase, perf_obs02::phase_point::queue);
   }
-  storage.entry.emplace(*this, storage, ledger_, observed, logical_now_,
-                        fallback_index, publication_order_++);
+  storage.entry.emplace(*this, storage, ledger_, observed, entered,
+                        fallback_index, order);
 #else
-  storage.entry.emplace(*this, storage, ledger_, item, logical_now_,
-                        fallback_index, publication_order_++);
+  storage.entry.emplace(*this, storage, ledger_, item, entered, fallback_index,
+                        order);
 #endif
 
   identities_.insert(available);
-  set_queue(storage, pending_queue(storage.occupied()));
 
-  ++occupied_;
+  if (staged) {
+    if (ingress_tail_ == absent)
+      ingress_head_ = available;
+    else
+      slots_[ingress_tail_].next = available;
+
+    ingress_tail_ = available;
+    ++ingress_count_;
+  } else {
+    set_queue(storage, pending_queue(storage.occupied()));
+
+    ++publication_order_;
+    ++occupied_;
+  }
 
 #if defined(SCHED_FLOW_PERF_OBS_02)
   perf_obs02::record(perf_obs02::event::queue_accepted);
 #endif
 
-  signal_change_and_unlock(lock);
-
   return publication::accepted;
+}
+
+bool fabric::adopt_ingress() noexcept {
+  if (ingress_window_.exchange(ingress_window::shut,
+                               std::memory_order_acq_rel) !=
+      ingress_window::pending)
+    return false;
+
+  // A producer that observed pending holds this gate through publication.
+  // Closing first prevents new reservations while the scheduled queues adopt
+  // the existing ingress FIFO.
+  std::lock_guard lock(ingress_mutex_);
+
+  const auto count = std::exchange(ingress_count_, 0);
+
+  ingress_tail_ = absent;
+  for (auto i = std::exchange(ingress_head_, absent); i != absent;) {
+    auto &storage = slots_[i];
+    i = std::exchange(storage.next, absent);
+    set_queue(storage, pending_queue(storage.occupied()));
+  }
+
+  occupied_ += count;
+  publication_order_ += count;
+
+  return count != 0;
 }
 
 auto fabric::try_usage() const noexcept -> std::optional<usage> {
@@ -1011,7 +1082,9 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
     auto const use_grant =
         item.grant && current.traffic->grant_funds(item.plan, *item.grant);
 
-    return selection{chosen, true, use_grant ? item.grant : std::nullopt};
+    return selection{.chosen = chosen,
+                     .execute = true,
+                     .grant = use_grant ? item.grant : std::nullopt};
   };
 
   slot *control_work{};
@@ -1136,6 +1209,9 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
     // Keep this record claimed while polling outside both gates, then check
     // that admission still fits before attempting to commit.
     set_queue(chosen, queue::claimed);
+    // Adoption transferred wake responsibility from the staged publishers.
+    if (selected.adopted_ingress)
+      signal_change();
 
     lock.unlock();
 
@@ -1727,9 +1803,25 @@ auto fabric::select_steady(std::size_t worker, readiness &current) noexcept
     return {};
   }
 
+  // While assessing a backlog, the coordinator touches scheduled records
+  // only. Producers may reserve unused slots until the projection is ready.
+  const bool allow_ingress = ingress_enabled_ && occupied_ > 1;
+  if (allow_ingress)
+    ingress_window_.store(ingress_window::open, std::memory_order_release);
+
   inspect(current);
 
-  return select(worker, current);
+  const bool adopted = allow_ingress && adopt_ingress();
+  if (adopted) {
+    logical_now_ = steady_now();
+    inspect(current);
+  }
+
+  auto selected = select(worker, current);
+
+  selected.adopted_ingress = adopted;
+
+  return selected;
 }
 
 void fabric::run(std::size_t worker) noexcept {

@@ -229,6 +229,7 @@ private:
   using queue = slot::queue;
   static constexpr auto absent = slot::absent;
   static constexpr unsigned continuation_turns = 4;
+  static constexpr std::size_t ingress_min_lanes = 8;
   template <std::size_t Capacity> struct bitmap {
     void insert(std::size_t item) noexcept;
     void erase(std::size_t item) noexcept;
@@ -250,6 +251,7 @@ private:
   struct selection {
     slot *chosen{};
     bool execute{};
+    bool adopted_ingress{};
     std::optional<grants::token> grant{};
   };
   struct readiness {
@@ -280,7 +282,12 @@ private:
     std::array<waiter *, max_lanes + 2> targets;
     std::size_t count{};
   };
+  enum class ingress_window : std::uint8_t { shut, open, pending };
 
+  publication reserve_publication(work const &item, bool realtime,
+                                  bool staged) noexcept;
+  publication try_ingress(work const &item) noexcept;
+  [[nodiscard]] bool adopt_ingress() noexcept;
   [[nodiscard]] bool matches(work const &item, lane where) const noexcept;
   void match_lanes(lane_set &workers, record const &entry) const noexcept;
   [[nodiscard]] auto index_of(slot const &item) const noexcept -> index;
@@ -369,6 +376,13 @@ private:
   std::array<record *, admission::class_count> accumulation_{};
   admission::ledger ledger_;
   std::mutex mutex_;
+  // During an ingress window the coordinator exclusively owns the scheduled
+  // queues. The ingress gate owns free slots and identity insertion.
+  std::mutex ingress_mutex_;
+  std::atomic<ingress_window> ingress_window_{ingress_window::shut};
+  index ingress_head_{absent};
+  index ingress_tail_{absent};
+  std::size_t ingress_count_{};
   std::array<waiter, max_lanes> waiters_;
   lane_set parked_lanes_{};
   lane_set signaled_lanes_{};
@@ -388,6 +402,7 @@ private:
   std::atomic<bool> closed_{};
   bool prefer_control_{true};
   bool valid_{};
+  bool ingress_enabled_{};
   bool application_cancelled_{};
   bool const track_usage_;
   sched_flow::detail::observation<11> usage_;

@@ -73,6 +73,26 @@ changes made while the gate was released. A recall that changes state requires
 a fresh inspection. No receiver, payload or retirement transfer runs under
 either gate.
 
+While a steady-clock worker from a fabric with at least eight distinct
+core groups and one lane per group inspects a backlog, a producer that
+misses the queue gate can try the ingress gate. The open window hands the
+ingress producer ownership of free-slot selection and identity insertion.
+The producer initializes the SAFE reference and links the slot into the bounded
+ingress FIFO before reporting acceptance. Scheduled queue membership, the
+ledger, and wake reservations remain coordinator-owned. The reserved and
+application free pools cover both paths.
+
+The worker closes the window before selection and, if a producer entered it,
+takes the ingress gate while still holding the queue gate. This is the only
+two-gate acquisition order. It adopts staged slots in publication order and
+rebuilds the advisory projection when it adopts new work. It never waits on
+a notification for staged work. If it claims a slot to query an external stop
+token, it routes staged wakes before releasing the gate. Cancellation,
+readiness, finish and retirement still take the queue gate and therefore see
+every accepted slot once they can access it. A producer outside this window
+can still receive busy. Injected-clock publication uses the queue gate
+throughout.
+
 Each queue slot owns one SAFE publication/work reference through its ledger
 segment. Dispatch commits the entire plan on the actual lane immediately
 before invoking the finite work body; settlement returns permits without
