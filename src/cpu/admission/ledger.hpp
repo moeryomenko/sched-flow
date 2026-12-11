@@ -115,6 +115,9 @@ struct decision {
 // A copy at one accounting timestamp. Spending here never changes the ledger.
 class traffic_projection {
 public:
+  // Keep the backing storage for inactive grants untouched until projected.
+  traffic_projection() noexcept : allowances_(std::nullopt) {}
+
   [[nodiscard]] auto
   assess(plan const &item,
          std::optional<grants::token> grant = {}) const noexcept -> decision;
