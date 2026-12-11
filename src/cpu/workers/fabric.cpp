@@ -967,83 +967,86 @@ bool fabric::prepare_incremental_readiness(readiness &state,
 
   auto const &projected_traffic = state.traffic;
 
-  admission::ledger::assessment_session session{
-      ledger_, admission::accounting_time{logical_now_}};
-
   std::array<record *, admission::class_count> new_turns{};
 
-  for (auto i = adopted.next(); i != absent; i = adopted.next(i + 1)) {
-    auto &candidate = slots_[i];
+  {
+    // Recall acquires the ledger gate after the adopted records are classified.
+    admission::ledger::assessment_session session{
+        ledger_, admission::accounting_time{logical_now_}};
 
-    auto &entry = candidate.occupied();
+    for (auto i = adopted.next(); i != absent; i = adopted.next(i + 1)) {
+      auto &candidate = slots_[i];
 
-    const auto deadline = entry.item.plan.deadline;
+      auto &entry = candidate.occupied();
 
-    const bool stopped = entry.stopped || (entry.item.bounded_stop &&
-                                           entry.item.stop.stopping());
-    if (stopped || (deadline && *deadline <= logical_now_)) {
-      entry.result = stopped ? outcome::stopped : outcome::expired;
-      entry.assessed = {status::sealed};
+      const auto deadline = entry.item.plan.deadline;
 
-      set_queue(candidate, queue::control);
+      const bool stopped = entry.stopped || (entry.item.bounded_stop &&
+                                             entry.item.stop.stopping());
+      if (stopped || (deadline && *deadline <= logical_now_)) {
+        entry.result = stopped ? outcome::stopped : outcome::expired;
+        entry.assessed = {status::sealed};
 
-      continue;
-    }
-    if (deadline)
-      earlier(state.wake, *deadline);
+        set_queue(candidate, queue::control);
 
-    if (!entry.item.ready) {
-      entry.assessed = {status::dependency};
-      continue;
-    }
+        continue;
+      }
+      if (deadline)
+        earlier(state.wake, *deadline);
 
-    entry.assessed =
-        session.assess(entry.admitted_segment(), lanes_[entry.fallback].core,
-                       {true, true, true});
+      if (!entry.item.ready) {
+        entry.assessed = {status::dependency};
+        continue;
+      }
 
-    auto const reason = entry.assessed.status;
-    if (entry.item.grant &&
-        (reason == status::refill || reason == status::grant_return ||
-         reason == status::core_permits || reason == status::global_permits ||
-         reason == status::committed || reason == status::zero_rate ||
-         reason == status::clock_range))
       entry.assessed =
-          projected_traffic.assess(entry.item.plan, entry.item.grant);
+          session.assess(entry.admitted_segment(), lanes_[entry.fallback].core,
+                         {true, true, true});
 
-    const bool terminal = terminal_assessment(entry.assessed.status);
-    set_queue(candidate, terminal ? queue::control : pending_queue(entry));
+      auto const reason = entry.assessed.status;
+      if (entry.item.grant &&
+          (reason == status::refill || reason == status::grant_return ||
+           reason == status::core_permits || reason == status::global_permits ||
+           reason == status::committed || reason == status::zero_rate ||
+           reason == status::clock_range))
+        entry.assessed =
+            projected_traffic.assess(entry.item.plan, entry.item.grant);
 
-    switch (entry.assessed.status) {
-    case status::dependency:
-      continue;
-    case status::refill:
-    case status::grant_return:
-    case status::core_permits:
-    case status::global_permits:
-    case status::committed: {
-      auto const cls = class_index(entry.item);
-      auto *&turn = new_turns[cls];
+      const bool terminal = terminal_assessment(entry.assessed.status);
+      set_queue(candidate, terminal ? queue::control : pending_queue(entry));
 
-      if (live_grants_ != 0 && !aged(entry) &&
-          (entry.assessed.status == status::grant_return ||
-           entry.assessed.status == status::refill) &&
-          service_.age <= tick::max() - entry.entered)
-        earlier(state.wake, entry.entered + service_.age);
-      if (accumulation_[cls] == nullptr && aged(entry) &&
-          std::ranges::any_of(entry.item.plan.charge,
-                              [](auto charge) { return charge != 0; }) &&
-          (turn == nullptr || ranks_before(entry, *turn)))
-        turn = &entry;
+      switch (entry.assessed.status) {
+      case status::dependency:
+        continue;
+      case status::refill:
+      case status::grant_return:
+      case status::core_permits:
+      case status::global_permits:
+      case status::committed: {
+        auto const cls = class_index(entry.item);
+        auto *&turn = new_turns[cls];
 
-      break;
-    }
-    default:
-      if (entry.assessed.status == status::contended)
-        std::terminate();
+        if (live_grants_ != 0 && !aged(entry) &&
+            (entry.assessed.status == status::grant_return ||
+             entry.assessed.status == status::refill) &&
+            service_.age <= tick::max() - entry.entered)
+          earlier(state.wake, entry.entered + service_.age);
+        if (accumulation_[cls] == nullptr && aged(entry) &&
+            std::ranges::any_of(entry.item.plan.charge,
+                                [](auto charge) { return charge != 0; }) &&
+            (turn == nullptr || ranks_before(entry, *turn)))
+          turn = &entry;
 
-      entry.result = outcome::rejected;
+        break;
+      }
+      default:
+        if (entry.assessed.status == status::contended)
+          std::terminate();
 
-      break;
+        entry.result = outcome::rejected;
+
+        break;
+      }
     }
   }
 

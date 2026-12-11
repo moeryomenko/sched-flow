@@ -108,7 +108,8 @@ takes the ingress gate while still holding the queue gate. This is the only
 two-gate acquisition order. It adopts staged slots in publication order. The
 first readiness pass establishes a scoped advisory projection under the queue
 gate; adoption classifies only the new slots against that same logical time,
-then updates deadline wake and aged-turn state for those slots. Existing
+then updates deadline wake and aged-turn state for those slots. The
+incremental session releases the ledger gate before grant recall. Existing
 records are reassessed on the next loop. A publication timestamp later than
 the sampled logical time cannot make a new record aged in this pass; the next
 full pass advances time and checks aging. If incremental classification finds

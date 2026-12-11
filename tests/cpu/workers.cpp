@@ -39,6 +39,33 @@ struct fabric_test_access {
     return outer.traffic.grant_funds(plan, grant) &&
            inner.traffic.grant_funds(plan, grant);
   }
+
+  static bool aged_adoption_recalls_grant(fabric &owner,
+                                          work const &item) noexcept {
+    std::lock_guard lock(owner.mutex_);
+
+    fabric::readiness current;
+    owner.inspect(current);
+    owner.ingress_window_.store(fabric::ingress_window::open,
+                                std::memory_order_release);
+    auto const published = owner.try_ingress(item);
+
+    fabric::index_set adopted;
+
+    bool const arrived = owner.adopt_ingress(adopted);
+    if (published != publication::accepted || !arrived)
+      return false;
+
+    // Exercise incremental recall directly. A fresh steady-clock publication
+    // normally reaches its age boundary in a later scheduling turn.
+    auto *entry = owner.find_identity(item.context);
+    if (!entry)
+      return false;
+
+    entry->bypassed = owner.service_.bypass;
+
+    return owner.prepare_incremental_readiness(current, adopted);
+  }
 };
 } // namespace sched_flow::cpu::workers
 
@@ -1267,6 +1294,42 @@ auto ingress_grant_recall_order(bool staged) -> std::array<unsigned, 2> {
 
 void incremental_ingress_recall_order() {
   check(ingress_grant_recall_order(false) == ingress_grant_recall_order(true));
+
+  using enum admission::service_class;
+
+  admission::configuration_policy policy{};
+
+  policy.root.burst[0] = 4;
+  policy.classes[static_cast<std::size_t>(normal)] = policy.root;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 2> queue{};
+
+  std::array<grants::slot, 1> backing{};
+  workers::fabric fabric(queue, cores, lanes, policy, {4, 0, 0, 0}, 1, {}, {},
+                         {backing, {1, 0, 0, 0}, {3, 0, 0, 0}});
+  auto const grant = fabric.issue_grant(0, normal, {3, 0, 0, 0}, 0ns);
+  check(grant.has_value());
+
+  std::array<unsigned, 1> order{};
+
+  unsigned completed{};
+  event incoming{0, order, &completed};
+  auto item = incoming.work(normal);
+
+  item.plan.charge[0] = 2;
+
+  check(workers::fabric_test_access::aged_adoption_recalls_grant(fabric, item));
+  check(fabric.recalled_grant(0) == grant);
+  auto const report = fabric.prepare_grant_report(*grant, true);
+  check(report.has_value());
+  check(fabric.settle_grant(*report, 0ns) == grants::settlement::applied);
+  check(fabric.drive(0, 0ns).progressed);
+
+  check(completed == 1 && incoming.result == workers::outcome::value);
 }
 
 void weighted_deadline_and_control() {
