@@ -31,8 +31,12 @@ struct job {
   std::optional<fl::flow_handle> accepted, delivered;
   std::optional<fl::flow_error> rejected;
   sf::inplace_stop_source stop;
+  cf::cycle const *chase{};
+  unsigned branch_steps{};
   bool canceled{};
-  unsigned first_parts{}, callbacks{};
+  std::array<bool, 2> first_parts{};
+  std::array<cf::tick, 2> started{}, ended{};
+  unsigned callbacks{};
   bool success{};
   float left{}, right{};
 };
@@ -138,8 +142,22 @@ auto fill(void *context, fl::node_id node, fl::stage const &stage) noexcept
 
   auto values = std::span{reinterpret_cast<float *>(bytes->data()),
                           bytes->size() / sizeof(float)};
+
+  if (work.chase) {
+    work.started[node] = cf::since(work.origin);
+    auto position = work.chase->order[node];
+    cf::advance(work.chase->next, position, work.branch_steps);
+    work.ended[node] = cf::since(work.origin);
+
+    const auto expected =
+        work.chase
+            ->order[(node + work.branch_steps) % work.chase->order.size()];
+    if (position != expected)
+      return fl::outcome::failed;
+  }
+
   std::ranges::fill(values, node == 0 ? work.left : work.right);
-  work.first_parts |= 1U << node;
+  work.first_parts[node] = true;
 
   return fl::outcome::success;
 }
@@ -190,7 +208,8 @@ void submit(sf::runtime &runtime, sf::cpu::kernel_handle kernel, job &work,
   }
 }
 
-void run(int foreground, int producer, bool overload) {
+void run(int foreground, int producer, bool overload,
+         std::span<int const> workers, unsigned branch_steps) {
   cf::tick window{};
 
   unsigned seed{}, count{};
@@ -198,6 +217,10 @@ void run(int foreground, int producer, bool overload) {
                   window <= cf::max_window && count && count <= 64,
               "invalid DAG ledger header");
   std::vector<job> jobs(count);
+
+  std::optional<cf::cycle> chase;
+  if (branch_steps)
+    chase.emplace(cf::cycle::parameters{16'384, seed});
 
   cf::tick last = 0;
 
@@ -214,6 +237,8 @@ void run(int foreground, int producer, bool overload) {
     last = work.arrival;
     work.left = static_cast<float>((seed + index) % 97);
     work.right = work.left + 3;
+    work.chase = chase ? &*chase : nullptr;
+    work.branch_steps = branch_steps;
     work.input.fill(-1);
     work.output.fill(-1);
   }
@@ -253,15 +278,26 @@ void run(int foreground, int producer, bool overload) {
   reclaim_fixture reclaim;
 
   sf::runtime_control control;
+
+  const bool owned = !workers.empty();
   sf::runtime_config config{
-      .agent_mode = sf::runtime_agent_mode::caller_driven,
+      .agent_mode = owned ? sf::runtime_agent_mode::runtime_owned
+                          : sf::runtime_agent_mode::caller_driven,
       .cpu = foreground,
+      .authorized_threads = owned ? workers.size() + 2 : 0,
       .storage = {.account = &account, .reclamation = &reclaim.domain},
-      .control = &control};
+      .control = &control,
+      .cpu_policy = owned ? sf::runtime_cpu_policy::one_worker_per_core
+                          : sf::runtime_cpu_policy::single_cpu,
+      .allowed_worker_cpus = workers,
+      .io_cpu = owned ? std::optional{producer} : std::nullopt,
+      .retirement_cpu = owned ? std::optional{producer} : std::nullopt};
 
   constexpr sf::runtime_fixed_cpu_profile profile{
       {1'000'000, 1'000'000, 1'000'000, 1'000'000}, {514, 257, 64, 64}};
-  const auto layout = sf::runtime_requirements_fixed_cpu(config, profile);
+  const auto layout = owned
+                          ? sf::runtime_requirements(config)
+                          : sf::runtime_requirements_fixed_cpu(config, profile);
   cf::require(layout.has_value(), "cannot size DAG runtime");
 
   void *allocation{};
@@ -276,10 +312,11 @@ void run(int foreground, int producer, bool overload) {
 
   cf::observations startup;
   if (::sched_getaffinity(0, sizeof(inherited), &inherited) != 0 ||
-      !startup.pin(foreground))
+      (!owned && !startup.pin(foreground)))
     throw cf::unsupported("cannot pin DAG runtime startup");
 
-  auto owner = sf::make_runtime_fixed_cpu(config, profile);
+  auto owner = owned ? sf::make_runtime(config)
+                     : sf::make_runtime_fixed_cpu(config, profile);
   if (!owner) {
     auto const error = owner.error();
 
@@ -310,6 +347,8 @@ void run(int foreground, int producer, bool overload) {
       ::sched_setaffinity(0, sizeof(inherited), &inherited) == 0;
 
   const auto origin = cf::clock::now() + 2ms;
+
+  const auto cpu_start = contention_fixture::process_cpu_time();
 
   std::jthread pressure_worker;
   if (pressure)
@@ -351,7 +390,7 @@ void run(int foreground, int producer, bool overload) {
 
   constexpr std::array lanes{sf::runtime_lane::io, sf::runtime_lane::cpu,
                              sf::runtime_lane::retirement};
-  while (cf::since(origin) < window) {
+  while (!owned && cf::since(origin) < window) {
     for (const auto lane : lanes)
       (void)runtime.drive(lane, 1);
 
@@ -363,7 +402,8 @@ void run(int foreground, int producer, bool overload) {
   runtime.request_shutdown(sf::shutdown_mode::drain);
 
   std::array<bool, lanes.size()> retired{};
-  while (!std::ranges::all_of(retired, [](bool value) { return value; })) {
+  while (!owned &&
+         !std::ranges::all_of(retired, [](bool value) { return value; })) {
     for (std::size_t i = 0; i < lanes.size(); ++i)
       if (!retired[i])
         retired[i] =
@@ -372,6 +412,8 @@ void run(int foreground, int producer, bool overload) {
 
   cf::require(runtime.join() == sf::runtime_join::joined,
               "DAG runtime did not join");
+
+  const auto cpu_end = contention_fixture::process_cpu_time();
 
   if (pressure_worker.joinable())
     pressure_worker.join();
@@ -389,11 +431,13 @@ void run(int foreground, int producer, bool overload) {
 
   for (const auto &work : jobs) {
     const auto stopped = work.stop.stop_requested();
+    const bool ran_both = work.first_parts[0] && work.first_parts[1];
+    const bool ran_neither = !work.first_parts[0] && !work.first_parts[1];
     cf::require(work.accepted
                     ? work.accepted == work.delivered && work.callbacks == 1 &&
-                          (stopped ? work.canceled && work.first_parts == 0
-                                   : work.success && work.first_parts == 3)
-                    : work.callbacks == 0 && work.first_parts == 0,
+                          (stopped ? work.canceled && ran_neither
+                                   : work.success && ran_both)
+                    : work.callbacks == 0 && ran_neither,
                 "DAG terminal outcome or predecessors invalid");
 
     for (std::size_t i = 0; i < elements; ++i) {
@@ -427,8 +471,14 @@ void run(int foreground, int producer, bool overload) {
     if (work.canceled)
       std::cout << ",\"canceled_ns\":" << work.finish;
 
-    if (work.success)
+    if (work.success) {
       std::cout << ",\"finish_ns\":" << work.finish;
+      if (owned)
+        std::cout << ",\"branch_overlap_ns\":"
+                  << std::max(cf::tick{},
+                              std::min(work.ended[0], work.ended[1]) -
+                                  std::max(work.started[0], work.started[1]));
+    }
 
     std::cout << '}';
   }
@@ -440,6 +490,14 @@ void run(int foreground, int producer, bool overload) {
   std::cout << ",\"producer_placement\":";
 
   cf::print(source);
+
+  if (owned) {
+    cf::require(cpu_start && cpu_end, "DAG process CPU clock unavailable");
+    std::cout << ",\"workers\":" << workers.size()
+              << ",\"branch_steps\":" << branch_steps
+              << ",\"runtime_backing_bytes\":" << layout->bytes
+              << ",\"process_cpu_ns\":" << (*cpu_end - *cpu_start).count();
+  }
 
   if (pressure)
     std::cout << ",\"reclaim\":{\"page_bytes\":" << pressure->page_bytes
@@ -455,14 +513,29 @@ void run(int foreground, int producer, bool overload) {
 
 int main(int argc, char **argv) {
   try {
-    cf::require(argc == 3 ||
-                    (argc == 4 && std::string_view{argv[3]} == "overload"),
-                "usage: integrated-dag DRIVER_CPU PRODUCER_CPU [overload]");
+    const bool overload = argc == 4 && std::string_view{argv[3]} == "overload";
+    const bool owned = argc == 6 && std::string_view{argv[3]} == "owned";
+    cf::require(argc == 3 || overload || owned,
+                "usage: integrated-dag DRIVER_CPU PRODUCER_CPU "
+                "[overload | owned WORKER_CPUS BRANCH_STEPS]");
+
     const auto cpus = contention_fixture::worker_cpus(
         std::string{argv[1]} + "," + argv[2], 2);
     cf::require(cpus[0] != cpus[1],
                 "DAG requires distinct driver and producer");
-    run(cpus[0], cpus[1], argc == 4);
+
+    std::vector<int> workers;
+
+    unsigned branch_steps{};
+
+    if (owned) {
+      const auto list = std::string_view{argv[4]};
+      workers = contention_fixture::worker_cpus(
+          list, static_cast<unsigned>(std::ranges::count(list, ',')) + 1);
+      branch_steps = contention_fixture::number(argv[5], 1'000'000);
+    }
+
+    run(cpus[0], cpus[1], overload, workers, branch_steps);
   } catch (cf::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;

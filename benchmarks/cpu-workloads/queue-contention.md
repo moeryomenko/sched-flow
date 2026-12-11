@@ -80,6 +80,13 @@ setup and host scheduling. The second includes receiver completion and
 any operating-system runnable delay. Use a host process deadline as well
 as the fixture's retry deadline when investigating a stuck executor.
 
+Use `--latency 1` to report nearest-rank p99 from the first attempt for
+each operation through receiver wakeup, including busy/full retries.
+Samples are preallocated per submitter and aggregated after the timed
+interval. The offer pattern remains closed-loop.
+Use `--pinned 1` to place the hosted workers on distinct physical cores
+within the effective affinity mask.
+
 ### Paired counter comparison
 
 Freeze a design file with version, binary digest, placement, layouts

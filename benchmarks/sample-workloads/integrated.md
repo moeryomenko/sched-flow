@@ -25,6 +25,15 @@ three node outcomes and every output against an independent seeded
 reference. An independent producer offers flows from a separate
 physical core.
 
+The same DAG executable accepts `owned WORKER_CPUS BRANCH_STEPS` after
+the driver and producer CPU arguments. This runs the CPU branches on
+runtime-owned workers pinned to distinct cores. Include the driver CPU
+in the worker list. This mode uses Observe admission. Each TS branch
+validates its dependent-load result
+before writing its half of the VES input. The fixture reports process
+CPU time for the fixed offer schedule and drain, and measures the time
+both branches spend in their load loops.
+
 `rpc` uses that same I/O executable with a 64-byte request and a
 64-byte response. A hosted TS worker allocates a slab response,
 transforms and frees it, and returns the response bytes for
