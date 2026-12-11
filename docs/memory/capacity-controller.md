@@ -121,3 +121,11 @@ A partial grant caches the admitted prefix and leaves the remainder on the
 slab's withheld list. Withheld blocks remain subject to the existing reuse
 and backing reclamation rules. Retirement and successor maintenance serialize
 with collection, so no detached batch outlives its owner.
+
+The worker's bounded pending bitmap indexes slabs with published returns.
+Remote publishers set a bit when appending to an empty list. The collector
+clears it only when the pending list becomes empty, under that same slab
+mutex. A return arriving during detached-batch processing can set the bit
+again. The bit describes the pending list, while the outstanding count
+keeps the slab alive through processing. Collection advances a round-robin
+cursor and bounds both the slabs it visits and the blocks it consumes.

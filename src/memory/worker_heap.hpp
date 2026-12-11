@@ -4,6 +4,7 @@
 #include "linux/virtual_memory.hpp"
 #include "slab_directory.hpp"
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -69,6 +70,8 @@ struct counter_publication {
   }
 };
 
+class worker_heap_control;
+
 // Caller-owned, stable until its directory entry is erased. Remote publication
 // takes a directory guard before the slab mutex; erase must not hold that
 // mutex. Only the worker may mutate fields other than the protected pending
@@ -94,6 +97,7 @@ struct worker_slab {
   std::mutex remote_mutex;
   free_node *remote_pending{};
   free_node *remote_tail{};
+  worker_heap_control *pending_owner{};
 };
 
 // Stable caller-owned control. The reservation, directory and slab records
@@ -279,26 +283,81 @@ private:
     std::lock_guard lock(slab->remote_mutex);
     auto *node = std::construct_at(static_cast<worker_slab::free_node *>(p),
                                    worker_slab::free_node{nullptr, requested});
-    if (slab->remote_tail)
+    if (slab->remote_tail) {
       slab->remote_tail->next = node;
-    else
+    } else {
       slab->remote_pending = node;
+      if (auto *owner = slab->pending_owner)
+        owner->set_pending(*slab);
+    }
     slab->remote_tail = node;
     if (slab->backlog)
       slab->backlog->publish(slab->block_size);
   }
 
+  void set_pending(worker_slab &slab) noexcept {
+    const auto index = static_cast<std::size_t>(&slab - slabs_.data());
+    pending_[index / pending_word_bits].fetch_or(
+        std::uint64_t{1} << (index % pending_word_bits),
+        std::memory_order_release);
+  }
+
+  void clear_pending(worker_slab &slab) noexcept {
+    slab.remote_tail = nullptr;
+    if (slab.pending_owner) {
+      const auto index = static_cast<std::size_t>(&slab - slabs_.data());
+      pending_[index / pending_word_bits].fetch_and(
+          ~(std::uint64_t{1} << (index % pending_word_bits)),
+          std::memory_order_relaxed);
+    }
+  }
+
+  auto next_remote(std::size_t first, std::size_t end) const noexcept
+      -> std::size_t {
+    if (slabs_.size() > pending_.size() * pending_word_bits)
+      return first;
+
+    while (first < end) {
+      const auto word = first / pending_word_bits;
+      const auto mask = ~std::uint64_t{0} << (first % pending_word_bits);
+      const auto pending = pending_[word].load(std::memory_order_acquire);
+      const auto eligible = pending & mask;
+      if (eligible != 0) {
+        const auto base = word * pending_word_bits;
+        return std::min(end, base + std::countr_zero(eligible));
+      }
+
+      first = (word + 1) * pending_word_bits;
+    }
+
+    return end;
+  }
+
   // Owner-only; examines at most max_slabs and collects at most max_blocks.
-  // Repeated calls visit all records, including after an idle interval.
+  // The cursor gives pending slabs round-robin service across calls.
   std::size_t collect_remote(std::size_t max_blocks, std::size_t max_slabs,
                              bool allow_admission) noexcept {
     std::size_t collected = 0;
+    const auto start = collect_cursor_;
+    auto first = start;
+    auto end = slabs_.size();
     for (std::size_t visited = 0;
          visited < max_slabs && visited < slabs_.size() &&
          collected < max_blocks;
          ++visited) {
-      auto &slab = slabs_[collect_cursor_];
-      collect_cursor_ = (collect_cursor_ + 1) % slabs_.size();
+      auto index = next_remote(first, end);
+      if (index == end) {
+        if (start == 0 || end == start)
+          break;
+        end = start;
+        index = next_remote(0, end);
+        if (index == end)
+          break;
+      }
+
+      auto &slab = slabs_[index];
+      first = index + 1;
+      collect_cursor_ = first == slabs_.size() ? 0 : first;
       if (!slab.base)
         continue;
       std::unique_lock lock(slab.remote_mutex);
@@ -312,7 +371,7 @@ private:
           add_cached(slab, node);
         }
         if (!slab.remote_pending)
-          slab.remote_tail = nullptr;
+          clear_pending(slab);
         continue;
       }
 
@@ -327,7 +386,7 @@ private:
       }
       slab.remote_pending = std::exchange(last->next, nullptr);
       if (!slab.remote_pending)
-        slab.remote_tail = nullptr;
+        clear_pending(slab);
       lock.unlock();
 
       // Detachment preserves outstanding ownership and backlog accounting
@@ -594,6 +653,8 @@ private:
     slab->next = nullptr;
     slab->remote_pending = nullptr;
     slab->remote_tail = nullptr;
+    slab->pending_owner =
+        slabs_.size() <= pending_.size() * pending_word_bits ? this : nullptr;
     if (!directory_.insert(data, cls.slab_size, slab)) {
       slab->base = nullptr;
       // If permission restoration fails, the unused range remains reserved
@@ -631,6 +692,9 @@ private:
   std::array<worker_slab *, slab_class_count> available_{};
   std::size_t offset_{};
   std::size_t collect_cursor_{};
+  // Four words cover the worker resource's 256 fixed slab records.
+  static constexpr std::size_t pending_word_bits = 64;
+  std::array<std::atomic<std::uint64_t>, 4> pending_{};
   std::size_t reclaim_cursor_{};
   std::atomic<bool> poisoned_{};
   remote_backlog backlog_;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <sched.h>
+#include <semaphore>
 #include <thread>
 #include <vector>
 namespace m = sched_flow::memory::detail;
@@ -320,6 +321,44 @@ int main() {
 
     heap.deallocate(p);
     for (auto block : full)
+      heap.deallocate(block);
+  }
+  {
+    std::array<m::worker_slab, 70> records{};
+    m::worker_heap_control control(*reservation, directory, records);
+    m::worker_heap heap(control, &owner);
+
+    std::array<void *, 65 * 16 + 1> blocks{};
+    for (auto &block : blocks) {
+      block = heap.allocate(4096, 16);
+
+      check(block != nullptr);
+    }
+
+    std::binary_semaphore posted{0}, republish{0};
+    std::thread producer([&] {
+      m::worker_heap::deallocate_remote(directory, blocks.back());
+
+      posted.release();
+
+      republish.acquire();
+
+      m::worker_heap::deallocate_remote(directory, blocks.back());
+    });
+    posted.acquire();
+
+    check(heap.collect_remote(1, 1) == 1);
+    check(heap.collect_remote(1, 1) == 0);
+    check(heap.allocate(4096, 16) == blocks.back());
+
+    republish.release();
+
+    producer.join();
+
+    check(heap.collect_remote(1, 1) == 1);
+
+    check(heap.collect_remote(1, 1) == 0);
+    for (auto *block : std::span{blocks}.first(blocks.size() - 1))
       heap.deallocate(block);
   }
   {
