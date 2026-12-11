@@ -392,7 +392,10 @@ state::state(runtime_config const &cfg, runtime_control &identity,
           : topology ? static_cast<unsigned>(topology->placement.cores) *
                            topology->placement.permits_per_core
                      : 1,
-          {}, {}, {}, 1, true) {
+          {}, {}, {}, development_slots.empty() ? managed_parallelism : 1,
+          true),
+      graph(roots, control.gate_, *this,
+            development_slots.empty() ? managed_parallelism : 1) {
   std::copy(cfg.worker_resources.begin(), cfg.worker_resources.end(),
             worker_resources.begin());
 

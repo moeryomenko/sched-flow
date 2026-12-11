@@ -57,7 +57,7 @@ void require(bool condition) {
 int owner_results() {
   namespace native = sf::io::uring;
 
-  std::atomic<bool> cpu_done{};
+  std::atomic<unsigned> cpu_done{};
 
   std::atomic<unsigned> vector_result{};
   dev::turn work{cpu_done, vector_result};
@@ -86,7 +86,7 @@ int owner_results() {
 
     std::jthread producer{[&] {
       if (task)
-        cpu_done.store(true, std::memory_order_release);
+        cpu_done.store(1, std::memory_order_release);
       else
         vector_result.store(2, std::memory_order_release);
 
@@ -100,7 +100,7 @@ int owner_results() {
     require(ring.wake_events() > wakes);
     require(ring.run_one(work) == native::turn_result::active);
 
-    cpu_done.store(false, std::memory_order_relaxed);
+    cpu_done.store(0, std::memory_order_relaxed);
     vector_result.store(0, std::memory_order_relaxed);
 
     require(!work.pending());

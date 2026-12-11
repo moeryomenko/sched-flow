@@ -194,10 +194,20 @@ void metrics_engine::record(runtime_trace_lane lane,
                             runtime_trace_event event) noexcept {
   event.owner_generation = offers_.generation;
 
-  if (lane == runtime_trace_lane::io)
+  if (lane == runtime_trace_lane::io) {
     io_trace_.record(event);
-  else
-    cpu_trace_.record(event);
+    return;
+  }
+
+  if (parallel_cpu_ && writing_cpu_.test_and_set(std::memory_order_acquire)) {
+    cpu_writer_losses_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+
+  cpu_trace_.record(event);
+
+  if (parallel_cpu_)
+    writing_cpu_.clear(std::memory_order_release);
 }
 
 void metrics_engine::record_submission(offer_stamp offer,
@@ -260,7 +270,9 @@ auto metrics_engine::sample_offers() const noexcept -> runtime_offer_metrics {
 }
 
 auto metrics_engine::losses() const noexcept -> std::array<std::uint64_t, 3> {
-  return {offers_.losses(), io_trace_.losses(), cpu_trace_.losses()};
+  return {offers_.losses(), io_trace_.losses(),
+          cpu_trace_.losses() +
+              cpu_writer_losses_.load(std::memory_order_relaxed)};
 }
 
 void node_observation::emit(runtime_transition transition) const noexcept {

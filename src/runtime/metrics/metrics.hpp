@@ -11,7 +11,9 @@ using metrics_clock = std::chrono::steady_clock;
 using metrics_time = metrics_clock::time_point;
 
 struct metrics_engine {
-  explicit metrics_engine(offer_observer &offers) noexcept : offers_(offers) {}
+  explicit metrics_engine(offer_observer &offers,
+                          bool parallel_cpu = false) noexcept
+      : offers_(offers), parallel_cpu_(parallel_cpu) {}
 
   enum class delay : std::uint8_t {
     acceptance,
@@ -47,8 +49,11 @@ private:
   static_assert(counter::is_always_lock_free);
   static_assert(std::atomic<metrics_clock::rep>::is_always_lock_free);
   offer_observer &offers_;
+  bool const parallel_cpu_;
   trace_buffer io_trace_;
   trace_buffer cpu_trace_;
+  std::atomic_flag writing_cpu_{};
+  counter cpu_writer_losses_{};
   std::array<std::array<counter, runtime_latency_histogram{}.size()>,
              static_cast<std::size_t>(delay::count)>
       latency_{};

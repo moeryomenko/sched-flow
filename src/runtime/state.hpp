@@ -10,6 +10,7 @@
 #include <sched-flow/ext/scope.hpp>
 #include <sched-flow/runtime.hpp>
 
+#include <limits>
 #include <pthread.h>
 
 namespace sched_flow::runtime_detail {
@@ -28,11 +29,14 @@ inline constexpr std::size_t queue_capacity = 8;
 inline constexpr std::size_t agent_count = 3;
 inline constexpr std::size_t managed_files = 2;
 inline constexpr flow::frontier_limits managed_limits{1, 16, 64, 64, 16};
+inline constexpr unsigned managed_parallelism = 4;
+static_assert(managed_limits.nodes < std::numeric_limits<unsigned>::digits);
+static_assert(managed_parallelism <= managed_limits.nodes);
 
 extern thread_local runtime_control *active_runtime;
 
 struct turn final : native::owner_work {
-  turn(std::atomic<bool> const &cpu_done,
+  turn(std::atomic<unsigned> const &cpu_done,
        std::atomic<unsigned> const &vector_result) noexcept
       : cpu_done(cpu_done), vector_result(vector_result) {}
   bool service_one(native::phase) noexcept override { return false; }
@@ -48,7 +52,7 @@ struct turn final : native::owner_work {
   std::optional<native::clock::time_point> wait_until;
 
 private:
-  std::atomic<bool> const &cpu_done;
+  std::atomic<unsigned> const &cpu_done;
   std::atomic<unsigned> const &vector_result;
 };
 
@@ -98,6 +102,12 @@ public:
                                                                    : none;
     if (candidate == none)
       return none;
+
+    return request(candidate);
+  }
+
+  auto request(io::stop_reason candidate) noexcept -> io::stop_reason {
+    auto first = io::stop_reason::none;
     if (reason_.compare_exchange_strong(first, candidate,
                                         std::memory_order_acq_rel))
       return candidate;
@@ -217,16 +227,31 @@ struct topology_backing {
 
 struct managed_flow {
   managed_flow(flow::root_gate &gate,
-               std::atomic<unsigned> const &shutdown_gate,
-               state &runtime) noexcept
+               std::atomic<unsigned> const &shutdown_gate, state &runtime,
+               unsigned cpu_capacity) noexcept
       : runtime(runtime),
         slot(gate, {nodes, accesses, edges, leases, promises}),
-        shutdown_gate(shutdown_gate) {}
+        shutdown_gate(shutdown_gate), cpu_capacity(cpu_capacity) {}
 
+  struct execution;
   struct vector_work : cpu::detail::kernel_work {
-    vector_work(managed_flow &, runtime_vector_stage const &,
+    vector_work(execution &, runtime_vector_stage const &,
                 cpu::kernel_bindings) noexcept;
-    managed_flow &owner;
+    execution &owner;
+  };
+  struct execution {
+    [[nodiscard]] bool useful() const noexcept {
+      return graph->kinds[id] == flow::stage_kind::useful;
+    }
+    void publish_cpu_result() noexcept;
+
+    managed_flow *graph{};
+    flow::node_id id{};
+    std::optional<flow::stage> stage;
+    std::optional<vector_work> kernel;
+    flow::outcome cpu_outcome{};
+    io::stop_reason task_stop{};
+    bool dispatched{};
   };
 
   state &runtime;
@@ -241,8 +266,11 @@ struct managed_flow {
   std::array<runtime_stage, managed_limits.nodes> stages{};
   std::optional<provider_task> provider;
   std::array<flow::stage_kind, managed_limits.nodes> kinds{};
+  std::array<flow::domain, managed_limits.nodes> domains{};
   std::array<runtime_node_result, managed_limits.nodes> results{};
-  std::array<bool, managed_limits.nodes> terminal{};
+  std::array<unsigned, managed_limits.nodes> successors{};
+  std::array<std::uint8_t, managed_limits.nodes> dependencies{};
+  std::array<execution, managed_parallelism> active{};
   std::array<memory::lease, managed_limits.resources> outputs{};
   std::array<runtime_file, managed_files> descriptors{};
   std::array<std::optional<managed_file_record>, managed_files> files;
@@ -252,24 +280,23 @@ struct managed_flow {
   flow::flow_handle accepted;
   runtime_flow_completion completion;
   std::atomic<unsigned> const &shutdown_gate;
+  unsigned const cpu_capacity;
   inplace_stop_token stop;
   std::size_t count{};
   std::size_t remaining{};
   std::size_t file_count{};
   std::size_t future_count{};
-  flow::node_id active_id{};
-  std::optional<flow::stage> stage;
+  unsigned ready_nodes{};
+  unsigned terminal_nodes{};
+  unsigned handled_failures{};
+  execution *file_active{};
   std::optional<native::native_transfer> transfer;
   std::optional<native::transfer_outcome> native_result;
   std::optional<inplace_stop_source> transfer_stop;
-  std::optional<vector_work> kernel;
-  std::atomic<bool> cpu_done{};
-  flow::outcome cpu_outcome{};
-  io::stop_reason task_stop{};
+  std::atomic<unsigned> cpu_done{};
   bool attached{};
   bool finishing{};
   managed_cancellation cancel;
-  bool dispatched{};
   std::size_t dated_stages{};
   std::size_t on_time_stages{};
   bool deadline_missed{};
@@ -280,12 +307,6 @@ struct managed_flow {
     return cancel.observe(shutdown_gate, stop, mode);
   }
 
-  auto active_stage() noexcept -> flow::stage & {
-    if (!stage)
-      std::terminate();
-
-    return *stage;
-  }
   auto file_at(std::size_t index) noexcept -> managed_file_record & {
     auto &file = files[index];
 
@@ -293,9 +314,6 @@ struct managed_flow {
       std::terminate();
 
     return *file;
-  }
-  bool useful() const noexcept {
-    return kinds[active_id] == flow::stage_kind::useful;
   }
 };
 
@@ -363,11 +381,16 @@ struct state {
                       provider_task const *) noexcept
       -> std::expected<flow::flow_handle, flow::flow_error>;
   bool managed_turn(unsigned mode) noexcept;
-  void finish_managed_node(runtime_node_result result,
+  void finish_managed_node(managed_flow::execution &node,
+                           runtime_node_result result,
                            std::optional<io::stop_reason> stop = {}) noexcept;
-  bool dispatch_managed_node() noexcept;
-  bool dispatch_managed_vector(runtime_vector_stage const &) noexcept;
-  void dispatch_managed_file(runtime_file_stage const &) noexcept;
+  void record_managed_terminal(flow::node_id, runtime_node_result,
+                               std::optional<io::stop_reason>, bool) noexcept;
+  bool dispatch_managed_node(managed_flow::execution &) noexcept;
+  bool dispatch_managed_vector(managed_flow::execution &,
+                               runtime_vector_stage const &) noexcept;
+  void dispatch_managed_file(managed_flow::execution &,
+                             runtime_file_stage const &) noexcept;
   void finish_managed_flow() noexcept;
   void attach_file(runtime_file const &, managed_file_record &) noexcept;
   auto retire_file(managed_file_record &) noexcept
@@ -381,9 +404,10 @@ struct state {
   runtime_config config;
   std::thread::id coordinator{std::this_thread::get_id()};
   std::uint64_t generation;
-  metrics_engine observation{control.offers_};
+  metrics_engine observation{control.offers_,
+                             topology && topology->placement.count > 1};
   std::optional<prefetch_controller> prefetch;
-  std::array<workers::slot, queue_capacity + 1> cpu_slots;
+  std::array<workers::slot, queue_capacity + managed_parallelism> cpu_slots;
   std::array<admission::core_state, 1> cores{admission::core_state{1}};
   std::array<workers::lane, 1> lanes{{{0, true}}};
   workers::fabric fabric;
@@ -397,7 +421,7 @@ struct state {
   ext::scope_detail::scope_state scope;
   std::atomic<bool> managed_occupied{};
   pipeline work{roots, *this};
-  managed_flow graph{roots, control.gate_, *this};
+  managed_flow graph;
 
   native::native_callback_retirement::static_backing callback_backing;
   native::native_callback_retirement callback_lane{callback_backing};

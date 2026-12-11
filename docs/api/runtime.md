@@ -140,10 +140,10 @@ through joining.
   support ordinary `execution::schedule`. The latter also supports
   [registered CPU dispatch](cpu.md) using the pinned worker's detected
   capabilities. A raw vector schedule does not claim ISA execution.
-  The fabric has one active CPU permit, eight ordinary queue slots and a
-  ninth slot reserved to the managed handoff. Its ledger observes modeled
-  segment traffic by default. Fixed admission and the optional prefetch
-  controller operate within the same slot and permit limits.
+  The single-CPU fabric has one active CPU permit and eight ordinary queue
+  slots. Four additional slots are reserved for managed nodes. Its ledger
+  observes modeled segment traffic by default. Fixed admission and the
+  optional prefetch controller operate within the same slot and permit limits.
 - `io_scheduler(0)` schedules values on the ring owner. `schedule`,
   `schedule_at`, and `schedule_after` share eight ordinary slots. The
   relative forms use `steady_clock`, take nonpositive delays as immediate
@@ -167,8 +167,10 @@ through joining.
   resources combined, and two owned buffered FILE descriptors. FLOW
   routes in this provider have class ID and target ID `0`: the CPU's
   normal class, buffered FILE on I/O shard 0, and coordinator control.
-  Stages execute one at a time; independent ready stages need not follow
-  declaration order. There is no NET, STREAM, TRANSPORT, direct I/O,
+  Up to four ready CPU and FILE nodes can be in flight, with one native
+  transfer at a time. Control nodes execute on the I/O owner and use no CPU
+  queue slot. Independent nodes can overlap and need not follow declaration
+  order. There is no NET, STREAM, TRANSPORT, direct I/O,
   durability-fence stage, or runtime queue for waiting flow roots.
 
 ## Fixed CPU admission
@@ -263,10 +265,25 @@ prerequisites. `require_success` skips a successor on failure or stop;
 cleanup node still follows its stated edges on cancel. Callbacks may use
 their authorized ranges until they return; they must not save the stage
 or borrow past the invocation, block a runtime lane, or await another
-resource while holding an active permit. Cross-resource transitions are
+resource while holding an active permit. Shared callback contexts must
+synchronize accesses that can run concurrently. Cross-resource transitions are
 edges; the runtime settles the CPU permit or retires the native request
 before authorizing the next affected node. No node can append new nodes
 or obtain a fresh public association during drain.
+
+The I/O owner decrements dependency counts after terminal publication and
+selects from the ready-node bitmap. It retains each active stage until the
+native completion or CPU result arrives. Each CPU callback publishes its
+own completion bit before notifying the owner. The owner acquires that
+bit before reading the result or recycling its execution slot. The FLOW
+gate validates hazards and materializes leases before publication to an
+execution domain. Permissions, modeled traffic and device capacity still
+come from the existing admission paths.
+
+A useful node failure with a declared downstream `after_terminal` path
+follows that path's dependency rules. Other useful failures request graph
+cancellation. Queued and running useful nodes receive cancellation, active
+stages drain, and cleanup remains eligible under its declared dependencies.
 
 Completion runs once on the I/O owner after all node and native close
 obligations. It can race a successful submission's return. The callback
@@ -339,8 +356,9 @@ flow backing.
   published by the optional `runtime_config::hardware_sampler`. The
   runtime does not collect it on an execution or submission path.
 
-Each producer stores up to `runtime_trace_capacity` records. The CPU and
-I/O agents have one buffer each in execution backing. The submission lane
+Each trace buffer stores up to `runtime_trace_capacity` records. CPU workers
+share one buffer, and the I/O owner has its own buffer, in execution backing.
+The submission lane
 has `runtime_submission_producers` buffers in `runtime_control`. The first
 offer from a thread claims its buffer for the generation and records that
 thread's nonzero `runtime_trace_event::producer` identity. Slots are never
@@ -350,10 +368,10 @@ increments `submission_producer_losses` and the submission lane total.
 `drain_trace` copies and removes at most the length of the caller's span.
 It visits submission buffers in rotating order and preserves publication
 order within each producer. No global submission order is promised.
-Contending readers skip a buffer being drained. A full buffer increments
-its lane's `trace_losses`; a suspended reader cannot hold a lock that
-writers take. No protected path waits for the trace, calls consumers,
-formats a log, or writes it externally.
+Contending readers skip a buffer being drained. A full buffer or contention
+between CPU trace writers increments the lane's `trace_losses`. A suspended
+reader holds no gate that writers take. No protected path waits for the
+trace, calls consumers, formats a log, or writes it externally.
 
 Each `runtime_trace_event` contains a monotonic timestamp, runtime owner
 generation and offer ID. It carries a flow handle, node index, native

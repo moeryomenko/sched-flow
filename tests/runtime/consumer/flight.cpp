@@ -1505,6 +1505,249 @@ struct managed_observations {
   }
 };
 
+struct parallel_flow_observations {
+  enum class scenario { join, failure, cancel, shutdown, mixed };
+  scenario test;
+  std::counting_semaphore<2> entered{0}, resume{0};
+  std::binary_semaphore independent{0}, delivered{0};
+  std::array<unsigned, 2> products{};
+  std::array<sf::runtime_node_result, 5> results{};
+  unsigned joined{}, cleaned{}, deliveries{};
+
+  auto task() noexcept -> sf::runtime_task_stage {
+    return {this, +[](void *context, fl::node_id id,
+                      fl::stage const &stage) noexcept {
+              auto &seen = *static_cast<parallel_flow_observations *>(context);
+              seen.entered.release();
+              if (seen.test == scenario::join || seen.test == scenario::mixed ||
+                  (seen.test == scenario::failure && id == 1)) {
+                check(seen.resume.try_acquire_for(5s));
+                if (seen.test == scenario::failure)
+                  return fl::outcome::failed;
+
+                seen.products[seen.test == scenario::mixed ? 0 : id - 1] =
+                    6 + id;
+                return fl::outcome::success;
+              }
+
+              const auto deadline = std::chrono::steady_clock::now() + 5s;
+              while (!stage.stop_requested()) {
+                check(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+              }
+              if (seen.test == scenario::shutdown && id == 1)
+                return fl::outcome::success;
+
+              return fl::outcome::stopped;
+            }};
+  }
+
+  auto completion() noexcept -> sf::runtime_flow_completion {
+    return {this, +[](void *context, sf::runtime_flow_result result) noexcept {
+              auto &seen = *static_cast<parallel_flow_observations *>(context);
+              check(++seen.deliveries == 1 && result.nodes.size() == 5);
+              std::ranges::copy(result.nodes, seen.results.begin());
+              seen.delivered.release();
+            }};
+  }
+};
+
+int parallel_managed_flight(int cpu, std::string_view name) {
+  using scenario = parallel_flow_observations::scenario;
+  auto test = scenario::join;
+  if (name == "parallel-failure-owned")
+    test = scenario::failure;
+  else if (name == "parallel-cancel-owned")
+    test = scenario::cancel;
+  else if (name == "parallel-shutdown-owned")
+    test = scenario::shutdown;
+  else if (name == "parallel-mixed-owned")
+    test = scenario::mixed;
+
+  sf::memory::root_account root;
+  sf::memory::reclamation_domain reclamation;
+  check(root.configure(192, 64, 3).has_value());
+  check(reclamation.start({0, 1}).has_value());
+  sf::runtime_control control;
+  std::array cpus{cpu, cpu};
+  sf::runtime_config config{
+      .agent_mode = sf::runtime_agent_mode::runtime_owned,
+      .cpu = cpu,
+      .authorized_threads = 4,
+      .storage = {.account = &root, .reclamation = &reclamation},
+      .control = &control,
+      .cpu_policy = sf::runtime_cpu_policy::one_worker_per_core,
+      .allowed_worker_cpus = cpus};
+  cpu_set_t permitted{};
+  check(::sched_getaffinity(0, sizeof(permitted), &permitted) == 0);
+  const auto layout = [&]() -> std::optional<sf::runtime_layout> {
+    for (int other = 0; other != CPU_SETSIZE; ++other) {
+      if (other == cpu || !CPU_ISSET(other, &permitted))
+        continue;
+
+      cpus[1] = other;
+      if (auto requirements = sf::runtime_requirements(config))
+        return *requirements;
+    }
+    return {};
+  }();
+  if (!layout) {
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+
+  void *allocation{};
+  check(::posix_memalign(&allocation, layout->alignment, layout->bytes) == 0);
+  std::unique_ptr<void, decltype(&std::free)> backing{allocation, &std::free};
+  config.backing = {static_cast<std::byte *>(allocation), layout->bytes};
+  auto owner = sf::make_runtime(config);
+  if (!owner) {
+    const auto error = owner.error();
+    check(error.cause == sf::initialization_failure::unsupported ||
+          (error.cause == sf::initialization_failure::native_failure &&
+           (error.native_status == EPERM || error.native_status == EACCES ||
+            error.native_status == ENOSYS)));
+    check(reclamation.finish().has_value());
+    return 77;
+  }
+  auto &runtime = **owner;
+  parallel_flow_observations seen{test};
+  sf::inplace_stop_source stop;
+  const auto finish = seen.completion();
+  const auto drain = [&] {
+    runtime.request_shutdown(sf::shutdown_mode::drain);
+    check(runtime.join() == sf::runtime_join::joined);
+  };
+
+  if (test == scenario::mixed) {
+    const int fd = ::memfd_create("parallel input", MFD_CLOEXEC);
+    auto file = sf::runtime_file::inspect(fd);
+    check(file.has_value());
+    alignas(64) std::array<float, 16> input{}, output{}, readback{};
+    std::ranges::fill(input, 3.0F);
+    check(::pwrite(fd, input.data(), sizeof(input), 0) == sizeof(input));
+    sf::memory::unit_slot source{root}, target{root}, read_target{root};
+    const std::array promises{
+        sf::memory::reserve_request{
+            &source, std::as_writable_bytes(std::span{input}), 64, 64},
+        sf::memory::reserve_request{
+            &target, std::as_writable_bytes(std::span{output}), 64, 64},
+        sf::memory::reserve_request{
+            &read_target, std::as_writable_bytes(std::span{readback}), 64, 64}};
+    const std::array vector_ranges{fl::access{0, 0, 64, read_only},
+                                   fl::access{1, 0, 64, read_write}};
+    const std::array file_range{fl::access{2, 0, 64, read_write}};
+    const std::array nodes{
+        fl::node{cpu_route, {}}, fl::node{cpu_route, vector_ranges},
+        fl::node{io_route, file_range}, fl::node{control_route, {}},
+        fl::node{control_route, {}}};
+    const std::array edges{fl::edge{1, 3}, fl::edge{2, 3}, fl::edge{0, 4},
+                           fl::edge{3, 4}};
+    auto certificate = sf::cpu::register_kernel(runtime.vector_scheduler(), {});
+    check(certificate.has_value());
+    const sf::runtime_vector_stage vector{*certificate, 0, 1, {}, {2.0F, 1.0F}};
+    const sf::runtime_file_stage read{sf::runtime_file_action::read_exactly, 0,
+                                      0};
+    const auto release_independent =
+        +[](void *context, fl::node_id, fl::stage const &) noexcept {
+          auto &seen = *static_cast<parallel_flow_observations *>(context);
+          seen.independent.release();
+          return fl::outcome::success;
+        };
+    const auto verify_task =
+        +[](void *context, fl::node_id, fl::stage const &) noexcept {
+          auto &seen = *static_cast<parallel_flow_observations *>(context);
+          check(seen.products[0] == 6);
+          return fl::outcome::success;
+        };
+    const std::array<sf::runtime_stage, 5> stages{
+        seen.task(), vector, read,
+        sf::runtime_task_stage{&seen, release_independent},
+        sf::runtime_task_stage{&seen, verify_task}};
+    const fl::description plan{nodes, edges, {}, promises};
+    const std::array files{*file};
+    const auto accepted = runtime.try_submit(plan, stages, files, finish);
+    check(accepted.has_value());
+    check(seen.entered.try_acquire_for(5s));
+    check(seen.independent.try_acquire_for(5s));
+    seen.resume.release();
+    check(seen.delivered.try_acquire_for(5s));
+    drain();
+    check(std::ranges::all_of(seen.results, [](auto const &node) {
+      return node.outcome == fl::outcome::success;
+    }));
+    check(std::ranges::all_of(output, [](float value) { return value == 7; }));
+    check(readback == input);
+    check(::fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+  } else {
+    const std::array nodes{
+        fl::node{control_route, {}}, fl::node{cpu_route, {}},
+        fl::node{cpu_route, {}}, fl::node{control_route, {}},
+        fl::node{control_route, {}, fl::stage_kind::cleanup}};
+    const std::array edges{fl::edge{0, 1}, fl::edge{0, 2}, fl::edge{1, 3},
+                           fl::edge{2, 3},
+                           fl::edge{2, 4, fl::dependency::after_terminal}};
+    const auto fork = +[](void *, fl::node_id, fl::stage const &) noexcept {
+      return fl::outcome::success;
+    };
+    const auto join =
+        +[](void *context, fl::node_id, fl::stage const &) noexcept {
+          auto &seen = *static_cast<parallel_flow_observations *>(context);
+          check(seen.products[0] * seen.products[1] == 56);
+          ++seen.joined;
+          return fl::outcome::success;
+        };
+    const auto cleanup =
+        +[](void *context, fl::node_id, fl::stage const &) noexcept {
+          auto &seen = *static_cast<parallel_flow_observations *>(context);
+          ++seen.cleaned;
+          return fl::outcome::success;
+        };
+    const std::array<sf::runtime_stage, 5> stages{
+        sf::runtime_task_stage{nullptr, fork}, seen.task(), seen.task(),
+        sf::runtime_task_stage{&seen, join},
+        sf::runtime_task_stage{&seen, cleanup}};
+    const fl::description plan{nodes, edges, {}, {}};
+    const auto token = stop.get_token();
+    const auto accepted = runtime.try_submit(plan, stages, {}, finish, token);
+    check(accepted.has_value());
+    check(seen.entered.try_acquire_for(5s) && seen.entered.try_acquire_for(5s));
+    if (test == scenario::cancel)
+      stop.request_stop();
+    else if (test == scenario::shutdown)
+      runtime.request_shutdown(sf::shutdown_mode::cancel);
+    else
+      seen.resume.release(test == scenario::join ? 2 : 1);
+    check(seen.delivered.try_acquire_for(5s));
+    using enum fl::outcome;
+    const auto right = test == scenario::join ? success : stopped;
+    auto left = right;
+    if (test == scenario::failure)
+      left = failed;
+    else if (test == scenario::shutdown)
+      left = success;
+    check(seen.results[1].outcome == left && seen.results[2].outcome == right &&
+          seen.results[3].outcome == right && seen.cleaned == 1 &&
+          seen.joined == static_cast<unsigned>(test == scenario::join));
+    drain();
+    if (test == scenario::join) {
+      constexpr auto lane = sf::runtime_trace_lane::cpu;
+      std::array<sf::runtime_trace_event, 8> events{};
+      const auto count = runtime.drain_trace(lane, events);
+      const auto metrics = runtime.metrics();
+      const auto lost = metrics.trace_losses[static_cast<std::size_t>(lane)];
+      check(count + lost == events.size());
+      for (auto const &event : std::span{events}.first(count))
+        check(event.flow == *accepted && (event.node == 1 || event.node == 2));
+    }
+  }
+
+  check(seen.deliveries == 1);
+  owner = std::unexpected(sf::initialization_error{});
+  check(control.idle() && reclamation.finish().has_value());
+  return 0;
+}
+
 struct managed_quiescence_receiver {
   using receiver_concept = ex::receiver_t;
   const managed_observations &flow;
@@ -1722,11 +1965,12 @@ void verify_managed_metrics(sf::runtime &runtime,
   auto events = check_lane(cpu);
   check(!events.empty() && events.size() == (failure ? 4U : 8U) &&
         events.front().transition == admission_eligible &&
-        events.back().transition == execution_ended &&
-        events.front().queue_depth == 1);
+        events.back().transition == execution_ended);
+  const auto cpu_nodes = failure ? 1U : 2U;
   sf::runtime_cpu_charge recorded{};
   for (auto const &event : events) {
     check(event.node && event.route == cpu_route);
+    check(event.queue_depth > 0 && event.queue_depth <= cpu_nodes);
     if (event.transition != admission_eligible)
       continue;
     recorded.read_lines += event.cpu_charge.read_lines;
@@ -2820,6 +3064,8 @@ int main(int argc, char **argv) {
   }
   const auto mode = owned ? sf::runtime_agent_mode::runtime_owned
                           : sf::runtime_agent_mode::caller_driven;
+  if (scenario.starts_with("parallel-"))
+    return parallel_managed_flight(cpu, scenario);
   if (scenario == "lease-return-after-join")
     return lease_return_flight(cpu, true);
   if (scenario == "lease-return-during-detach")

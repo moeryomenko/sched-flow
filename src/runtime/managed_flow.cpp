@@ -1,6 +1,7 @@
 #include "state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <fcntl.h>
 #include <limits>
 
@@ -115,7 +116,15 @@ auto validate_file_order(void *context, flow::description const &plan,
 }
 } // namespace
 
-managed_flow::vector_work::vector_work(managed_flow &flow,
+void managed_flow::execution::publish_cpu_result() noexcept {
+  auto &runtime = graph->runtime;
+  const auto bit = 1U << (this - graph->active.data());
+  graph->cpu_done.fetch_or(bit, std::memory_order_release);
+  // The I/O owner may now reuse this node's execution storage.
+  runtime.wake_io();
+}
+
+managed_flow::vector_work::vector_work(execution &node,
                                        runtime_vector_stage const &binding,
                                        cpu::kernel_bindings buffers) noexcept
     : kernel_work{binding.kernel, std::move(buffers), binding.options,
@@ -123,20 +132,16 @@ managed_flow::vector_work::vector_work(managed_flow &flow,
                     auto &item = static_cast<vector_work const &>(work).owner;
 
                     return item.useful() &&
-                           item.observe_stop() != io::stop_reason::none;
+                           item.graph->observe_stop() != io::stop_reason::none;
                   },
                   +[](kernel_work &work, bool stopped) noexcept {
                     auto &item = static_cast<vector_work &>(work).owner;
 
-                    auto &runtime = item.runtime;
                     item.cpu_outcome = stopped ? flow::outcome::stopped
                                                : flow::outcome::success;
-                    item.cpu_done.store(true, std::memory_order_release);
-                    // The owner can destroy this kernel as soon as it
-                    // acquires cpu_done. Runtime state lives through join.
-                    runtime.wake_io();
+                    item.publish_cpu_result();
                   }},
-      owner(flow) {}
+      owner(node) {}
 
 auto state::accept_managed(flow::description const &plan,
                            std::span<runtime_stage const> stages,
@@ -262,9 +267,33 @@ auto state::accept_managed(flow::description const &plan,
   item.dated_stages = 0;
   item.on_time_stages = 0;
   item.deadline_missed = false;
+  item.successors.fill(0);
+  item.dependencies.fill(0);
+  item.ready_nodes = 0;
+  item.terminal_nodes = 0;
+  item.handled_failures = 0;
+
+  for (auto const &edge : plan.edges) {
+    item.successors[edge.predecessor] |= 1U << edge.successor;
+    ++item.dependencies[edge.successor];
+
+    if (edge.policy == flow::dependency::after_terminal) {
+      const auto count = plan.nodes.size();
+      for (std::size_t id = 0; id != count; ++id) {
+        if (id == edge.predecessor ||
+            item.scratch[id * count + edge.predecessor])
+          item.handled_failures |= 1U << id;
+      }
+    }
+  }
 
   for (std::size_t index = 0; index != stages.size(); ++index) {
+    if (item.dependencies[index] == 0)
+      item.ready_nodes |= 1U << index;
+
     item.kinds[index] = plan.nodes[index].kind;
+
+    item.domains[index] = plan.nodes[index].target.resource;
     if (prefetch && item.kinds[index] == flow::stage_kind::useful) {
       const auto *file = std::get_if<runtime_file_stage>(&stages[index]);
       if (file && file->deadline)
@@ -320,7 +349,7 @@ bool state::managed_turn(unsigned mode) noexcept {
 
     item.cancel.applied = true;
 
-    if (item.useful() && item.transfer && !item.native_result) {
+    if (item.file_active && item.file_active->useful() && !item.native_result) {
       active_provider().service.stop(*item.transfer, reason);
 
       if (!item.transfer_stop)
@@ -329,48 +358,43 @@ bool state::managed_turn(unsigned mode) noexcept {
       item.transfer_stop->request_stop();
     }
 
-    if (item.useful() && item.kernel)
-      static_cast<void>(
-          fabric.stop(static_cast<cpu::detail::kernel_work *>(&*item.kernel)));
+    for (auto &node : item.active) {
+      if (node.kernel && node.useful())
+        static_cast<void>(fabric.stop(
+            static_cast<cpu::detail::kernel_work *>(&*node.kernel)));
+    }
   }
 
   if (item.native_result) {
     auto const result = *item.native_result;
+    auto &node = *std::exchange(item.file_active, nullptr);
     item.native_result.reset();
     item.transfer.reset();
     item.transfer_stop.reset();
 
     if (auto *value = std::get_if<io::transfer_result>(&result))
-      finish_managed_node({flow::outcome::success, *value});
+      finish_managed_node(node, {flow::outcome::success, *value});
     else if (auto *error = std::get_if<io::io_error>(&result))
-      finish_managed_node({flow::outcome::failed, *error});
+      finish_managed_node(node, {flow::outcome::failed, *error});
     else
-      finish_managed_node({flow::outcome::stopped});
+      finish_managed_node(node, {flow::outcome::stopped});
 
     return true;
   }
 
-  if (item.cpu_done.load(std::memory_order_acquire)) {
+  if (const auto done = item.cpu_done.load(std::memory_order_acquire)) {
+    const auto index = static_cast<unsigned>(std::countr_zero(done));
+    auto &node = item.active[index];
     // Read the reason after acquiring the CPU result. A runtime task can
     // independently report stopped and has its own explicit attribution.
-    const auto stop = item.kernel ? item.cancel.reason() : item.task_stop;
-    item.kernel.reset();
-    item.cpu_done.store(false, std::memory_order_relaxed);
-    finish_managed_node({item.cpu_outcome}, stop);
+    const auto stop = node.kernel ? item.cancel.reason() : node.task_stop;
+    node.kernel.reset();
+
+    item.cpu_done.fetch_and(~(1U << index), std::memory_order_relaxed);
+
+    finish_managed_node(node, {node.cpu_outcome}, stop);
 
     return true;
-  }
-
-  if (item.dispatched)
-    return false;
-
-  if (item.stage) {
-    if (item.cancel.applied && item.useful()) {
-      finish_managed_node({flow::outcome::stopped});
-      return true;
-    }
-
-    return dispatch_managed_node();
   }
 
   if (!item.remaining) {
@@ -388,41 +412,88 @@ bool state::managed_turn(unsigned mode) noexcept {
     return true;
   }
 
-  for (flow::node_id node = 0; node != item.count; ++node) {
-    if (item.terminal[node])
+  unsigned cpu_active{};
+
+  bool progressed{};
+
+  for (auto &node : item.active) {
+    if (!node.stage)
       continue;
 
-    auto stage = roots.try_start(item.accepted, node);
-    if (stage) {
-      item.active_id = node;
-      item.stage.emplace(std::move(*stage));
+    cpu_active += node.stage->target().resource == flow::domain::cpu;
 
-      return dispatch_managed_node();
+    if (node.dispatched)
+      continue;
+
+    if (item.cancel.applied && node.useful()) {
+      finish_managed_node(node, {flow::outcome::stopped});
+      return true;
     }
-    if (stage.error() == flow::flow_error::skipped) {
-      item.results[node] = {flow::outcome::stopped};
-      item.terminal[node] = true;
-      --item.remaining;
 
-      if (item.kinds[node] == flow::stage_kind::useful)
-        item.observed.nodes[node].terminal_stop = reason;
+    progressed |= dispatch_managed_node(node);
 
-      item.observed.terminal(node, flow::outcome::stopped, true);
+    if (!node.stage)
+      return true;
+  }
+
+  for (auto candidates = item.ready_nodes; candidates != 0;
+       candidates &= candidates - 1) {
+    const auto id = static_cast<flow::node_id>(std::countr_zero(candidates));
+
+    const bool native = item.domains[id] == flow::domain::io;
+    const bool control = item.domains[id] == flow::domain::control;
+
+    auto free = std::ranges::find_if(
+        item.active, [](auto const &node) { return !node.stage; });
+    if (!control && (free == item.active.end() ||
+                     (native ? item.file_active != nullptr
+                             : cpu_active == item.cpu_capacity)))
+      continue;
+
+    auto stage = roots.try_start(item.accepted, id);
+    item.ready_nodes &= ~(1U << id);
+
+    if (!stage) {
+      if (stage.error() != flow::flow_error::skipped)
+        std::terminate(); // Dependency counters and FLOW agree.
+
+      const auto stop = item.kinds[id] == flow::stage_kind::useful
+                            ? reason
+                            : io::stop_reason::none;
+      record_managed_terminal(id, {flow::outcome::stopped}, stop, true);
 
       return true;
     }
-    if (stage.error() != flow::flow_error::not_ready)
-      std::terminate();
+
+    managed_flow::execution synchronous;
+    auto &node = control ? synchronous : *free;
+
+    node.graph = &item;
+    node.id = id;
+    node.stage.emplace(std::move(*stage));
+
+    if (control)
+      return dispatch_managed_node(node);
+
+    cpu_active += !native;
+
+    static_cast<void>(dispatch_managed_node(node));
+
+    if (!node.stage)
+      return true;
+
+    progressed = true;
   }
 
-  std::terminate(); // FLOW validated that the finite graph is acyclic.
+  return progressed;
 }
 
-void state::finish_managed_node(runtime_node_result result,
+void state::finish_managed_node(managed_flow::execution &node,
+                                runtime_node_result result,
                                 std::optional<io::stop_reason> stop) noexcept {
   auto &item = graph;
 
-  auto &observed = item.observed.nodes[item.active_id];
+  auto &observed = item.observed.nodes[node.id];
 
   if (prefetch && observed.probe_timing &&
       result.outcome == flow::outcome::success &&
@@ -433,23 +504,49 @@ void state::finish_managed_node(runtime_node_result result,
                       metrics_clock::now(), timing.service, timing.queue});
   }
 
-  item.active_stage().finish(result.outcome);
-  item.stage.reset();
-  item.dispatched = false;
-  item.results[item.active_id] = result;
-  item.terminal[item.active_id] = true;
+  node.stage->finish(result.outcome);
+  node.stage.reset();
+  node.dispatched = false;
+  record_managed_terminal(node.id, result, stop, false);
+}
+
+void state::record_managed_terminal(flow::node_id id,
+                                    runtime_node_result result,
+                                    std::optional<io::stop_reason> stop,
+                                    bool skipped) noexcept {
+  auto &item = graph;
+
+  auto &observed = item.observed.nodes[id];
+
+  const auto bit = 1U << id;
+  if ((item.terminal_nodes & bit) != 0)
+    std::terminate();
+
+  item.results[id] = result;
+  item.terminal_nodes |= bit;
   --item.remaining;
 
+  for (auto next = item.successors[id]; next != 0; next &= next - 1) {
+    const auto successor = static_cast<unsigned>(std::countr_zero(next));
+    if (--item.dependencies[successor] == 0)
+      item.ready_nodes |= 1U << successor;
+  }
+
+  const bool useful = item.kinds[id] == flow::stage_kind::useful;
+  // An explicit after-terminal path handles failures through declared
+  // dependencies, including its other prerequisites.
+  if (useful && result.outcome == flow::outcome::failed &&
+      !(item.handled_failures & bit))
+    static_cast<void>(item.cancel.request(io::stop_reason::requested));
   if (result.outcome == flow::outcome::stopped &&
       observed.terminal_stop == io::stop_reason::none)
     observed.terminal_stop = stop.value_or(item.cancel.reason());
 
   const auto *error = std::get_if<io::io_error>(&result.detail);
-  item.observed.terminal(item.active_id, result.outcome, false, error);
 
-  if (item.dated_stages && item.useful()) {
-    const auto *file =
-        std::get_if<runtime_file_stage>(&item.stages[item.active_id]);
+  item.observed.terminal(id, result.outcome, skipped, error);
+  if (item.dated_stages && useful) {
+    const auto *file = std::get_if<runtime_file_stage>(&item.stages[id]);
     if (file && file->deadline) {
       if (result.outcome == flow::outcome::success) {
         if (item.observed.last_terminal < *file->deadline)
@@ -464,74 +561,74 @@ void state::finish_managed_node(runtime_node_result result,
   }
 }
 
-bool state::dispatch_managed_node() noexcept {
+bool state::dispatch_managed_node(managed_flow::execution &node) noexcept {
   auto &item = graph;
 
-  auto const &binding = item.stages[item.active_id];
+  auto const &binding = item.stages[node.id];
 
   if (auto const *file = std::get_if<runtime_file_stage>(&binding)) {
-    dispatch_managed_file(*file);
+    dispatch_managed_file(node, *file);
 
-    item.dispatched = true;
+    node.dispatched = true;
 
     return true;
   }
 
   if (auto const *vector = std::get_if<runtime_vector_stage>(&binding))
-    return dispatch_managed_vector(*vector);
+    return dispatch_managed_vector(node, *vector);
 
   auto const &task = std::get<runtime_task_stage>(binding);
 
-  auto &observed = item.observed.nodes[item.active_id];
+  auto &observed = item.observed.nodes[node.id];
 
-  if (item.active_stage().target().resource == flow::domain::control) {
+  if (node.stage->target().resource == flow::domain::control) {
     observed.local_start();
 
     last_io_obligation.store(
         runtime_io_shutdown_obligation::application_callback,
         std::memory_order_release);
 
-    const auto outcome =
-        task.run(task.context, item.active_id, item.active_stage());
+    const auto outcome = task.run(task.context, node.id, *node.stage);
 
     last_io_obligation.store(runtime_io_shutdown_obligation::none,
                              std::memory_order_release);
 
     observed.emit(runtime_transition::execution_ended);
 
-    finish_managed_node({outcome}, io::stop_reason::none);
+    finish_managed_node(node, {outcome}, io::stop_reason::none);
 
     return true;
   }
 
-  item.task_stop = io::stop_reason::none;
+  node.task_stop = io::stop_reason::none;
 
   auto const published = fabric.publish(
       {.plan = {admission::service_class::normal, {}, {}},
        .view = workers::placement::task,
-       .context = &item,
+       .context = &node,
        .execute =
            +[](void *context) noexcept {
-             auto &flow = *static_cast<managed_flow *>(context);
+             auto &node = *static_cast<managed_flow::execution *>(context);
 
-             if (flow.useful()) {
+             auto &flow = *node.graph;
+
+             if (node.useful()) {
                // Publish the flow-wide decision before reporting this task's
                // bypass. A callback's own result carries no stop attribution.
-               flow.task_stop = flow.observe_stop();
+               node.task_stop = flow.observe_stop();
 
-               if (flow.task_stop != io::stop_reason::none) {
-                 flow.cpu_outcome = flow::outcome::stopped;
+               if (node.task_stop != io::stop_reason::none) {
+                 node.cpu_outcome = flow::outcome::stopped;
                  return;
                }
              }
 
              if (flow.provider) {
-               flow.cpu_outcome = flow.provider->run(flow.active_id);
+               node.cpu_outcome = flow.provider->run(node.id);
              } else {
                auto const &work =
-                   std::get<runtime_task_stage>(flow.stages[flow.active_id]);
-               flow.cpu_outcome =
-                   work.run(work.context, flow.active_id, flow.active_stage());
+                   std::get<runtime_task_stage>(flow.stages[node.id]);
+               node.cpu_outcome = work.run(work.context, node.id, *node.stage);
              }
            },
        .complete =
@@ -539,12 +636,9 @@ bool state::dispatch_managed_node() noexcept {
              if (outcome != workers::outcome::value)
                std::terminate();
 
-             auto &item = *static_cast<managed_flow *>(context);
+             auto &node = *static_cast<managed_flow::execution *>(context);
 
-             auto &runtime = item.runtime;
-             item.cpu_done.store(true, std::memory_order_release);
-
-             runtime.wake_io();
+             node.publish_cpu_result();
            },
        .reserved = true,
        .observer = observed.cpu_observer()},
@@ -554,29 +648,30 @@ bool state::dispatch_managed_node() noexcept {
   if (published != workers::publication::accepted)
     std::terminate();
 
-  item.dispatched = true;
+  node.dispatched = true;
 
   return true;
 }
 
 bool state::dispatch_managed_vector(
+    managed_flow::execution &node,
     runtime_vector_stage const &binding) noexcept {
   auto &item = graph;
 
   const auto retain = [&](std::size_t index) {
-    return item.active_stage().retain(index, memory::access_mode::read_only);
+    return node.stage->retain(index, memory::access_mode::read_only);
   };
 
   auto input = retain(binding.input);
-  auto output = item.active_stage().retain(binding.output,
-                                           memory::access_mode::read_write);
+  auto output =
+      node.stage->retain(binding.output, memory::access_mode::read_write);
 
   auto starts = binding.starts
                     ? retain(*binding.starts)
                     : std::expected<memory::lease, flow::flow_error>{};
   if (!input || !output || !starts) {
     finish_managed_node(
-        {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
+        node, {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
 
     return true;
   }
@@ -591,21 +686,21 @@ bool state::dispatch_managed_vector(
           : std::expected<memory::const_buffer_lease, memory::memory_error>{};
   if (!input_view || !starts_view) {
     finish_managed_node(
-        {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
+        node, {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
 
     return true;
   }
 
-  auto &kernel = item.kernel.emplace(
-      item, binding,
+  auto &kernel = node.kernel.emplace(
+      node, binding,
       cpu::kernel_bindings{*input_view, std::move(*output), *starts_view});
-  auto &observed = item.observed.nodes[item.active_id];
+  auto &observed = item.observed.nodes[node.id];
 
   std::optional<prefetch_controller::probe_shape> shape;
 
   bool demand_only = false;
 
-  if (prefetch && item.useful()) {
+  if (prefetch && node.useful()) {
     if (const auto manifest =
             cpu::detail::kernel_access::prefetch_probe(binding.kernel);
         manifest) {
@@ -628,14 +723,14 @@ bool state::dispatch_managed_vector(
     if (prefetch && shape)
       prefetch->bind(*shape);
 
-    item.dispatched = true;
+    node.dispatched = true;
 
     return true;
   }
 
   observed.probe_timing.reset();
 
-  item.kernel.reset();
+  node.kernel.reset();
 
   if (result == cpu::detail::kernel_publication::busy)
     return false;
@@ -643,20 +738,22 @@ bool state::dispatch_managed_vector(
     std::terminate();
 
   finish_managed_node(
-      {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
+      node, {flow::outcome::failed, cpu::dispatch_error::invalid_bindings});
 
   return true;
 }
 
-void state::dispatch_managed_file(runtime_file_stage const &binding) noexcept {
+void state::dispatch_managed_file(managed_flow::execution &node,
+                                  runtime_file_stage const &binding) noexcept {
   auto &item = graph;
 
+  item.file_active = &node;
   auto &source = item.transfer_stop.emplace();
   const native::transfer_options options{
       .deadline = binding.deadline,
       .stop_token = source.get_token(),
       .exact = true,
-      .observer = item.observed.nodes[item.active_id].file_observer()};
+      .observer = item.observed.nodes[node.id].file_observer()};
 
   auto done = +[](void *context, native::transfer_outcome result) noexcept {
     static_cast<managed_flow *>(context)->native_result.emplace(result);
@@ -665,14 +762,14 @@ void state::dispatch_managed_file(runtime_file_stage const &binding) noexcept {
   auto &resource = item.file_at(binding.file).resource;
 
   if (binding.action == runtime_file_action::write_all) {
-    auto bytes = item.active_stage().bytes(binding.access);
+    auto bytes = node.stage->bytes(binding.access);
     if (!bytes)
       std::terminate();
 
     item.transfer.emplace(resource, *bytes, binding.offset, done, &item,
                           options);
   } else {
-    auto bytes = item.active_stage().writable_bytes(binding.access);
+    auto bytes = node.stage->writable_bytes(binding.access);
     if (!bytes)
       std::terminate();
 
@@ -718,6 +815,9 @@ auto state::retire_file(managed_file_record &file) noexcept
 void state::finish_managed_flow() noexcept {
   auto &item = graph;
 
+  if (item.terminal_nodes != (1U << item.count) - 1)
+    std::terminate();
+
   for (std::size_t index = 0; index != item.file_count; ++index) {
     item.close_errors[index] = retire_file(item.file_at(index));
     item.files[index].reset();
@@ -753,7 +853,6 @@ void state::finish_managed_flow() noexcept {
     binding = runtime_task_stage{};
 
   item.provider.reset();
-  item.terminal.fill(false);
   item.association.reset();
   item.attached = item.finishing = false;
   item.cancel.reset();

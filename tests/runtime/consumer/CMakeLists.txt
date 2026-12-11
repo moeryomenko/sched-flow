@@ -41,6 +41,8 @@ foreach(scenario IN ITEMS caller owned cancel plan-caller plan-owned
                           shutdown-deadline-caller shutdown-deadline-owned scope-drain
                           seal-after-task seal-after-read seal-after-vector seal-after-write
                           failure-caller failure-owned expired-caller expired-owned
+                          parallel-join-owned parallel-failure-owned
+                          parallel-cancel-owned parallel-shutdown-owned parallel-mixed-owned
                           observation-caller observation-owned
                           prefetch-backlog-caller prefetch-backlog-owned
                           prefetch-service-caller prefetch-service-owned
