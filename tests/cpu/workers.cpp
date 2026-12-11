@@ -350,7 +350,7 @@ void native_refill() {
 
   std::array cores{admission::core_state{1}, admission::core_state{1}};
 
-  std::array<workers::slot, 2> queue{};
+  std::array<workers::slot, 3> queue{};
 
   std::array lanes{workers::lane{0, false}, workers::lane{1, true}};
   workers::fabric fabric(queue, cores, lanes, policy, {1, 0, 0, 0}, 1, {}, {});
@@ -609,6 +609,285 @@ void publication_during_assessment() {
         dependency.result == workers::outcome::stopped &&
         reserved.result == workers::outcome::value &&
         excess.result == workers::outcome::rejected);
+}
+
+void ingress_topologies() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  const auto exercise = [](std::size_t worker_count, bool smt,
+                           bool restricted) {
+    std::array<admission::core_state, 16> cores{};
+
+    std::array<workers::lane, 16> lanes{};
+
+    for (std::size_t worker = 0; worker != worker_count; ++worker) {
+      const auto core = smt ? 0 : (restricted ? 2 + worker * 3 : worker);
+      lanes[worker] = {core, true};
+    }
+
+    std::array<workers::slot, 4> queue{};
+    workers::fabric fabric(queue, cores, std::span{lanes}.first(worker_count),
+                           {}, {}, 1, {}, {}, {}, 0);
+
+    struct pause {
+      mutable std::binary_semaphore entered{0};
+      mutable std::binary_semaphore resume{0};
+      mutable std::atomic<bool> armed{true};
+
+      static bool stop(void const *context) noexcept {
+        auto const &gate = *static_cast<pause const *>(context);
+
+        if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+          gate.entered.release();
+          check(gate.resume.try_acquire_for(3s));
+        }
+
+        return false;
+      }
+    } assessment;
+
+    struct completion {
+      std::binary_semaphore done{0};
+      unsigned deliveries{};
+      workers::outcome result{workers::outcome::rejected};
+
+      auto work() noexcept -> workers::work {
+        return {{normal, {}, {}},
+                workers::placement::task,
+                this,
+                nullptr,
+                +[](void *context, workers::outcome outcome) noexcept {
+                  auto &seen = *static_cast<completion *>(context);
+
+                  ++seen.deliveries;
+                  seen.result = outcome;
+                  seen.done.release();
+                }};
+      }
+    } blocked, backlog, staged;
+    auto blocker = blocked.work();
+
+    blocker.ready = false;
+    blocker.stop = {&assessment, &pause::stop};
+    blocker.bounded_stop = true;
+
+    check(fabric.publish(blocker, true) == accepted);
+
+    auto queued = backlog.work();
+
+    queued.view = workers::placement::vector;
+    queued.ready = false;
+
+    check(fabric.publish(queued, true) == accepted);
+
+    std::array<std::thread, 16> drivers;
+    for (std::size_t worker = 0; worker != worker_count; ++worker)
+      drivers[worker] = std::thread([&, worker] { fabric.run(worker); });
+
+    check(assessment.entered.try_acquire_for(3s));
+
+    auto staged_item = staged.work();
+
+    staged_item.ready = false;
+
+    check(fabric.publish(staged_item, true) == accepted);
+
+    std::binary_semaphore cancellation_started{0};
+    std::thread cancellation([&] {
+      cancellation_started.release();
+
+      check(fabric.stop(&staged));
+    });
+    cancellation_started.acquire();
+
+    assessment.resume.release();
+
+    check(staged.done.try_acquire_for(3s));
+
+    cancellation.join();
+
+    check(fabric.stop(&blocked));
+    check(fabric.stop(&backlog));
+    fabric.finish();
+
+    for (std::size_t worker = 0; worker != worker_count; ++worker)
+      drivers[worker].join();
+
+    check(blocked.deliveries == 1 &&
+          blocked.result == workers::outcome::stopped);
+
+    check(backlog.deliveries == 1 &&
+          backlog.result == workers::outcome::stopped);
+
+    check(staged.deliveries == 1 && staged.result == workers::outcome::stopped);
+  };
+  exercise(1, false, false);
+  exercise(4, false, false);
+  exercise(8, false, false);
+  exercise(16, false, false);
+  exercise(4, true, false);
+  exercise(4, false, true);
+}
+
+void ingress_empty_after_rejection() {
+  std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 3> queue{};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {}, {}, 0);
+
+  struct pause {
+    mutable std::binary_semaphore entered{0};
+    mutable std::binary_semaphore resume{0};
+    mutable std::atomic<bool> armed{true};
+
+    static bool stop(void const *context) noexcept {
+      auto const &gate = *static_cast<pause const *>(context);
+
+      if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+        gate.entered.release();
+        check(gate.resume.try_acquire_for(3s));
+      }
+
+      return false;
+    }
+  } assessment;
+
+  struct completion {
+    unsigned deliveries{};
+    workers::outcome result{workers::outcome::rejected};
+  } state, backlog_state;
+  auto blocker =
+      workers::work{.plan = {admission::service_class::normal, {}, {}},
+                    .view = workers::placement::task,
+                    .context = &state,
+                    .execute = nullptr,
+                    .complete =
+                        +[](void *context, workers::outcome result) noexcept {
+                          auto &seen = *static_cast<completion *>(context);
+
+                          ++seen.deliveries;
+                          seen.result = result;
+                        },
+                    .stop = {&assessment, &pause::stop},
+                    .bounded_stop = true};
+
+  blocker.ready = false;
+
+  check(fabric.publish(blocker, true) == workers::publication::accepted);
+  auto backlog = blocker;
+
+  backlog.context = &backlog_state;
+  backlog.view = workers::placement::vector;
+  backlog.stop = {};
+  backlog.bounded_stop = false;
+
+  check(fabric.publish(backlog, true) == workers::publication::accepted);
+  std::thread driver([&] { fabric.run(0); });
+
+  check(assessment.entered.try_acquire_for(3s));
+
+  check(fabric.publish(blocker, true) == workers::publication::invalid);
+
+  assessment.resume.release();
+
+  check(fabric.stop(&state));
+  check(fabric.stop(&backlog_state));
+  fabric.finish();
+
+  driver.join();
+
+  check(state.deliveries == 1 && state.result == workers::outcome::stopped);
+
+  check(backlog_state.deliveries == 1 &&
+        backlog_state.result == workers::outcome::stopped);
+}
+
+void ingress_shutdown_race() {
+  std::array<admission::core_state, 1> cores{admission::core_state{1}};
+
+  std::array lanes{workers::lane{0, true}};
+
+  std::array<workers::slot, 4> queue{};
+  workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {}, {}, 0);
+
+  struct pause {
+    mutable std::binary_semaphore entered{0};
+    mutable std::binary_semaphore resume{0};
+    mutable std::atomic<bool> armed{true};
+
+    static bool stop(void const *context) noexcept {
+      auto const &gate = *static_cast<pause const *>(context);
+
+      if (gate.armed.exchange(false, std::memory_order_acq_rel)) {
+        gate.entered.release();
+        check(gate.resume.try_acquire_for(3s));
+      }
+
+      return false;
+    }
+  } assessment;
+
+  struct completion {
+    std::binary_semaphore done{0};
+    workers::outcome result{workers::outcome::rejected};
+    unsigned deliveries{};
+
+    auto work() noexcept -> workers::work {
+      return {{admission::service_class::normal, {}, {}},
+              workers::placement::task,
+              this,
+              nullptr,
+              +[](void *context, workers::outcome result) noexcept {
+                auto &seen = *static_cast<completion *>(context);
+
+                ++seen.deliveries;
+                seen.result = result;
+                seen.done.release();
+              }};
+    }
+  } first, second, staged;
+  auto blocker = first.work();
+
+  blocker.stop = {&assessment, &pause::stop};
+  blocker.bounded_stop = true;
+
+  check(fabric.publish(blocker, true) == workers::publication::accepted);
+  check(fabric.publish(second.work(), true) == workers::publication::accepted);
+  std::thread driver([&] { fabric.run(0); });
+
+  check(assessment.entered.try_acquire_for(3s));
+
+  check(fabric.publish(staged.work(), true) == workers::publication::accepted);
+
+  std::binary_semaphore shutdown_started{0};
+  std::thread shutdown([&] {
+    shutdown_started.release();
+
+    fabric.finish();
+  });
+  shutdown_started.acquire();
+
+  assessment.resume.release();
+
+  check(first.done.try_acquire_for(3s));
+
+  check(second.done.try_acquire_for(3s));
+
+  check(staged.done.try_acquire_for(3s));
+
+  shutdown.join();
+
+  driver.join();
+
+  check(first.deliveries == 1 && first.result == workers::outcome::value);
+
+  check(second.deliveries == 1 && second.result == workers::outcome::value);
+
+  check(staged.deliveries == 1 && staged.result == workers::outcome::value);
 }
 
 void weighted_deadline_and_control() {
@@ -2518,6 +2797,21 @@ void idle_maintenance_reenters_fabric() {
 int main(int argc, char **argv) {
   if (argc == 2 && std::string_view{argv[1]} == "ingress") {
     publication_during_assessment();
+
+    ingress_topologies();
+
+    ingress_empty_after_rejection();
+
+    ingress_shutdown_race();
+
+    return 0;
+  }
+  if (argc == 2 && std::string_view{argv[1]} == "ingress-topologies") {
+    ingress_topologies();
+    return 0;
+  }
+  if (argc == 2 && std::string_view{argv[1]} == "ingress-empty") {
+    ingress_empty_after_rejection();
     return 0;
   }
   if (argc == 2 && std::string_view{argv[1]} == "grants") {
@@ -2565,6 +2859,12 @@ int main(int argc, char **argv) {
   partitioned_queue_reuse();
 
   publication_during_assessment();
+
+  ingress_topologies();
+
+  ingress_empty_after_rejection();
+
+  ingress_shutdown_race();
 
   sparse_membership_wraparound();
 
