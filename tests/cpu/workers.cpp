@@ -1983,7 +1983,7 @@ void targeted_parking() {
     std::binary_semaphore delivered{0};
     unsigned deliveries{};
     workers::outcome result{workers::outcome::rejected};
-  } first, second, expired;
+  } first, second, published, became_ready, expired;
   workers::work job{{normal, {}, 1h},
                     workers::placement::vector,
                     &first,
@@ -2034,7 +2034,35 @@ void targeted_parking() {
 
   check(total == 2);
 
+  until([&] { return fabric.inspect_parking(1).parked; });
+  auto vector_wakes = fabric.inspect_parking(1).work_wakes;
+  auto const task_wakes = fabric.inspect_parking(2).work_wakes;
+
+  job.plan.deadline.reset();
+
+  for (auto *target : {&published, &became_ready}) {
+    job.context = target;
+    job.ready = target == &published;
+
+    until([&] {
+      return fabric.publish(job, true) == workers::publication::accepted;
+    });
+    if (!job.ready) {
+      check(fabric.inspect_parking(1).work_wakes == vector_wakes);
+      check(fabric.ready(target));
+    }
+
+    check(target->delivered.try_acquire_for(3s));
+    check(target->result == workers::outcome::value);
+
+    until([&] { return fabric.inspect_parking(1).parked; });
+    check(fabric.inspect_parking(1).work_wakes == ++vector_wakes);
+  }
+
+  check(fabric.inspect_parking(2).work_wakes == task_wakes);
+
   job.context = &expired;
+  job.ready = false;
   job.plan.deadline =
       *admission::to_tick(std::chrono::ceil<std::chrono::nanoseconds>(
           workers::fabric::clock::now() - before_start + 50ms));
