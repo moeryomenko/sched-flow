@@ -1680,9 +1680,12 @@ int parallel_managed_flight(int cpu, std::string_view name) {
     check(readback == input);
     check(::fcntl(fd, F_GETFD) < 0 && errno == EBADF);
   } else {
+    // The successful join reuses a CPU execution slot after both branch
+    // results have been consumed. The callback validates both payloads.
+    const auto join_route = test == scenario::join ? cpu_route : control_route;
     const std::array nodes{
         fl::node{control_route, {}}, fl::node{cpu_route, {}},
-        fl::node{cpu_route, {}}, fl::node{control_route, {}},
+        fl::node{cpu_route, {}}, fl::node{join_route, {}},
         fl::node{control_route, {}, fl::stage_kind::cleanup}};
     const std::array edges{fl::edge{0, 1}, fl::edge{0, 2}, fl::edge{1, 3},
                            fl::edge{2, 3},
@@ -1732,13 +1735,13 @@ int parallel_managed_flight(int cpu, std::string_view name) {
     drain();
     if (test == scenario::join) {
       constexpr auto lane = sf::runtime_trace_lane::cpu;
-      std::array<sf::runtime_trace_event, 8> events{};
+      std::array<sf::runtime_trace_event, 12> events{};
       const auto count = runtime.drain_trace(lane, events);
       const auto metrics = runtime.metrics();
       const auto lost = metrics.trace_losses[static_cast<std::size_t>(lane)];
       check(count + lost == events.size());
       for (auto const &event : std::span{events}.first(count))
-        check(event.flow == *accepted && (event.node == 1 || event.node == 2));
+        check(event.flow == *accepted && event.node >= 1 && event.node <= 3);
     }
   }
 
