@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -112,14 +113,46 @@ struct decision {
   bool operator==(decision const &) const noexcept = default;
 };
 
+struct grant_holder_set {
+  static constexpr std::size_t word_bits = 64;
+
+  void insert(std::size_t core) noexcept {
+    words[core / word_bits] |= std::uint64_t{1} << (core % word_bits);
+  }
+  void erase(std::size_t core) noexcept {
+    words[core / word_bits] &= ~(std::uint64_t{1} << (core % word_bits));
+  }
+  [[nodiscard]] bool contains(std::size_t core) const noexcept {
+    return core < grants::max_holders &&
+           (words[core / word_bits] & (std::uint64_t{1} << (core % word_bits)));
+  }
+
+  template <typename Visit> void each(Visit visit) const noexcept {
+    for (std::size_t index = 0; index != words.size(); ++index)
+      for (auto bits = words[index]; bits != 0; bits &= bits - 1)
+        visit(index * word_bits + std::countr_zero(bits));
+  }
+
+  std::array<std::uint64_t, (grants::max_holders + word_bits - 1) / word_bits>
+      words{};
+};
+
 struct projected_grants {
   struct grant_view {
-    std::optional<grants::token> grant;
-    service_class service{};
-    traffic usable{};
+    quantity generation;
+    service_class service;
+    traffic usable;
   };
 
-  std::array<grant_view, grants::max_holders> holders{};
+  // Only entries in usable_holders have initialized storage. Neither a
+  // speculative copy nor a lookup can read another entry.
+  projected_grants() noexcept {}
+  projected_grants(projected_grants const &other) noexcept;
+  auto operator=(projected_grants const &other) noexcept -> projected_grants &;
+
+  ledger const *owner{};
+  grant_holder_set usable_holders{};
+  std::array<grant_view, grants::max_holders> holders;
   traffic root_outstanding{};
   std::array<traffic, class_count> outstanding{};
 };
@@ -409,6 +442,7 @@ private:
   std::uint32_t limit_{};
   std::uint32_t active_{};
   grants::profile grants_{};
+  grant_holder_set usable_holders_{};
   std::size_t live_grants_{};
 };
 

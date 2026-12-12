@@ -88,16 +88,18 @@ auto ledger::try_issue_grant(std::size_t core, service_class service,
   holder.service_ = service;
   holder.live_ = true;
   holder.recalled_ = false;
+
+  usable_holders_.insert(core);
+
   ++live_grants_;
 
   return grants::token{this, {.core = core, .generation = holder.generation_}};
 }
 
 void ledger::recall_all() noexcept {
-  for (auto &holder : grants_.holders) {
-    if (holder.live_)
-      holder.recalled_ = true;
-  }
+  usable_holders_.each(
+      [&](std::size_t core) { grants_.holders[core].recalled_ = true; });
+  usable_holders_ = {};
 }
 
 auto ledger::try_recall_grants() noexcept -> std::expected<void, error> {
@@ -125,21 +127,25 @@ auto ledger::try_recall_conflicting(plan const &item) noexcept
     return std::unexpected(error::unconfigured);
 
   bool changed = false;
+  usable_holders_.each([&](std::size_t core) {
+    auto &holder = grants_.holders[core];
 
-  for (auto &holder : grants_.holders) {
-    if (!holder.live_ || holder.recalled_ || holder.service_ != item.service)
-      continue;
+    if (holder.service_ != item.service)
+      return;
 
     for (std::size_t dim = 0; dim != item.charge.size(); ++dim) {
       if (item.charge[dim] != 0 &&
           (holder.usable_[dim] != 0 || holder.unreported_[dim] != 0)) {
         holder.recalled_ = true;
+
+        usable_holders_.erase(core);
+
         changed = true;
 
         break;
       }
     }
-  }
+  });
 
   return changed;
 }
@@ -184,8 +190,11 @@ auto ledger::try_prepare_grant_report(grants::token grant,
   // Every interim sequence consumes at least one indivisible modeled unit
   // from a finite grant of at most four times UINT64_MAX / credit_per_unit.
   // No issuance can generate enough reports to exhaust this sequence space.
-  if (release)
+  if (release) {
     holder->recalled_ = true;
+
+    usable_holders_.erase(grant.core());
+  }
 
   return holder->pending_.emplace(
       grants::report{grant, holder->acknowledged_ + 1, holder->unreported_,

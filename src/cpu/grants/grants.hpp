@@ -5,6 +5,10 @@
 #include <optional>
 #include <span>
 
+namespace sched_flow::cpu::admission {
+class projected_balances;
+}
+
 namespace sched_flow::cpu::grants {
 
 inline constexpr std::size_t max_holders = 256;
@@ -16,6 +20,7 @@ public:
 
 private:
   friend class admission::ledger;
+  friend class admission::projected_balances;
   struct identity {
     std::size_t core;
     admission::quantity generation;

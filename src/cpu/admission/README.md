@@ -107,11 +107,17 @@ refill and pending-policy clamps once. The session produces a speculative
 traffic projection, reads permit availability for each validated core group,
 and assesses the queued candidates without acquiring permits, charging
 traffic, or recording Observe charges. Its bounds are proportional to the
-candidates and core groups inspected, plus the configured holder snapshot
-when grants are live. It ends before recall or any other guarded ledger
-operation. The fabric prepares a fresh session after a recall changes state.
-The eventual commit still checks fresh time and authorizes the operation
-independently.
+candidates and core groups inspected. With live grants it also copies
+four fixed bitmap words and the usable holders they name. Issue, recall
+and release preparation update those bits under the ledger gate. Recalled
+holders stop appearing in the usable bitmap, but all still-outstanding
+traffic remains in the root and class projections until settlement.
+Owning copies and borrowed scratch initialize and read holder storage only
+for set bits. Speculative spends update the projection's own balances.
+The session ends before recall or any other guarded ledger operation.
+The fabric prepares a fresh session after recall changes state and returns
+borrowed scratch before unlocking or parking. The eventual commit still
+checks fresh time and authorizes the operation independently.
 
 ## Deferral
 

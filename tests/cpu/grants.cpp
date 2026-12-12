@@ -145,6 +145,77 @@ void prepared_grant_projection() {
         scalar.account.try_snapshot(at(scale), 0));
 }
 
+void sparse_holder_projection() {
+  std::array<core_state, grants::max_holders> cores{};
+  std::array<grants::slot, grants::max_holders> holders{};
+  ledger account;
+  check(account
+            .configure(policy(32, 0), amount(32), 1, cores, {},
+                       {holders, amount(1), amount(24)})
+            .has_value());
+
+  constexpr auto first_core = std::size_t{64};
+  constexpr auto last_core = grants::max_holders - 1;
+  constexpr plan charge{normal, amount(6), {}};
+  constexpr plan central{normal, amount(24), {}};
+  auto empty = account.try_project_traffic(at()).value();
+  auto first =
+      account.try_issue_grant(first_core, normal, amount(8), at()).value();
+  check(!empty.grant_funds(charge, first));
+  auto one = account.try_project_traffic(at()).value();
+  check(one.grant_funds(charge, first));
+  auto last =
+      account.try_issue_grant(last_core, normal, amount(8), at()).value();
+  check(!one.grant_funds(charge, last));
+
+  auto both = account.try_project_traffic(at()).value();
+  auto copy = both;
+  empty = both;
+  check(copy.try_spend(charge, last));
+  check(!copy.grant_funds(charge, last) && copy.grant_funds(charge, first));
+  check(both.grant_funds(charge, last) && empty.grant_funds(charge, last));
+
+  operation delegate{account, charge};
+  check(
+      account.try_commit(delegate.item, last_core, at(), ready, last).status ==
+      status::committed);
+  check(account.try_settle(delegate.item) == status::settled);
+  const auto partial = account.try_prepare_grant_report(last, false).value();
+  check(account.try_settle_grant(partial, at()) == grants::settlement::applied);
+  auto stopping = account.try_prepare_grant_report(first, true).value();
+
+  traffic_projection_view view;
+  std::optional<projected_grants> scratch;
+  const auto rebuild = [&] {
+    ledger::assessment_session session{account, at()};
+    check(session.project_traffic(view, &scratch).has_value());
+  };
+  rebuild();
+  check(!view.grant_funds(charge, first) && !view.grant_funds(charge, last));
+  check(view.grant_funds({normal, amount(2), {}}, last));
+  check(view.assess(central).status == status::grant_return);
+  check(account.try_settle_grant(stopping, at()) ==
+        grants::settlement::applied);
+  const auto reused =
+      account.try_issue_grant(first_core, normal, amount(8), at()).value();
+  check(reused != first);
+  rebuild();
+  check(!view.grant_funds(charge, first) && view.grant_funds(charge, reused));
+  check(both.grant_funds(charge, first) && !both.grant_funds(charge, reused));
+
+  check(account.try_recall_grants().has_value());
+  rebuild();
+  check(scratch.has_value() && !view.grant_funds(charge, reused));
+  check(view.assess(central).status == status::grant_return);
+  for (auto grant : {reused, last}) {
+    auto release = account.try_prepare_grant_report(grant, true).value();
+    check(account.try_settle_grant(release, at()) ==
+          grants::settlement::applied);
+  }
+  rebuild();
+  check(!scratch && !view.grant_funds(charge, reused));
+}
+
 void no_retroactive_refill() {
   std::array cores{core_state{1}, core_state{1}};
   std::array<grants::slot, 2> backing{};
@@ -654,6 +725,7 @@ int main(int argc, char **argv) {
   if (std::string_view{argv[1]} == "model") {
     core_permit_reduction();
     prepared_grant_projection();
+    sparse_holder_projection();
     no_retroactive_refill();
     pending_shrink();
     paired_refill_window_during_recall();

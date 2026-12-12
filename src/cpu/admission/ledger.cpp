@@ -367,16 +367,37 @@ auto evaluate_budget(configuration_policy const &active,
 }
 } // namespace
 
+projected_grants::projected_grants(projected_grants const &other) noexcept {
+  *this = other;
+}
+
+auto projected_grants::operator=(projected_grants const &other) noexcept
+    -> projected_grants & {
+  if (this == &other)
+    return *this;
+
+  owner = other.owner;
+  usable_holders = other.usable_holders;
+  root_outstanding = other.root_outstanding;
+  outstanding = other.outstanding;
+
+  usable_holders.each(
+      [&](std::size_t core) { holders[core] = other.holders[core]; });
+
+  return *this;
+}
+
 bool projected_balances::grant_funds(
     plan const &item, grants::token grant,
     projected_grants const *allowances) noexcept {
-  if (!allowances || grant.core() >= allowances->holders.size())
+  if (!allowances || grant.owner_ != allowances->owner ||
+      !allowances->usable_holders.contains(grant.core()))
     return false;
 
   auto const &holder = allowances->holders[grant.core()];
 
-  return holder.grant == grant && holder.service == item.service &&
-         covers(holder.usable, item.charge);
+  return holder.generation == grant.slot_.generation &&
+         holder.service == item.service && covers(holder.usable, item.charge);
 }
 
 auto projected_balances::assess(
@@ -831,18 +852,17 @@ void ledger::project_traffic_locked(projected_balances &result,
 }
 
 void ledger::project_grants_locked(projected_grants &view) const noexcept {
+  view.owner = this;
+  view.usable_holders = usable_holders_;
   view.root_outstanding = root_.outstanding;
 
   for (std::size_t cls = 0; cls != class_count; ++cls)
     view.outstanding[cls] = classes_[cls].outstanding;
 
-  for (std::size_t core = 0; core != grants_.holders.size(); ++core) {
+  usable_holders_.each([&](std::size_t core) {
     auto const &holder = grants_.holders[core];
-    if (holder.live_ && !holder.recalled_)
-      view.holders[core] = {
-          grants::token{this, {.core = core, .generation = holder.generation_}},
-          holder.service_, holder.usable_};
-  }
+    view.holders[core] = {holder.generation_, holder.service_, holder.usable_};
+  });
 }
 
 } // namespace sched_flow::cpu::admission
