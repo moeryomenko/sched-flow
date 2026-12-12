@@ -42,6 +42,16 @@ uses a TS transform. The CPU/file shape reads the right half through native
 FILE I/O and records CPU/device overlap for a single-graph ledger. Use one
 worker CPU to exercise constrained CPU execution.
 
+The `independent-file` shape reads the right half through FILE I/O while
+the transform depends on the left CPU branch. It exercises whether the
+dispatcher can overlap an independent native transfer with CPU work.
+Append `--reverse-ids` after the shape to reverse the graph's node
+identifiers. The branch work, dependencies, and payload checks stay the
+same. Use `--trace-successor` with a single-graph ledger to report the
+interval from the last required predecessor's terminal event to successor
+dispatch. A missing trace endpoint is reported as null. Use ordinary
+runs for makespan and CPU measurements.
+
 `rpc` uses that same I/O executable with a 64-byte request and a
 64-byte response. A hosted TS worker allocates a slab response,
 transforms and frees it, and returns the response bytes for
