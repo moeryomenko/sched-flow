@@ -78,6 +78,7 @@ class fabric;
 struct slot {
   using index = std::uint16_t;
   static constexpr index absent = std::numeric_limits<index>::max();
+  static constexpr std::uint64_t paused_bypass = std::uint64_t{1} << 63U;
   enum class queue : std::uint8_t {
     task,
     vector,
@@ -104,12 +105,16 @@ struct slot {
     index fallback;
     admission::tick entered;
     std::uint64_t order;
-    unsigned bypassed{};
+    // Eligible records store the epoch at which they saturate. Paused
+    // records store their accumulated count above the high-bit boundary.
+    // Zero denotes saturation in either state.
+    std::uint64_t bypass{paused_bypass};
     queue membership{queue::none};
     bool stopped{};
     bool retiring{};
     bool retirement_submitted{};
     bool retirement_acknowledged{};
+    bool const static_assessment;
     std::optional<std::size_t> wake_worker{};
     outcome result{outcome::value};
     delivery *destination{};
@@ -230,6 +235,8 @@ private:
   using index = slot::index;
   using queue = slot::queue;
   static constexpr auto absent = slot::absent;
+  static constexpr auto last_bypass_epoch =
+      slot::paused_bypass - 1 - std::numeric_limits<unsigned>::max();
   static constexpr unsigned continuation_turns = 4;
   template <std::size_t Capacity> struct bitmap {
     void insert(std::size_t item) noexcept;
@@ -237,6 +244,7 @@ private:
     [[nodiscard]] bool contains(std::size_t item) const noexcept;
     [[nodiscard]] auto next(std::size_t first = 0) const noexcept -> index;
     [[nodiscard]] bool empty() const noexcept { return used_words == 0; }
+    [[nodiscard]] bool intersects(bitmap const &other) const noexcept;
     void clear() noexcept { used_words = 0; }
     void retain(bitmap const &other) noexcept;
     void exclude(bitmap const &other) noexcept;
@@ -324,10 +332,15 @@ private:
   [[nodiscard]] auto next_pending(std::size_t first,
                                   bool vector = true) const noexcept -> index;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
+  [[nodiscard]] unsigned bypass_count(record const &entry) const noexcept;
+  void resume_bypass(record &entry) const noexcept;
+  void pause_bypass(record &entry) const noexcept;
+  void rebase_bypass() noexcept;
   [[nodiscard]] bool ranks_before(record const &left,
                                   record const &right) const noexcept;
   void prepare_readiness(readiness &state,
-                         std::optional<pending_dispatch> committing) noexcept;
+                         std::optional<pending_dispatch> committing,
+                         bool full = false) noexcept;
   [[nodiscard]] bool
   prepare_incremental_readiness(readiness &state,
                                 index_set const &adopted) noexcept;
@@ -336,6 +349,8 @@ private:
                bool allow_recall = true) noexcept;
   [[nodiscard]] bool accumulation_allows(record const &entry) const noexcept;
   [[nodiscard]] bool funded(record const &entry) const noexcept;
+  [[nodiscard]] static bool traffic_fits(record const &entry,
+                                         readiness const &current) noexcept;
   [[nodiscard]] bool control_ready(record const &entry,
                                    lane where) const noexcept;
   [[nodiscard]] bool payload_ready(record const &entry,
@@ -387,6 +402,7 @@ private:
   std::span<lane const> lanes_;
   std::array<index_set, static_cast<std::size_t>(queue::claimed)> scheduled_;
   index_set assessable_;
+  index_set assessment_required_;
   std::array<index_set, 2> free_;
   index_set identities_;
   std::array<std::size_t, max_lanes> core_representative_{};
@@ -422,6 +438,7 @@ private:
   std::size_t delivering_{};
   std::size_t live_grants_{};
   std::uint64_t publication_order_{};
+  std::uint64_t bypass_epoch_{};
   std::atomic<bool> closed_{};
   bool prefer_control_{true};
   bool valid_{};

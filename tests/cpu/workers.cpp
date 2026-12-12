@@ -62,9 +62,76 @@ struct fabric_test_access {
     if (!entry)
       return false;
 
-    entry->bypassed = owner.service_.bypass;
+    entry->bypass = 0;
 
     return owner.prepare_incremental_readiness(current, adopted);
+  }
+
+  static auto bypass_count(fabric &owner, void const *identity) noexcept
+      -> unsigned {
+    std::lock_guard lock(owner.mutex_);
+
+    auto const *entry = owner.find_identity(identity);
+    if (!entry)
+      std::abort();
+
+    return owner.bypass_count(*entry);
+  }
+
+  static bool stage_and_adopt(fabric &owner, work const &item) noexcept {
+    std::lock_guard lock(owner.mutex_);
+    owner.ingress_window_.store(fabric::ingress_window::open,
+                                std::memory_order_release);
+    auto const published = owner.try_ingress(item);
+    auto const *entry = owner.find_identity(item.context);
+    const bool paused = entry && entry->bypass == slot::paused_bypass;
+
+    fabric::index_set adopted;
+
+    return owner.adopt_ingress(adopted) && published == publication::accepted &&
+           paused;
+  }
+
+  static void move_bypass_to_rollover(fabric &owner) noexcept {
+    std::lock_guard lock(owner.mutex_);
+    const auto offset = owner.last_bypass_epoch - owner.bypass_epoch_;
+
+    for (auto &storage : owner.slots_)
+      if (storage.entry && storage.entry->bypass != 0 &&
+          storage.entry->bypass < slot::paused_bypass)
+        storage.entry->bypass += offset;
+
+    owner.bypass_epoch_ += offset;
+  }
+
+  static bool selective_assessment_matches_full(fabric &owner) noexcept {
+    std::lock_guard lock(owner.mutex_);
+
+    fabric::readiness indexed, full;
+    owner.prepare_readiness(indexed, {});
+
+    std::array<bool, fabric::max_slots> funded{};
+
+    for (std::size_t i = 0; i != owner.slots_.size(); ++i)
+      if (auto const &entry = owner.slots_[i].entry)
+        funded[i] = owner.payload_ready(*entry, indexed);
+
+    owner.prepare_readiness(full, {}, true);
+
+    if (indexed.global != full.global || indexed.wake != full.wake)
+      return false;
+
+    for (std::size_t worker = 0; worker != owner.lanes_.size(); ++worker)
+      if (owner.core_permits(indexed, worker) !=
+          owner.core_permits(full, worker))
+        return false;
+
+    for (std::size_t i = 0; i != owner.slots_.size(); ++i)
+      if (auto const &entry = owner.slots_[i].entry;
+          entry && funded[i] != owner.payload_ready(*entry, full))
+        return false;
+
+    return true;
   }
 };
 } // namespace sched_flow::cpu::workers
@@ -537,6 +604,198 @@ struct event {
             }};
   }
 };
+
+void bypass_eligibility_and_failed_commit() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  using access = workers::fabric_test_access;
+
+  admission::configuration_policy policy{};
+
+  std::array cores{admission::core_state{1}, admission::core_state{1}};
+
+  std::array<workers::slot, 5> slots{};
+
+  const std::array lanes{workers::lane{0, true}, workers::lane{1, true}};
+
+  workers::service_policy service;
+
+  service.bypass = 2;
+
+  workers::fabric fabric(slots, cores, lanes, policy, {}, 1, service, {});
+
+  std::array<unsigned, 6> order{};
+
+  unsigned completed{};
+  event old{0, order, &completed}, dependency{1, order, &completed},
+      attempt{2, order, &completed}, staged{3, order, &completed},
+      expired{4, order, &completed}, last{5, order, &completed};
+  auto pending = dependency.work(normal);
+
+  pending.ready = false;
+  pending.plan.deadline = admission::tick{10ms};
+
+  check(fabric.publish(old.work(normal)) == accepted);
+  check(fabric.publish(pending) == accepted);
+
+  std::atomic<bool> stop{};
+
+  auto failing = attempt.work(normal);
+
+  failing.priority = 1;
+  failing.observer = {&stop,
+                      +[](void *context, workers::work_transition transition,
+                          admission::traffic const &, std::size_t,
+                          admission::tick) noexcept {
+                        if (transition == workers::work_transition::eligible)
+                          static_cast<std::atomic<bool> *>(context)->store(
+                              true, std::memory_order_relaxed);
+                      }};
+  failing.stop = {
+      &stop, +[](void const *context) noexcept {
+        return static_cast<std::atomic<bool> const *>(context)->load(
+            std::memory_order_relaxed);
+      }};
+  failing.bounded_stop = true;
+
+  check(fabric.publish(failing) == accepted);
+  check(fabric.drive(0, {}).progressed);
+
+  check(attempt.result == workers::outcome::stopped);
+
+  // Eager counters for old, blocked and staged, updated at each attempt.
+  std::array<unsigned, 3> eager{};
+  const auto advance = [&](std::array<bool, 3> eligible) {
+    for (std::size_t i = 0; i != eager.size(); ++i)
+      if (eligible[i])
+        eager[i] = std::min(eager[i] + 1, service.bypass);
+  };
+  advance({true, false, false});
+
+  check(access::bypass_count(fabric, &old) == eager[0]);
+  check(access::bypass_count(fabric, &dependency) == eager[1]);
+  access::move_bypass_to_rollover(fabric);
+
+  auto later = staged.work(normal);
+
+  later.priority = 10;
+
+  check(access::stage_and_adopt(fabric, later));
+  check(access::bypass_count(fabric, &staged) == eager[2]);
+  check(fabric.ready(&dependency));
+  check(fabric.ready(&dependency)); // Already eligible.
+  check(fabric.drive(0, {}).progressed);
+
+  advance({true, true, true});
+
+  check(order[1] == dependency.id); // Deadline outranks priority.
+  check(access::bypass_count(fabric, &old) == eager[0]);
+  check(access::bypass_count(fabric, &staged) == eager[2]);
+  check(fabric.drive(0, {}).progressed);
+
+  advance({true, false, true});
+
+  check(order[2] == old.id); // Aging outranks the staged priority.
+  check(access::bypass_count(fabric, &staged) == eager[2]);
+
+  auto due = expired.work(normal);
+
+  due.plan.deadline = admission::tick{1ms};
+
+  check(fabric.publish(due) == accepted);
+
+  auto remote = last.work(normal);
+
+  remote.core = 1;
+
+  check(fabric.publish(remote) == accepted);
+  check(fabric.stop(&staged));
+  check(fabric.drive(0, admission::tick{1ms}).progressed);
+  check(fabric.drive(0, admission::tick{1ms}).progressed);
+
+  check(staged.result == workers::outcome::stopped);
+
+  check(expired.result == workers::outcome::expired);
+
+  check(access::bypass_count(fabric, &last) == 0);
+  fabric.finish();
+  check(fabric.drive(1, admission::tick{1ms}).retired);
+
+  check(completed == order.size() && order.back() == last.id);
+}
+
+void selective_assessment_after_policy_and_readiness_changes() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  using access = workers::fabric_test_access;
+
+  admission::configuration_policy policy{};
+
+  policy.root = {{10, 0, 0, 0}, {2, 0, 0, 0}};
+  policy.classes[2] = policy.root;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array<workers::slot, 5> slots{};
+
+  const std::array lanes{workers::lane{0, true}};
+  workers::fabric fabric(slots, cores, lanes, policy, {2, 0, 0, 0}, 1, {}, {});
+
+  std::array<unsigned, 4> order{};
+
+  unsigned count{};
+  event ready{0, order, &count}, dependency{1, order, &count},
+      metered{2, order, &count}, dated{3, order, &count};
+  auto blocked = dependency.work(normal);
+
+  blocked.ready = false;
+
+  auto costly = metered.work(normal);
+
+  costly.plan.charge[0] = 2;
+
+  auto due = dated.work(normal);
+
+  due.plan.deadline = admission::tick{1ms};
+
+  check(fabric.publish(ready.work(normal)) == accepted);
+  check(fabric.publish(blocked) == accepted);
+  check(fabric.publish(costly) == accepted);
+  check(fabric.publish(due) == accepted);
+  check(access::selective_assessment_matches_full(fabric));
+  check(fabric.ready(&dependency));
+  check(fabric.stop(&ready));
+
+  // Policy and balances may change without advancing the accounting clock.
+  policy.root.burst[0] = 1;
+  policy.classes[2] = policy.root;
+
+  check(fabric.reconfigure(policy, admission::tick{}).has_value());
+  check(access::selective_assessment_matches_full(fabric));
+  check(fabric.drive(0, admission::tick{1ms}).progressed);
+  check(access::selective_assessment_matches_full(fabric));
+
+  fabric.finish();
+  for (unsigned turn = 0; turn != 3; ++turn) {
+    const auto drive = fabric.drive(0, admission::tick{1ms});
+
+    check(drive.progressed && drive.retired == (turn == 2));
+  }
+
+  check(count == order.size());
+
+  check(ready.result == workers::outcome::stopped);
+
+  check(dependency.result == workers::outcome::value);
+
+  check(metered.result == workers::outcome::rejected);
+
+  check(dated.result == workers::outcome::expired);
+}
 
 void publication_during_assessment() {
   using enum admission::service_class;
@@ -2083,26 +2342,30 @@ void targeted_parking() {
   task_agent.join();
 }
 
-void indexed_wakes_across_bitmap_words() {
+void indexed_wakes_across_bitmap_words(bool shared_core) {
   constexpr auto service = admission::service_class::normal;
 
   constexpr std::size_t primary = 65;
 
-  constexpr std::size_t sibling = 129;
+  constexpr std::size_t peer = 129;
 
-  std::array cores{admission::core_state{0}, admission::core_state{1}};
+  const std::size_t peer_core = shared_core ? 1 : 2;
 
-  std::array<workers::lane, sibling + 1> lanes{};
-  lanes[primary] = lanes[sibling] = {1, true};
+  std::array cores{admission::core_state{0}, admission::core_state{1},
+                   admission::core_state{1}};
+
+  std::array<workers::lane, peer + 1> lanes{};
+  lanes[primary] = {1, true};
+  lanes[peer] = {peer_core, true};
 
   std::array<workers::slot, 2> queue{};
   workers::fabric fabric(queue, cores, lanes, {}, {}, 1, {}, {});
   std::thread first_worker([&] { fabric.run(primary); });
-  std::thread second_worker([&] { fabric.run(sibling); });
+  std::thread second_worker([&] { fabric.run(peer); });
 
   const auto timeout = workers::fabric::clock::now() + 3s;
   while (!fabric.inspect_parking(primary).parked ||
-         !fabric.inspect_parking(sibling).parked) {
+         !fabric.inspect_parking(peer).parked) {
     check(workers::fabric::clock::now() < timeout);
 
     std::this_thread::yield();
@@ -2146,13 +2409,14 @@ void indexed_wakes_across_bitmap_words() {
   deferred.ready = true;
   deferred.context = &second;
   deferred.execute = nullptr;
+  deferred.core = peer_core;
 
   check(fabric.publish(deferred, true) == workers::publication::accepted);
   check(fabric.inspect_parking(primary).work_wakes == 1);
-  check(fabric.inspect_parking(sibling).work_wakes == 0);
+  check(fabric.inspect_parking(peer).work_wakes == 0);
 
-  // The sibling services control despite having no useful permit. The
-  // producer can publish the same context again while the permit is held.
+  // The peer services control while the primary owns the only global
+  // permit. It must reconsider useful work on release even on another core.
   check(fabric.stop(&second));
 
   check(second.complete.try_acquire_for(3s));
@@ -3332,6 +3596,10 @@ int main(int argc, char **argv) {
 
   stop_orders_against_commit();
 
+  bypass_eligibility_and_failed_commit();
+
+  selective_assessment_after_policy_and_readiness_changes();
+
   native_refill();
 
   weighted_deadline_and_control();
@@ -3372,7 +3640,9 @@ int main(int argc, char **argv) {
 
   targeted_parking();
 
-  indexed_wakes_across_bitmap_words();
+  indexed_wakes_across_bitmap_words(true);
+
+  indexed_wakes_across_bitmap_words(false);
 
   shared_wake_traffic_and_cancellation();
 

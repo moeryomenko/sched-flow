@@ -78,7 +78,13 @@ slot::record::record(fabric &fabric_owner, slot &storage,
                      std::uint64_t insertion_order) noexcept
     : owner(fabric_owner), storage(storage), item(descriptor),
       fallback(fallback_lane), entered(entered_at), order(insertion_order),
+      static_assessment{!item.plan.deadline && !item.grant &&
+                        (!item.bounded_stop || !item.stop.requested) &&
+                        item.plan.charge == admission::traffic{}},
       control({this, &record::acknowledge}, {this, &record::transfer}, 1) {
+  if (static_assessment)
+    assessed = {item.ready ? status::committed : status::dependency};
+
   auto publisher = control.try_publish();
   if (publisher.status() != control::admission::accepted)
     std::terminate();
@@ -249,6 +255,17 @@ bool fabric::bitmap<Capacity>::contains(std::size_t item) const noexcept {
 }
 
 template <std::size_t Capacity>
+bool fabric::bitmap<Capacity>::intersects(bitmap const &other) const noexcept {
+  for (auto mask = used_words & other.used_words; mask != 0; mask &= mask - 1) {
+    const auto word = std::countr_zero(mask);
+    if ((words[word] & other.words[word]) != 0)
+      return true;
+  }
+
+  return false;
+}
+
+template <std::size_t Capacity>
 auto fabric::bitmap<Capacity>::next(std::size_t first) const noexcept -> index {
   if (first >= Capacity)
     return absent;
@@ -393,10 +410,21 @@ void fabric::set_queue(slot &item, queue destination) noexcept {
 
   const bool is_assessable = destination < queue::dependency;
   if (was_assessable != is_assessable) {
-    if (is_assessable)
+    if (is_assessable) {
       assessable_.insert(i);
-    else
+      if (!entry.static_assessment && !entry.retiring)
+        assessment_required_.insert(i);
+
+      if (entry.item.ready && !entry.retiring)
+        resume_bypass(entry);
+    } else {
       assessable_.erase(i);
+      if (!entry.static_assessment && !entry.retiring)
+        assessment_required_.erase(i);
+
+      if (entry.item.ready && !entry.retiring)
+        pause_bypass(entry);
+    }
   }
 
   if (previous < queue::claimed) {
@@ -640,8 +668,12 @@ bool fabric::ready(void const *identity) noexcept {
   if (entry == nullptr || entry->membership == queue::claimed ||
       entry->retiring)
     return false;
+  if (!entry->item.ready && entry->membership < queue::dependency)
+    resume_bypass(*entry);
 
   entry->item.ready = true;
+  if (entry->static_assessment && !entry->stopped)
+    entry->assessed = {status::committed};
   if (entry->membership == queue::dependency ||
       entry->membership == queue::dependency_check)
     set_queue(entry->storage, pending_queue(*entry));
@@ -799,9 +831,44 @@ auto fabric::set_core_limit(std::size_t core, std::uint32_t limit,
 }
 
 bool fabric::aged(record const &entry) const noexcept {
-  return entry.bypassed >= service_.bypass ||
+  return entry.bypass <= bypass_epoch_ ||
          (logical_now_ >= entry.entered &&
           logical_now_ - entry.entered >= service_.age);
+}
+
+unsigned fabric::bypass_count(record const &entry) const noexcept {
+  if (entry.bypass >= slot::paused_bypass)
+    return static_cast<unsigned>(entry.bypass - slot::paused_bypass);
+
+  if (entry.bypass <= bypass_epoch_)
+    return service_.bypass;
+
+  return service_.bypass - static_cast<unsigned>(entry.bypass - bypass_epoch_);
+}
+
+void fabric::resume_bypass(record &entry) const noexcept {
+  if (entry.bypass != 0)
+    entry.bypass =
+        bypass_epoch_ + service_.bypass - (entry.bypass - slot::paused_bypass);
+}
+
+void fabric::pause_bypass(record &entry) const noexcept {
+  entry.bypass = entry.bypass <= bypass_epoch_
+                     ? 0
+                     : slot::paused_bypass + bypass_count(entry);
+}
+
+void fabric::rebase_bypass() noexcept {
+  // Subtract the same origin from every running threshold. Paused counts
+  // are independent of the epoch, including records in staged ingress.
+  for (auto i = assessable_.next(); i != absent; i = assessable_.next(i + 1)) {
+    auto &bypass = slots_[i].occupied().bypass;
+
+    if (bypass < slot::paused_bypass)
+      bypass = bypass > bypass_epoch_ ? bypass - bypass_epoch_ : 0;
+  }
+
+  bypass_epoch_ = 0;
 }
 
 bool fabric::ranks_before(record const &left,
@@ -823,8 +890,9 @@ bool fabric::ranks_before(record const &left,
   return left.item.priority > right.item.priority;
 }
 
-void fabric::prepare_readiness(
-    readiness &state, std::optional<pending_dispatch> committing) noexcept {
+void fabric::prepare_readiness(readiness &state,
+                               std::optional<pending_dispatch> committing,
+                               bool full) noexcept {
   if (live_grants_ != 0 && !state.scratch) {
     auto scratch =
         std::ranges::find(*grant_storage_, false, &grant_scratch::borrowed);
@@ -865,7 +933,9 @@ void fabric::prepare_readiness(
 
   std::array<record *, admission::class_count> new_turns{};
 
-  for (auto i = assessable_.next(); i != absent; i = assessable_.next(i + 1)) {
+  const auto &required = full ? assessable_ : assessment_required_;
+
+  for (auto i = required.next(); i != absent; i = required.next(i + 1)) {
     auto &candidate = slots_[i];
 
     auto &entry = candidate.occupied();
@@ -969,12 +1039,15 @@ bool fabric::prepare_incremental_readiness(readiness &state,
 
   std::array<record *, admission::class_count> new_turns{};
 
-  {
+  if (adopted.intersects(assessment_required_)) {
     // Recall acquires the ledger gate after the adopted records are classified.
     admission::ledger::assessment_session session{
         ledger_, admission::accounting_time{logical_now_}};
 
     for (auto i = adopted.next(); i != absent; i = adopted.next(i + 1)) {
+      if (!assessment_required_.contains(i))
+        continue;
+
       auto &candidate = slots_[i];
 
       auto &entry = candidate.occupied();
@@ -1079,9 +1152,8 @@ bool fabric::prepare_incremental_readiness(readiness &state,
 
     auto &entry = candidate.occupied();
 
-    if (entry.wake_worker || !funded(entry) || !aged(entry) ||
-        projected_traffic.assess(entry.item.plan, entry.item.grant).status !=
-            status::committed ||
+    if (entry.wake_worker || !aged(entry) || !funded(entry) ||
+        !traffic_fits(entry, state) ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
       continue;
 
@@ -1147,7 +1219,8 @@ void fabric::inspect(readiness &state,
 
     if (funded(entry) && state.global != 0 &&
         core_permits(state, worker) != 0 &&
-        projected_traffic.try_spend(entry.item.plan, entry.item.grant)) {
+        (entry.static_assessment ||
+         projected_traffic.try_spend(entry.item.plan, entry.item.grant))) {
       spend_permit(state, worker);
     } else {
       release_wake(worker);
@@ -1164,9 +1237,8 @@ void fabric::inspect(readiness &state,
 
     if (entry.assessed.status == status::refill && accumulation_allows(entry))
       earlier(state.wake, entry.assessed.retry_at);
-    if (entry.wake_worker || !funded(entry) || !aged(entry) ||
-        projected_traffic.assess(entry.item.plan, entry.item.grant).status !=
-            status::committed ||
+    if (entry.wake_worker || !aged(entry) || !funded(entry) ||
+        !traffic_fits(entry, state) ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
       continue;
     // Prefer a free compatible core serviced by a worker that is already
@@ -1202,7 +1274,14 @@ bool fabric::funded(record const &entry) const noexcept {
   return entry.membership != queue::claimed && !entry.retiring &&
          (reason == status::committed || reason == status::core_permits ||
           reason == status::global_permits) &&
-         accumulation_allows(entry);
+         (entry.static_assessment || accumulation_allows(entry));
+}
+
+bool fabric::traffic_fits(record const &entry,
+                          readiness const &current) noexcept {
+  return entry.static_assessment ||
+         current.traffic.assess(entry.item.plan, entry.item.grant).status ==
+             status::committed;
 }
 
 bool fabric::control_ready(record const &entry, lane where) const noexcept {
@@ -1218,9 +1297,7 @@ bool fabric::control_ready(record const &entry, lane where) const noexcept {
 
 bool fabric::payload_ready(record const &entry,
                            readiness const &current) const noexcept {
-  return !entry.wake_worker && funded(entry) &&
-         current.traffic.assess(entry.item.plan, entry.item.grant).status ==
-             status::committed;
+  return !entry.wake_worker && funded(entry) && traffic_fits(entry, current);
 }
 
 bool fabric::permit_available(record const &entry, std::size_t worker,
@@ -1274,7 +1351,8 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
 
   if (control_work != nullptr && prefer_control_)
     return {control_work, false};
-
+  if (current.global == 0 || core_permits(current, worker) == 0)
+    return {control_work, false};
   if (current.turn != nullptr &&
       runnable(current.turn->occupied(), worker, current))
     return choose(current.turn);
@@ -1431,16 +1509,12 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
   };
 
   if (selected.execute) {
-    // Frozen entries can only deliver their terminal outcome. Their bypass
-    // count no longer participates in selection or accumulation.
-    for (auto i = assessable_.next(); i != absent;
-         i = assessable_.next(i + 1)) {
-      auto &pending = slots_[i].occupied();
+    // Include the selected record until it is claimed. This is an attempt,
+    // even if the authoritative commit below expires or stops the work.
+    if (bypass_epoch_ == last_bypass_epoch) [[unlikely]]
+      rebase_bypass();
 
-      if (!pending.retiring && pending.item.ready &&
-          pending.bypassed < service_.bypass)
-        ++pending.bypassed;
-    }
+    ++bypass_epoch_;
 
     if (realtime)
       logical_now_ = steady_now();
@@ -1549,7 +1623,7 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
 
       entry.entered = logical_now_;
       entry.order = publication_order_++;
-      entry.bypassed = 0;
+      entry.bypass = slot::paused_bypass;
 
       if (turns < turn_budget && try_continue_segment(entry, worker)) {
         ++turns;
@@ -1792,7 +1866,8 @@ void fabric::route_wakes(readiness &spare, wake_batch *wakes) noexcept {
         }
 
         if (!control_only) {
-          if (!spare.traffic.try_spend(entry.item.plan, entry.item.grant))
+          if (!entry.static_assessment &&
+              !spare.traffic.try_spend(entry.item.plan, entry.item.grant))
             std::terminate();
 
           spend_permit(spare, worker);

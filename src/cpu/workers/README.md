@@ -34,10 +34,18 @@ another owner. A task-only lane skips vector-pending entries during selection.
 Locality wins only a tie between unaged requests. The scan considers control
 between useful work, then deadline/priority within eligible classes with
 positive weighted quotas. Age or a bounded count of bypasses takes precedence
-over priority. An aged request reserves its class's conflicting dimensions;
-unrelated classes and dimensions may continue. When a compatible core has
-space, the oldest funded turn reserves one global permit and one place on a
-compatible core. Surplus permits remain available. A request with every
+over priority. The fabric gate owns the bypass epoch, which advances once
+per ordinary useful dispatch attempt before authoritative admission. Ready,
+assessable records reach their bypass limit at a stored epoch. Leaving
+eligibility pauses the count. Staged producers initialize a paused count
+and only the coordinator starts it during adoption. Segment continuation
+resets the count and an immediate continuation does not advance the epoch.
+Rebasing saturated or active thresholds at epoch exhaustion preserves
+counts across rollover. An aged request reserves the dimensions in which
+its class conflicts. Unrelated classes and dimensions may continue. When
+a compatible core has space, the oldest funded turn reserves one global
+permit and one place on a compatible core. Surplus permits remain available.
+A request with every
 compatible core saturated retries on settlement without blocking unrelated
 global capacity. Dependency work retries on `ready()`.
 
@@ -65,6 +73,16 @@ publish-to-park race. Full retirement notifies every parked worker to exit.
 
 The queue gate serializes ledger sessions, commits and settlements from this
 fabric. Each inspection samples accounting time and prepares the ledger once.
+Publication and dependency readiness establish whether each record needs
+per-item advisory assessment. A record with zero traffic, no grant or
+deadline, and no bounded stop observation cannot lose advisory funding
+with time, replenishment, settlement, recall or policy changes. Cancellation
+still moves it to control under the gate. Selection and wake routing use
+this classification with current permit projections and the same aging and
+turn ordering as other records. Authoritative commit checks every payload.
+Work with mutable advisory constraints follows the full ledger assessment
+path. For staged adoption the coordinator can skip a second ledger session
+when no adopted slot needs that assessment.
 Readiness holds projected traffic balances. A grant-enabled fabric provisions
 two bounded scratch slots at construction for optional grant projections.
 Each live projection owns its scratch slot under the queue gate. This lets a
