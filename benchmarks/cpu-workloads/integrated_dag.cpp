@@ -23,6 +23,8 @@ using namespace std::chrono_literals;
 constexpr std::size_t elements = 256;
 constexpr std::size_t half_bytes = elements / 2 * sizeof(float);
 constexpr fl::route cpu_lane{fl::domain::cpu, 0, 0};
+constexpr fl::route io_lane{fl::domain::io, 0, 0};
+enum class shape { fork_join, asymmetric, cpu_only, cpu_file };
 
 struct job {
   std::array<float, elements> input{}, output{};
@@ -33,12 +35,19 @@ struct job {
   sf::inplace_stop_source stop;
   cf::cycle const *chase{};
   unsigned branch_steps{};
+  shape graph{};
+  int read_fd{-1};
   bool canceled{};
   std::array<bool, 2> first_parts{};
   std::array<cf::tick, 2> started{}, ended{};
   unsigned callbacks{};
   bool success{};
   float left{}, right{};
+
+  ~job() {
+    if (read_fd >= 0)
+      ::close(read_fd);
+  }
 };
 
 struct reclaim_fixture {
@@ -144,14 +153,16 @@ auto fill(void *context, fl::node_id node, fl::stage const &stage) noexcept
                           bytes->size() / sizeof(float)};
 
   if (work.chase) {
+    const auto steps = work.graph == shape::fork_join || node == 1
+                           ? work.branch_steps
+                           : std::max(1U, work.branch_steps / 3);
     work.started[node] = cf::since(work.origin);
     auto position = work.chase->order[node];
-    cf::advance(work.chase->next, position, work.branch_steps);
+    cf::advance(work.chase->next, position, steps);
     work.ended[node] = cf::since(work.origin);
 
     const auto expected =
-        work.chase
-            ->order[(node + work.branch_steps) % work.chase->order.size()];
+        work.chase->order[(node + steps) % work.chase->order.size()];
     if (position != expected)
       return fl::outcome::failed;
   }
@@ -167,19 +178,60 @@ void submit(sf::runtime &runtime, sf::cpu::kernel_handle kernel, job &work,
   constexpr auto rw = mem::access_mode::read_write;
   const std::array left{fl::access{0, 0, half_bytes, rw}};
   const std::array right{fl::access{0, half_bytes, half_bytes, rw}};
-  const std::array transform{fl::access{0, 0, 2 * half_bytes},
-                             fl::access{1, 0, 2 * half_bytes, rw}};
-  const std::array nodes{fl::node{cpu_lane, left}, fl::node{cpu_lane, right},
+
+  const bool fork_join = work.graph == shape::fork_join;
+  const auto offset = fork_join ? 0 : half_bytes;
+  const auto length = fork_join ? 2 * half_bytes : half_bytes;
+  const std::array transform{fl::access{0, offset, length},
+                             fl::access{1, offset, length, rw}};
+
+  const bool native = work.graph == shape::cpu_file;
+  const std::array nodes{fl::node{cpu_lane, left},
+                         fl::node{native ? io_lane : cpu_lane, right},
                          fl::node{cpu_lane, transform}};
 
-  constexpr std::array edges{fl::edge{0, 2}, fl::edge{1, 2}};
+  constexpr std::array join_edges{fl::edge{0, 2}, fl::edge{1, 2}};
 
-  const std::array<sf::runtime_stage, 3> stages{
+  constexpr std::array asymmetric_edges{fl::edge{1, 2}};
+  const std::span<fl::edge const> edges =
+      fork_join ? std::span<fl::edge const>{join_edges}
+                : std::span<fl::edge const>{asymmetric_edges};
+
+  std::array<sf::runtime_stage, 3> stages{
       sf::runtime_task_stage{&work, fill}, sf::runtime_task_stage{&work, fill},
       sf::runtime_vector_stage{kernel, 0, 1, {}, {2.0F, 1.0F}}};
+  if (work.graph == shape::cpu_only) {
+    stages[2] = sf::runtime_task_stage{
+        nullptr, +[](void *, fl::node_id, fl::stage const &stage) noexcept {
+          auto in = stage.bytes(0);
+
+          auto out = stage.writable_bytes(1);
+          if (!in || !out || in->size() != out->size())
+            return fl::outcome::failed;
+
+          auto const *source = reinterpret_cast<float const *>(in->data());
+
+          auto *destination = reinterpret_cast<float *>(out->data());
+          for (std::size_t i = 0; i != in->size() / sizeof(float); ++i)
+            destination[i] = 2 * source[i] + 1;
+
+          return fl::outcome::success;
+        }};
+  }
+
+  std::array<sf::runtime_file, 1> files;
+
+  if (native) {
+    const auto file = sf::runtime_file::inspect(work.read_fd);
+    cf::require(file.has_value(), "cannot inspect DAG input file");
+    files[0] = *file;
+    stages[1] =
+        sf::runtime_file_stage{sf::runtime_file_action::read_exactly, 0, 0};
+  }
 
   const auto answer = runtime.try_submit(
-      {nodes, edges, bindings, {}}, stages, {},
+      {nodes, edges, bindings, {}}, stages,
+      std::span{files}.first(native ? 1 : 0),
       {&work,
        +[](void *context, sf::runtime_flow_result result) noexcept {
          auto &record = *static_cast<job *>(context);
@@ -197,9 +249,10 @@ void submit(sf::runtime &runtime, sf::cpu::kernel_handle kernel, job &work,
                           });
        }},
       work.stop.get_token());
-  if (answer)
+  if (answer) {
     work.accepted = *answer;
-  else {
+    work.read_fd = -1; // The runtime retires accepted file descriptors.
+  } else {
     work.rejected = answer.error();
 
     if (*work.rejected != fl::flow_error::frontier_exhausted &&
@@ -209,7 +262,7 @@ void submit(sf::runtime &runtime, sf::cpu::kernel_handle kernel, job &work,
 }
 
 void run(int foreground, int producer, bool overload,
-         std::span<int const> workers, unsigned branch_steps) {
+         std::span<int const> workers, unsigned branch_steps, shape graph) {
   cf::tick window{};
 
   unsigned seed{}, count{};
@@ -239,8 +292,17 @@ void run(int foreground, int producer, bool overload,
     work.right = work.left + 3;
     work.chase = chase ? &*chase : nullptr;
     work.branch_steps = branch_steps;
+    work.graph = graph;
     work.input.fill(-1);
     work.output.fill(-1);
+    if (graph == shape::cpu_file) {
+      work.read_fd = ::memfd_create("DAG input", MFD_CLOEXEC);
+      std::array<float, elements / 2> data;
+      data.fill(work.right);
+      cf::require(work.read_fd >= 0 && ::write(work.read_fd, data.data(),
+                                               sizeof(data)) == sizeof(data),
+                  "cannot write DAG input file");
+    }
   }
 
   std::string trailing;
@@ -431,7 +493,8 @@ void run(int foreground, int producer, bool overload,
 
   for (const auto &work : jobs) {
     const auto stopped = work.stop.stop_requested();
-    const bool ran_both = work.first_parts[0] && work.first_parts[1];
+    const bool ran_both = work.first_parts[0] &&
+                          (graph == shape::cpu_file || work.first_parts[1]);
     const bool ran_neither = !work.first_parts[0] && !work.first_parts[1];
     cf::require(work.accepted
                     ? work.accepted == work.delivered && work.callbacks == 1 &&
@@ -442,12 +505,38 @@ void run(int foreground, int producer, bool overload,
 
     for (std::size_t i = 0; i < elements; ++i) {
       const auto source_value = i < elements / 2 ? work.left : work.right;
-      cf::require(work.output[i] == (work.success ? 2 * source_value + 1 : -1),
+      cf::require(work.input[i] == (work.success ? source_value : -1),
+                  "DAG independent input reference mismatch");
+      const bool transformed =
+          work.success && (graph == shape::fork_join || i >= elements / 2);
+      cf::require(work.output[i] == (transformed ? 2 * source_value + 1 : -1),
                   "DAG independent output reference mismatch");
     }
   }
 
   const auto metrics = runtime.metrics();
+  // Capture device/CPU overlap only for the single-graph diagnostic ledger.
+  if (graph == shape::cpu_file && jobs.size() == 1 && jobs[0].success) {
+    std::array<sf::runtime_trace_event, sf::runtime_trace_capacity> trace{};
+
+    const auto received =
+        runtime.drain_trace(sf::runtime_trace_lane::io, trace);
+    for (auto const &event : std::span{trace}.first(received)) {
+      if (event.flow != *jobs[0].accepted || event.node != 1)
+        continue;
+
+      const auto elapsed =
+          std::chrono::duration_cast<cf::ns>(event.time - origin).count();
+      if (event.transition == sf::runtime_transition::native_committed)
+        jobs[0].started[1] = elapsed;
+
+      if (event.transition == sf::runtime_transition::native_result)
+        jobs[0].ended[1] = elapsed;
+    }
+
+    cf::require(jobs[0].started[1] && jobs[0].ended[1] >= jobs[0].started[1],
+                "missing DAG file transfer trace");
+  }
 
   cf::require(!metrics.offers.unfinished && metrics.active_flows == 0 &&
                   !metrics.managed_slot_occupied,
@@ -473,7 +562,7 @@ void run(int foreground, int producer, bool overload,
 
     if (work.success) {
       std::cout << ",\"finish_ns\":" << work.finish;
-      if (owned)
+      if (owned && (graph != shape::cpu_file || jobs.size() == 1))
         std::cout << ",\"branch_overlap_ns\":"
                   << std::max(cf::tick{},
                               std::min(work.ended[0], work.ended[1]) -
@@ -514,10 +603,12 @@ void run(int foreground, int producer, bool overload,
 int main(int argc, char **argv) {
   try {
     const bool overload = argc == 4 && std::string_view{argv[3]} == "overload";
-    const bool owned = argc == 6 && std::string_view{argv[3]} == "owned";
+    const bool owned =
+        (argc == 6 || argc == 7) && std::string_view{argv[3]} == "owned";
     cf::require(argc == 3 || overload || owned,
                 "usage: integrated-dag DRIVER_CPU PRODUCER_CPU "
-                "[overload | owned WORKER_CPUS BRANCH_STEPS]");
+                "[overload | owned WORKER_CPUS BRANCH_STEPS "
+                "[asymmetric | cpu-only | cpu-file]]");
 
     const auto cpus = contention_fixture::worker_cpus(
         std::string{argv[1]} + "," + argv[2], 2);
@@ -535,7 +626,21 @@ int main(int argc, char **argv) {
       branch_steps = contention_fixture::number(argv[5], 1'000'000);
     }
 
-    run(cpus[0], cpus[1], overload, workers, branch_steps);
+    auto graph = shape::fork_join;
+
+    if (argc == 7) {
+      const auto kind = std::string_view{argv[6]};
+      if (kind == "asymmetric")
+        graph = shape::asymmetric;
+      else if (kind == "cpu-only")
+        graph = shape::cpu_only;
+      else if (kind == "cpu-file")
+        graph = shape::cpu_file;
+      else
+        cf::require(false, "unknown DAG shape");
+    }
+
+    run(cpus[0], cpus[1], overload, workers, branch_steps, graph);
   } catch (cf::unsupported const &error) {
     std::cerr << error.what() << '\n';
     return 77;

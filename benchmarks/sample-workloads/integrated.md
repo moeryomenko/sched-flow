@@ -34,6 +34,14 @@ before writing its half of the VES input. The fixture reports process
 CPU time for the fixed offer schedule and drain, and measures the time
 both branches spend in their load loops.
 
+For local scheduling comparisons, append `asymmetric`, `cpu-only`, or
+`cpu-file` to the owned arguments. Each shape links only the right branch
+to the transform. The left branch remains independently runnable. The
+asymmetric shape runs TS branches and a VES transform. The CPU-only shape
+uses a TS transform. The CPU/file shape reads the right half through native
+FILE I/O and records CPU/device overlap for a single-graph ledger. Use one
+worker CPU to exercise constrained CPU execution.
+
 `rpc` uses that same I/O executable with a 64-byte request and a
 64-byte response. A hosted TS worker allocates a slab response,
 transforms and frees it, and returns the response bytes for
