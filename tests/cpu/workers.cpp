@@ -726,6 +726,76 @@ void bypass_eligibility_and_failed_commit() {
   check(completed == order.size() && order.back() == last.id);
 }
 
+void bound_candidate_selection() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  std::array cores{admission::core_state{1}, admission::core_state{1},
+                   admission::core_state{1}};
+
+  std::array<workers::slot, 8> slots{};
+
+  const std::array lanes{workers::lane{0, false}, workers::lane{0, true},
+                         workers::lane{1, true}, workers::lane{2, false}};
+  workers::fabric fabric(slots, cores, lanes, {}, {}, 2, {}, {});
+
+  std::array<unsigned, 6> order{};
+
+  unsigned completed{};
+  event remote{0, order, &completed}, local_task{1, order, &completed},
+      local_vector{2, order, &completed}, dependency{3, order, &completed},
+      control{4, order, &completed}, reused{5, order, &completed};
+  auto remote_work = remote.work(normal);
+
+  remote_work.core = 1;
+  remote_work.priority = 100;
+
+  auto task = local_task.work(normal);
+
+  task.core = 0;
+
+  auto vector = local_vector.work(normal, workers::placement::vector);
+
+  vector.core = 0;
+
+  auto blocked = dependency.work(normal);
+
+  blocked.core = 2;
+  blocked.ready = false;
+
+  auto cancelled = control.work(normal);
+
+  cancelled.core = 1;
+
+  check(fabric.publish(remote_work) == accepted);
+  check(fabric.publish(task) == accepted);
+  check(fabric.publish(vector) == accepted);
+  check(workers::fabric_test_access::stage_and_adopt(fabric, blocked));
+  check(fabric.publish(cancelled) == accepted);
+  check(fabric.stop(&control));
+  check(fabric.drive(0, {}).progressed);
+  check(fabric.drive(0, {}).progressed);
+  check(!fabric.drive(0, {}).progressed);
+  check(fabric.drive(1, {}).progressed);
+  check(fabric.drive(2, {}).progressed);
+  check(!fabric.drive(3, {}).progressed);
+  check(fabric.ready(&dependency));
+  check(fabric.drive(3, {}).progressed);
+
+  auto next = reused.work(normal);
+
+  next.core = 2;
+
+  check(fabric.publish(next) == accepted);
+  check(!fabric.drive(2, {}).progressed);
+  fabric.finish();
+  check(fabric.drive(3, {}).retired);
+
+  check(completed == order.size());
+  check(order == std::array{4U, 1U, 2U, 0U, 3U, 5U});
+}
+
 void selective_assessment_after_policy_and_readiness_changes() {
   using enum admission::service_class;
 
@@ -3597,6 +3667,8 @@ int main(int argc, char **argv) {
   stop_orders_against_commit();
 
   bypass_eligibility_and_failed_commit();
+
+  bound_candidate_selection();
 
   selective_assessment_after_policy_and_readiness_changes();
 

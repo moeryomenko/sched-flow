@@ -83,6 +83,17 @@ turn ordering as other records. Authoritative commit checks every payload.
 Work with mutable advisory constraints follows the full ledger assessment
 path. For staged adoption the coordinator can skip a second ledger session
 when no adopted slot needs that assessment.
+
+The task and vector queue bitmaps provide the structurally ready payload
+sets. The queue gate adds a bound-core classification at direct publication
+or staged adoption and removes it before slot reuse. The bound bit and core
+group number are represented by fixed bitmaps across slots. SMT lanes on
+the same physical core share the same group number. Selection intersects
+these bitmaps by word, then evaluates current permissions, traffic,
+service weights and ranks in circular slot order on the compatible subset.
+Unbound work and single-core fabrics use the existing capability queues
+directly. Control delivery keeps its separate placement and progress rules.
+
 Readiness holds projected traffic balances. A grant-enabled fabric provisions
 two bounded scratch slots at construction for optional grant projections.
 Each live projection owns its scratch slot under the queue gate. This lets a

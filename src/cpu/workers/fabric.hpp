@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -242,6 +243,7 @@ private:
     void insert(std::size_t item) noexcept;
     void erase(std::size_t item) noexcept;
     [[nodiscard]] bool contains(std::size_t item) const noexcept;
+    [[nodiscard]] auto word(std::size_t index) const noexcept -> std::uint64_t;
     [[nodiscard]] auto next(std::size_t first = 0) const noexcept -> index;
     [[nodiscard]] bool empty() const noexcept { return used_words == 0; }
     [[nodiscard]] bool intersects(bitmap const &other) const noexcept;
@@ -331,6 +333,8 @@ private:
   [[nodiscard]] auto queued(queue kind) const noexcept -> index_set const &;
   [[nodiscard]] auto next_pending(std::size_t first,
                                   bool vector = true) const noexcept -> index;
+  void index_placement(index item, record const &entry, bool insert) noexcept;
+  void compatible_pending(index_set &result, std::size_t worker) const noexcept;
   [[nodiscard]] bool aged(record const &entry) const noexcept;
   [[nodiscard]] unsigned bypass_count(record const &entry) const noexcept;
   void resume_bypass(record &entry) const noexcept;
@@ -403,6 +407,8 @@ private:
   std::array<index_set, static_cast<std::size_t>(queue::claimed)> scheduled_;
   index_set assessable_;
   index_set assessment_required_;
+  index_set core_bound_;
+  std::array<index_set, std::bit_width(max_lanes - 1)> placement_bits_;
   std::array<index_set, 2> free_;
   index_set identities_;
   std::array<std::size_t, max_lanes> core_representative_{};

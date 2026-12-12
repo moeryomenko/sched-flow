@@ -255,6 +255,12 @@ bool fabric::bitmap<Capacity>::contains(std::size_t item) const noexcept {
 }
 
 template <std::size_t Capacity>
+auto fabric::bitmap<Capacity>::word(std::size_t index) const noexcept
+    -> std::uint64_t {
+  return ((used_words >> index) & 1U) != 0 ? words[index] : 0;
+}
+
+template <std::size_t Capacity>
 bool fabric::bitmap<Capacity>::intersects(bitmap const &other) const noexcept {
   for (auto mask = used_words & other.used_words; mask != 0; mask &= mask - 1) {
     const auto word = std::countr_zero(mask);
@@ -396,6 +402,56 @@ auto fabric::next_pending(std::size_t first, bool vector) const noexcept
   return vector ? std::min(task, queued(queue::vector).next(first)) : task;
 }
 
+void fabric::index_placement(index item, record const &entry,
+                             bool insert) noexcept {
+  if (!entry.item.core || core_groups_.next(1) == absent)
+    return;
+
+  const auto group = core_representative_[entry.fallback];
+
+  const auto update = [item, insert](index_set &set) {
+    if (insert)
+      set.insert(item);
+    else
+      set.erase(item);
+  };
+
+  update(core_bound_);
+  for (auto bits = group; bits != 0; bits &= bits - 1)
+    update(placement_bits_[std::countr_zero(bits)]);
+}
+
+void fabric::compatible_pending(index_set &result,
+                                std::size_t worker) const noexcept {
+  const auto &tasks = queued(queue::task);
+  const auto &vectors = queued(queue::vector);
+
+  const bool vector_allowed = lanes_[worker].vector_allowed;
+  const auto group = core_representative_[worker];
+
+  const auto used =
+      tasks.used_words | (vector_allowed ? vectors.used_words : 0);
+  for (auto words = used; words != 0; words &= words - 1) {
+    const auto index = static_cast<unsigned>(std::countr_zero(words));
+    const auto pending =
+        tasks.word(index) | (vector_allowed ? vectors.word(index) : 0);
+    const auto bound = pending & core_bound_.word(index);
+
+    auto compatible = bound;
+    for (std::size_t bit = 0; bit != placement_bits_.size() && compatible;
+         ++bit) {
+      const auto set = placement_bits_[bit].word(index);
+      compatible &= (group & (std::size_t{1} << bit)) ? set : ~set;
+    }
+
+    const auto selected = (pending & ~bound) | compatible;
+    if (selected) {
+      result.words[index] = selected;
+      result.used_words |= std::uint64_t{1} << index;
+    }
+  }
+}
+
 void fabric::set_queue(slot &item, queue destination) noexcept {
   auto &entry = item.occupied();
 
@@ -404,7 +460,10 @@ void fabric::set_queue(slot &item, queue destination) noexcept {
     return;
 
   const auto i = index_of(item);
+
   auto &owner = slots_[owner_of(i)];
+  if (previous == queue::none || destination == queue::none)
+    index_placement(i, entry, previous == queue::none);
 
   const bool was_assessable = previous < queue::dependency;
 
@@ -1363,15 +1422,27 @@ auto fabric::select(std::size_t worker, readiness const &current) noexcept
 
   const bool vector = lanes_[worker].vector_allowed;
 
+  index_set compatible;
+
+  const bool filter_placement = !core_bound_.empty();
+  if (filter_placement)
+    compatible_pending(compatible, worker);
+
+  const auto next_candidate = [&](std::size_t start) {
+    return filter_placement ? compatible.next(start)
+                            : next_pending(start, vector);
+  };
+
   for (bool wrapped : {false, true}) {
     const auto end = wrapped ? next_ : slots_.size();
-    for (auto i = next_pending(wrapped ? 0 : next_, vector); i < end;
-         i = next_pending(i + 1, vector)) {
+    for (auto i = next_candidate(wrapped ? 0 : next_); i < end;
+         i = next_candidate(i + 1)) {
       auto &candidate = slots_[i];
 
       auto &entry = candidate.occupied();
 
-      if (!runnable(entry, worker, current))
+      if (!permit_available(entry, worker, current) ||
+          !payload_ready(entry, current))
         continue;
 
       auto *&best = fitting[class_index(entry.item)];
