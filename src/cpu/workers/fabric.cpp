@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <exception>
+#include <functional>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -149,6 +150,8 @@ fabric::fabric(checked, std::span<slot> slots,
     : slots_(slots), reserved_slots_(reserved_slots), cores_(cores),
       lanes_(lanes), service_(service), remaining_(service.weight),
       logical_now_(now), track_usage_(track_usage) {
+  identity_table_.front() = absent;
+
   if (slots.empty() || slots.size() > max_slots ||
       reserved_slots > slots.size() || lanes.empty() ||
       lanes.size() > max_lanes || service.age == tick{} ||
@@ -195,6 +198,9 @@ fabric::fabric(checked, std::span<slot> slots,
   }
   for (std::size_t i = 0; i != slots_.size(); ++i)
     return_free(static_cast<index>(i), i < reserved_slots_);
+
+  identity_mask_ = std::bit_ceil(2 * slots_.size()) - 1;
+  std::fill_n(identity_table_.begin(), identity_mask_ + 1, absent);
 
   valid_ = true;
 
@@ -327,14 +333,53 @@ auto fabric::owner_of(index item) const noexcept -> std::size_t {
 }
 
 auto fabric::find_identity(void const *identity) noexcept -> record * {
-  for (auto i = identities_.next(); i != absent; i = identities_.next(i + 1)) {
-    auto &entry = slots_[i].occupied();
+  const auto i = identity_table_[identity_probe(identity)];
+  return i == absent ? nullptr : &slots_[i].occupied();
+}
 
-    if (entry.item.context == identity)
-      return &entry;
+std::size_t fabric::identity_bucket(void const *identity) const noexcept {
+  std::uint64_t hash = std::hash<void const *>{}(identity);
+  // Mix high address bits into the bucket bits for aligned contexts.
+  hash ^= hash >> 33U;
+  hash *= 0xff51afd7ed558ccdULL;
+
+  return (hash ^ (hash >> 33U)) & identity_mask_;
+}
+
+std::size_t fabric::identity_probe(void const *identity) noexcept {
+  auto bucket = identity_bucket(identity);
+  for (std::size_t checked = 0; checked <= identity_mask_; ++checked) {
+    const auto index = identity_table_[bucket];
+    if (index == absent || slots_[index].occupied().item.context == identity)
+      return bucket;
+
+    bucket = (bucket + 1) & identity_mask_;
   }
 
-  return nullptr;
+  std::terminate(); // The table is at most half occupied.
+}
+
+void fabric::erase_identity(void const *identity) noexcept {
+  auto gap = identity_probe(identity);
+
+  auto bucket = (gap + 1) & identity_mask_;
+  for (std::size_t checked = 0; checked <= identity_mask_; ++checked) {
+    const auto index = identity_table_[bucket];
+    if (index == absent) {
+      identity_table_[gap] = absent;
+      return;
+    }
+
+    const auto home = identity_bucket(slots_[index].occupied().item.context);
+    if (((gap - home) & identity_mask_) < ((bucket - home) & identity_mask_)) {
+      identity_table_[gap] = index;
+      gap = bucket;
+    }
+
+    bucket = (bucket + 1) & identity_mask_;
+  }
+
+  std::terminate();
 }
 
 auto fabric::choose_free(work const &item) const noexcept -> index {
@@ -609,7 +654,8 @@ publication fabric::reserve_publication(work const &item, bool realtime,
   if (!staged)
     logical_now_ = entered;
 
-  if (find_identity(item.context))
+  const auto identity_slot = identity_probe(item.context);
+  if (identity_table_[identity_slot] != absent)
     return publication::invalid;
 
   const auto available = choose_free(item);
@@ -639,6 +685,7 @@ publication fabric::reserve_publication(work const &item, bool realtime,
 #endif
 
   identities_.insert(available);
+  identity_table_[identity_slot] = available;
 
   if (staged) {
     if (ingress_tail_ == absent)
@@ -1764,6 +1811,7 @@ unsigned fabric::dispatch(selection selected, std::size_t worker,
 
   set_queue(chosen, queue::none);
   identities_.erase(chosen_index);
+  erase_identity(entry.item.context);
 
   chosen.entry.reset();
 

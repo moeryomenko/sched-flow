@@ -16,6 +16,11 @@
 
 namespace sched_flow::cpu::workers {
 struct fabric_test_access {
+  static auto identity_bucket(fabric const &owner, void const *context)
+      -> std::size_t {
+    return owner.identity_bucket(context);
+  }
+
   static bool nested_grant_projections(fabric &owner, admission::plan plan,
                                        grants::token grant) noexcept {
     std::lock_guard lock(owner.mutex_);
@@ -794,6 +799,81 @@ void bound_candidate_selection() {
 
   check(completed == order.size());
   check(order == std::array{4U, 1U, 2U, 0U, 3U, 5U});
+}
+
+void identity_collision_and_reuse() {
+  using enum admission::service_class;
+
+  using enum workers::publication;
+
+  std::array cores{admission::core_state{1}};
+
+  std::array<workers::slot, 5> slots{};
+
+  const std::array lanes{workers::lane{0, true}};
+  workers::fabric fabric(slots, cores, lanes, {}, {}, 1, {}, {}, {}, 1);
+
+  std::array<event, 128> candidates{};
+
+  std::array<std::array<event *, 4>, 16> buckets{};
+
+  std::array<unsigned, 16> count{};
+
+  std::array<unsigned, 6> order{};
+
+  unsigned completed{};
+
+  for (auto &candidate : candidates) {
+    const auto bucket =
+        workers::fabric_test_access::identity_bucket(fabric, &candidate);
+
+    auto &size = count[bucket];
+    if (size != buckets[bucket].size())
+      buckets[bucket][size++] = &candidate;
+  }
+
+  const auto cluster = std::ranges::find(count.rbegin(), count.rend(), 4U);
+  check(cluster != count.rend());
+  const auto &collision = buckets[count.rend() - cluster - 1];
+
+  for (unsigned i = 0; i != collision.size(); ++i)
+    *collision[i] = {i, order, &completed};
+
+  check(fabric.publish(collision[0]->work(normal)) == accepted);
+
+  auto dependency = collision[1]->work(normal);
+
+  dependency.ready = false;
+
+  check(fabric.publish(dependency) == accepted);
+  check(workers::fabric_test_access::stage_and_adopt(
+      fabric, collision[2]->work(normal)));
+  check(fabric.publish(collision[3]->work(normal)) == accepted);
+
+  event control{4, order, &completed};
+  auto reserved = control.work(normal);
+
+  reserved.reserved = true;
+
+  check(fabric.publish(reserved) == accepted);
+  check(fabric.stop(collision[0]));
+  check(fabric.drive(0, {}).progressed);
+  check(fabric.publish(collision[3]->work(normal)) == invalid);
+  check(!fabric.stop(collision[0]));
+  check(fabric.ready(collision[1]));
+  check(fabric.stop(collision[2]));
+  check(fabric.publish(collision[0]->work(normal)) == accepted);
+
+  fabric.finish();
+  for (unsigned step = 0; step != 5; ++step) {
+    const auto drive = fabric.drive(0, {});
+
+    check(drive.progressed && drive.retired == (step == 4));
+  }
+
+  std::ranges::sort(order);
+  check(completed == order.size());
+  check(order == std::array{0U, 0U, 1U, 2U, 3U, 4U});
 }
 
 void selective_assessment_after_policy_and_readiness_changes() {
@@ -3669,6 +3749,8 @@ int main(int argc, char **argv) {
   bypass_eligibility_and_failed_commit();
 
   bound_candidate_selection();
+
+  identity_collision_and_reuse();
 
   selective_assessment_after_policy_and_readiness_changes();
 

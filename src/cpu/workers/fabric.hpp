@@ -323,6 +323,10 @@ private:
   [[nodiscard]] auto index_of(slot const &item) const noexcept -> index;
   [[nodiscard]] auto owner_of(index item) const noexcept -> std::size_t;
   [[nodiscard]] auto find_identity(void const *identity) noexcept -> record *;
+  [[nodiscard]] std::size_t
+  identity_bucket(void const *identity) const noexcept;
+  [[nodiscard]] std::size_t identity_probe(void const *identity) noexcept;
+  void erase_identity(void const *identity) noexcept;
   [[nodiscard]] auto choose_free(work const &item) const noexcept -> index;
   void take_free(index item, bool reserved) noexcept;
   void return_free(index item, bool reserved) noexcept;
@@ -411,6 +415,8 @@ private:
   std::array<index_set, std::bit_width(max_lanes - 1)> placement_bits_;
   std::array<index_set, 2> free_;
   index_set identities_;
+  std::array<index, 2 * max_slots> identity_table_;
+  std::size_t identity_mask_{};
   std::array<std::size_t, max_lanes> core_representative_{};
   std::array<lane_set, max_lanes> core_lanes_{};
   lane_set core_groups_{};

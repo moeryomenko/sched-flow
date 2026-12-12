@@ -129,6 +129,13 @@ The queue gate serializes adoption with `stop()`, application cancellation,
 and `finish()`, so those operations see each accepted identity after adoption
 and before they can release storage. Slot capacity returns only when
 retirement removes the identity and returns the stable slot to its free pool.
+An open-addressed index maps each operation context to its current slot.
+Reservation installs the mapping under its existing direct or ingress gate.
+The coordinator removes it under the queue gate before releasing the slot.
+Deletion shifts the affected probe cluster to preserve reachability. Probes
+are bounded by the table size and never leave tombstones. Lookup and deletion
+use slot indices only under these gates. The identity bitmap remains the
+lifecycle traversal order.
 Staged records reserve contiguous global publication order while the queue
 gate is held and commit that order prefix during adoption.
 
