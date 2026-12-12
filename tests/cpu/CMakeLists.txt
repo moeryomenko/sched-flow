@@ -64,6 +64,25 @@ add_test(NAME sched-flow.cpu.grants-fabric
 set_tests_properties(sched-flow.cpu.grants-fabric
   PROPERTIES LABELS integration TIMEOUT 20)
 
+add_executable(sched-flow-cpu-arbitration-test arbitration.cpp)
+target_include_directories(sched-flow-cpu-arbitration-test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/cpu/workers"
+  "${PROJECT_SOURCE_DIR}/src/cpu/admission"
+  "${PROJECT_SOURCE_DIR}/src/control"
+)
+target_link_libraries(sched-flow-cpu-arbitration-test PRIVATE sched_flow::hosted)
+set_target_properties(sched-flow-cpu-arbitration-test PROPERTIES
+  CXX_EXTENSIONS OFF CXX_SCAN_FOR_MODULES OFF COMPILE_WARNING_AS_ERROR ON
+)
+target_compile_options(sched-flow-cpu-arbitration-test PRIVATE
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>"
+)
+add_test(NAME sched-flow.cpu.arbitration-differential
+  COMMAND sched-flow-cpu-arbitration-test)
+set_tests_properties(sched-flow.cpu.arbitration-differential
+  PROPERTIES LABELS unit TIMEOUT 20)
+
 add_executable(sched-flow-cpu-kernels-test kernels.cpp)
 target_link_libraries(sched-flow-cpu-kernels-test PRIVATE sched_flow::hosted)
 target_include_directories(sched-flow-cpu-kernels-test PRIVATE

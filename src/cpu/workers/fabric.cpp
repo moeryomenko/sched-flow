@@ -1152,6 +1152,8 @@ bool fabric::prepare_incremental_readiness(readiness &state,
 
     auto &entry = candidate.occupied();
 
+    if (entry.assessed.status == status::refill && accumulation_allows(entry))
+      earlier(state.wake, entry.assessed.retry_at);
     if (entry.wake_worker || !aged(entry) || !funded(entry) ||
         !traffic_fits(entry, state) ||
         (state.turn != nullptr && !ranks_before(entry, state.turn->occupied())))
