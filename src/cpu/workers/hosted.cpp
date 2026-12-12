@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <latch>
 #include <memory>
 #include <optional>
 #include <span>
@@ -74,7 +73,7 @@ struct fixed_thread_pool::impl {
                {admission::mode::observe, {}, {}}, kernels::maximum_charge,
                static_cast<std::uint32_t>(size.threads), {}, {}),
         resources(std::move(resources)),
-        started(static_cast<std::ptrdiff_t>(size.threads)) {
+        started(static_cast<unsigned>(size.threads)) {
     if (cpus.empty() && this->resources.empty()) {
       threads.reserve(size.threads);
       try {
@@ -107,7 +106,9 @@ struct fixed_thread_pool::impl {
 
           bound[index] = is_bound;
 
-          started.count_down();
+          if (started.fetch_sub(1, std::memory_order_release) == 1)
+            started.notify_one();
+
           launch.wait(false, std::memory_order_acquire);
 
           if (is_bound) {
@@ -140,7 +141,11 @@ struct fixed_thread_pool::impl {
         });
       }
 
-      started.wait();
+      // Each release RMW belongs to the release sequence observed by this
+      // acquire, so every worker's startup writes happen before inspection.
+      for (auto remaining = started.load(std::memory_order_acquire);
+           remaining != 0; remaining = started.load(std::memory_order_acquire))
+        started.wait(remaining, std::memory_order_relaxed);
 
       if (!this->resources.empty() &&
           std::find(bound.begin(), bound.end(), 0) != bound.end())
@@ -185,7 +190,7 @@ struct fixed_thread_pool::impl {
   workers::fabric fabric;
   std::vector<std::shared_ptr<memory::worker_resource>> resources;
   std::vector<std::thread> threads;
-  std::latch started;
+  std::atomic<unsigned> started;
   std::atomic<bool> launch{};
   kernels::capabilities domain{};
 };
