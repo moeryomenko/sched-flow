@@ -6,11 +6,27 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import release_preflight as release
 
 
 class ReleasePlanTests(unittest.TestCase):
+    def test_frozen_methodology_matches_manifest_and_rejects_tampering(self):
+        manifest = release.load_manifest()
+        original = release.METHODOLOGY.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(original).hexdigest(), manifest["methodology_sha256"]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            altered = Path(temporary) / "methodology.md"
+            altered.write_bytes(original + b"tampered\n")
+            with patch.object(release, "METHODOLOGY", altered):
+                with self.assertRaisesRegex(
+                    ValueError, "frozen comparison methodology differs"
+                ):
+                    release.load_manifest()
+
     def test_lab_kernel_pin_matches_only_major_and_minor(self):
         lab = release.load_manifest()["lab"]
         for system, machine, version, matches in (

@@ -259,7 +259,7 @@ outside this map, with its expected digest independently authenticated as
 specified above. Missing, duplicate, extra conflicting or unresolvable roles
 are invalid; optional post-capture roles are absent before capture. The map
 itself is transport, not a root of trust. `methodology` resolves the exact
-README bytes pinned by `methodology_sha256`, and `spec` resolves the exact
+[methodology](release-methodology.md) bytes pinned by `methodology_sha256`, and `spec` resolves the exact
 frozen specification bytes pinned by `spec_sha256`. `matrix-score` resolves
 the complete `release-score-v3` report, not a cell report. Its cell
 `report_sha256` values resolve through the corresponding `score-report` roles.

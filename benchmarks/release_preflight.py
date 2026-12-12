@@ -31,6 +31,7 @@ from release_artifacts import (
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / "release-manifest.json"
+METHODOLOGY = ROOT / "release-methodology.md"
 LOADS = ("nominal", "near-knee", "overload")
 COHORT_SEED_MIN = 100_000  # Disjoint from development and retired FILE seeds.
 BINARIES = set(ADAPTERS)
@@ -62,7 +63,7 @@ def load_manifest():
     names = {row["family"] for row in manifest["workloads"]}
     require(len(manifest["workloads"]) == len(names) == 9, "incomplete workload matrix")
     require(
-        file_digest(ROOT / "README.md") == manifest["methodology_sha256"],
+        file_digest(METHODOLOGY) == manifest["methodology_sha256"],
         "frozen comparison methodology differs",
     )
     require(

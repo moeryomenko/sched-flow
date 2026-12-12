@@ -1,7 +1,7 @@
 # Native comparison input freeze
 
 The [manifest](release-manifest.json) registers the nine §35.6 workload
-families against the frozen [comparison rules](README.md#measurement-and-decisions).
+families against the frozen [comparison rules](release-methodology.md#measurement-and-decisions).
 It registers the accepted fixtures and their actual development options.
 `plan` joins the manifest to the accepted sample planner: it reports the
 per-class allowances, block budgets, geometries and unsupported cases.
@@ -10,7 +10,10 @@ only actual qualified populations can support a tail claim.
 
 The design spec requires evaluation across all nine families against a
 simpler fixed baseline, with the observations in §§33 and 35.6. The frozen
-README supplies this project's comparison and sample rules. The specific
+methodology supplies this project's comparison and sample rules. Its exact bytes
+are preserved from `benchmarks/README.md` at commit `b21016c` and pinned by
+the manifest; the current [benchmark guide](README.md) can evolve separately.
+The specific
 native arms, Linux build profile, proposed placement and reservation, and
 the custody procedure below are BENCH design choices pending approval.
 They do not extend the design spec or authorize work on that host.
@@ -156,7 +159,7 @@ hash or mock check.
   missed objective, or a correctness violation as noise. A missing class,
   invalid budget or insufficient qualified pairs leaves its gate
   inconclusive, and never drops a workload from the matrix.
-- Apply all numeric and correctness guardrails in the frozen README,
+- Apply all numeric and correctness guardrails in the frozen methodology,
   including no trace loss or unsubmitted offers, producer-lag p99 at most
   250 µs, no lost/duplicated disposition, bounded drain, effects, and
   applicable minimum-work progress. Keep at least 10,000 observations per
